@@ -6983,11 +6983,9 @@ class AdaptiveCounterBot(ScriptedSquadBot):
         time_norm = self_obs[..., OBS_TIME]
         fuse_norm = self_obs[..., OBS_FUSE]
 
-        has_ext = self_obs.shape[-1] > OBS_SPREAD
-        ammo_norm = self_obs[..., OBS_AMMO] if has_ext else None
-        is_reloading = (self_obs[..., OBS_RELOAD] > _F001) if has_ext else false_nt
-        spread_norm = self_obs[..., OBS_SPREAD] if has_ext else None
-        suppression = self_obs[..., OBS_SUPPRESSION] if self_obs.shape[-1] > OBS_SUPPRESSION else None
+        ammo_norm, _reload_norm, spread_norm, is_reloading, suppression = _extract_weapon_state(
+            self_obs
+        )
         has_c3 = self_obs.shape[-1] > OBS_NEARBY_DROP
         blind_norm = self_obs[..., OBS_BLIND] if has_c3 else None
         blinded_raw = (blind_norm > BLIND_EVADE_THRESH) if blind_norm is not None else false_nt
@@ -7265,7 +7263,7 @@ class AdaptiveCounterBot(ScriptedSquadBot):
                     & (~enemy_vis.found)
                     & (~is_reloading)
                     & (~blinded_raw)
-                    & ((suppression <= SUPPRESSION_EVADE_THRESH) if suppression is not None else True)
+                    & (suppression <= SUPPRESSION_EVADE_THRESH)
                 )
                 if need_fb.any():
                     ally_closer = tok_idx.ally_closer_to_point(
