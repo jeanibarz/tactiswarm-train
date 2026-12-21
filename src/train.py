@@ -1406,6 +1406,54 @@ def _reshape_gae_channel_tensor(
     )
 
 
+def validate_life_value(life_value: float, combat_weight: float | None) -> float:
+    """Validate ``--life-value`` (issue #278 C2) and require a pinned ``--combat-weight`` when > 0."""
+    lv = float(life_value)
+    if not math.isfinite(lv) or lv < 0.0:
+        raise ValueError(f"--life-value must be finite and >= 0.0, got {life_value!r}")
+    if lv > 0.0 and combat_weight is None:
+        raise ValueError(
+            "--life-value > 0 requires --combat-weight to be pinned "
+            "(RFC F4: the shaping schedule would rescale the death cost)"
+        )
+    return lv
+
+
+@torch.no_grad()
+def apply_life_value_cost(
+    buf_rew: torch.Tensor,
+    buf_alive: torch.Tensor,
+    buf_alive_after: torch.Tensor,
+    life_value: float,
+) -> torch.Tensor:
+    """Charge each alive->dead transition ``-life_value`` on ``REW_COMBAT`` in place (issue #278 C2).
+
+    ``buf_alive_after`` must be read from each step's own pre-reset observation so deaths on
+    round-ending ticks and at ``t = T - 1`` are charged, while agents already dead at step start
+    (e.g. in a retake restore) are not. Returns the scalar death count tensor on device (no host
+    sync). ``life_value == 0`` leaves ``buf_rew`` untouched.
+    """
+    lv = float(life_value)
+    if not math.isfinite(lv) or lv < 0.0:
+        raise ValueError(f"--life-value must be finite and >= 0.0, got {life_value!r}")
+    expected = tuple(buf_rew.shape[:2])
+    if tuple(buf_alive.shape) != expected:
+        raise ValueError(f"buf_alive shape {tuple(buf_alive.shape)} must match buf_rew[:2] {expected}")
+    if tuple(buf_alive_after.shape) != expected:
+        raise ValueError(
+            f"buf_alive_after shape {tuple(buf_alive_after.shape)} must match buf_rew[:2] {expected}"
+        )
+    if int(buf_rew.shape[-1]) <= REW_COMBAT:
+        raise ValueError(
+            f"apply_life_value_cost needs a COMBAT channel (index {REW_COMBAT}), got {buf_rew.shape[-1]}"
+        )
+    if lv == 0.0:
+        return torch.zeros((), dtype=torch.int64, device=buf_rew.device)
+    deaths = buf_alive.bool() & ~buf_alive_after.bool()
+    buf_rew[..., REW_COMBAT] -= lv * deaths.to(buf_rew.dtype)
+    return deaths.sum()
+
+
 @torch.no_grad()
 def compute_gae_gpu(
     buf_rew: torch.Tensor,
@@ -5942,6 +5990,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "The team channels and UTILITY keep the round-level end. Off by default (unchanged training)."
         ),
     )
+    p.add_argument(
+        "--life-value",
+        type=float,
+        default=0.0,
+        help=(
+            "Issue #278 C2: death cost L subtracted from the victim's own COMBAT reward on each "
+            "alive->dead transition (pre-reset observation, before GAE). Requires --combat-weight "
+            "to be pinned when > 0 (RFC F4). Default 0.0 leaves today's objective unchanged."
+        ),
+    )
     p.add_argument("--clip-coef", type=float, default=0.2)
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument(
@@ -7414,6 +7472,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         t3_osc_penalty = float(getattr(args, "t3_osc_penalty", 0.0) or 0.0)
         if not math.isfinite(t3_osc_penalty) or t3_osc_penalty < 0.0:
             raise ValueError(f"--t3-osc-penalty must be a finite value >= 0, got {t3_osc_penalty!r}")
+        life_value_raw = getattr(args, "life_value", 0.0)
+        life_value = validate_life_value(
+            0.0 if life_value_raw is None else life_value_raw,
+            getattr(args, "combat_weight", None),
+        )
         util_bc_coef_init = float(getattr(args, "util_bc_coef", 0.0) or 0.0)
         if not math.isfinite(util_bc_coef_init) or util_bc_coef_init < 0.0:
             raise ValueError(f"--util-bc-coef must be finite and >= 0.0, got {util_bc_coef_init!r}")
@@ -8911,6 +8974,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         save_config: dict[str, Any] = dict(vars(args))
         save_config["approach_shaping_mode"] = approach_shaping_mode
+        save_config["life_value"] = life_value
         if gamma_vec_tuple is not None:
             save_config["gamma_vec"] = list(gamma_vec_tuple)
         if gae_lambda_vec_tuple is not None:
@@ -9971,14 +10035,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                   f"shuffle={bool(args.vlm_coach_shuffle_labels)}")
         buf_done_prev = torch.zeros((t_len, n_streams), dtype=torch.bool, device=device)
         buf_alive = torch.zeros((t_len, n_streams), dtype=torch.bool, device=device)
-        # Issue #278 C1: whether each agent is alive after step t, read from that step's own
+        # Issue #278 C1/C2: whether each agent is alive after step t, read from that step's own
         # observation before any reset or retake restore (buf_alive[t + 1] is already the next round
-        # on a done tick). Allocated only with --per-agent-termination, so a run without it is unchanged.
+        # on a done tick). Allocated only with --per-agent-termination or --life-value > 0, so a run
+        # without them is unchanged.
         per_agent_termination_active = bool(getattr(args, "per_agent_termination", False))
+        need_alive_after = per_agent_termination_active or (life_value > 0.0)
         buf_alive_after: torch.Tensor | None = (
-            torch.zeros((t_len, n_streams), dtype=torch.bool, device=device) if per_agent_termination_active else None
+            torch.zeros((t_len, n_streams), dtype=torch.bool, device=device) if need_alive_after else None
         )
         pat_deaths_t: torch.Tensor | None = None
+        life_value_deaths_t: torch.Tensor | None = None
         # T3 (issue #265): built only when the penalty is on, so a run at 0 is unchanged.
         t3_osc_tracker: T3OscTracker | None = None
         t3_posture_env_np: np.ndarray | None = None
@@ -16786,11 +16853,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         ),
                     ).float()
 
+                if life_value > 0.0:
+                    assert buf_alive_after is not None
+                    life_value_deaths_t = apply_life_value_cost(buf_rew, buf_alive, buf_alive_after, life_value)
                 adv_comp, ret_comp = compute_gae_gpu(
                     buf_rew, buf_val, buf_done, next_val_t, gae_gamma_arg, gae_lambda_arg,
-                    combat_alive_next=buf_alive_after,
+                    combat_alive_next=buf_alive_after if per_agent_termination_active else None,
                 )
-                if buf_alive_after is not None:
+                if per_agent_termination_active and buf_alive_after is not None:
                     # Manipulation check: the learner deaths whose COMBAT return C1 cut this update.
                     pat_deaths_t = (buf_alive & ~buf_alive_after).sum()
 
@@ -18252,6 +18322,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     )
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
+            if life_value_deaths_t is not None:
+                record["life_value_deaths"] = int(life_value_deaths_t.item())
+                record["life_value_eff_cost"] = float(life_value * combat_w)
             if t3_osc_tracker is not None:
                 # Share of the learner's alive ticks in this update's rollout that took the T3 penalty.
                 record["t3_osc_pen_frac"] = round(t3_pen_ticks_u / max(1, t3_alive_ticks_u), 5)
