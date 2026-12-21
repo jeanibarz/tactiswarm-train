@@ -158,6 +158,8 @@ HEAL_ALLY_STALL_TICKS = 30                     # drop buddy heal after 30 paused
 HEAL_ALLY_STALL_COOLDOWN = 60                  # initial post-stall cooldown (3.0s); doubles on consecutive stalls
 HEAL_ALLY_STALL_MAX_COOLDOWN = 960             # cap exponential backoff cooldown at 960 ticks (48.0s)
 HEAL_ALLY_STALL_MAX_SHIFT = 4                  # 60 << 4 == 960 (bounds uint8 streak & shift)
+HEAL_ALLY_BLOCKED_SLOTS = 4                    # per-Smoker cache of stalled ally world positions
+HEAL_ALLY_BLOCKED_RADIUS = np.float32(0.75)    # match blocked spot within 0.75m (absorbs jitter, frees moved/other allies)
 HEAL_MED_DROP_EPS = np.float32(1e-3)           # OBS_MED_POOL drops by 0.025/tick (0.75/30.0) while healing
 # Cycle-5 smart flash discipline & ballistic shield-lead thresholds
 FLASH_TARGET_MIN_DIST = np.float32(5.5)        # min enemy/memory/sound dist for flashbang (m)
@@ -400,6 +402,8 @@ _U16_0 = np.uint16(0)
 _U16_1 = np.uint16(1)
 _STALL_WRAP_AT = np.uint8(32)
 _STALL_WRAP_TO = np.uint8(16)
+_HEAL_BLK_R2 = np.float32(float(HEAL_ALLY_BLOCKED_RADIUS) * float(HEAL_ALLY_BLOCKED_RADIUS))
+_F_BLK_UNSET = np.float32(np.nan)
 
 # Small shape-keyed caches for read-only static arrays
 _EMPTY_TOK_CACHE: dict[tuple[int, int], _NearestToken] = {}
@@ -2116,6 +2120,30 @@ def _breacher_door_breach_mask(
     return want_breach & (~ally_in_door)
 
 
+def _match_heal_blocked_cd(
+    blk_x: np.ndarray,
+    blk_y: np.ndarray,
+    blk_cd: np.ndarray,
+    wounded_found: np.ndarray,
+    cur_wx: np.ndarray,
+    cur_wy: np.ndarray,
+) -> np.ndarray:
+    """Return max active cooldown ``[N, T]`` among blocked spots within ``HEAL_ALLY_BLOCKED_RADIUS``."""
+    active = (blk_cd > _U16_0) & wounded_found[..., None] & np.isfinite(blk_x) & np.isfinite(blk_y)
+    if not active.any():
+        return np.zeros(wounded_found.shape, dtype=np.uint16)
+    safe_bx = np.where(active, blk_x, _F0)
+    safe_by = np.where(active, blk_y, _F0)
+    safe_wx = np.where(wounded_found, cur_wx, _F0)[..., None]
+    safe_wy = np.where(wounded_found, cur_wy, _F0)[..., None]
+    dx = safe_wx - safe_bx
+    dy = safe_wy - safe_by
+    hit = active & ((dx * dx + dy * dy) < _HEAL_BLK_R2)
+    if not hit.any():
+        return np.zeros(wounded_found.shape, dtype=np.uint16)
+    return np.where(hit, blk_cd, _U16_0).max(axis=-1).astype(np.uint16, copy=False)
+
+
 def _apply_smoker_buddy_heal(
     nav_dx: np.ndarray,
     nav_dy: np.ndarray,
@@ -2128,6 +2156,7 @@ def _apply_smoker_buddy_heal(
     channeling: np.ndarray,
     tok_idx: _TokenIndex,
     heal_blocked: np.ndarray | None = None,
+    wounded: _NearestToken | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Let calm Smokers step toward / pause beside wounded teammates to trigger Buddy Field-Heal."""
     if enemy_vis.all_found or not is_smoker.any() or not tok_idx._ensure_ally():
@@ -2145,9 +2174,10 @@ def _apply_smoker_buddy_heal(
         calm_smoker = calm_smoker & (~heal_blocked)
     if not calm_smoker.any():
         return nav_dx, nav_dy, _get_false_mask(*nav_dx.shape)
-    wounded = tok_idx.nearest_wounded_ally(
-        min_hp=0.01, max_hp=float(HEAL_ALLY_MAX_HP), max_dist=float(HEAL_ALLY_SEARCH_DIST)
-    )
+    if wounded is None:
+        wounded = tok_idx.nearest_wounded_ally(
+            min_hp=0.01, max_hp=float(HEAL_ALLY_MAX_HP), max_dist=float(HEAL_ALLY_SEARCH_DIST)
+        )
     if not wounded.any_found:
         return nav_dx, nav_dy, _get_false_mask(*nav_dx.shape)
     want_heal = calm_smoker & wounded.found
@@ -2674,11 +2704,16 @@ class ScriptedSquadBot:
         self._last_time: np.ndarray | None = None        # [N, T] float32
         self._stall_ticks: np.ndarray | None = None      # [N, T] uint8
         self._heal_stall_ticks: np.ndarray | None = None # [N, T] uint8 (paused ticks without OBS_MED_POOL drop)
-        self._heal_cooldown: np.ndarray | None = None    # [N, T] uint16 (post-stall buddy-heal retry backoff)
+        self._heal_cooldown: np.ndarray | None = None    # [N, T] uint16 (active cooldown for current wounded ally)
         self._heal_stall_streak: np.ndarray | None = None # [N, T] uint8 (consecutive stalls since last med_pool drop)
         self._heal_prev_paused: np.ndarray | None = None # [N, T] bool (paused for heal on previous tick)
         self._heal_prev_med: np.ndarray | None = None    # [N, T] float32 (previous OBS_MED_POOL value)
         self._heal_last_time: np.ndarray | None = None   # [N, T] float32 (heal-stall episode tracker)
+        self._heal_prev_x: np.ndarray | None = None      # [N, T] float32 (world x of ally paused on prev tick)
+        self._heal_prev_y: np.ndarray | None = None      # [N, T] float32 (world y of ally paused on prev tick)
+        self._heal_blk_x: np.ndarray | None = None       # [N, T, K] float32 (world x of stalled ally spots)
+        self._heal_blk_y: np.ndarray | None = None       # [N, T, K] float32 (world y of stalled ally spots)
+        self._heal_blk_cd: np.ndarray | None = None      # [N, T, K] uint16 (remaining cooldown per stalled spot)
         self._ticks_since_vis: np.ndarray | None = None  # [N, T] int32 (A3 new-contact ping gate)
         self._ping_last_time: np.ndarray | None = None   # [N, T] float32 (episode boundary detector)
         self._fresh_ping_grace: np.ndarray | None = None # [N, T] int8 (turn-to-align grace ticks)
@@ -2790,6 +2825,11 @@ class ScriptedSquadBot:
         self._heal_prev_paused = None
         self._heal_prev_med = None
         self._heal_last_time = None
+        self._heal_prev_x = None
+        self._heal_prev_y = None
+        self._heal_blk_x = None
+        self._heal_blk_y = None
+        self._heal_blk_cd = None
         self._ticks_since_vis = None
         self._ping_last_time = None
         self._fresh_ping_grace = None
@@ -2848,6 +2888,16 @@ class ScriptedSquadBot:
                     self._heal_prev_med[done] = _FM1
                 if self._heal_last_time is not None:
                     self._heal_last_time[done] = _FM1
+                if self._heal_prev_x is not None:
+                    self._heal_prev_x[done] = _F_BLK_UNSET
+                if self._heal_prev_y is not None:
+                    self._heal_prev_y[done] = _F_BLK_UNSET
+                if self._heal_blk_x is not None:
+                    self._heal_blk_x[done] = _F_BLK_UNSET
+                if self._heal_blk_y is not None:
+                    self._heal_blk_y[done] = _F_BLK_UNSET
+                if self._heal_blk_cd is not None:
+                    self._heal_blk_cd[done] = 0
             if self._ticks_since_vis is not None and self._ticks_since_vis.shape[0] == done.shape[0]:
                 self._ticks_since_vis[done] = 40
             if self._ping_last_time is not None and self._ping_last_time.shape[0] == done.shape[0]:
@@ -3169,6 +3219,7 @@ class ScriptedSquadBot:
         self, n_batch: int, team_size: int, env_indices: np.ndarray | None
     ) -> np.ndarray | None:
         """Ensure per-(env, agent) Smoker heal-stall arrays cover ``env_indices`` (or full ``n_batch``)."""
+        k_blk = HEAL_ALLY_BLOCKED_SLOTS
         if env_indices is None:
             if (
                 self._heal_stall_ticks is None
@@ -3180,6 +3231,11 @@ class ScriptedSquadBot:
                 self._heal_prev_paused = np.zeros((n_batch, team_size), dtype=bool)
                 self._heal_prev_med = np.full((n_batch, team_size), _FM1, dtype=np.float32)
                 self._heal_last_time = np.full((n_batch, team_size), _FM1, dtype=np.float32)
+                self._heal_prev_x = np.full((n_batch, team_size), _F_BLK_UNSET, dtype=np.float32)
+                self._heal_prev_y = np.full((n_batch, team_size), _F_BLK_UNSET, dtype=np.float32)
+                self._heal_blk_x = np.full((n_batch, team_size, k_blk), _F_BLK_UNSET, dtype=np.float32)
+                self._heal_blk_y = np.full((n_batch, team_size, k_blk), _F_BLK_UNSET, dtype=np.float32)
+                self._heal_blk_cd = np.zeros((n_batch, team_size, k_blk), dtype=np.uint16)
             return None
 
         idx = np.asarray(env_indices, dtype=np.intp)
@@ -3199,8 +3255,10 @@ class ScriptedSquadBot:
             )
             m = min(self._heal_stall_ticks.shape[0], n_full) if old_ok else 0
 
-            def _grow_h(old: np.ndarray | None, dtype: Any, fill: Any) -> np.ndarray:
-                arr = np.full((n_full, team_size), fill, dtype=dtype)
+            def _grow_h(
+                old: np.ndarray | None, dtype: Any, fill: Any, shape_tail: tuple[int, ...] = ()
+            ) -> np.ndarray:
+                arr = np.full((n_full, team_size, *shape_tail), fill, dtype=dtype)
                 if old_ok and old is not None and m > 0:
                     arr[:m] = old[:m]
                 return arr
@@ -3211,6 +3269,11 @@ class ScriptedSquadBot:
             self._heal_prev_paused = _grow_h(self._heal_prev_paused, bool, False)
             self._heal_prev_med = _grow_h(self._heal_prev_med, np.float32, _FM1)
             self._heal_last_time = _grow_h(self._heal_last_time, np.float32, _FM1)
+            self._heal_prev_x = _grow_h(self._heal_prev_x, np.float32, _F_BLK_UNSET)
+            self._heal_prev_y = _grow_h(self._heal_prev_y, np.float32, _F_BLK_UNSET)
+            self._heal_blk_x = _grow_h(self._heal_blk_x, np.float32, _F_BLK_UNSET, (k_blk,))
+            self._heal_blk_y = _grow_h(self._heal_blk_y, np.float32, _F_BLK_UNSET, (k_blk,))
+            self._heal_blk_cd = _grow_h(self._heal_blk_cd, np.uint16, 0, (k_blk,))
         return idx
 
     def _apply_smoker_buddy_heal_tracked(
@@ -3233,10 +3296,13 @@ class ScriptedSquadBot:
 
         If a Smoker pauses beside a wounded ally for ``HEAL_ALLY_STALL_TICKS`` consecutive
         ticks without ``OBS_MED_POOL`` decreasing (e.g. ally is behind a wall, closed door,
-        or cover after #542), drop ``want_heal`` with exponential cooldown backoff
-        (``HEAL_ALLY_STALL_COOLDOWN`` doubling up to ``HEAL_ALLY_STALL_MAX_COOLDOWN``) so
-        a stationary blocked pair stops repeating a 30/60 pause cycle. Any real
-        ``OBS_MED_POOL`` drop clears stall, cooldown, and backoff streak immediately.
+        or cover after #542), record that ally's world position in a small per-Smoker cache
+        (``HEAL_ALLY_BLOCKED_SLOTS``) with exponential cooldown backoff
+        (``HEAL_ALLY_STALL_COOLDOWN`` doubling up to ``HEAL_ALLY_STALL_MAX_COOLDOWN``).
+        Cooldown blocks only wounded allies within ``HEAL_ALLY_BLOCKED_RADIUS`` of an active
+        stalled spot, so a newly wounded reachable ally or a moved ally resumes healing
+        promptly while stationary or wall-pacing blocked pairs still back off. Any real
+        ``OBS_MED_POOL`` drop clears stall, blocked spots, cooldown, and backoff streak.
         """
         n, t = nav_dx.shape
         if n == 0 or self_obs.shape[-1] <= OBS_MED_POOL:
@@ -3256,6 +3322,9 @@ class ScriptedSquadBot:
         cur_med = self_obs[..., OBS_MED_POOL]
         cur_time = self_obs[..., OBS_TIME]
         heal_blocked: np.ndarray | None = None
+        wounded: _NearestToken | None = None
+        cur_wx: np.ndarray | None = None
+        cur_wy: np.ndarray | None = None
         upd_mask: np.ndarray | None = None
         idx: np.ndarray | None = None
 
@@ -3268,6 +3337,11 @@ class ScriptedSquadBot:
                 prev_paused = self._heal_prev_paused
                 prev_med = self._heal_prev_med
                 last_time = self._heal_last_time
+                prev_x = self._heal_prev_x
+                prev_y = self._heal_prev_y
+                blk_x = self._heal_blk_x
+                blk_y = self._heal_blk_y
+                blk_cd = self._heal_blk_cd
             else:
                 stall = self._heal_stall_ticks[idx]
                 cooldown = self._heal_cooldown[idx]
@@ -3275,12 +3349,22 @@ class ScriptedSquadBot:
                 prev_paused = self._heal_prev_paused[idx]
                 prev_med = self._heal_prev_med[idx]
                 last_time = self._heal_last_time[idx]
+                prev_x = self._heal_prev_x[idx]
+                prev_y = self._heal_prev_y[idx]
+                blk_x = self._heal_blk_x[idx]
+                blk_y = self._heal_blk_y[idx]
+                blk_cd = self._heal_blk_cd[idx]
             assert (
                 cooldown is not None
                 and streak is not None
                 and prev_paused is not None
                 and prev_med is not None
                 and last_time is not None
+                and prev_x is not None
+                and prev_y is not None
+                and blk_x is not None
+                and blk_y is not None
+                and blk_cd is not None
             )
 
             first_init = last_time < _F0
@@ -3290,25 +3374,65 @@ class ScriptedSquadBot:
 
             if first_init.any() or reset_ep.any():
                 clr = first_init | reset_ep
+                clr3 = clr[..., None]
                 stall = np.where(clr, _U8_0, stall)
                 cooldown = np.where(clr, _U16_0, cooldown)
                 streak = np.where(clr, _U8_0, streak)
                 prev_paused = np.where(clr, False, prev_paused)
                 prev_med = np.where(clr, cur_med, prev_med)
                 last_time = np.where(clr, cur_time, last_time)
+                prev_x = np.where(clr, _F_BLK_UNSET, prev_x)
+                prev_y = np.where(clr, _F_BLK_UNSET, prev_y)
+                blk_x = np.where(clr3, _F_BLK_UNSET, blk_x)
+                blk_y = np.where(clr3, _F_BLK_UNSET, blk_y)
+                blk_cd = np.where(clr3, _U16_0, blk_cd)
+
+            need_wounded = bool(
+                (time_advanced & prev_paused).any() or (blk_cd > _U16_0).any()
+            )
+            if need_wounded and is_smoker.any() and tok_idx._ensure_ally():
+                wounded = tok_idx.nearest_wounded_ally(
+                    min_hp=0.01,
+                    max_hp=float(HEAL_ALLY_MAX_HP),
+                    max_dist=float(HEAL_ALLY_SEARCH_DIST),
+                )
+                if wounded.any_found:
+                    cur_wx = self_obs[..., OBS_X] * _MAP_W_F + wounded.dx
+                    cur_wy = self_obs[..., OBS_Y] * _MAP_H_F + wounded.dy
 
             if time_advanced.any():
                 med_dropped = (
                     time_advanced & (prev_med >= _F0) & (cur_med < (prev_med - HEAL_MED_DROP_EPS))
                 )
-                inc_stall = time_advanced & (~med_dropped) & prev_paused
-                dec_cd = time_advanced & (~med_dropped) & (~prev_paused) & (cooldown > _U16_0)
-                clr_stall = time_advanced & (~med_dropped) & (~prev_paused) & (~dec_cd)
+                if (
+                    wounded is not None
+                    and wounded.any_found
+                    and cur_wx is not None
+                    and cur_wy is not None
+                    and prev_paused.any()
+                ):
+                    has_prev = np.isfinite(prev_x) & np.isfinite(prev_y)
+                    sw_cand = time_advanced & (~med_dropped) & prev_paused & has_prev & wounded.found
+                    safe_px = np.where(sw_cand, prev_x, _F0)
+                    safe_py = np.where(sw_cand, prev_y, _F0)
+                    dx_sw = np.where(sw_cand, cur_wx, _F0) - safe_px
+                    dy_sw = np.where(sw_cand, cur_wy, _F0) - safe_py
+                    target_switched = sw_cand & ((dx_sw * dx_sw + dy_sw * dy_sw) >= _HEAL_BLK_R2)
+                else:
+                    target_switched = np.zeros((n, t), dtype=bool)
+                inc_stall = time_advanced & (~med_dropped) & prev_paused & (~target_switched)
+                dec_blk = time_advanced[..., None] & (~med_dropped[..., None]) & (blk_cd > _U16_0)
+                clr_stall = time_advanced & (~med_dropped) & ((~prev_paused) | target_switched)
 
                 if med_dropped.any():
+                    md3 = med_dropped[..., None]
                     stall = np.where(med_dropped, _U8_0, stall)
-                    cooldown = np.where(med_dropped, _U16_0, cooldown)
                     streak = np.where(med_dropped, _U8_0, streak)
+                    blk_x = np.where(md3, _F_BLK_UNSET, blk_x)
+                    blk_y = np.where(md3, _F_BLK_UNSET, blk_y)
+                    blk_cd = np.where(md3, _U16_0, blk_cd)
+                if dec_blk.any():
+                    blk_cd = np.where(dec_blk, blk_cd - _U16_1, blk_cd)
                 if inc_stall.any():
                     nxt_stall = stall + _U8_1
                     trip = inc_stall & (nxt_stall >= np.uint8(HEAL_ALLY_STALL_TICKS))
@@ -3318,20 +3442,48 @@ class ScriptedSquadBot:
                             np.uint16(HEAL_ALLY_STALL_COOLDOWN) << streak.astype(np.uint16),
                             np.uint16(HEAL_ALLY_STALL_MAX_COOLDOWN),
                         ).astype(np.uint16, copy=False)
-                        cooldown = np.where(trip, cd_backoff, cooldown)
+                        blk_x = blk_x.copy()
+                        blk_y = blk_y.copy()
+                        blk_cd = blk_cd.copy()
+                        tr, tc = np.nonzero(trip)
+                        slot = blk_cd[tr, tc].argmin(axis=-1)
+                        tx = prev_x[tr, tc]
+                        ty = prev_y[tr, tc]
+                        if cur_wx is not None and cur_wy is not None and wounded is not None:
+                            miss = (~np.isfinite(tx) | ~np.isfinite(ty)) & wounded.found[tr, tc]
+                            if miss.any():
+                                tx = np.where(miss, cur_wx[tr, tc], tx)
+                                ty = np.where(miss, cur_wy[tr, tc], ty)
+                        blk_x[tr, tc, slot] = tx
+                        blk_y[tr, tc, slot] = ty
+                        blk_cd[tr, tc, slot] = cd_backoff[tr, tc]
                         nxt_streak = np.minimum(
                             streak + _U8_1, np.uint8(HEAL_ALLY_STALL_MAX_SHIFT)
                         )
                         streak = np.where(trip, nxt_streak, streak)
-                if dec_cd.any():
-                    cooldown = np.where(dec_cd, cooldown - _U16_1, cooldown)
                 if clr_stall.any():
                     stall = np.where(clr_stall, _U8_0, stall)
 
                 prev_med = np.where(time_advanced, cur_med, prev_med)
                 last_time = np.where(time_advanced, cur_time, last_time)
 
+            matched_cd: np.ndarray | None = None
+            if (
+                (blk_cd > _U16_0).any()
+                and wounded is not None
+                and wounded.any_found
+                and cur_wx is not None
+                and cur_wy is not None
+            ):
+                matched_cd = _match_heal_blocked_cd(
+                    blk_x, blk_y, blk_cd, wounded.found, cur_wx, cur_wy
+                )
+                if (matched_cd > _U16_0).any():
+                    heal_blocked = matched_cd > _U16_0
+
             if upd_mask.any():
+                new_cd = matched_cd if matched_cd is not None else np.zeros((n, t), dtype=np.uint16)
+                cooldown = np.where(upd_mask, new_cd, cooldown)
                 if idx is None:
                     self._heal_stall_ticks = stall
                     self._heal_cooldown = cooldown
@@ -3339,6 +3491,9 @@ class ScriptedSquadBot:
                     self._heal_prev_paused = prev_paused
                     self._heal_prev_med = prev_med
                     self._heal_last_time = last_time
+                    self._heal_blk_x = blk_x
+                    self._heal_blk_y = blk_y
+                    self._heal_blk_cd = blk_cd
                 else:
                     self._heal_stall_ticks[idx] = stall
                     self._heal_cooldown[idx] = cooldown
@@ -3346,9 +3501,9 @@ class ScriptedSquadBot:
                     self._heal_prev_paused[idx] = prev_paused
                     self._heal_prev_med[idx] = prev_med
                     self._heal_last_time[idx] = last_time
-
-            if (cooldown > _U16_0).any():
-                heal_blocked = cooldown > _U16_0
+                    self._heal_blk_x[idx] = blk_x
+                    self._heal_blk_y[idx] = blk_y
+                    self._heal_blk_cd[idx] = blk_cd
 
         nav_dx, nav_dy, healing_pause = _apply_smoker_buddy_heal(
             nav_dx,
@@ -3362,32 +3517,66 @@ class ScriptedSquadBot:
             channeling,
             tok_idx,
             heal_blocked=heal_blocked,
+            wounded=wounded,
         )
+
+        if healing_pause.any() and (cur_wx is None or cur_wy is None):
+            wounded = tok_idx.nearest_wounded_ally(
+                min_hp=0.01,
+                max_hp=float(HEAL_ALLY_MAX_HP),
+                max_dist=float(HEAL_ALLY_SEARCH_DIST),
+            )
+            cur_wx = self_obs[..., OBS_X] * _MAP_W_F + wounded.dx
+            cur_wy = self_obs[..., OBS_Y] * _MAP_H_F + wounded.dy
 
         if self._heal_stall_ticks is None:
             if healing_pause.any():
+                assert cur_wx is not None and cur_wy is not None
                 idx = self._ensure_heal_stall_state(n, t, env_indices)
                 assert (
                     self._heal_prev_paused is not None
                     and self._heal_prev_med is not None
                     and self._heal_last_time is not None
+                    and self._heal_prev_x is not None
+                    and self._heal_prev_y is not None
                 )
+                new_px = np.where(healing_pause, cur_wx, _F_BLK_UNSET)
+                new_py = np.where(healing_pause, cur_wy, _F_BLK_UNSET)
                 if idx is None:
                     self._heal_prev_paused = healing_pause.copy()
                     self._heal_prev_med = cur_med.copy()
                     self._heal_last_time = cur_time.copy()
+                    self._heal_prev_x = new_px
+                    self._heal_prev_y = new_py
                 else:
                     self._heal_prev_paused[idx] = healing_pause
                     self._heal_prev_med[idx] = cur_med
                     self._heal_last_time[idx] = cur_time
+                    self._heal_prev_x[idx] = new_px
+                    self._heal_prev_y[idx] = new_py
         elif upd_mask is not None and upd_mask.any():
-            assert self._heal_prev_paused is not None
+            assert (
+                self._heal_prev_paused is not None
+                and self._heal_prev_x is not None
+                and self._heal_prev_y is not None
+            )
+            if healing_pause.any():
+                assert cur_wx is not None and cur_wy is not None
+                new_px = np.where(healing_pause, cur_wx, _F_BLK_UNSET)
+                new_py = np.where(healing_pause, cur_wy, _F_BLK_UNSET)
+            else:
+                new_px = _F_BLK_UNSET
+                new_py = _F_BLK_UNSET
             if idx is None:
                 self._heal_prev_paused = np.where(upd_mask, healing_pause, self._heal_prev_paused)
+                self._heal_prev_x = np.where(upd_mask, new_px, self._heal_prev_x)
+                self._heal_prev_y = np.where(upd_mask, new_py, self._heal_prev_y)
             else:
                 self._heal_prev_paused[idx] = np.where(
                     upd_mask, healing_pause, self._heal_prev_paused[idx]
                 )
+                self._heal_prev_x[idx] = np.where(upd_mask, new_px, self._heal_prev_x[idx])
+                self._heal_prev_y[idx] = np.where(upd_mask, new_py, self._heal_prev_y[idx])
 
         return nav_dx, nav_dy, healing_pause
 
