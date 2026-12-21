@@ -328,7 +328,7 @@ RULE_AMMO_CQB = 1 << 22
 RULE_HE_GRENADES = 1 << 23
 RULE_DYNAMIC_MOVEMENT = 1 << 24  # RFC #188 move-vs-shoot fire discipline (opt-in)
 # Bit 25 reserved for RULE_BLIND_FIRE; bit 27 reserved for RULE_POSTURE_CONTROL
-RULE_TEAM_COMMS = 1 << 26  # Team Communication RFC v7 (opt-in)
+RULE_TEAM_COMMS = 1 << 26  # Team Communication RFC v7 (default ON)
 RULE_COMMS_VOICE_ONLY = 1 << 28  # RFC v7 §8 Q1: voice-only preset (disables K2 auto contact sharing)
 RULE_LEGACY_ACOUSTICS = 1 << 29  # Opt-out: restore unoccluded omnidirectional sound hearing through walls and closed doors
 RULE_LEGACY_FLASH = 1 << 30  # Opt-out: restore legacy binary flashbang cone (40t/18t) and flat 3.0m blind range
@@ -339,8 +339,9 @@ LEGACY_PHYSICS_MASK = RULE_LEGACY_DEFUSE | RULE_LEGACY_ACOUSTICS | RULE_LEGACY_F
 #   0 = pre-stamp evals (missing field) or any eval with LEGACY_PHYSICS_MASK set
 #   2 = default-ON realism stack (#467 acoustics, #474 flash, #478 aim punch, #479 door wallbang)
 #   3 = finalized door/HE/flash realism stack (#485) + Era-3 default rule set
-CURRENT_PHYSICS_ERA = 3
-# Default rule_flags set by C99 ts_default_mutator (matches Era-3 flagship checkpoints;
+#   4 = Era-3 + default-ON TS_RULE_TEAM_COMMS (RFC v7 Slice 8b, #319)
+CURRENT_PHYSICS_ERA = 4
+# Default rule_flags set by C99 ts_default_mutator (matches Era-4 flagship checkpoints;
 # explicit rule_flags=RULE_NONE restores legacy behavior).
 DEFAULT_RULE_FLAGS = (
     RULE_BALANCED_SPAWNS
@@ -351,6 +352,7 @@ DEFAULT_RULE_FLAGS = (
     | RULE_SMOKE_CQB_LOS
     | RULE_AMMO_CQB
     | RULE_HE_GRENADES
+    | RULE_TEAM_COMMS
 )
 
 SHOTGUN_SHELL_TICKS = 9

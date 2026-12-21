@@ -2193,6 +2193,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Enable/disable TS_RULE_HE_GRENADES (bit 23, default: ON matching ts_default_mutator; pass --no-he-grenades to strip bit 23).",
     )
     p.add_argument(
+        "--team-comms",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable TS_RULE_TEAM_COMMS (bit 26, default: ON matching ts_default_mutator; pass --no-team-comms to strip bit 26).",
+    )
+    p.add_argument(
         "--bc-cache-dir",
         type=str,
         default=os.environ.get("TACTISWARM_BC_CACHE_DIR", ""),
@@ -2274,6 +2280,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         ).hexdigest()[:16]
 
     he_grenades_arg = bool(getattr(args, "he_grenades", True))
+    team_comms_arg = bool(getattr(args, "team_comms", True))
     rule_flags_or = (
         int(args.rule_flags_or)
         | (int(RULE_BALANCED_SPAWNS) if args.balanced_spawns else 0)
@@ -2301,6 +2308,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if not he_grenades_arg:
         rule_flags_or &= ~int(RULE_HE_GRENADES)
         rule_flags_clear |= int(RULE_HE_GRENADES)
+    if not team_comms_arg:
+        rule_flags_or &= ~int(RULE_TEAM_COMMS)
+        rule_flags_clear |= int(RULE_TEAM_COMMS)
     resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
     use_amp_eff = (not args.no_amp) and (dev.type == "cuda")
     cache_dir_raw = str(args.bc_cache_dir or "").strip()
@@ -2431,6 +2441,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         save_cfg["ammo_cqb"] = bool(ammo_cqb_arg)
         save_cfg["num_stance_acts_resolved"] = int(num_stance_acts_arg)
         save_cfg["he_grenades"] = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
+        save_cfg["team_comms"] = bool(resolved_rule_flags & int(RULE_TEAM_COMMS))
+        save_cfg["comms_trained"] = bool(
+            getattr(agent, "use_callout_head", False)
+            and (resolved_rule_flags & int(RULE_TEAM_COMMS))
+        )
         save_checkpoint(
             out_path,
             agent,

@@ -222,7 +222,7 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
 #define TS_RULE_HE_GRENADES          (1u << 23) /* Scout carries 1 bouncing HE frag grenade instead of 1 smoke */
 #define TS_RULE_DYNAMIC_MOVEMENT     (1u << 24) /* RFC #188: move-vs-shoot fire discipline (sprint-out / post-vault gun_ready_cd, 3-zone dispersion, steady_focus_q8), 4 t tagging & snappier stamina */
 /* Bit 25 reserved for TS_RULE_BLIND_FIRE; bit 27 reserved for TS_RULE_POSTURE_CONTROL */
-#define TS_RULE_TEAM_COMMS           (1u << 26) /* Team Communication RFC v7: K2 shared contacts, K3 ally status, K6 site knowledge & bomb beep, K4/K5 voice net */
+#define TS_RULE_TEAM_COMMS           (1u << 26) /* Team Communication RFC v7: K2 shared contacts, K3 ally status, K6 site knowledge & bomb beep, K4/K5 voice net (default ON) */
 #define TS_RULE_COMMS_VOICE_ONLY     (1u << 28) /* Team Communication RFC v7 §8 Q1: voice-only preset (disables K2 auto-shared contacts; contacts spread via spoken CONTACT only) */
 #define TS_RULE_LEGACY_ACOUSTICS     (1u << 29) /* Opt-out: restore unoccluded omnidirectional sound hearing through walls and closed doors */
 #define TS_RULE_LEGACY_FLASH         (1u << 30) /* Opt-out: restore legacy binary flashbang cone (40t/18t) and flat 3.0m blind range */
@@ -236,7 +236,8 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
     TS_RULE_FINE_AIM |          \
     TS_RULE_SMOKE_CQB_LOS |     \
     TS_RULE_AMMO_CQB |          \
-    TS_RULE_HE_GRENADES)
+    TS_RULE_HE_GRENADES |       \
+    TS_RULE_TEAM_COMMS)
 
 #define TS_ACOUSTIC_MAX_OCC          3.0f
 #define TS_ACOUSTIC_STOP_SHORT       0.35f

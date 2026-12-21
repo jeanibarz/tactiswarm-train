@@ -5550,6 +5550,145 @@ class MixedTeamController:
         return bot_mask
 
 
+class CalloutBCTeacher:
+    """Lightweight vectorized talking-bot callout teacher for Slice 8a auxiliary BC.
+
+    Produces honest, ``callout_mask``-legal callout targets (10 tactical kinds plus
+    ``0 = SILENT``) strictly from each learner stream's own ``self_obs``, ``tokens``,
+    ``token_mask``, ``callout_mask``, and chosen ``stance_act``. Cooldowns pace target
+    talk inside the RFC §6.5 15–30 calls/min band. Decays to 0.0 over ``decay_frac``.
+    """
+
+    def __init__(
+        self,
+        n_streams: int,
+        *,
+        cd_ticks: int = 120,
+        caller_cd_ticks: int = 220,
+    ) -> None:
+        self.n_streams = int(n_streams)
+        self.cd_ticks = max(40, int(cd_ticks))
+        self.caller_cd_ticks = max(80, int(caller_cd_ticks))
+        self.prev_vis = np.zeros((self.n_streams,), dtype=bool)
+        self.cd = np.zeros((self.n_streams,), dtype=np.int16)
+        self.caller_cd = np.full((self.n_streams,), 25, dtype=np.int16)
+        self.last_time = np.full((self.n_streams,), -1.0, dtype=np.float32)
+
+    def compute_targets(
+        self,
+        self_obs: np.ndarray,
+        tokens: np.ndarray,
+        token_mask: np.ndarray,
+        callout_mask: np.ndarray,
+        stance_acts: np.ndarray,
+    ) -> np.ndarray:
+        n = self.n_streams
+        out = np.zeros((n,), dtype=np.int64)
+        if n == 0 or int(self_obs.shape[-1]) <= 68:
+            return out
+        alive = self_obs[:, 8] > 0.5
+        comms_on = (self_obs[:, 66] > 0.5) & alive
+        cur_time = self_obs[:, 27].astype(np.float32, copy=False)
+        ep_rst = (self.last_time < 0.0) | (cur_time + np.float32(1e-4) < self.last_time)
+        prev_vis = np.where(ep_rst, False, self.prev_vis)
+        cd = np.where(ep_rst, np.int16(0), np.maximum(self.cd - np.int16(1), np.int16(0)))
+        caller_cd = np.where(ep_rst, np.int16(25), np.maximum(self.caller_cd - np.int16(1), np.int16(0)))
+        if not comms_on.any():
+            self.prev_vis = np.zeros((n,), dtype=bool)
+            self.cd = cd
+            self.caller_cd = caller_cd
+            self.last_time = cur_time.copy()
+            return out
+
+        vis_now = (token_mask > 0) & (tokens[..., 1] > 0.5)
+        has_vis = vis_now.any(axis=-1)
+        new_contact = has_vis & (~prev_vis)
+        team_def = self_obs[:, 9] > 0.5
+        hp = self_obs[:, 6]
+        smokes = self_obs[:, 13]
+        any_armed_known = (self_obs[:, 23] > 0.5) | (self_obs[:, 24] > 0.5)
+        bomb_armed_any = self_obs[:, 68] > 0.5
+        net_busy = self_obs[:, 62] > 0.5
+        is_caller = self_obs[:, 65] > 0.5
+        cm = callout_mask > 0
+
+        def _can(kind: int) -> np.ndarray:
+            return comms_on & cm[:, kind] if cm.shape[1] > kind else np.zeros((n,), dtype=bool)
+
+        def _pick(cond: np.ndarray, kind: int, set_cd: int, *, urgent: bool = False) -> None:
+            elig = cond & (out == 0) & _can(kind)
+            if not urgent:
+                elig = elig & (cd == 0) & (~net_busy)
+            if elig.any():
+                out[elig] = kind
+                cd[elig] = np.int16(set_cd)
+
+        _pick(team_def & any_armed_known, 5, self.cd_ticks, urgent=False)  # BOMB
+        _pick(team_def & bomb_armed_any & (~any_armed_known), 6, self.cd_ticks, urgent=False)  # NOT_HERE
+        _pick((stance_acts == 3) & (smokes > 0.25), 16, 60, urgent=True)  # UTIL_OUT (1-tick throw)
+        _pick(new_contact, 1, self.cd_ticks, urgent=False)  # CONTACT
+        _pick(comms_on, 3, self.cd_ticks, urgent=False)  # ENEMY_DOWN (mask guarantees witnessed kill)
+        _pick(hp < 0.40, 12, self.cd_ticks + 40, urgent=False)  # NEED_HEAL
+        _pick(comms_on, 18, self.cd_ticks, urgent=False)  # YES (mask guarantees addressed request)
+
+        caller_ready = is_caller & (caller_cd == 0) & (out == 0) & (~net_busy)
+        if caller_ready.any():
+            rot = caller_ready & team_def & any_armed_known & _can(10)
+            if rot.any():
+                out[rot] = 10  # ROTATE
+                caller_cd[rot] = np.int16(self.caller_cd_ticks)
+                cd[rot] = np.int16(60)
+            go = caller_ready & (~team_def) & (~any_armed_known) & (out == 0) & _can(7)
+            if go.any():
+                out[go] = 7  # GO
+                caller_cd[go] = np.int16(self.caller_cd_ticks)
+                cd[go] = np.int16(60)
+            hold = caller_ready & (out == 0) & _can(8) & (
+                (team_def & (~any_armed_known)) | ((~team_def) & any_armed_known)
+            )
+            if hold.any():
+                out[hold] = 8  # HOLD
+                caller_cd[hold] = np.int16(self.caller_cd_ticks + 20)
+                cd[hold] = np.int16(60)
+
+        self.prev_vis = has_vis & alive
+        self.cd = cd
+        self.caller_cd = caller_cd
+        self.last_time = cur_time.copy()
+        return out
+
+
+def compute_callout_bc_loss(
+    callout_logits: torch.Tensor,
+    callout_mask: torch.Tensor | None,
+    callout_bc_tgt: torch.Tensor,
+    self_obs: torch.Tensor,
+    alive_f: torch.Tensor,
+    alive_denom: torch.Tensor,
+) -> torch.Tensor:
+    """Masked cross-entropy auxiliary BC loss toward honest talking-bot callout targets."""
+    if int(self_obs.shape[-1]) <= 66:
+        return callout_logits.new_zeros((), dtype=torch.float32)
+    comms_on = (self_obs[..., 66] > 0.5).to(device=callout_logits.device, dtype=torch.float32)
+    if comms_on.shape != alive_f.shape:
+        comms_on = comms_on.reshape(alive_f.shape)
+    active_f = alive_f * comms_on
+    logits_f = callout_logits.float()
+    if callout_mask is not None:
+        cm = callout_mask.to(device=logits_f.device, dtype=torch.bool)
+        if cm.shape != logits_f.shape:
+            cm = cm.reshape(logits_f.shape)
+        sil = torch.ones((*logits_f.shape[:-1], 1), dtype=torch.bool, device=logits_f.device)
+        cm = torch.cat([sil, cm[..., 1:] & (comms_on.unsqueeze(-1) > 0.5)], dim=-1)
+        logits_f = logits_f.masked_fill(~cm, -1e4)
+    ce = F.cross_entropy(
+        logits_f.reshape(-1, logits_f.shape[-1]),
+        callout_bc_tgt.long().reshape(-1),
+        reduction="none",
+    ).reshape(alive_f.shape)
+    return (ce * active_f).sum() / alive_denom
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="TactiSwarm 2D MAPPO + CTDE + Mini-JEPA + PFSP Trainer")
     p.add_argument("--run-name", type=str, default="tactiswarm_jepa")
@@ -6406,8 +6545,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--team-comms",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable TS_RULE_TEAM_COMMS (bit 26, RFC Team Communication v7 K2-K6): auto-enables --use-callout-head and marks checkpoint comms_trained=True",
+        default=True,
+        help="Enable/disable TS_RULE_TEAM_COMMS (bit 26, RFC Team Communication v7 K2-K6, default: ON matching ts_default_mutator; pass --no-team-comms to strip bit 26): auto-enables --use-callout-head and marks checkpoint comms_trained=True",
     )
     p.add_argument(
         "--comms-voice-only",
@@ -6426,6 +6565,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.05,
         help="Training-only auxiliary listener loss weight predicting active received callout kinds (RFC §6.5 default: 0.05)",
+    )
+    p.add_argument(
+        "--callout-bc-coef",
+        type=float,
+        default=0.0,
+        help="Auxiliary talking-bot callout BC weight decaying linearly to 0 by --callout-bc-decay-frac (default: 0.0)",
+    )
+    p.add_argument(
+        "--callout-bc-decay-frac",
+        type=float,
+        default=0.5,
+        help="Fraction of training updates over which --callout-bc-coef decays linearly to 0.0 (default: 0.5)",
+    )
+    p.add_argument(
+        "--callout-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for callout_head/call_kind_emb/call_listener_head param group (capped at 3e-3 while --callout-bc-coef is active, 1e-3 otherwise; default: 1.0)",
     )
     p.add_argument(
         "--mixed-team",
@@ -7523,6 +7680,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_callout_head_arg = bool(getattr(args, "use_callout_head", False)) or team_comms_arg
         callout_ent_scale_f = float(getattr(args, "callout_ent_scale", 0.1))
         call_listener_coef_f = float(getattr(args, "call_listener_coef", 0.05))
+        callout_bc_coef_init = max(0.0, float(getattr(args, "callout_bc_coef", 0.0)))
+        callout_bc_decay_frac = max(0.0, min(1.0, float(getattr(args, "callout_bc_decay_frac", 0.5))))
+        callout_lr_mult = max(0.0, float(getattr(args, "callout_lr_mult", 1.0)))
         fine_aim_lr_mult = float(getattr(args, "fine_aim_lr_mult", 4.0))
         if not math.isfinite(fine_aim_lr_mult) or fine_aim_lr_mult < 0.0:
             raise ValueError(f"--fine-aim-lr-mult must be finite and >= 0.0, got {fine_aim_lr_mult}")
@@ -7561,6 +7721,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             | (0 if smoke_cqb_los_arg else int(RULE_SMOKE_CQB_LOS))
             | (0 if ammo_cqb_arg else int(RULE_AMMO_CQB))
             | (0 if he_grenades_arg else int(RULE_HE_GRENADES))
+            | (0 if team_comms_arg else int(RULE_TEAM_COMMS))
         )
         resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(base_rule_flags_clear)
         map_kw: dict[str, Any] = {}
@@ -9001,6 +9162,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_callout_head_resolved"] = bool(use_callout_head_active)
         save_config["callout_ent_scale"] = float(callout_ent_scale_f)
         save_config["call_listener_coef"] = float(call_listener_coef_f)
+        save_config["callout_bc_coef"] = float(callout_bc_coef_init)
+        save_config["callout_bc_decay_frac"] = float(callout_bc_decay_frac)
+        save_config["callout_lr_mult"] = float(callout_lr_mult)
         mixed_team_active = bool(getattr(args, "mixed_team", False))
         mixed_team_bots = int(getattr(args, "mixed_team_bots", 1))
         mixed_team_frac = float(getattr(args, "mixed_team_frac", 0.5))
@@ -9672,6 +9836,32 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 fine_aim_ids = {id(p) for p in fine_aim_params}
                 core_params = [p for p in core_params if id(p) not in fine_aim_ids]
         save_config["fine_aim_lr_mult_resolved"] = float(fine_aim_lr_mult) if fine_aim_params else None
+        callout_params: list[nn.Parameter] = []
+        if use_callout_head_active and callout_lr_mult != 1.0:
+            excluded_co_ids = {
+                id(p)
+                for p in (
+                    list(phys_params)
+                    + list(r4_params)
+                    + list(dir_head_params)
+                    + list(fine_aim_params)
+                    + list(jepa_params)
+                    + list(radio_params)
+                )
+            }
+            seen_co_ids: set[int] = set()
+            for mod_name in ("callout_head", "call_kind_emb", "call_listener_head"):
+                mod = getattr(agent, mod_name, None)
+                if mod is not None:
+                    for p in mod.parameters():
+                        pid = id(p)
+                        if pid not in excluded_co_ids and pid not in seen_co_ids:
+                            seen_co_ids.add(pid)
+                            callout_params.append(p)
+            if callout_params:
+                callout_ids = {id(p) for p in callout_params}
+                core_params = [p for p in core_params if id(p) not in callout_ids]
+        save_config["callout_lr_mult_resolved"] = float(callout_lr_mult) if callout_params else None
         save_config["phys_lr_floor_resolved"] = (
             float(phys_lr_floor_resolved) if decouple_phys_opt and phys_lr_floor_resolved is not None else None
         )
@@ -9692,6 +9882,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             + list(r4_params)
             + list(dir_head_params)
             + list(fine_aim_params)
+            + list(callout_params)
             + aux_opt_params
         )
 
@@ -9805,6 +9996,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if fine_aim_params:
             idx_opt_fine_aim = len(opt_groups)
             opt_groups.append({"params": fine_aim_params, "lr": min(1e-3, fine_aim_lr_mult * float(args.lr)), "eps": 1e-8})
+        idx_opt_callout = -1
+        if callout_params:
+            idx_opt_callout = len(opt_groups)
+            co_cap = 3e-3 if callout_bc_coef_init > 0.0 else 1e-3
+            opt_groups.append({"params": callout_params, "lr": min(co_cap, callout_lr_mult * float(args.lr)), "eps": 1e-8})
         idx_opt_arn_actor = -1
         idx_opt_arn_critic = -1
         if arn_actor_params:
@@ -10016,6 +10212,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             torch.zeros((t_len, n_streams, int(getattr(agent, "num_callout_acts", NUM_CALLOUT_ACTS))), dtype=torch.bool, device=device)
             if use_callout_head_active
             else None
+        )
+        use_callout_bc_static = bool(use_callout_head_active and callout_bc_coef_init > 0.0)
+        buf_callout_bc_tgt: torch.Tensor | None = (
+            torch.zeros((t_len, n_streams), dtype=torch.int64, device=device)
+            if use_callout_bc_static
+            else None
+        )
+        callout_bc_teacher: CalloutBCTeacher | None = (
+            CalloutBCTeacher(n_streams) if use_callout_bc_static else None
         )
         buf_logp = torch.zeros((t_len, n_streams), dtype=torch.float32, device=device)
         buf_val = torch.zeros((t_len, n_streams, NUM_REW_COMPS), dtype=torch.float32, device=device)
@@ -11142,6 +11347,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pg_scale_t = torch.zeros((), dtype=torch.float32, device=device)
         ent_coef_t = torch.zeros((), dtype=torch.float32, device=device)
         util_bc_coef_t = torch.zeros((), dtype=torch.float32, device=device)
+        callout_bc_coef_t = torch.zeros((), dtype=torch.float32, device=device)
         magnet_w_t = torch.zeros((), dtype=torch.float32, device=device)
         teacher_kl_w_t = torch.zeros((), dtype=torch.float32, device=device)
         teacher_lat_w_t = torch.zeros((), dtype=torch.float32, device=device)
@@ -11676,6 +11882,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_callout_mask: torch.Tensor | None = None,
                 mb_util_bc_mask: torch.Tensor | None = None,
                 cur_util_bc_coef: torch.Tensor | None = None,
+                mb_callout_bc_tgt: torch.Tensor | None = None,
+                cur_callout_bc_coef: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 mb_b = mb_self.shape[1]
                 tb = t_len * mb_b
@@ -11979,6 +12187,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     else:
                         util_bc_loss = pg_loss.new_zeros(())
                         util_bc_frac = pg_loss.new_zeros(())
+                    if use_callout_bc_static and c_logits is not None and mb_callout_bc_tgt is not None:
+                        callout_bc_loss = compute_callout_bc_loss(
+                            c_logits,
+                            mb_callout_mask,
+                            mb_callout_bc_tgt,
+                            mb_self,
+                            mb_alive_f,
+                            alive_denom,
+                        )
+                    else:
+                        callout_bc_loss = pg_loss.new_zeros(())
                     with torch.no_grad():
                         approx_kl = (((ratio - 1.0) - log_ratio) * mb_alive_f).sum() / alive_denom
                         clipfrac = (((ratio - 1.0).abs() > clip_coef_f).to(torch.float32) * mb_alive_f).sum() / alive_denom
@@ -12376,6 +12595,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             + (
                                 cur_util_bc_coef * util_bc_loss
                                 if (use_util_bc_static and cur_util_bc_coef is not None)
+                                else zero_f
+                            )
+                            + (
+                                cur_callout_bc_coef * callout_bc_loss
+                                if (use_callout_bc_static and cur_callout_bc_coef is not None)
                                 else zero_f
                             )
                         )
@@ -13986,6 +14210,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 else:
                     fine_aim_lr_val = min(1e-3, fine_aim_lr_mult * cur_lr)
                 optimizer.param_groups[idx_opt_fine_aim]["lr"] = fine_aim_lr_val
+            callout_bc_coef_cur = (
+                0.0
+                if (not use_callout_bc_static or callout_bc_decay_frac <= 0.0 or frac >= callout_bc_decay_frac)
+                else callout_bc_coef_init * (1.0 - frac / callout_bc_decay_frac)
+            )
+            if idx_opt_callout >= 0:
+                co_cap_cur = 3e-3 if (callout_bc_coef_cur > 0.0) else 1e-3
+                optimizer.param_groups[idx_opt_callout]["lr"] = (
+                    0.0 if critic_only_warmup else min(co_cap_cur, callout_lr_mult * cur_lr)
+                )
             ent_coef = cosine_anneal(frac, ent_coef_init, ent_coef_final)
             util_bc_coef_cur = (
                 0.0
@@ -14993,6 +15227,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 callout_full[stream_to_env_np, stream_agent_slot_np] = (
                                     callout_t.detach().cpu().numpy().astype(np.uint8)
                                 )
+                            if (
+                                use_callout_bc_static
+                                and buf_callout_bc_tgt is not None
+                                and callout_bc_teacher is not None
+                                and callout_bc_coef_cur > 0.0
+                                and buf_callout_mask is not None
+                            ):
+                                cb_so = buf_self[t].detach().cpu().numpy() if use_cuda_sim else pin_self_np
+                                cb_tk = buf_tok[t].detach().cpu().numpy() if use_cuda_sim else pin_tok_np
+                                cb_tm = buf_tmask[t].detach().cpu().numpy() if use_cuda_sim else pin_tmask_np
+                                cb_cm = buf_callout_mask[t].detach().cpu().numpy()
+                                cb_st = stance_t.detach().cpu().numpy()
+                                cb_tgt = callout_bc_teacher.compute_targets(cb_so, cb_tk, cb_tm, cb_cm, cb_st)
+                                buf_callout_bc_tgt[t].copy_(torch.from_numpy(cb_tgt).to(device=device, dtype=torch.int64))
+                            elif use_callout_bc_static and buf_callout_bc_tgt is not None:
+                                buf_callout_bc_tgt[t].zero_()
                         elif use_cuda_sim and callout_full_gpu is not None:
                             callout_full_gpu.zero_()
                         elif callout_full is not None:
@@ -17176,6 +17426,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             pg_scale_t.fill_(pg_scale)
             ent_coef_t.fill_(ent_coef)
             util_bc_coef_t.fill_(0.0 if critic_only_warmup else util_bc_coef_cur)
+            callout_bc_coef_t.fill_(0.0 if critic_only_warmup else callout_bc_coef_cur)
             magnet_w_t.fill_(kl_anchor_w if pg_scale > 0.0 else 0.0)
             teacher_kl_w_t.fill_(teacher_kl_w if pg_scale > 0.0 else 0.0)
             teacher_lat_w_t.fill_(teacher_lat_w if pg_scale > 0.0 else 0.0)
@@ -17620,6 +17871,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         buf_callout_mask[:, mb_idx_t] if (use_callout_head_active and buf_callout_mask is not None) else None,
                         buf_util_bc_mask[:, mb_idx_t] if (use_util_bc_static and buf_util_bc_mask is not None) else None,
                         util_bc_coef_t if use_util_bc_static else None,
+                        buf_callout_bc_tgt[:, mb_idx_t] if (use_callout_bc_static and buf_callout_bc_tgt is not None) else None,
+                        callout_bc_coef_t if use_callout_bc_static else None,
                     )
                     if use_vq_radio_active:
                         loss, metrics_vec, tx_z_e = fwd_out
@@ -18224,6 +18477,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "util_bc_coef": round(float(util_bc_coef_cur), 5) if use_util_bc_static else None,
                 "util_bc_loss": round(float(m_util_bc_loss), 5) if use_util_bc_static else None,
                 "util_bc_frac": round(float(m_util_bc_frac), 5) if use_util_bc_static else None,
+                "callout_bc_coef": round(float(callout_bc_coef_cur), 5) if use_callout_bc_static else None,
+                "callout_bc_pos_frac": (
+                    round(float(((buf_callout_bc_tgt > 0) & buf_alive).float().sum().item() / max(1.0, float(buf_alive.float().sum().item()))), 5)
+                    if (use_callout_bc_static and buf_callout_bc_tgt is not None)
+                    else None
+                ),
+                "callout_speak_frac": (
+                    round(float(((buf_callout > 0) & buf_alive).float().sum().item() / max(1.0, float(buf_alive.float().sum().item()))), 5)
+                    if (use_callout_head_active and buf_callout is not None)
+                    else None
+                ),
                 "teacher_kl": (
                     round(float(m_teacher_kl), 5)
                     if teacher_ran_this_update

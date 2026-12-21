@@ -12472,12 +12472,20 @@ def evaluate_checkpoint(
     _resolve_tristate_flag(
         dynamic_movement, RULE_DYNAMIC_MOVEMENT, "dynamic_movement", default_on=False
     )
-    # Team Communication RFC v7 §6.9: auto-enable bit 26 only when comms_trained or bit 26 was saved.
+    # Team Communication RFC v7 §6.9 / Slice 8b: bit 26 is default-ON in DEFAULT_RULE_FLAGS,
+    # so auto-mode clears it for legacy checkpoints lacking comms_trained or saved bit 26
+    # (unless the caller explicitly forced RULE_TEAM_COMMS via rule_flags_or).
     _resolve_tristate_flag(team_comms, RULE_TEAM_COMMS, "comms_trained", default_on=False)
+    if (
+        team_comms is None
+        and (rule_flags_or & int(RULE_TEAM_COMMS)) == 0
+        and (caller_rf_or & int(RULE_TEAM_COMMS)) == 0
+    ):
+        rule_flags_clear |= int(RULE_TEAM_COMMS)
 
     # Propagate explicit literal False for default-ON flags without a tri-state kwarg on
     # evaluate_checkpoint; unlike viewer/server.py (which also clears omitted keys), omitted keys
-    # stay at Era-3 DEFAULT_RULE_FLAGS for legacy checkpoints.
+    # stay at DEFAULT_RULE_FLAGS for legacy checkpoints.
     raw_ckpt_realism = ckpt_train_cfg.get("realism_rules_resolved")
     if raw_ckpt_realism is None:
         raw_ckpt_realism = ckpt_train_cfg.get("realism_rules")
@@ -12660,7 +12668,8 @@ def evaluate_checkpoint(
             map_pool=map_pool,
             map_id=map_id,
             rule_flags_or=rule_flags_or,
-            rule_flags_clear=rule_flags_clear,
+            # Preserve section-forced bit 26 against checkpoint-derived auto-clear (unless explicitly cleared).
+            rule_flags_clear=rule_flags_clear & ~(int(RULE_TEAM_COMMS) & ~explicit_rf_clear),
             temperature=temperature,
             max_ticks=max_ticks,
         )
@@ -13549,7 +13558,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--team-comms",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable TS_RULE_TEAM_COMMS (bit 26, RFC team-communication v7) (default: auto from checkpoint comms_trained)",
+        help="Enable/disable TS_RULE_TEAM_COMMS (bit 26, default: auto from checkpoint comms_trained; cleared for pre-comms checkpoints)",
     )
     ap.add_argument(
         "--he-grenades",
