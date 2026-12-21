@@ -814,6 +814,7 @@ def load_lib() -> ctypes.CDLL:
         ctypes.c_int,
         ctypes.c_int,
         ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
     ]
     lib.ts_bilinear_stencil_sample.restype = None
 

@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sim.contract import RULE_COMMS_BLACKOUT, RULE_PROXIMITY_RADIO
+from sim.contract import OBS_POS_SCALE, RULE_COMMS_BLACKOUT, RULE_PROXIMITY_RADIO
 
 # ---------------------------------------------------------------------------
 # Slice 4.2 Constants — Bounded Multi-Timescale Macro-MinGRU
@@ -1800,22 +1800,93 @@ def _get_c99_fast_lib() -> Any:
     return _C99_LIB_CACHE
 
 
+def _normalize_env_dims_torch(
+    env_dims: torch.Tensor | np.ndarray | float | int | None,
+    lead_shape: tuple[int, ...],
+    *,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Normalize optional per-env logical map dims (m) to ``lead_shape`` fp32 (default ``OBS_POS_SCALE``)."""
+    if env_dims is None:
+        return None
+    pos_scale = float(OBS_POS_SCALE)
+    if isinstance(env_dims, (int, float)):
+        val = float(env_dims)
+        if not math.isfinite(val) or val <= 0.0:
+            val = pos_scale
+        return torch.full(lead_shape, val, device=device, dtype=torch.float32)
+    d = (
+        env_dims.to(device=device, dtype=torch.float32)
+        if isinstance(env_dims, torch.Tensor)
+        else torch.as_tensor(env_dims, device=device, dtype=torch.float32)
+    )
+    d = torch.where(torch.isfinite(d) & (d > 0.0), d, torch.full_like(d, pos_scale))
+    if d.ndim == 0:
+        return d.expand(lead_shape)
+    if tuple(d.shape) == lead_shape:
+        return d
+    if len(lead_shape) == 2 and d.ndim == 1 and int(d.shape[0]) == int(lead_shape[1]):
+        return d.unsqueeze(0).expand(lead_shape)
+    if int(d.numel()) == int(math.prod(lead_shape) if lead_shape else 1):
+        return d.reshape(lead_shape)
+    raise ValueError(f"env_dims shape {tuple(d.shape)} incompatible with lead shape {lead_shape}")
+
+
+def _normalize_env_dims_np(
+    env_dims: np.ndarray | torch.Tensor | float | int | None,
+    lead_shape: tuple[int, ...],
+) -> np.ndarray | None:
+    """Normalize optional per-env logical map dims (m) to contiguous ``(B,)`` fp32 (default ``OBS_POS_SCALE``)."""
+    if env_dims is None:
+        return None
+    pos_scale = np.float32(OBS_POS_SCALE)
+    bsz = int(math.prod(lead_shape)) if lead_shape else 1
+    if isinstance(env_dims, (int, float)):
+        val = float(env_dims)
+        if not math.isfinite(val) or val <= 0.0:
+            val = float(OBS_POS_SCALE)
+        return np.full((bsz,), np.float32(val), dtype=np.float32)
+    if isinstance(env_dims, torch.Tensor):
+        arr = env_dims.detach().to(device="cpu", dtype=torch.float32).numpy()
+    else:
+        arr = np.asarray(env_dims, dtype=np.float32)
+    if arr.ndim == 0:
+        arr = np.full((bsz,), np.float32(arr.item()), dtype=np.float32)
+    elif len(lead_shape) == 2 and arr.ndim == 1 and int(arr.shape[0]) == int(lead_shape[1]):
+        arr = np.broadcast_to(arr[None, :], lead_shape).reshape(bsz)
+    elif int(arr.size) == bsz:
+        arr = arr.reshape(bsz)
+    else:
+        raise ValueError(f"env_dims shape {arr.shape} incompatible with lead shape {lead_shape}")
+    bad = ~(np.isfinite(arr) & (arr > np.float32(0.0)))
+    if bool(bad.any()):
+        arr = np.where(bad, pos_scale, arr).astype(np.float32)
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
 def _bilinear_stencil_feats_cpu(
     grid_bhwc: np.ndarray,
     so_np: np.ndarray,
     fwd_flat: np.ndarray,
     lat_flat: np.ndarray,
     include_max: bool,
+    env_dims: np.ndarray | torch.Tensor | float | int | None = None,
 ) -> np.ndarray:
     """Fast C99 (with NumPy fallback) heading-aligned bilinear stencil + global mean/(max)."""
     lib = _get_c99_fast_lib()
     bsz, h_sz, w_sz, c_sz = grid_bhwc.shape
+    dims_np = _normalize_env_dims_np(env_dims, (bsz,))
     n_pts = int(fwd_flat.shape[0])
     out_dim = c_sz * n_pts + c_sz * (2 if include_max else 1)
     if lib is not None:
         import ctypes
         g_c = np.ascontiguousarray(grid_bhwc, dtype=np.float32)
         so_c = np.ascontiguousarray(so_np, dtype=np.float32)
+        dims_ptr = (
+            dims_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            if dims_np is not None
+            else ctypes.POINTER(ctypes.c_float)()
+        )
         out_np = np.empty((bsz, out_dim), dtype=np.float32)
         lib.ts_bilinear_stencil_sample(
             g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -1827,13 +1898,21 @@ def _bilinear_stencil_feats_cpu(
             n_pts,
             1 if include_max else 0,
             out_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            dims_ptr,
         )
         return out_np
     ca_raw = so_np[:, 4]
     sa_raw = so_np[:, 5]
     h_norm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
     sampled_np = _bilinear_stencil_sample_cpu_np(
-        grid_bhwc, so_np[:, 0], so_np[:, 1], ca_raw / h_norm, sa_raw / h_norm, fwd_flat, lat_flat
+        grid_bhwc,
+        so_np[:, 0],
+        so_np[:, 1],
+        ca_raw / h_norm,
+        sa_raw / h_norm,
+        fwd_flat,
+        lat_flat,
+        env_dims=dims_np,
     )
     if include_max:
         return np.concatenate([sampled_np, grid_bhwc.mean(axis=(1, 2)), grid_bhwc.max(axis=(1, 2))], axis=-1)
@@ -1848,20 +1927,31 @@ def _bilinear_stencil_sample_cpu_np(
     sa: np.ndarray,
     fwd_flat: np.ndarray,
     lat_flat: np.ndarray,
+    env_dims: np.ndarray | torch.Tensor | float | int | None = None,
 ) -> np.ndarray:
     """Bit-exact NumPy CPU fast-path for ``F.grid_sample(..., mode='bilinear', padding_mode='zeros', align_corners=False)``.
 
     Args:
         grid_bhwc: ``(B, H, W, C)`` float32 grid.
-        ego_x_n, ego_y_n, ca, sa: ``(B,)`` float32 pose & unit heading.
+        ego_x_n, ego_y_n, ca, sa: ``(B,)`` float32 pose (``OBS_POS_SCALE``-normalized) & unit heading.
         fwd_flat, lat_flat: ``(P,)`` float32 stencil offsets in meters.
+        env_dims: optional per-env logical map dim in meters (defaults to ``OBS_POS_SCALE`` = 64 m).
     Returns:
         ``(B, C * P)`` float32 matching ``F.grid_sample(...).reshape(B, C * P)`` (CHW layout).
     """
     bsz, h_sz, w_sz, c_sz = grid_bhwc.shape
-    inv64 = np.float32(1.0 / 64.0)
-    wx_n = ego_x_n[:, None] + (ca[:, None] * fwd_flat[None, :] - sa[:, None] * lat_flat[None, :]) * inv64
-    wy_n = ego_y_n[:, None] + (sa[:, None] * fwd_flat[None, :] + ca[:, None] * lat_flat[None, :]) * inv64
+    dx_m = ca[:, None] * fwd_flat[None, :] - sa[:, None] * lat_flat[None, :]
+    dy_m = sa[:, None] * fwd_flat[None, :] + ca[:, None] * lat_flat[None, :]
+    dims_np = _normalize_env_dims_np(env_dims, (bsz,))
+    if dims_np is None:
+        inv64 = np.float32(1.0 / float(OBS_POS_SCALE))
+        wx_n = ego_x_n[:, None] + dx_m * inv64
+        wy_n = ego_y_n[:, None] + dy_m * inv64
+    else:
+        pos_scale = np.float32(OBS_POS_SCALE)
+        d = dims_np[:, None]
+        wx_n = (ego_x_n[:, None] * pos_scale + dx_m) / d
+        wy_n = (ego_y_n[:, None] * pos_scale + dy_m) / d
     ix = wx_n * np.float32(w_sz) - np.float32(0.5)
     iy = wy_n * np.float32(h_sz) - np.float32(0.5)
 
@@ -1929,8 +2019,19 @@ class SlamActorEncoder(nn.Module):
         )
         nn.init.zeros_(self.net[-1].weight)
 
-    def forward(self, slam_obs: torch.Tensor, self_obs: torch.Tensor) -> torch.Tensor:
-        """Encode ``slam_obs (*, 16, 16, 3)`` using ego pose/heading from ``self_obs (*, >=6)``."""
+    def forward(
+        self,
+        slam_obs: torch.Tensor,
+        self_obs: torch.Tensor,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> torch.Tensor:
+        """Encode ``slam_obs (*, 16, 16, 3)`` using ego pose/heading from ``self_obs (*, >=6)``.
+
+        Args:
+            env_dims: optional per-env logical map dim in meters (64/96/112/128, e.g. from
+                ``infer_region_dims_torch(region_bfs)``). Defaults to ``OBS_POS_SCALE`` (64 m).
+        """
         lead = slam_obs.shape[:-3]
         bsz = int(math.prod(lead)) if lead else 1
         slam_flat = slam_obs.reshape(bsz, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS)
@@ -1941,13 +2042,15 @@ class SlamActorEncoder(nn.Module):
         if (
             slam_flat.device.type == "cpu"
             and so_flat.device.type == "cpu"
+            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
             slam_np = slam_flat.numpy() if slam_flat.dtype == torch.float32 else slam_flat.float().numpy()
             so_np = so_flat.numpy() if so_flat.dtype == torch.float32 else so_flat.float().numpy()
+            dims_np = _normalize_env_dims_np(env_dims, lead)
             feats_np = _bilinear_stencil_feats_cpu(
-                slam_np, so_np, self._fwd_flat_np, self._lat_flat_np, include_max=False
+                slam_np, so_np, self._fwd_flat_np, self._lat_flat_np, include_max=False, env_dims=dims_np
             )
             feats = torch.from_numpy(feats_np)
             if out_dtype != torch.float32:
@@ -1969,12 +2072,18 @@ class SlamActorEncoder(nn.Module):
 
         fwd = self.stencil_offsets[..., 0]  # (7, 7)
         lat = self.stencil_offsets[..., 1]  # (7, 7)
-        wx_n = ego_x_n.view(bsz, 1, 1) + (
-            fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
-        ) * (1.0 / 64.0)
-        wy_n = ego_y_n.view(bsz, 1, 1) + (
-            fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
-        ) * (1.0 / 64.0)
+        dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
+        dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
+        dims_t = _normalize_env_dims_torch(env_dims, lead, device=slam_flat.device)
+        if dims_t is None:
+            inv64 = 1.0 / float(OBS_POS_SCALE)
+            wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv64
+            wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv64
+        else:
+            pos_scale = float(OBS_POS_SCALE)
+            dims_v = dims_t.reshape(bsz, 1, 1)
+            wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
+            wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
         grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 7, 7, 2)
 
         slam_nchw = slam_flat.permute(0, 3, 1, 2).float()  # (B, 3, 16, 16)
@@ -2010,7 +2119,9 @@ def spatial_grid_memory_param_count(d_model: int = 128, mem_dim: int = SPATIAL_M
 class SpatialGridMemory(nn.Module):
     """D4-equivariant 8x8x4 persistent spatial grid memory with exact O(log T) Hillis-Steele scan.
 
-    - Writes are localized strictly to the agent's current 8m x 8m cell ``(floor(8*x/64), floor(8*y/64))``
+    - Writes are localized strictly to the agent's current cell
+      ``(floor(g * x / env_dim), floor(g * y / env_dim))`` (8m..16m per cell across 64..128m maps;
+      ``env_dims`` defaults to ``OBS_POS_SCALE = 64.0`` for checkpoint compatibility on maps 0..9)
       while non-visited cells decay exponentially across 4 learned multi-timescale channels
       (initial half-lives 1.7s..6.9s).
     - Reads sample a heading-aligned 5x5 foveated stencil at ``(-20, -8, 0, +8, +20)`` meters plus
@@ -2066,13 +2177,20 @@ class SpatialGridMemory(nn.Module):
         self_obs: torch.Tensor,
         *,
         clock_ratio: float = 1.0,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rho = float(clock_ratio)
         if not math.isfinite(rho) or rho <= 0.0:
             raise ValueError(f"clock_ratio must be finite and > 0, got {clock_ratio}")
         g_sz = self.grid_size
-        ex = (self_obs[..., 0].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
-        ey = (self_obs[..., 1].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
+        dims_t = _normalize_env_dims_torch(env_dims, tuple(self_obs.shape[:-1]), device=self_obs.device)
+        if dims_t is None:
+            ex = (self_obs[..., 0].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
+            ey = (self_obs[..., 1].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
+        else:
+            scale_pg = float(OBS_POS_SCALE) * float(g_sz)
+            ex = ((self_obs[..., 0].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
+            ey = ((self_obs[..., 1].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
         c_t = ey * g_sz + ex
         w_t = F.one_hot(c_t, self.num_cells).to(torch.float32).unsqueeze(-1)  # (..., 64, 1)
         alive_f = (self_obs[..., 8].float() > 0.5).to(torch.float32).unsqueeze(-1).unsqueeze(-1)  # (..., 1, 1)
@@ -2100,9 +2218,10 @@ class SpatialGridMemory(nn.Module):
         h_mem_prev: torch.Tensor,
         *,
         clock_ratio: float = 1.0,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
         """Single-tick fp32 spatial grid memory update returning ``(..., 64, mem_dim)`` fp32."""
-        a_t, b_t = self._write_ab(h_t, self_obs, clock_ratio=clock_ratio)
+        a_t, b_t = self._write_ab(h_t, self_obs, clock_ratio=clock_ratio, env_dims=env_dims)
         return a_t * h_mem_prev.float() + b_t
 
     def unroll_write(
@@ -2114,10 +2233,11 @@ class SpatialGridMemory(nn.Module):
         *,
         restore_h_mem: torch.Tensor | None = None,
         clock_ratio: float = 1.0,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact fp32 O(log T) Hillis-Steele parallel scan over ``(T, B, 64, mem_dim)``."""
         t_len = int(h_seq.shape[0])
-        a_step, b_step = self._write_ab(h_seq, self_obs_seq, clock_ratio=clock_ratio)
+        a_step, b_step = self._write_ab(h_seq, self_obs_seq, clock_ratio=clock_ratio, env_dims=env_dims)
         keep = (~done_prev_seq.bool()).to(torch.float32).unsqueeze(-1).unsqueeze(-1)  # (T, B, 1, 1)
 
         a = a_step * keep
@@ -2138,8 +2258,18 @@ class SpatialGridMemory(nn.Module):
             step <<= 1
         return b, b[-1]
 
-    def read_actor(self, h_mem: torch.Tensor, self_obs: torch.Tensor) -> torch.Tensor:
-        """Heading-aligned 5x5 foveated read + global mean/max -> ``(*lead, d_model)`` (0 when dead)."""
+    def read_actor(
+        self,
+        h_mem: torch.Tensor,
+        self_obs: torch.Tensor,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> torch.Tensor:
+        """Heading-aligned 5x5 foveated read + global mean/max -> ``(*lead, d_model)`` (0 when dead).
+
+        Args:
+            env_dims: optional per-env logical map dim in meters (defaults to ``OBS_POS_SCALE`` = 64 m).
+        """
         if h_mem.ndim >= 3 and h_mem.shape[-2] == self.grid_size and h_mem.shape[-3] == self.grid_size:
             lead = h_mem.shape[:-3]
         else:
@@ -2154,13 +2284,15 @@ class SpatialGridMemory(nn.Module):
         if (
             mem_grid.device.type == "cpu"
             and so_flat.device.type == "cpu"
+            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
             mem_np = mem_grid.numpy() if mem_grid.dtype == torch.float32 else mem_grid.float().numpy()
             so_np = so_flat.numpy() if so_flat.dtype == torch.float32 else so_flat.float().numpy()
+            dims_np = _normalize_env_dims_np(env_dims, lead)
             feats_np = _bilinear_stencil_feats_cpu(
-                mem_np, so_np, self._fwd_flat_np, self._lat_flat_np, include_max=True
+                mem_np, so_np, self._fwd_flat_np, self._lat_flat_np, include_max=True, env_dims=dims_np
             )
             feats = torch.from_numpy(feats_np)
             if out_dtype != torch.float32:
@@ -2184,12 +2316,18 @@ class SpatialGridMemory(nn.Module):
 
         fwd = self.stencil_offsets[..., 0]  # (5, 5)
         lat = self.stencil_offsets[..., 1]  # (5, 5)
-        wx_n = ego_x_n.view(bsz, 1, 1) + (
-            fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
-        ) * (1.0 / 64.0)
-        wy_n = ego_y_n.view(bsz, 1, 1) + (
-            fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
-        ) * (1.0 / 64.0)
+        dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
+        dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
+        dims_t = _normalize_env_dims_torch(env_dims, lead, device=mem_grid.device)
+        if dims_t is None:
+            inv64 = 1.0 / float(OBS_POS_SCALE)
+            wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv64
+            wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv64
+        else:
+            pos_scale = float(OBS_POS_SCALE)
+            dims_v = dims_t.reshape(bsz, 1, 1)
+            wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
+            wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
         grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 5, 5, 2)
 
         sampled = F.grid_sample(

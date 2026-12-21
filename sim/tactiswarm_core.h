@@ -1243,7 +1243,8 @@ void ts_bilinear_stencil_sample(
     const float *lat_flat,
     int n_pts,
     int include_max,
-    float *out_feats
+    float *out_feats,
+    const float *env_dims
 );
 
 void ts_query_subgoal_compass_cpu(

@@ -805,19 +805,21 @@ void ts_bilinear_stencil_sample(
     const float *lat_flat,
     int n_pts,
     int include_max,
-    float *out_feats
+    float *out_feats,
+    const float *env_dims
 ) {
     if (!grid_bhwc || !self_obs || !fwd_flat || !lat_flat || !out_feats) return;
     if (bsz <= 0 || h_sz <= 0 || w_sz <= 0 || c_sz <= 0 || n_pts <= 0 || so_stride < 6) return;
     const int hw = h_sz * w_sz;
     const float inv_hw = 1.0f / (float)hw;
-    const float inv64 = 1.0f / 64.0f;
     const int out_stride = c_sz * n_pts + c_sz * (include_max ? 2 : 1);
 
     for (int b = 0; b < bsz; ++b) {
         const float *so = &self_obs[(size_t)b * (size_t)so_stride];
-        const float ego_x_n = so[0];
-        const float ego_y_n = so[1];
+        const float raw_dim = env_dims ? env_dims[b] : 64.0f;
+        const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
+        const float ego_x_m = so[0] * 64.0f;
+        const float ego_y_m = so[1] * 64.0f;
         const float ca_raw = so[4];
         const float sa_raw = so[5];
         float h_norm = hypotf(ca_raw, sa_raw);
@@ -830,8 +832,8 @@ void ts_bilinear_stencil_sample(
         for (int p = 0; p < n_pts; ++p) {
             const float fp = fwd_flat[p];
             const float lp = lat_flat[p];
-            const float wx_n = ego_x_n + (ca * fp - sa * lp) * inv64;
-            const float wy_n = ego_y_n + (sa * fp + ca * lp) * inv64;
+            const float wx_n = (ego_x_m + (ca * fp - sa * lp)) / dim_b;
+            const float wy_n = (ego_y_m + (sa * fp + ca * lp)) / dim_b;
             const float ix = wx_n * (float)w_sz - 0.5f;
             const float iy = wy_n * (float)h_sz - 0.5f;
             const int x0 = (int)floorf(ix);
