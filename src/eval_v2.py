@@ -153,8 +153,17 @@ from sim.contract import (
     VIS_C,
     VIS_H,
     VIS_W,
+    map_dims,
 )
-from sim.env import TactiSwarmVecEnv, _TSAgent, _TSEnvRaw, _TSSmoke, _TS_ENV_STRIDE, preset_mutator
+from sim.env import (
+    TactiSwarmVecEnv,
+    _TSAgent,
+    _TSEnvRaw,
+    _TSSmoke,
+    _TS_ENV_STRIDE,
+    preset_mutator,
+    resolve_map_id,
+)
 from src.bots import BOT_REGISTRY, ScriptedSquadBot, make_bot
 from src.gpu_lock import gpu_lock
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, mask_ally_tokens
@@ -9346,6 +9355,7 @@ def _run_spatial_rollout(
         occ_cell_xy = np.stack([occ_gx_g.reshape(-1), occ_gy_g.reshape(-1)], axis=-1)  # (C, 2)
         solid_g_all: np.ndarray | None = None
         cell_sf_t: torch.Tensor | None = None
+        env_dims_swm_t: torch.Tensor | None = None
         if track_occ and static_tiles_all is not None:
             ct_g = MAP_W // occ_grid_g
             ps_all = (static_tiles_all == TILE_WALL) | (static_tiles_all == TILE_THIN_COVER)
@@ -9360,6 +9370,12 @@ def _run_spatial_rollout(
                 torch.from_numpy(static_tiles_all).to(device=device),
                 grid_size=occ_grid_g,
             )  # (n_total, C, 14)
+            env_dims_swm_t = torch.from_numpy(
+                np.repeat(
+                    np.asarray([float(map_dims(resolve_map_id(sp))[0]) for sp in specs], dtype=np.float32),
+                    ts,
+                )
+            ).to(device=device, dtype=torch.float32)
         else:
             solid_g_t = None
 
@@ -9709,6 +9725,7 @@ def _run_spatial_rollout(
                             cell_static_feats=csf_exp,
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
+                            env_dims=env_dims_swm_t,
                         )
                         occ_z_lg, _ = learner_or_name.spatial_wm.predict_occupancy_logits(
                             torch.zeros_like(st_h),
@@ -9734,6 +9751,7 @@ def _run_spatial_rollout(
                             self_obs=so_occ_t,
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
+                            env_dims=env_dims_swm_t,
                         )
                         occ_p_unm_np = occ_p_unm_t.cpu().numpy().reshape(n_total, ts, occ_n_cells)
                         occ_p_msk_np = occ_p_msk_t.cpu().numpy().reshape(n_total, ts, occ_n_cells)
@@ -10895,6 +10913,7 @@ def eval_memory_wipe(
             occ_n_cells = occ_grid_g * occ_grid_g
             solid_g_all: np.ndarray | None = None
             cell_sf_t: torch.Tensor | None = None
+            env_dims_swm_t: torch.Tensor | None = None
             if has_swm:
                 static_tiles_all = env.ensure_static_nav_cache()[0].copy()
                 ct_g = MAP_W // occ_grid_g
@@ -10909,6 +10928,12 @@ def eval_memory_wipe(
                     torch.from_numpy(static_tiles_all).to(device=device),
                     grid_size=occ_grid_g,
                 )
+                env_dims_swm_t = torch.from_numpy(
+                    np.repeat(
+                        np.asarray([float(map_dims(resolve_map_id(sp))[0]) for sp in specs], dtype=np.float32),
+                        ts,
+                    )
+                ).to(device=device, dtype=torch.float32)
 
             def _extract_l(arr: np.ndarray) -> np.ndarray:
                 return np.concatenate((arr[blue_sl, :ts], arr[red_sl, ts:n_act]), axis=0)
@@ -11058,6 +11083,7 @@ def eval_memory_wipe(
                             cell_static_feats=csf_exp,
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
+                            env_dims=env_dims_swm_t,
                         )
                         occ_p_np = F.softmax(occ_lg.float(), dim=-1).cpu().numpy().reshape(n_total, ts, occ_n_cells)
                         vis_lg = agent.spatial_wm.predict_visibility_logits(
@@ -11066,6 +11092,7 @@ def eval_memory_wipe(
                             self_obs=so_occ_t,
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
+                            env_dims=env_dims_swm_t,
                         )
                         vis_p_np = torch.sigmoid(vis_lg[..., 0].float()).cpu().numpy().reshape(n_total, ts)
 
@@ -11079,6 +11106,7 @@ def eval_memory_wipe(
                                 cell_static_feats=csf_exp,
                                 slam_obs=z_slam,
                                 spatial_mem=z_smem,
+                                env_dims=env_dims_swm_t,
                             )
                             occ_pz_np: np.ndarray | None = (
                                 F.softmax(occ_lg_z.float(), dim=-1).cpu().numpy().reshape(n_total, ts, occ_n_cells)
@@ -11089,6 +11117,7 @@ def eval_memory_wipe(
                                 self_obs=so_occ_t,
                                 slam_obs=z_slam,
                                 spatial_mem=z_smem,
+                                env_dims=env_dims_swm_t,
                             )
                             vis_pz_np: np.ndarray | None = (
                                 torch.sigmoid(vis_lg_z[..., 0].float()).cpu().numpy().reshape(n_total, ts)

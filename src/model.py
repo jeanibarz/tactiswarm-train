@@ -111,6 +111,7 @@ from src.macro import (
     SlamActorEncoder,
     SpatialGridMemory,
     SubgoalManager,
+    _normalize_env_dims_torch,
     build_region_pointer_feats_torch,
     compute_macro_triggers,
     compute_subgoal_triggers,
@@ -1534,6 +1535,53 @@ def spatial_wm_param_count(
     return int(p_occ + p_ego + p_vis + p_r4)
 
 
+def _build_axis_overlap_weights(
+    src_size: int,
+    dst_size: int,
+    dim_m: torch.Tensor,
+    world_size: float,
+) -> torch.Tensor:
+    """Exact area-overlap matrix ``(N, dst_size, src_size)`` mapping ``[0, dim_m)`` to ``[0, world_size)``."""
+    dev = dim_m.device
+    d = dim_m.view(-1, 1, 1)
+    s_idx = torch.arange(src_size, device=dev, dtype=torch.float32).view(1, 1, src_size)
+    g_idx = torch.arange(dst_size, device=dev, dtype=torch.float32).view(1, dst_size, 1)
+    src_cell = d / float(src_size)
+    dst_cell = float(world_size) / float(dst_size)
+    a = s_idx * src_cell
+    b = a + src_cell
+    u = g_idx * dst_cell
+    v = u + dst_cell
+    overlap = (torch.minimum(v, b) - torch.maximum(u, a)).clamp_min(0.0)
+    return overlap * (1.0 / dst_cell)
+
+
+def _resample_grid_to_world(
+    grid_nchw: torch.Tensor,
+    env_dims: torch.Tensor | np.ndarray | float | int | None,
+    lead: tuple[int, ...],
+    dst_size: int,
+) -> torch.Tensor:
+    """Area-average ``grid_nchw (N, C, S, S)`` over ``[0, dim)`` into ``(N, C, dst_size, dst_size)`` over ``[0, MAP_W) x [0, MAP_H)``.
+
+    Zero-pads strictly outside ``[0, dim)``; defaults ``env_dims=None`` to ``OBS_POS_SCALE`` (64 m).
+    """
+    bsz, _, src_h, src_w = grid_nchw.shape
+    dims_t = _normalize_env_dims_torch(env_dims, lead, device=grid_nchw.device)
+    if dims_t is None:
+        dim_m = torch.full((bsz,), float(OBS_POS_SCALE), device=grid_nchw.device, dtype=torch.float32)
+    else:
+        dim_m = dims_t.reshape(bsz)
+    wx = _build_axis_overlap_weights(src_w, dst_size, dim_m, float(MAP_W))
+    wy = (
+        wx
+        if (src_h == src_w and MAP_H == MAP_W)
+        else _build_axis_overlap_weights(src_h, dst_size, dim_m, float(MAP_H))
+    )
+    x_f = grid_nchw.float()
+    return torch.matmul(wy.unsqueeze(1), torch.matmul(x_f, wx.transpose(-1, -2).unsqueeze(1)))
+
+
 class SpatialWorldModelHead(nn.Module):
     """Phase R2 training-only spatial world-model heads (stripped at deploy -> 0 deployed params).
 
@@ -1683,20 +1731,18 @@ class SpatialWorldModelHead(nn.Module):
         self,
         slam_obs: torch.Tensor,
         out_dtype: torch.dtype,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build strictly D4-equivariant per-cell 5-ch SLAM feats ``(*lead, C, 5)`` and global 3-ch mean."""
+        """Build per-cell 5-ch SLAM feats ``(*lead, C, 5)`` and global 3-ch mean (D4-equivariant within ``[0, dim)^2``).
+
+        Resamples ``slam_obs`` from its writer frame ``[0, dim)`` (default ``OBS_POS_SCALE`` = 64 m)
+        onto the ``MAP_W x MAP_H`` occupancy grid, zero-padding outside ``[0, dim)``.
+        """
         lead = slam_obs.shape[:-3]
         bsz = int(math.prod(lead)) if lead else 1
         slam_nchw = slam_obs.reshape(bsz, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS).permute(0, 3, 1, 2).float()
-        if self.grid_size == SLAM_GRID:
-            slam_g = slam_nchw
-        elif SLAM_GRID % self.grid_size == 0:
-            k = SLAM_GRID // self.grid_size
-            slam_g = F.avg_pool2d(slam_nchw, kernel_size=k, stride=k)
-        else:
-            slam_g = F.interpolate(
-                slam_nchw, size=(self.grid_size, self.grid_size), mode="bilinear", align_corners=False
-            )
+        slam_g = _resample_grid_to_world(slam_nchw, env_dims, lead, self.grid_size)
         p3 = F.avg_pool2d(slam_g[:, :2], kernel_size=3, stride=1, padding=1)  # (N, 2, G, G)
         feat5 = torch.cat([slam_g, p3], dim=1)  # (N, 5, G, G)
         cell5 = feat5.permute(0, 2, 3, 1).reshape(*lead, self.num_cells, 5).to(dtype=out_dtype)
@@ -1707,8 +1753,14 @@ class SpatialWorldModelHead(nn.Module):
         self,
         spatial_mem: torch.Tensor,
         out_dtype: torch.dtype,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build strictly D4-equivariant per-cell 8-ch memory feats ``(*lead, C, 8)`` and global 4-ch mean."""
+        """Build per-cell 8-ch memory feats ``(*lead, C, 8)`` and global 4-ch mean (D4-equivariant within ``[0, dim)^2``).
+
+        Resamples ``spatial_mem`` from its writer frame ``[0, dim)`` (default ``OBS_POS_SCALE`` = 64 m)
+        onto the ``MAP_W x MAP_H`` occupancy grid, zero-padding outside ``[0, dim)``.
+        """
         if (
             spatial_mem.ndim >= 3
             and spatial_mem.shape[-2] == SPATIAL_MEM_GRID
@@ -1723,15 +1775,10 @@ class SpatialWorldModelHead(nn.Module):
             .permute(0, 3, 1, 2)
             .float()
         )
-        mem_p3 = F.avg_pool2d(mem_8, kernel_size=3, stride=1, padding=1)
-        mem_cat = torch.cat([mem_8, mem_p3], dim=1)  # (N, 8, 8, 8)
-        if self.grid_size == SPATIAL_MEM_GRID:
-            mem_g = mem_cat
-        else:
-            mem_g = F.interpolate(
-                mem_cat, size=(self.grid_size, self.grid_size), mode="bilinear", align_corners=False
-            )
-        cell8 = mem_g.permute(0, 2, 3, 1).reshape(*lead, self.num_cells, 2 * SPATIAL_MEM_DIM).to(dtype=out_dtype)
+        mem_g = _resample_grid_to_world(mem_8, env_dims, lead, self.grid_size)
+        mem_p3 = F.avg_pool2d(mem_g, kernel_size=3, stride=1, padding=1)
+        mem_cat = torch.cat([mem_g, mem_p3], dim=1)  # (N, 8, G, G)
+        cell8 = mem_cat.permute(0, 2, 3, 1).reshape(*lead, self.num_cells, 2 * SPATIAL_MEM_DIM).to(dtype=out_dtype)
         gmean4 = mem_8.mean(dim=(-2, -1)).reshape(*lead, SPATIAL_MEM_DIM).to(dtype=out_dtype)
         return cell8, gmean4
 
@@ -1740,21 +1787,27 @@ class SpatialWorldModelHead(nn.Module):
         grid_nchw: torch.Tensor,
         self_obs: torch.Tensor | None,
         out_dtype: torch.dtype,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
         """Sample heading-aligned 3x3 ego crop at ``{-8, 0, +8}m`` + global channel mean.
 
-        Uses the ``OBS_POS_SCALE`` (64 m) frame rather than ``MAP_W`` because
-        ``SpatialGridMemory._write_ab`` / ``read_actor`` operate on 0..64 m and
-        ``sim/core_slam.inc`` sizes ``slam_obs`` by per-map ``ts_map_logical_dim``
-        (64 m on maps 0..9, including the default ``classic`` map 0).
+        Args:
+            env_dims: optional per-env writer extent in meters (64/96/112/128). Defaults to
+                ``OBS_POS_SCALE`` (64 m) to match ``SpatialGridMemory``'s default frame and
+                maps 0..9 ``slam_obs``; pass ``ts_map_logical_dim`` for ``slam_obs`` on
+                96/112/128 m maps and the matching extent when ``spatial_mem`` is written
+                with ``env_dims``.
         """
         bsz, n_ch = grid_nchw.shape[0], grid_nchw.shape[1]
         if self_obs is None:
-            ego_x_n = grid_nchw.new_full((bsz,), 0.5)
-            ego_y_n = grid_nchw.new_full((bsz,), 0.5)
-            ca = grid_nchw.new_ones((bsz,))
-            sa = grid_nchw.new_zeros((bsz,))
+            lead: tuple[int, ...] = (bsz,)
+            ego_x_n = torch.full((bsz,), 0.5, device=grid_nchw.device, dtype=torch.float32)
+            ego_y_n = torch.full((bsz,), 0.5, device=grid_nchw.device, dtype=torch.float32)
+            ca = torch.ones((bsz,), device=grid_nchw.device, dtype=torch.float32)
+            sa = torch.zeros((bsz,), device=grid_nchw.device, dtype=torch.float32)
         else:
+            lead = tuple(self_obs.shape[:-1]) if self_obs.ndim >= 2 else ()
             so_flat = self_obs.reshape(bsz, self_obs.shape[-1])
             ego_x_n = so_flat[:, 0].float()
             ego_y_n = so_flat[:, 1].float()
@@ -1767,12 +1820,22 @@ class SpatialWorldModelHead(nn.Module):
         assert self.vis_crop_offsets is not None
         fwd = self.vis_crop_offsets[..., 0]  # (3, 3)
         lat = self.vis_crop_offsets[..., 1]  # (3, 3)
-        wx_n = ego_x_n.view(bsz, 1, 1) + (
-            fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
-        ) * (1.0 / 64.0)
-        wy_n = ego_y_n.view(bsz, 1, 1) + (
-            fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
-        ) * (1.0 / 64.0)
+        dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
+        dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
+        dims_t = _normalize_env_dims_torch(env_dims, lead, device=grid_nchw.device)
+        if dims_t is None:
+            inv64 = 1.0 / float(OBS_POS_SCALE)
+            wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv64
+            wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv64
+        else:
+            dims_v = dims_t.reshape(bsz, 1, 1)
+            if self_obs is None:
+                wx_n = ego_x_n.view(bsz, 1, 1) + dx_m / dims_v
+                wy_n = ego_y_n.view(bsz, 1, 1) + dy_m / dims_v
+            else:
+                pos_scale = float(OBS_POS_SCALE)
+                wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
+                wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
         grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 3, 3, 2)
         sampled = F.grid_sample(
             grid_nchw, grid, mode="bilinear", padding_mode="zeros", align_corners=False
@@ -1931,8 +1994,16 @@ class SpatialWorldModelHead(nn.Module):
         *,
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(occ_logits [..., G*G], occ_any_logit [...])`` via D4-isotropic multi-scale spatial query."""
+        """Return ``(occ_logits [..., G*G], occ_any_logit [...])`` via D4-isotropic multi-scale spatial query.
+
+        ``env_dims`` sets the ``slam_obs`` logical map dim (m) and ``mem_dims`` sets the
+        ``spatial_mem`` writer extent (m). Both independently default to ``OBS_POS_SCALE``
+        (64 m) when ``None`` so callers using default 64 m ``SpatialGridMemory`` can pass
+        ``env_dims`` alone for ``slam_obs`` without shifting memory overlays.
+        """
         feat = self.occ_trunk(torch.cat([h_t, z_opp], dim=-1))
         occ_any = self.occ_any_head(feat).squeeze(-1)
         q_ctx = self.occ_q_proj(feat)  # (..., 64)
@@ -1949,14 +2020,18 @@ class SpatialWorldModelHead(nn.Module):
         bias_extra: torch.Tensor | None = None
         if self.use_slam_obs and self.occ_slam_k is not None and slam_obs is not None:
             assert self.occ_slam_bias is not None and self.occ_any_slam_res is not None
-            slam_cell5, slam_gmean = self._extract_slam_occ_feats(slam_obs, q_ctx.dtype)
+            slam_cell5, slam_gmean = self._extract_slam_occ_feats(
+                slam_obs, q_ctx.dtype, env_dims=env_dims
+            )
             k_cell = k_cell + self.occ_slam_k(slam_cell5)
             b_s = self.occ_slam_bias(slam_cell5).squeeze(-1)
             bias_extra = b_s if bias_extra is None else (bias_extra + b_s)
             occ_any = occ_any + self.occ_any_slam_res(slam_gmean).squeeze(-1)
         if self.use_spatial_mem and self.occ_mem_k is not None and spatial_mem is not None:
             assert self.occ_mem_bias is not None and self.occ_any_mem_res is not None
-            mem_cell8, mem_gmean = self._extract_mem_occ_feats(spatial_mem, q_ctx.dtype)
+            mem_cell8, mem_gmean = self._extract_mem_occ_feats(
+                spatial_mem, q_ctx.dtype, env_dims=mem_dims
+            )
             k_cell = k_cell + self.occ_mem_k(mem_cell8)
             b_m = self.occ_mem_bias(mem_cell8).squeeze(-1)
             bias_extra = b_m if bias_extra is None else (bias_extra + b_m)
@@ -1980,8 +2055,14 @@ class SpatialWorldModelHead(nn.Module):
         *,
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return fp32 ``(probs [..., G*G], any_prob [...])``; masks ``solid_mask`` iff provided."""
+        """Return fp32 ``(probs [..., G*G], any_prob [...])``; masks ``solid_mask`` iff provided.
+
+        ``env_dims`` (``slam_obs`` logical map dim) and ``mem_dims`` (``spatial_mem`` writer extent)
+        both independently default to ``OBS_POS_SCALE`` (64 m) when ``None``.
+        """
         occ_logits, occ_any = self.predict_occupancy_logits(
             h_t,
             z_opp,
@@ -1989,6 +2070,8 @@ class SpatialWorldModelHead(nn.Module):
             cell_static_feats=cell_static_feats,
             slam_obs=slam_obs,
             spatial_mem=spatial_mem,
+            env_dims=env_dims,
+            mem_dims=mem_dims,
         )
         logits_f = occ_logits.float()
         if solid_mask is not None:
@@ -2028,14 +2111,22 @@ class SpatialWorldModelHead(nn.Module):
         self_obs: torch.Tensor | None = None,
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
-        """Return ``(..., 4)`` logits ``[in_enemy_los, see_in_1, see_in_4, see_in_8]``."""
+        """Return ``(..., 4)`` logits ``[in_enemy_los, see_in_1, see_in_4, see_in_8]``.
+
+        ``env_dims`` sets the ``slam_obs`` logical map dim (m) and ``mem_dims`` sets the
+        ``spatial_mem`` writer extent (m). Both independently default to ``OBS_POS_SCALE`` (64 m).
+        """
         out = self.vis_net(torch.cat([h_t, z_opp], dim=-1))
-        lead = h_t.shape[:-1]
+        lead = tuple(h_t.shape[:-1])
         bsz = int(math.prod(lead)) if lead else 1
         if self.use_slam_obs and self.vis_slam_res is not None and slam_obs is not None:
             slam_nchw = slam_obs.reshape(bsz, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS).permute(0, 3, 1, 2).float()
-            vis_s_in = self._sample_ego_vis_crop(slam_nchw, self_obs, out.dtype)
+            slam_dims_t = _normalize_env_dims_torch(env_dims, lead, device=h_t.device)
+            slam_dims_flat = slam_dims_t.reshape(bsz) if slam_dims_t is not None else None
+            vis_s_in = self._sample_ego_vis_crop(slam_nchw, self_obs, out.dtype, env_dims=slam_dims_flat)
             out = out + self.vis_slam_res(vis_s_in).reshape(*lead, 1 + self.n_vis_horizons)
         if self.use_spatial_mem and self.vis_mem_res is not None and spatial_mem is not None:
             mem_nchw = (
@@ -2043,7 +2134,9 @@ class SpatialWorldModelHead(nn.Module):
                 .permute(0, 3, 1, 2)
                 .float()
             )
-            vis_m_in = self._sample_ego_vis_crop(mem_nchw, self_obs, out.dtype)
+            mem_dims_t = _normalize_env_dims_torch(mem_dims, lead, device=h_t.device)
+            mem_dims_flat = mem_dims_t.reshape(bsz) if mem_dims_t is not None else None
+            vis_m_in = self._sample_ego_vis_crop(mem_nchw, self_obs, out.dtype, env_dims=mem_dims_flat)
             out = out + self.vis_mem_res(vis_m_in).reshape(*lead, 1 + self.n_vis_horizons)
         return out
 
@@ -5343,6 +5436,8 @@ class TactiSwarmAgent(nn.Module):
         slam_obs_seq: torch.Tensor | None = None,
         spatial_mem_seq: torch.Tensor | None = None,
         mem_grad_scale: float = 0.75,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute Phase R2 training-only spatial world-model losses (branchless, torch.compile-safe).
 
@@ -5390,6 +5485,8 @@ class TactiSwarmAgent(nn.Module):
             cell_static_feats=cell_static_feats,
             slam_obs=slam_obs_seq,
             spatial_mem=mem_in,
+            env_dims=env_dims,
+            mem_dims=mem_dims,
         )
         occ_logits_f = occ_logits.float()
         log_probs = F.log_softmax(occ_logits_f, dim=-1)
@@ -5507,6 +5604,8 @@ class TactiSwarmAgent(nn.Module):
             self_obs=self_obs_seq,
             slam_obs=slam_obs_seq,
             spatial_mem=mem_in,
+            env_dims=env_dims,
+            mem_dims=mem_dims,
         ).float()  # (T, B, 4)
         loss_los = (
             F.binary_cross_entropy_with_logits(vis_logits[..., 0], in_enemy_los.float(), reduction="none") * alive_f

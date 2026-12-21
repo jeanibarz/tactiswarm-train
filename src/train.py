@@ -118,11 +118,13 @@ from sim.contract import (
     VIS_W,
     BatchObs,
     TSMutatorSpec,
+    map_dims,
 )
 from sim.env import (
     BFS_UNREACHABLE,
     TactiSwarmVecEnv,
     preset_mutator,
+    resolve_map_id,
     ts_get_max_threads,
     ts_set_num_threads,
 )
@@ -9976,6 +9978,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pin_static_tiles_np: np.ndarray | None = (
             pin_static_tiles.numpy() if pin_static_tiles is not None else None
         )
+        buf_swm_env_dims_env: torch.Tensor | None = (
+            torch.full((t_len, n_envs), float(OBS_POS_SCALE), dtype=torch.float32, device=device)
+            if use_spatial_wm_active
+            else None
+        )
+        cur_swm_env_dims_env: torch.Tensor | None = (
+            torch.full((n_envs,), float(OBS_POS_SCALE), dtype=torch.float32, device=device)
+            if use_spatial_wm_active
+            else None
+        )
+        pin_swm_env_dims: torch.Tensor | None = (
+            torch.full((n_envs,), float(OBS_POS_SCALE), dtype=torch.float32, pin_memory=(device.type == "cuda"))
+            if use_spatial_wm_active
+            else None
+        )
+        pin_swm_env_dims_np: np.ndarray | None = (
+            pin_swm_env_dims.numpy() if pin_swm_env_dims is not None else None
+        )
         static_tiles_dirty_rollout = True
         last_cmap_env_t: torch.Tensor | None = (
             torch.zeros((n_envs, CRITIC_MAP_DIM), dtype=torch.float32, device=device)
@@ -11637,6 +11657,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_swm_see_k: torch.Tensor | None = None,
                 mb_swm_see_val: torch.Tensor | None = None,
                 mb_swm_cell_sf: torch.Tensor | None = None,
+                mb_swm_env_dims: torch.Tensor | None = None,
                 mb_init_critic_macro_ctx: torch.Tensor | None = None,
                 mb_slam_u8: torch.Tensor | None = None,
                 init_h_spatial_mem: torch.Tensor | None = None,
@@ -12152,6 +12173,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 slam_obs_seq=mb_slam_f,
                                 spatial_mem_seq=spatial_mem_seq,
                                 mem_grad_scale=swm_mem_grad_scale_f,
+                                env_dims=mb_swm_env_dims,
                             )
                             jepa_total = jepa_total + swm_out["total"].float()
                             swm_occ_l = swm_out["occ"].float()
@@ -14293,8 +14315,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     ):
                         if static_tiles_dirty_rollout:
                             env.copy_static_tiles_to(cur_static_tiles_env)
+                            if (
+                                pin_swm_env_dims_np is not None
+                                and cur_swm_env_dims_env is not None
+                                and pin_swm_env_dims is not None
+                            ):
+                                np.copyto(
+                                    pin_swm_env_dims_np,
+                                    np.asarray(
+                                        [float(map_dims(resolve_map_id(s))[0]) for s in env._specs],
+                                        dtype=np.float32,
+                                    ),
+                                )
+                                cur_swm_env_dims_env.copy_(pin_swm_env_dims, non_blocking=False)
                             static_tiles_dirty_rollout = False
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
+                        if buf_swm_env_dims_env is not None and cur_swm_env_dims_env is not None:
+                            buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     if has_single_envs:
                         cuda_scr_jobs = _launch_scripted_d2h_gpu(obs)
                     _slice_learner_obs_gpu(
@@ -14358,8 +14395,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             st_np, _ = env.ensure_static_nav_cache()
                             np.copyto(pin_static_tiles_np, st_np)
                             cur_static_tiles_env.copy_(pin_static_tiles, non_blocking=True)
+                            if (
+                                pin_swm_env_dims_np is not None
+                                and cur_swm_env_dims_env is not None
+                                and pin_swm_env_dims is not None
+                            ):
+                                np.copyto(
+                                    pin_swm_env_dims_np,
+                                    np.asarray(
+                                        [float(map_dims(resolve_map_id(s))[0]) for s in env._specs],
+                                        dtype=np.float32,
+                                    ),
+                                )
+                                cur_swm_env_dims_env.copy_(pin_swm_env_dims, non_blocking=False)
                             static_tiles_dirty_rollout = False
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
+                        if buf_swm_env_dims_env is not None and cur_swm_env_dims_env is not None:
+                            buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     _slice_learner_obs_into_pinned(obs)
                     if need_sem_u and buf_self_cpu is not None:
                         np.copyto(buf_self_cpu[t], pin_self_np)
@@ -17444,6 +17496,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_swm_see_k = buf_swm_tgts["see_enemy_k"][:, mb_idx_t]
                         mb_swm_see_val = buf_swm_tgts["see_valid_k"][:, mb_idx_t]
                         mb_swm_cell_sf = buf_swm_tgts["cell_static_env"][:, mb_env_idx_t]
+                        mb_swm_env_dims = (
+                            buf_swm_env_dims_env[:, mb_env_idx_t]
+                            if buf_swm_env_dims_env is not None
+                            else None
+                        )
                     else:
                         mb_swm_occ_idx = None
                         mb_swm_occ_mask = None
@@ -17454,6 +17511,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_swm_see_k = None
                         mb_swm_see_val = None
                         mb_swm_cell_sf = None
+                        mb_swm_env_dims = None
                     phase_timer.mark("ppo_fwd")
                     active_ppo_fn = ppo_fwd_loss_fn if run_jepa_this_update else ppo_fwd_loss_nojepa_fn
 
@@ -17543,6 +17601,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_swm_see_k,
                         mb_swm_see_val,
                         mb_swm_cell_sf,
+                        mb_swm_env_dims,
                         mb_init_critic_macro_ctx,
                         mb_slam_u8,
                         init_h_spatial_mem,
