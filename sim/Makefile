@@ -4,7 +4,7 @@ LDFLAGS := -lm
 TARGET  := libtactiswarm.so
 SRC     := tactiswarm_core.c tactiswarm_bots.c
 HDR     := tactiswarm_core.h tactiswarm_maps.h tactiswarm_maps_large.h tactiswarm_comms.h
-INC     := $(sort $(wildcard core_*.inc))
+INC     := $(sort $(wildcard *.inc))
 
 NVCC        := $(shell which nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)
 CUDA_ARCH   ?= native
