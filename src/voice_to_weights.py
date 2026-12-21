@@ -1426,7 +1426,7 @@ def train_voice_film_adapter(
         raise ValueError("Agent is missing one or more voice_film_* FiLMModulator submodules")
 
     # Local imports avoid circular dependency with src.model / sim.env at module import time.
-    from sim.contract import MAP_W, NUM_STANCE_ACTS, SELF_OBS_DIM
+    from sim.contract import NUM_STANCE_ACTS, OBS_POS_SCALE, SELF_OBS_DIM
     from sim.env import TactiSwarmVecEnv, preset_mutator
     from src.bots import make_bot
     from src.model import ACTION_OH_DIM, AgentState, agent_env_rule_flags, apply_stance_mask, compute_stance_mask
@@ -1723,7 +1723,7 @@ def train_voice_film_adapter(
                     rx_alive: torch.Tensor | None = None
                     rx_team: torch.Tensor | None = None
                     if use_radio and radio_bus is not None:
-                        rx_xy = so_t[..., :2] * float(MAP_W)
+                        rx_xy = so_t[..., :2] * float(OBS_POS_SCALE)
                         rx_alive = so_t[..., 8] > 0.5
                         rx_team = rx_team_const
                         gs_raw = getattr(obs, "global_state", None)

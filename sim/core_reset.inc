@@ -60,6 +60,7 @@ TS_HD TS_NOINLINE static void reset_env(TSEnv *env, const TSMutatorSpec *spec, u
     int ts = (int)env->spec.team_size;
     int rows = (ts + 1) / 2;
     if (rows < 1) rows = 1;
+    const int map_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
 
     for (int i = 0; i < (int)env->n_agents; ++i) {
         TSAgent *a = &env->agents[i];
@@ -91,7 +92,7 @@ TS_HD TS_NOINLINE static void reset_env(TSEnv *env, const TSMutatorSpec *spec, u
         a->y = sy;
         a->vx = 0.0f;
         a->vy = 0.0f;
-        resolve_tile_collision(env->tiles, &a->x, &a->y, &a->vx, &a->vy);
+        resolve_tile_collision_dim(env->tiles, map_dim, &a->x, &a->y, &a->vx, &a->vy);
 
         a->aim_rad = aim;
         a->max_hp = fmaxf(1.0f, ROLE_BASE_HP[role] * env->spec.hp_mult);

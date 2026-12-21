@@ -90,7 +90,7 @@ void ts_default_mutator(TSMutatorSpec *spec, uint32_t map_seed) {
     spec->vision_range = 26.0f;
     spec->sound_range_mult = 1.0f;
     spec->radio_range = 14.0f;
-    spec->rule_flags = TS_RULE_HE_GRENADES;
+    spec->rule_flags = TS_DEFAULT_RULE_FLAGS;
     spec->map_seed = map_seed;
     spec->max_ticks = TS_DEFAULT_MAX_TICKS;
     spec->capture_ticks = 80;
@@ -159,7 +159,7 @@ void ts_preset_mutator(TSMutatorSpec *spec, int preset_id, uint32_t map_seed) {
 #endif /* !TS_CUDA_CORE_ONLY */
 
 /* ============================================================================
- * Curated Multi-Map Registry & Procedural Map Generators (Maps 0..9)
+ * Curated Multi-Map Registry & Procedural Map Generators (Maps 0..19)
  * ============================================================================ */
 TS_HD static inline uint8_t ts_resolve_map_id_impl(const TSMutatorSpec *spec) {
     if (!spec) return 0u;
@@ -193,6 +193,14 @@ int ts_num_maps(void) {
 
 int ts_num_small_maps(void) {
     return TS_NUM_SMALL_MAPS;
+}
+
+int ts_num_large_maps(void) {
+    return TS_NUM_LARGE_MAPS;
+}
+
+int ts_map_dim(uint8_t map_id) {
+    return ts_map_logical_dim(map_id);
 }
 #endif
 

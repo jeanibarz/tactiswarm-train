@@ -49,6 +49,7 @@ from .contract import (
     POSTURE_PRONE,
     POSTURE_STAND,
     NUM_SUBGOAL_REGIONS,
+    OBS_POS_SCALE,
     RAY_FEAT_DIM,
     REGION_STATIC_DIM,
     RULE_CARD_DIM,
@@ -75,6 +76,7 @@ from .contract import (
     TSMutatorSpec,
     TSRenderSnapshot,
     decode_canister_kind,
+    map_dims,
 )
 
 EVENT_DTYPE = np.dtype(EVENT_DTYPE_FIELDS)
@@ -406,7 +408,7 @@ class _TSEnvRaw(ctypes.Structure):
         ("event_count", ctypes.c_uint8),
         ("event_overflow", ctypes.c_uint8),
         ("_pad_ev", ctypes.c_uint8 * 2),
-        # Team Communication RFC v7 (ABI v4): K2 10-tick contact ring + K6 bomb coords & reserved beep slot (+1472 B -> 23168 B)
+        # Team Communication RFC v7 (ABI v4): K2 10-tick contact ring + K6 bomb coords & reserved beep slot
         ("hist_hp_q8", (ctypes.c_uint8 * MAX_AGENTS) * 10),
         ("hist_spd_q8", (ctypes.c_uint8 * MAX_AGENTS) * 10),
         ("k2_vis_ring", (ctypes.c_uint16 * MAX_AGENTS) * 10),
@@ -415,7 +417,7 @@ class _TSEnvRaw(ctypes.Structure):
         ("armed_y", ctypes.c_float),
         ("bomb_beep_sound", _TSSound),
         ("_pad_k6", ctypes.c_uint8 * 4),
-        # Team Communication RFC v7 (ABI v5): K4/K5 voice net, callout state, comms events & stats (+7680 B -> 30848 B)
+        # Team Communication RFC v7 (ABI v5): K4/K5 voice net, callout state, comms events & stats
         ("comms", _TSCommsState),
     ]
 
@@ -468,6 +470,14 @@ def load_lib() -> ctypes.CDLL:
 
     lib.ts_num_small_maps.argtypes = []
     lib.ts_num_small_maps.restype = ctypes.c_int
+
+    if hasattr(lib, "ts_num_large_maps"):
+        lib.ts_num_large_maps.argtypes = []
+        lib.ts_num_large_maps.restype = ctypes.c_int
+
+    if hasattr(lib, "ts_map_dim"):
+        lib.ts_map_dim.argtypes = [ctypes.c_uint8]
+        lib.ts_map_dim.restype = ctypes.c_int
 
     lib.ts_resolve_map_id.argtypes = [ctypes.POINTER(TSMutatorSpec)]
     lib.ts_resolve_map_id.restype = ctypes.c_uint8
@@ -2095,7 +2105,7 @@ class TactiSwarmVecEnv:
         return None
 
     def get_site_bfs_maps(self) -> np.ndarray:
-        """Return sidecar geodesic BFS distance grids ``[n_envs, 2, 64, 64]`` uint8."""
+        """Return sidecar geodesic BFS distance grids ``[n_envs, 2, MAP_H, MAP_W]`` uint8."""
         return self.ensure_site_bfs()
 
     def query_site_bfs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -2132,7 +2142,7 @@ class TactiSwarmVecEnv:
                 f"out must have shape ({self.n_envs}, {MAX_AGENTS}) and dtype float32, "
                 f"got shape={out.shape}, dtype={out.dtype}"
             )
-        np.multiply(self._bfs_armed_dist, np.float32(1.0 / 64.0), out=out, casting="unsafe")
+        np.multiply(self._bfs_armed_dist, np.float32(1.0 / OBS_POS_SCALE), out=out, casting="unsafe")
         out[self._bfs_armed_dist == BFS_UNREACHABLE] = np.nan
         return out
 
@@ -2143,10 +2153,16 @@ class TactiSwarmVecEnv:
         return snap
 
     def get_map_tiles(self, env_idx: int = 0) -> np.ndarray:
-        """Return (64, 64) uint8 tile map for env_idx."""
+        """Return (MAP_H, MAP_W) uint8 tile map for env_idx."""
         tiles = np.empty((MAP_H, MAP_W), dtype=np.uint8)
         self._lib.ts_get_map_tiles(self._env_ptr(env_idx), _u8_ptr(tiles))
         return tiles
+
+    def get_logical_map_tiles(self, env_idx: int = 0) -> np.ndarray:
+        """Return active logical ``(map_h, map_w)`` uint8 tile map cropped from ``(MAP_H, MAP_W)``."""
+        tiles = self.get_map_tiles(env_idx)
+        w, h = map_dims(resolve_map_id(self._specs[env_idx]))
+        return np.ascontiguousarray(tiles[:h, :w])
 
     def get_stats(self, env_idx: int = 0) -> TSEpisodeStats:
         """Return episode telemetry struct for env_idx."""

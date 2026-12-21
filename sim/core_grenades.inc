@@ -369,7 +369,7 @@ TS_HD static int segment_crosses_low_cover_ex(
     const float min_shooter_d2 = TS_LOW_COVER_SHOOTER_R * TS_LOW_COVER_SHOOTER_R;
     float t = 0.0f;
 
-    for (int iter = 0; iter < 140; ++iter) {
+    for (int iter = 0; iter < 280; ++iter) {
         if (side_x < side_y) {
             t = side_x;
             side_x += delta_x;
@@ -733,7 +733,7 @@ TS_HD static int blast_low_cover_occludes_z(
     float best_d2 = 1e30f;
     float t_in = 0.0f;
 
-    for (int iter = 0; iter < 140; ++iter) {
+    for (int iter = 0; iter < 280; ++iter) {
         float t_out = fminf(fminf(side_x, side_y), dist);
         if (iter > 0 && (t_out - t_in) > 1e-4f &&
             tile_at(tiles, map_x, map_y) == TS_TILE_LOW_COVER) {
@@ -794,10 +794,11 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
     int tx1 = (int)floorf(fl->x + TS_HE_DOOR_RADIUS);
     int ty0 = (int)floorf(fl->y - TS_HE_DOOR_RADIUS);
     int ty1 = (int)floorf(fl->y + TS_HE_DOOR_RADIUS);
+    const int he_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
     if (tx0 < 0) tx0 = 0;
-    if (tx1 >= TS_MAP_W) tx1 = TS_MAP_W - 1;
+    if (tx1 >= he_dim) tx1 = he_dim - 1;
     if (ty0 < 0) ty0 = 0;
-    if (ty1 >= TS_MAP_H) ty1 = TS_MAP_H - 1;
+    if (ty1 >= he_dim) ty1 = he_dim - 1;
 
     for (int ty = ty0; ty <= ty1; ++ty) {
         for (int tx = tx0; tx <= tx1; ++tx) {

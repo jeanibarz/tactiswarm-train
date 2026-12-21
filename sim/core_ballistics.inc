@@ -109,7 +109,7 @@ TS_HD static inline void ts_dyn_update_steady_focus(const TSEnv *env, TSAgent *a
     const float spd = sqrtf(a->vx * a->vx + a->vy * a->vy);
     const float pie_max = TS_DYN_PIE_MAX_FRAC * ts_dyn_role_walk_speed(env, a);
     uint32_t q = a->steady_focus_q8;
-    if (ts_dyn_gun_locked(a) || a->vault_ticks > 0u || spd > pie_max) {
+    if (ts_dyn_gun_locked(a) || a->draw_cd > 0u || a->vault_ticks > 0u || spd > pie_max) {
         q = 0u;
     } else if (spd > TS_DYN_PLANTED_SPEED) {
         if (fabsf(d_aim_rad) > TS_DYN_PIE_MAX_DAIM) {
@@ -211,6 +211,7 @@ TS_HD static void ts_equip_slot(
     if (a->fire_cd > draw_ticks) a->fire_cd = draw_ticks;
     a->recoil_bloom = 0.0f;
     a->idle_no_fire_ticks = 0u;
+    a->steady_focus_q8 = 0u;
     a->shield_up = 0u;
     a->spread_rad = compute_spread_rad(env, a);
 
@@ -285,6 +286,7 @@ TS_HD static int try_scavenge_drop(TSEnv *env, int agent_idx, int is_auto) {
         }
         a->recoil_bloom = 0.0f;
         a->idle_no_fire_ticks = 0u;
+        a->steady_focus_q8 = 0u;
         a->spread_rad = compute_spread_rad(env, a);
         env->stats.weapons_scavenged++;
         emit_event(env, TS_EV_SCAVENGE, agent_idx, -1, 0u);
@@ -324,6 +326,7 @@ TS_HD static int try_scavenge_drop(TSEnv *env, int agent_idx, int is_auto) {
                 if (a->fire_cd > TS_SCAVENGE_DRAW_TICKS) a->fire_cd = TS_SCAVENGE_DRAW_TICKS;
                 a->recoil_bloom = 0.0f;
                 a->idle_no_fire_ticks = 0u;
+                a->steady_focus_q8 = 0u;
                 a->shield_up = 0u;
             } else if (a->active_slot == TS_SLOT_PISTOL) {
                 a->stowed_mag = p_mag;
@@ -339,6 +342,7 @@ TS_HD static int try_scavenge_drop(TSEnv *env, int agent_idx, int is_auto) {
                 if (a->fire_cd > TS_SCAVENGE_DRAW_TICKS) a->fire_cd = TS_SCAVENGE_DRAW_TICKS;
                 a->recoil_bloom = 0.0f;
                 a->idle_no_fire_ticks = 0u;
+                a->steady_focus_q8 = 0u;
                 a->shield_up = 0u;
                 emit_sound(
                     env, a->x, a->y,
@@ -374,6 +378,7 @@ TS_HD static int try_scavenge_drop(TSEnv *env, int agent_idx, int is_auto) {
                     if (a->fire_cd > TS_SCAVENGE_DRAW_TICKS) a->fire_cd = TS_SCAVENGE_DRAW_TICKS;
                     a->recoil_bloom = 0.0f;
                     a->idle_no_fire_ticks = 0u;
+                    a->steady_focus_q8 = 0u;
                     a->shield_up = 0u;
                 } else if (a->active_slot == TS_SLOT_PISTOL) {
                     a->stowed_mag = put_mag;
@@ -389,6 +394,7 @@ TS_HD static int try_scavenge_drop(TSEnv *env, int agent_idx, int is_auto) {
                     if (a->fire_cd > TS_SCAVENGE_DRAW_TICKS) a->fire_cd = TS_SCAVENGE_DRAW_TICKS;
                     a->recoil_bloom = 0.0f;
                     a->idle_no_fire_ticks = 0u;
+                    a->steady_focus_q8 = 0u;
                     a->shield_up = 0u;
                     emit_sound(
                         env, a->x, a->y,
@@ -431,6 +437,7 @@ TS_HD static int try_scavenge_drop(TSEnv *env, int agent_idx, int is_auto) {
             if (a->fire_cd > TS_SCAVENGE_DRAW_TICKS) a->fire_cd = TS_SCAVENGE_DRAW_TICKS;
             a->recoil_bloom = 0.0f;
             a->idle_no_fire_ticks = 0u;
+            a->steady_focus_q8 = 0u;
             a->shield_up = 0u;
         } else if (a->active_slot == TS_SLOT_PISTOL) {
             a->stowed_mag = clamped_mag;
@@ -446,6 +453,7 @@ TS_HD static int try_scavenge_drop(TSEnv *env, int agent_idx, int is_auto) {
             if (a->fire_cd > TS_SCAVENGE_DRAW_TICKS) a->fire_cd = TS_SCAVENGE_DRAW_TICKS;
             a->recoil_bloom = 0.0f;
             a->idle_no_fire_ticks = 0u;
+            a->steady_focus_q8 = 0u;
             a->shield_up = 0u;
             emit_sound(
                 env, a->x, a->y,

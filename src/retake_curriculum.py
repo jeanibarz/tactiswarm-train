@@ -213,9 +213,18 @@ class PostPlantRetakeBank:
         self._head_b: int = 0
         # Slice C3e optional cleared-site sub-bank (t_alive: >0 -> 0 while bomb armed with ample fuse).
         # Sampled ONLY on single-defender (non-dual) envs so dual self-play never trains dead T streams.
-        self._cap_cleared: int = max(1, cap // 4)
+        # When stratify_sites=True, enforce >= 2 so both Site A and Site B rings get >= 1 slot even
+        # for small capacities (e.g. cap=5 in unit tests).
+        cap_cl = max(2, cap // 4) if self._stratify_sites else max(1, cap // 4)
+        self._cap_cleared: int = cap_cl
+        self._cap_cleared_a: int = (cap_cl + 1) // 2
+        self._cap_cleared_b: int = cap_cl - self._cap_cleared_a
         self._buf_cleared: list[tuple[np.ndarray, float, dict[str, np.ndarray] | None]] = []
         self._head_cleared: int = 0
+        self._buf_cleared_a: list[tuple[np.ndarray, float, dict[str, np.ndarray] | None]] = []
+        self._head_cleared_a: int = 0
+        self._buf_cleared_b: list[tuple[np.ndarray, float, dict[str, np.ndarray] | None]] = []
+        self._head_cleared_b: int = 0
         self.total_harvested: int = 0
         self.total_cleared_harvested: int = 0
         self.total_rejected_unwinnable: int = 0
@@ -238,7 +247,17 @@ class PostPlantRetakeBank:
 
     @property
     def size_cleared(self) -> int:
+        if self._stratify_sites:
+            return len(self._buf_cleared_a) + len(self._buf_cleared_b)
         return len(self._buf_cleared)
+
+    @property
+    def size_cleared_a(self) -> int:
+        return len(self._buf_cleared_a)
+
+    @property
+    def size_cleared_b(self) -> int:
+        return len(self._buf_cleared_b)
 
     @property
     def cleared_enabled(self) -> bool:
@@ -372,6 +391,7 @@ class PostPlantRetakeBank:
         state_bytes: np.ndarray,
         radio_range: float,
         *,
+        armed_site: int = 1,
         hidden_state: dict[str, np.ndarray] | None = None,
     ) -> None:
         hs_copy = (
@@ -380,7 +400,17 @@ class PostPlantRetakeBank:
             else None
         )
         item = (state_bytes, float(radio_range), hs_copy)
-        self._head_cleared = self._push_ring(self._buf_cleared, self._head_cleared, self._cap_cleared, item)
+        if self._stratify_sites:
+            if armed_site == 2:
+                self._head_cleared_b = self._push_ring(
+                    self._buf_cleared_b, self._head_cleared_b, self._cap_cleared_b, item
+                )
+            else:
+                self._head_cleared_a = self._push_ring(
+                    self._buf_cleared_a, self._head_cleared_a, self._cap_cleared_a, item
+                )
+        else:
+            self._head_cleared = self._push_ring(self._buf_cleared, self._head_cleared, self._cap_cleared, item)
 
     def harvest(
         self,
@@ -459,10 +489,17 @@ class PostPlantRetakeBank:
             spec = specs[e]
             if not allow_non_classic and (int(spec.rule_flags) & ~allowed_mask) != 0:
                 continue
+            is_a = bool(gs_n[e, _GS_SITE_A_ARMED] > 0.5)
+            is_b = bool(gs_n[e, _GS_SITE_B_ARMED] > 0.5)
+            if not (is_a or is_b):
+                continue
+            # Intentionally skip winnable_filter here: blue_alive == 0 guarantees red_cnt >= blue_cnt,
+            # and 1v0 cleared snapshots are the primary free-defuse conversion scenario.
             state_bytes = np.array(env.get_env_state(e), dtype=np.uint8, copy=True)
             rr = float(spec.radio_range)
+            site_id = 2 if is_b else 1
             h_snap = hidden_snapshots.get(e) if hidden_snapshots is not None else None
-            self._push_cleared(state_bytes, rr, hidden_state=h_snap)
+            self._push_cleared(state_bytes, rr, armed_site=site_id, hidden_state=h_snap)
             self.total_cleared_harvested += 1
             harvested += 1
         return harvested
@@ -477,13 +514,21 @@ class PostPlantRetakeBank:
         if (
             allow_cleared
             and self._cleared_sample_prob > 0.0
-            and len(self._buf_cleared) > 0
+            and self.size_cleared > 0
             and float(rng.random()) < self._cleared_sample_prob
         ):
-            idx = int(rng.integers(0, len(self._buf_cleared)))
+            if self._stratify_sites:
+                nca, ncb = len(self._buf_cleared_a), len(self._buf_cleared_b)
+                if nca > 0 and ncb > 0:
+                    buf = self._buf_cleared_a if int(rng.integers(0, 2)) == 0 else self._buf_cleared_b
+                else:
+                    buf = self._buf_cleared_a if nca > 0 else self._buf_cleared_b
+            else:
+                buf = self._buf_cleared
+            idx = int(rng.integers(0, len(buf)))
             self.total_cleared_restored += 1
             self.total_restored += 1
-            return self._buf_cleared[idx]
+            return buf[idx]
         if self._stratify_sites:
             na, nb = len(self._buf_a), len(self._buf_b)
             if na == 0 and nb == 0:
@@ -516,6 +561,10 @@ class PostPlantRetakeBank:
         self._head_b = 0
         self._buf_cleared.clear()
         self._head_cleared = 0
+        self._buf_cleared_a.clear()
+        self._head_cleared_a = 0
+        self._buf_cleared_b.clear()
+        self._head_cleared_b = 0
 
 
 def accumulate_flash_events_step(

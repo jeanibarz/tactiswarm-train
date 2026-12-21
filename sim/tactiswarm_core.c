@@ -70,7 +70,7 @@ TS_STATIC_ASSERT(offsetof(TSDroppedWeapon, reserve_ammo) == 11, "reserve_ammo mu
 TS_STATIC_ASSERT(sizeof(TSCommsEvent) == 24, "TSCommsEvent must be exactly 24 bytes (ABI v5)");
 TS_STATIC_ASSERT(sizeof(TSCommsStats) == 128, "TSCommsStats must be exactly 128 bytes (ABI v5)");
 TS_STATIC_ASSERT(sizeof(TSCommsState) == 7680, "TSCommsState must be exactly 7680 bytes (ABI v5)");
-TS_STATIC_ASSERT(sizeof(TSEnv) == 30848, "TSEnv must be exactly 30848 bytes (ABI v5)");
+TS_STATIC_ASSERT(sizeof(TSEnv) == 55424, "TSEnv must be exactly 55424 bytes (ABI v5)");
 TS_STATIC_ASSERT(sizeof(TSEnv) % 64 == 0, "TSEnv size must be 64-byte aligned");
 TS_STATIC_ASSERT(sizeof(TSEvent) == 16, "TSEvent must be exactly 16 bytes");
 TS_STATIC_ASSERT(sizeof(TSEpisodeStats) == 180, "TSEpisodeStats must be exactly 180 bytes");
@@ -276,7 +276,7 @@ TS_STATIC_ASSERT(sizeof(TSRenderSnapshot) == 9084, "TSRenderSnapshot must be exa
 #define TS_CQB_RUSTLE_RADIUS           2.20f
 #define TS_CQB_RUSTLE_TTL              4u
 #define TS_MUZZLE_REVEAL_TICKS         4u
-/* Slice H1/H2c: Explosive (HE) Grenades (TS_RULE_HE_GRENADES, bit 23 — ON by default in ts_default_mutator) */
+/* Explosive (HE) Grenades (TS_RULE_HE_GRENADES, bit 23 — ON by default in ts_default_mutator) */
 #define TS_HE_SPEED                    18.0f
 #define TS_HE_CROUCH_SPEED             10.0f
 #define TS_HE_FUSE_TICKS               22u

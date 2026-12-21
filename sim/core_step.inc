@@ -5,9 +5,12 @@
  * ============================================================================ */
 
 /* Bit-exact swap-invariant short-segment clear check against movement-blocking tiles
- * (WALL, THIN_COVER, LOW_COVER, DOOR) to prevent tactile contact cues through walls. */
-TS_HD static int segment_clear_of_move_tiles(
-    const uint8_t *tiles, float x0, float y0, float x1, float y1
+ * (WALL, THIN_COVER, LOW_COVER, DOOR) to prevent tactile contact cues through walls.
+ * When allow_tx >= 0, skips blocking checks for that single endpoint tile (used by melee
+ * to keep mid-vault victims whose center crosses LOW_COVER reachable). */
+TS_HD static int segment_clear_of_move_tiles_ex(
+    const uint8_t *tiles, float x0, float y0, float x1, float y1,
+    int allow_tx, int allow_ty
 ) {
     if (x1 < x0 || (x1 == x0 && y1 < y0)) {
         float tx = x0; x0 = x1; x1 = tx;
@@ -17,8 +20,10 @@ TS_HD static int segment_clear_of_move_tiles(
     int my = (int)floorf(y0);
     int ex = (int)floorf(x1);
     int ey = (int)floorf(y1);
-    if (tile_blocks_move(tile_at(tiles, mx, my))) return 0;
-    if (tile_blocks_move(tile_at(tiles, ex, ey))) return 0;
+    if (!(allow_tx >= 0 && mx == allow_tx && my == allow_ty) &&
+        tile_blocks_move(tile_at(tiles, mx, my))) return 0;
+    if (!(allow_tx >= 0 && ex == allow_tx && ey == allow_ty) &&
+        tile_blocks_move(tile_at(tiles, ex, ey))) return 0;
     if (mx == ex && my == ey) return 1;
 
     float dx = x1 - x0;
@@ -67,9 +72,16 @@ TS_HD static int segment_clear_of_move_tiles(
             side_y += delta_y;
             my += step_y;
         }
-        if (tile_blocks_move(tile_at(tiles, mx, my))) return 0;
+        if (!(allow_tx >= 0 && mx == allow_tx && my == allow_ty) &&
+            tile_blocks_move(tile_at(tiles, mx, my))) return 0;
     }
     return 1;
+}
+
+TS_HD static int segment_clear_of_move_tiles(
+    const uint8_t *tiles, float x0, float y0, float x1, float y1
+) {
+    return segment_clear_of_move_tiles_ex(tiles, x0, y0, x1, y1, -1, -1);
 }
 
 TS_HD static inline int ts_agent_has_active_rustle(const TSEnv *env, uint8_t owner) {
@@ -92,6 +104,17 @@ typedef struct {
     float end_x;
     float end_y;
 } TSMeleeHit;
+
+typedef struct {
+    uint8_t active;
+    uint8_t target;
+    float ux;
+    float uy;
+    float start_x;
+    float start_y;
+    float end_x;
+    float end_y;
+} TSRushHit;
 
 /* ============================================================================
  * RFC #188 M2: context-sensitive TS_ACT_EVADE (TS_RULE_DYNAMIC_MOVEMENT only)
@@ -289,58 +312,101 @@ TS_HD static void ts_dyn_end_evade(TSAgent *a) {
     }
 }
 
-/* Shield Bull-Rush body hit: 25 damage, 6-tick stagger, knockback through 60 Hz collision. Ends the rush. */
-TS_HD static void ts_dyn_rush_hit(TSEnv *env, int i, int j, float *env_rew) {
+/* Shield Bull-Rush body hit: up to 25 dmg (frontal shield 65% absorb + non-flank Kevlar 30% cut),
+ * 6-tick stagger unless absorbed by an intact shield, knockback applied in Phase 2a. */
+TS_HD static void ts_dyn_rush_hit(TSEnv *env, int i, const TSRushHit *rh, float *env_rew) {
     TSAgent *a = &env->agents[i];
+    const int j = (int)rh->target;
     TSAgent *v = &env->agents[j];
-    float sp = sqrtf(a->evade_dx * a->evade_dx + a->evade_dy * a->evade_dy);
-    float ux = (sp > 1e-6f) ? a->evade_dx / sp : cosf(a->aim_rad);
-    float uy = (sp > 1e-6f) ? a->evade_dy / sp : sinf(a->aim_rad);
+    if (v->alive) {
+        const int realism = (env->spec.rule_flags & TS_RULE_TACTICAL_REALISM) != 0u;
+        float vdx = rh->start_x - rh->end_x;
+        float vdy = rh->start_y - rh->end_y;
+        float vd2 = vdx * vdx + vdy * vdy;
+        float dot_victim = 1.0f;
+        if (vd2 > 1e-8f) {
+            float inv_vd = 1.0f / sqrtf(vd2);
+            dot_victim = cosf(v->aim_rad) * (vdx * inv_vd) + sinf(v->aim_rad) * (vdy * inv_vd);
+        }
+        int is_flank = (vd2 > 1e-8f && dot_victim < TS_FLANK_COS_LIM);
+        int frontal_shield = (vd2 <= 1e-8f || dot_victim >= TS_SHIELD_COS_LIM);
 
-    float dmg = TS_DYN_RUSH_DMG;
-    v->calm_ticks = 0u;
-    if (v->gun_ready_cd < TS_DYN_STAGGER_TICKS) v->gun_ready_cd = TS_DYN_STAGGER_TICKS;
-    if (ts_get_tag_ticks(v) < TS_DYN_STAGGER_TICKS) ts_set_tag_ticks(v, TS_DYN_STAGGER_TICKS);
-    v->steady_focus_q8 = 0u;
-    for (int s = 0; s < TS_SUBSTEPS; ++s) {
-        float kvx = ux * TS_DYN_RUSH_KNOCK_SPEED;
-        float kvy = uy * TS_DYN_RUSH_KNOCK_SPEED;
-        v->x += kvx * TS_DT_SUB;
-        v->y += kvy * TS_DT_SUB;
-        resolve_tile_collision(env->tiles, &v->x, &v->y, &kvx, &kvy);
+        float dmg_after_shield = TS_DYN_RUSH_DMG;
+        int shield_absorbed = 0;
+        int shield_broke = 0;
+        if (v->shield_up && v->shield_hp > 0.0f && frontal_shield) {
+            float s_absorb = fminf(dmg_after_shield * TS_SHIELD_ABSORB_FRAC, v->shield_hp);
+            if (s_absorb > 0.0f) {
+                shield_absorbed = 1;
+                v->shield_hp = fmaxf(0.0f, v->shield_hp - s_absorb);
+                dmg_after_shield -= s_absorb;
+                env->stats.shield_blocks++;
+                if (v->team == 0u) env->stats.shield_blocks_blue++;
+                else env->stats.shield_blocks_red++;
+                emit_event_detail(env, TS_EV_SHIELD_BLOCK, j, i, 0u, TS_EVD_SHIELD_RUSH);
+                if (v->shield_hp <= 0.0f) {
+                    shield_broke = 1;
+                    v->shield_hp = 0.0f;
+                    v->shield_up = 0u;
+                    if (realism && ts_get_shield_raise_cd(v) < TS_SHIELD_RAISE_CD) {
+                        ts_set_shield_raise_cd(v, TS_SHIELD_RAISE_CD);
+                    }
+                }
+            }
+        }
+
+        float dmg = dmg_after_shield;
+        if (!is_flank && v->armor > 0.0f) {
+            float armor_absorb = fminf(dmg_after_shield * 0.30f, v->armor);
+            dmg = dmg_after_shield - armor_absorb;
+            v->armor = fmaxf(0.0f, v->armor - armor_absorb);
+        }
+
+        if (!shield_absorbed || shield_broke) {
+            if (v->gun_ready_cd < TS_DYN_STAGGER_TICKS) v->gun_ready_cd = TS_DYN_STAGGER_TICKS;
+            if (ts_get_tag_ticks(v) < TS_DYN_STAGGER_TICKS) ts_set_tag_ticks(v, TS_DYN_STAGGER_TICKS);
+        }
+        if (dmg > 0.0f) {
+            v->calm_ticks = 0u;
+        }
+        if (dmg > 0.0f || shield_broke) {
+            v->steady_focus_q8 = 0u;
+        }
+        push_tracer(env, rh->start_x, rh->start_y, v->x, v->y, TS_TRACER_SHIELD_CLANG, a->weapon, a->team, (uint8_t)i);
+
+        float dmg_frac = dmg / fmaxf(1.0f, v->max_hp);
+        env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.25f * dmg_frac;
+        env_rew[j * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.20f * dmg_frac;
+        v->hp -= dmg;
+        if (v->hp <= 0.0f) {
+            uint8_t kf = 0u;
+            if (v->reload_cd > 0u) kf |= TS_EVF_VICTIM_RELOADING;
+            if (v->blind_ticks > 0u) kf |= TS_EVF_VICTIM_BLINDED;
+            if (v->suppression >= TS_SUPPRESS_ASSIST_MIN) kf |= TS_EVF_VICTIM_SUPPRESSED;
+            emit_event_detail(env, TS_EV_KILL, i, j, kf, TS_EVD_SHIELD_RUSH);
+            if (a->team == 0u) env->stats.kills_blue++;
+            else env->stats.kills_red++;
+            env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
+            ts_record_observed_death(env, j);
+            v->hp = 0.0f;
+            v->alive = 0u;
+            v->vault_ticks = 0u;
+            v->crouched = 0u;
+            v->shield_up = 0u;
+            v->healing_target = -1;
+            v->draw_cd = 0u;
+            v->melee_anim_ticks = 0u;
+            v->rustle_cd = 0u;
+            ts_clear_dyn_state(v);
+            ts_set_tag_ticks(v, 0u);
+            ts_set_muzzle_reveal(v, 0u);
+            ts_drop_weapon_on_death(env, v);
+        }
     }
-    push_tracer(env, a->x, a->y, v->x, v->y, TS_TRACER_SHIELD_CLANG, a->weapon, a->team, (uint8_t)i);
 
-    float dmg_frac = dmg / fmaxf(1.0f, v->max_hp);
-    env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.25f * dmg_frac;
-    env_rew[j * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.20f * dmg_frac;
-    v->hp -= dmg;
-    if (v->hp <= 0.0f) {
-        uint8_t kf = 0u;
-        if (v->reload_cd > 0u) kf |= TS_EVF_VICTIM_RELOADING;
-        if (v->blind_ticks > 0u) kf |= TS_EVF_VICTIM_BLINDED;
-        if (v->suppression >= TS_SUPPRESS_ASSIST_MIN) kf |= TS_EVF_VICTIM_SUPPRESSED;
-        emit_event_detail(env, TS_EV_KILL, i, j, kf, TS_EVD_SHIELD_RUSH);
-        if (a->team == 0u) env->stats.kills_blue++;
-        else env->stats.kills_red++;
-        env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
-        ts_record_observed_death(env, j);
-        v->hp = 0.0f;
-        v->alive = 0u;
-        v->vault_ticks = 0u;
-        v->crouched = 0u;
-        v->shield_up = 0u;
-        v->healing_target = -1;
-        v->draw_cd = 0u;
-        v->melee_anim_ticks = 0u;
-        v->rustle_cd = 0u;
-        ts_clear_dyn_state(v);
-        ts_set_tag_ticks(v, 0u);
-        ts_set_muzzle_reveal(v, 0u);
-        ts_drop_weapon_on_death(env, v);
+    if (a->alive) {
+        ts_dyn_end_evade(a);
     }
-
-    ts_dyn_end_evade(a);
 }
 
 /* Team Communication RFC v7 K6: site sample point (0 = site center, 1..8 = radius ring inset 0.5m) */
@@ -357,8 +423,9 @@ TS_HD static inline void ts_site_sample_point(
     }
     float rr = fmaxf(0.5f, sr - 0.5f);
     int ri = (pt_idx - 1) & 7;
-    *ox = clampf(sx + rr * TS_SITE_RING_COS[ri], 1.0f, (float)TS_MAP_W - 1.0f);
-    *oy = clampf(sy + rr * TS_SITE_RING_SIN[ri], 1.0f, (float)TS_MAP_H - 1.0f);
+    const float dim_f = (float)ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+    *ox = clampf(sx + rr * TS_SITE_RING_COS[ri], 1.0f, dim_f - 1.0f);
+    *oy = clampf(sy + rr * TS_SITE_RING_SIN[ri], 1.0f, dim_f - 1.0f);
 }
 
 /* K6: On public "bomb armed somewhere" transition, clear defenders' stale pre-plant CLEAR/sight cache
@@ -607,6 +674,8 @@ TS_HD static void step_env(
     const int n_agents = (int)env->n_agents;
     const int ts = (int)env->spec.team_size;
     const uint32_t flags = env->spec.rule_flags;
+    const int map_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+    const float map_dim_f = (float)map_dim;
 
     /* 1. Decay timed entities (smokes + B3 0.5s billowing bloom, sounds, pings, popped flashes) */
     const int realism_s1 = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
@@ -676,8 +745,8 @@ TS_HD static void step_env(
         TSFlash *fl = &env->flashes[i];
         if (!fl->active || fl->popped || fl->_pad != TS_CANISTER_SMOKE) continue;
         if (fl->ttl <= 1u) {
-            float sx = clampf(fl->x, 1.5f, (float)TS_MAP_W - 1.5f);
-            float sy = clampf(fl->y, 1.5f, (float)TS_MAP_H - 1.5f);
+            float sx = clampf(fl->x, 1.5f, map_dim_f - 1.5f);
+            float sy = clampf(fl->y, 1.5f, map_dim_f - 1.5f);
             spawn_smoke(env, sx, sy, sm_min_r, sm_init_ttl, fl->team);
             emit_sound(env, sx, sy, 16.0f * env->spec.sound_range_mult, 14u, fl->team, 2u, fl->owner);
             fl->ttl = 0u;
@@ -1044,9 +1113,11 @@ TS_HD static void step_env(
 
         /* M5 + M4: Breacher shield raise hysteresis (under TS_RULE_TACTICAL_REALISM).
          * Hoisted into Section 2a so both teams drop shield symmetrically BEFORE 2b firing. */
-        int throwing_flash = (a->role == TS_ROLE_BREACHER && act.act_idx == 3u &&
+        const int rushing_now = (dyn_move && a->evade_ticks > 0u && a->evade_kind == TS_EVADE_SHIELD_RUSH);
+        int throwing_flash = (!rushing_now && !(dyn_move && ts_dyn_gun_locked(a)) &&
+                              a->role == TS_ROLE_BREACHER && act.act_idx == 3u &&
                               a->smoke_charges > 0u && a->smoke_cd == 0u);
-        int keying_ping = (act.act_idx == 4u && a->ping_cd == 0u);
+        int keying_ping = (!rushing_now && act.act_idx == 4u && a->ping_cd == 0u);
         if (realism && a->role == TS_ROLE_BREACHER) {
             if (throwing_flash && ts_get_shield_raise_cd(a) < TS_SHIELD_THROW_CD) {
                 ts_set_shield_raise_cd(a, TS_SHIELD_THROW_CD);
@@ -1090,10 +1161,11 @@ TS_HD static void step_env(
                         a->role == TS_ROLE_BREACHER &&
                         a->weapon == TS_WEAPON_SHOTGUN &&
                         a->shield_hp > 0.0f &&
-                        act.act_idx != 2u &&
-                        act.act_idx != TS_ACT_MELEE &&
-                        act.act_idx != TS_ACT_SWITCH_SIDEARM &&
-                        (realism ? (!is_sprinting[i] && ts_get_shield_raise_cd(a) == 0u) : (act.act_idx != 1u)) &&
+                        (rushing_now || (act.act_idx != 2u &&
+                                         act.act_idx != TS_ACT_MELEE &&
+                                         act.act_idx != TS_ACT_SWITCH_SIDEARM)) &&
+                        (realism ? (!is_sprinting[i] && ts_get_shield_raise_cd(a) == 0u)
+                                 : (rushing_now || act.act_idx != 1u)) &&
                         a->reload_cd == 0u &&
                         a->draw_cd == 0u &&
                         !a->crouched &&
@@ -1103,9 +1175,9 @@ TS_HD static void step_env(
                         !(dyn_move && ts_dyn_gun_locked(a) && a->evade_kind != TS_EVADE_SHIELD_RUSH) &&
                         !channeling_site)
                        ? 1u : 0u;
-        /* RFC #188 M2: the shield stays up for the whole Bull-Rush */
-        if (dyn_move && a->evade_ticks > 0u && a->evade_kind == TS_EVADE_SHIELD_RUSH && a->shield_hp > 0.0f) {
-            a->shield_up = 1u;
+        /* Abort Bull-Rush cleanly if flashbang, channeling, crouch, swap, reload, or shield break dropped the shield. */
+        if (rushing_now && !a->shield_up) {
+            ts_dyn_end_evade(a);
         }
 
         if (dyn_move) {
@@ -1210,8 +1282,8 @@ TS_HD static void step_env(
                 uint8_t ht = TS_TILE_EMPTY;
                 float d = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 0.55f, &ht, NULL, NULL);
                 float sp_d = (ht != TS_TILE_EMPTY) ? fmaxf(0.0f, d - 0.1f) : 0.40f;
-                float fx = clampf(a->x + ca * sp_d, 1.1f, (float)TS_MAP_W - 1.1f);
-                float fy = clampf(a->y + sa * sp_d, 1.1f, (float)TS_MAP_H - 1.1f);
+                float fx = clampf(a->x + ca * sp_d, 1.1f, map_dim_f - 1.1f);
+                float fy = clampf(a->y + sa * sp_d, 1.1f, map_dim_f - 1.1f);
                 spawn_flash(env, fx, fy, ca * TS_FLASH_SPEED, sa * TS_FLASH_SPEED, a->team, (uint8_t)i);
                 emit_event(env, TS_EV_FLASH_THROWN, i, -1, 0u);
             } else if (uk == TS_CANISTER_HE) {
@@ -1219,8 +1291,8 @@ TS_HD static void step_env(
                 uint8_t ht = TS_TILE_EMPTY;
                 float d = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 0.55f, &ht, NULL, NULL);
                 float sp_d = (ht != TS_TILE_EMPTY) ? fmaxf(0.0f, d - 0.1f) : 0.40f;
-                float fx = clampf(a->x + ca * sp_d, 1.1f, (float)TS_MAP_W - 1.1f);
-                float fy = clampf(a->y + sa * sp_d, 1.1f, (float)TS_MAP_H - 1.1f);
+                float fx = clampf(a->x + ca * sp_d, 1.1f, map_dim_f - 1.1f);
+                float fy = clampf(a->y + sa * sp_d, 1.1f, map_dim_f - 1.1f);
                 float throw_spd = (ts_voluntary_posture(a) != TS_POSTURE_STAND)
                     ? TS_HE_CROUCH_SPEED : TS_HE_SPEED;
                 spawn_canister(
@@ -1234,8 +1306,8 @@ TS_HD static void step_env(
                 uint8_t ht = TS_TILE_EMPTY;
                 float d = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 0.55f, &ht, NULL, NULL);
                 float sp_d = (ht != TS_TILE_EMPTY) ? fmaxf(0.0f, d - 0.1f) : 0.40f;
-                float fx = clampf(a->x + ca * sp_d, 1.1f, (float)TS_MAP_W - 1.1f);
-                float fy = clampf(a->y + sa * sp_d, 1.1f, (float)TS_MAP_H - 1.1f);
+                float fx = clampf(a->x + ca * sp_d, 1.1f, map_dim_f - 1.1f);
+                float fy = clampf(a->y + sa * sp_d, 1.1f, map_dim_f - 1.1f);
                 float throw_spd = a->crouched ? TS_SMOKE_CANISTER_CROUCH_SPEED : TS_SMOKE_CANISTER_SPEED;
                 spawn_canister(
                     env, fx, fy, ca * throw_spd, sa * throw_spd,
@@ -1247,8 +1319,8 @@ TS_HD static void step_env(
                 uint8_t ht = TS_TILE_EMPTY;
                 float d = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 4.0f, &ht, NULL, NULL);
                 float place_d = (ht != TS_TILE_EMPTY) ? fmaxf(0.0f, d - 0.5f) : 4.0f;
-                float sx = clampf(a->x + ca * place_d, 1.5f, (float)TS_MAP_W - 1.5f);
-                float sy = clampf(a->y + sa * place_d, 1.5f, (float)TS_MAP_H - 1.5f);
+                float sx = clampf(a->x + ca * place_d, 1.5f, map_dim_f - 1.5f);
+                float sy = clampf(a->y + sa * place_d, 1.5f, map_dim_f - 1.5f);
                 uint16_t sm_ttl = (uint16_t)(env->spec.smoke_duration_s * TS_POLICY_HZ);
                 spawn_smoke(env, sx, sy, env->spec.smoke_radius, sm_ttl, a->team);
                 emit_sound(env, sx, sy, 16.0f * env->spec.sound_range_mult, 14u, a->team, 2u, (uint8_t)i);
@@ -1279,8 +1351,8 @@ TS_HD static void step_env(
                     d = te;
                 }
             }
-            float px = clampf(a->x + ca * d, 1.5f, (float)TS_MAP_W - 1.5f);
-            float py = clampf(a->y + sa * d, 1.5f, (float)TS_MAP_H - 1.5f);
+            float px = clampf(a->x + ca * d, 1.5f, map_dim_f - 1.5f);
+            float py = clampf(a->y + sa * d, 1.5f, map_dim_f - 1.5f);
             spawn_ping(env, px, py, 80u, a->team);
             env->stats.pings_sent++;
             if (realism) {
@@ -1425,7 +1497,20 @@ TS_HD static void step_env(
                     float inv_d = 1.0f / dist;
                     dot_att = ca * (dx * inv_d) + sa * (dy * inv_d);
                     if (dot_att < TS_MELEE_COS_LIM) continue;
-                    if (!segment_clear_of_move_tiles(env->tiles, a->x, a->y, v->x, v->y)) continue;
+                    int allow_tx = -1, allow_ty = -1;
+                    if (v->vault_ticks > 0u) {
+                        int vtx = (int)floorf(v->x);
+                        int vty = (int)floorf(v->y);
+                        if (tile_at(env->tiles, vtx, vty) == TS_TILE_LOW_COVER) {
+                            int atx = (int)floorf(a->x);
+                            int aty = (int)floorf(a->y);
+                            if (atx != vtx || aty != vty) {
+                                allow_tx = vtx;
+                                allow_ty = vty;
+                            }
+                        }
+                    }
+                    if (!segment_clear_of_move_tiles_ex(env->tiles, a->x, a->y, v->x, v->y, allow_tx, allow_ty)) continue;
                 }
 
                 if (best_j < 0 || d2 < best_d2 - 1e-6f ||
@@ -1689,7 +1774,7 @@ TS_HD static void step_env(
             if (!a->alive || a->vault_ticks > 0u) continue;
             float col_pre_x = a->x;
             float col_pre_y = a->y;
-            resolve_tile_collision(env->tiles, &a->x, &a->y, &a->vx, &a->vy);
+            resolve_tile_collision_dim(env->tiles, map_dim, &a->x, &a->y, &a->vx, &a->vy);
             if (smooth_nav && exec_move[i] != 0u && want_step[i] > 1e-4f) {
                 float pbx = a->x - col_pre_x;
                 float pby = a->y - col_pre_y;
@@ -1698,8 +1783,8 @@ TS_HD static void step_env(
                     float step_fwd = (col_pre_x - pre_x[i]) * exec_mdx[i] + (col_pre_y - pre_y[i]) * exec_mdy[i];
                     float res_fwd = (a->x - pre_x[i]) * exec_mdx[i] + (a->y - pre_y[i]) * exec_mdy[i];
                     if (res_fwd < 0.50f * fmaxf(step_fwd, want_step[i] * 0.25f)) {
-                        apply_smooth_nav_corner_slide(
-                            env->tiles, pre_x[i], pre_y[i], exec_mdx[i], exec_mdy[i],
+                        apply_smooth_nav_corner_slide_dim(
+                            env->tiles, map_dim, pre_x[i], pre_y[i], exec_mdx[i], exec_mdy[i],
                             want_step[i], i, &a->x, &a->y, &a->vx, &a->vy
                         );
                     }
@@ -1798,9 +1883,14 @@ TS_HD static void step_env(
         }
     }
 
-    /* RFC #188 M2: advance maneuvers (Bull-Rush contact, stalled-against-wall early stop, end posture) */
+    /* RFC #188 M2: advance maneuvers (2-pass simultaneous Bull-Rush contact, wall stop, end posture) */
     if (dyn_move) {
         const float rush_r = 2.0f * TS_AGENT_RADIUS + 0.10f;
+        TSRushHit rush_hits[TS_MAX_AGENTS];
+        for (int i = 0; i < TS_MAX_AGENTS; ++i) {
+            rush_hits[i].active = 0u;
+        }
+        /* Phase 1: snapshot all Bull-Rush contacts against pre-hit state (order-independent). */
         for (int i = 0; i < n_agents; ++i) {
             TSAgent *a = &env->agents[i];
             if (!a->alive || a->evade_ticks == 0u) continue;
@@ -1813,6 +1903,10 @@ TS_HD static void step_env(
             float ux = (sp > 1e-6f) ? a->evade_dx / sp : 0.0f;
             float uy = (sp > 1e-6f) ? a->evade_dy / sp : 0.0f;
             if (a->evade_kind == TS_EVADE_SHIELD_RUSH) {
+                if (!a->shield_up || a->shield_hp <= 0.0f) {
+                    ts_dyn_end_evade(a);
+                    continue;
+                }
                 int hit = -1;
                 float best = rush_r * rush_r;
                 for (int j = 0; j < n_agents; ++j) {
@@ -1827,7 +1921,15 @@ TS_HD static void step_env(
                     hit = j;
                 }
                 if (hit >= 0) {
-                    ts_dyn_rush_hit(env, i, hit, env_rew);
+                    TSRushHit *rh = &rush_hits[i];
+                    rh->active = 1u;
+                    rh->target = (uint8_t)hit;
+                    rh->ux = (sp > 1e-6f) ? ux : cosf(a->aim_rad);
+                    rh->uy = (sp > 1e-6f) ? uy : sinf(a->aim_rad);
+                    rh->start_x = a->x;
+                    rh->start_y = a->y;
+                    rh->end_x = env->agents[hit].x;
+                    rh->end_y = env->agents[hit].y;
                     continue;
                 }
             }
@@ -1836,6 +1938,40 @@ TS_HD static void step_env(
             if (a->evade_ticks == 0u || progress < TS_DYN_EVADE_MIN_PROGRESS * sp * TS_DYN_TICK_DT) {
                 ts_dyn_end_evade(a);
             }
+        }
+        /* Phase 2a: accumulate and apply knockback symmetrically (order-independent). */
+        float knock_vx[TS_MAX_AGENTS];
+        float knock_vy[TS_MAX_AGENTS];
+        uint8_t knock_cnt[TS_MAX_AGENTS];
+        for (int j = 0; j < TS_MAX_AGENTS; ++j) {
+            knock_vx[j] = 0.0f;
+            knock_vy[j] = 0.0f;
+            knock_cnt[j] = 0u;
+        }
+        for (int i = 0; i < n_agents; ++i) {
+            const TSRushHit *rh = &rush_hits[i];
+            if (!rh->active) continue;
+            int j = (int)rh->target;
+            knock_vx[j] += rh->ux * TS_DYN_RUSH_KNOCK_SPEED;
+            knock_vy[j] += rh->uy * TS_DYN_RUSH_KNOCK_SPEED;
+            knock_cnt[j] = 1u;
+        }
+        for (int j = 0; j < n_agents; ++j) {
+            if (!knock_cnt[j]) continue;
+            TSAgent *v = &env->agents[j];
+            for (int s = 0; s < TS_SUBSTEPS; ++s) {
+                float kvx = knock_vx[j];
+                float kvy = knock_vy[j];
+                v->x += kvx * TS_DT_SUB;
+                v->y += kvy * TS_DT_SUB;
+                resolve_tile_collision(env->tiles, &v->x, &v->y, &kvx, &kvy);
+            }
+        }
+        /* Phase 2b: resolve shield, Kevlar armor, stagger, damage, kills & end rush. */
+        for (int i = 0; i < n_agents; ++i) {
+            const TSRushHit *rh = &rush_hits[i];
+            if (!rh->active) continue;
+            ts_dyn_rush_hit(env, i, rh, env_rew);
         }
     }
 
@@ -1861,7 +1997,7 @@ TS_HD static void step_env(
                 a->y = a->vault_end_y;
                 a->vx = 0.0f;
                 a->vy = 0.0f;
-                resolve_tile_collision(env->tiles, &a->x, &a->y, &a->vx, &a->vy);
+                resolve_tile_collision_dim(env->tiles, map_dim, &a->x, &a->y, &a->vx, &a->vy);
                 if (dyn_move) {
                     /* RFC #188 post-vault recovery: the next TS_DYN_VAULT_READY_TICKS firing passes are locked
                      * (+1 because this runs after the current tick's fire pass and the cd ticks down first). */

@@ -2222,26 +2222,34 @@ def query_all_region_dists_torch(
     """Gather normalized geodesic BFS distances to all 16 regions in a single indexed lookup.
 
     Args:
-        pos_xy: ``(*lead, 2)`` agent world positions in meters ``[0, 64)``.
+        pos_xy: ``(*lead, 2)`` agent world positions in meters.
         alive: ``(*lead,)`` bool alive mask.
-        region_bfs: ``(E, 16, 64, 64)`` or ``(E, 16, 4096)`` BFS distances (255 = unreachable).
+        region_bfs: ``(E, 16, H, W)`` or ``(E, 16, H*W)`` BFS distances (255 = unreachable).
         env_idx: ``(*lead,)`` long env indices.
     Returns:
         ``(region_dists (*lead, 16) fp32 in [0, 1], region_valid (*lead, 16) bool)``.
     """
     device = pos_xy.device
-    tx = pos_xy[..., 0].float().floor().long().clamp(0, 63)
-    ty = pos_xy[..., 1].float().floor().long().clamp(0, 63)
+    if region_bfs.ndim == 4:
+        h_sz = int(region_bfs.shape[-2])
+        w_sz = int(region_bfs.shape[-1])
+    else:
+        n_cells = int(region_bfs.shape[-1])
+        dim = int(math.isqrt(n_cells))
+        h_sz = dim
+        w_sz = dim
+    tx = pos_xy[..., 0].float().floor().long().clamp(0, w_sz - 1)
+    ty = pos_xy[..., 1].float().floor().long().clamp(0, h_sz - 1)
     e_idx = env_idx.long()
-    bfs_flat = region_bfs.reshape(-1, SUBGOAL_NUM_REGIONS, 4096)
-    raw = bfs_flat[e_idx, :, ty * 64 + tx]
+    bfs_flat = region_bfs.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz * w_sz)
+    raw = bfs_flat[e_idx, :, ty * w_sz + tx]
 
     dx_c = torch.tensor([1, -1, 0, 0], device=device, dtype=torch.long)
     dy_c = torch.tensor([0, 0, 1, -1], device=device, dtype=torch.long)
     nx = tx.unsqueeze(-1) + dx_c
     ny = ty.unsqueeze(-1) + dy_c
-    in_b = (nx >= 0) & (nx < 64) & (ny >= 0) & (ny < 64)
-    ncell = ny.clamp(0, 63) * 64 + nx.clamp(0, 63)
+    in_b = (nx >= 0) & (nx < w_sz) & (ny >= 0) & (ny < h_sz)
+    ncell = ny.clamp(0, h_sz - 1) * w_sz + nx.clamp(0, w_sz - 1)
     card = bfs_flat[e_idx.unsqueeze(-1).expand_as(ncell), :, ncell].to(torch.float32)
     min_card = torch.where(in_b.unsqueeze(-1), card, torch.full_like(card, 255.0)).amin(dim=-2)
 
@@ -2250,6 +2258,47 @@ def query_all_region_dists_torch(
     valid = alive.bool().unsqueeze(-1) & (raw_f < 254.5)
     dists = torch.where(valid, (raw_f * (1.0 / 64.0)).clamp(0.0, 1.0), torch.ones_like(raw_f))
     return dists, valid
+
+
+def infer_region_dims_torch(region_bfs: torch.Tensor) -> torch.Tensor:
+    """Infer per-env logical square map dim (64/96/112/128) from ``region_bfs`` seed boxes.
+
+    Uses the disjoint ``rx=0`` (regions 0,4,8,12) and ``ry=0`` (regions 0,1,2,3) ``d == 0``
+    bounds, which stay exact even if a 128x128 map has thick solid walls at ``x/y >= 112``.
+    """
+    if region_bfs.ndim == 4:
+        h_sz = int(region_bfs.shape[-2])
+        w_sz = int(region_bfs.shape[-1])
+        bfs4 = region_bfs
+    else:
+        dim = int(math.isqrt(int(region_bfs.shape[-1])))
+        h_sz = dim
+        w_sz = dim
+        bfs4 = region_bfs.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
+    n_e = int(bfs4.shape[0])
+    dev = bfs4.device
+    if w_sz <= 64 and h_sz <= 64:
+        return torch.full((n_e,), float(w_sz), device=dev, dtype=torch.float32)
+
+    xs = torch.arange(32, device=dev, dtype=torch.long).view(1, 32)
+    rx0_hit = (bfs4[:, [0, 4, 8, 12], :, :32] == 0).any(dim=1).any(dim=1)  # (E, 32)
+    ry0_hit = (bfs4[:, [0, 1, 2, 3], :32, :] == 0).any(dim=1).any(dim=2)  # (E, 32)
+    mx = torch.where(rx0_hit, xs, torch.full_like(xs, -1)).amax(dim=-1)
+    my = torch.where(ry0_hit, xs, torch.full_like(xs, -1)).amax(dim=-1)
+    mc = torch.maximum(mx, my)
+    return torch.where(
+        mc <= 15,
+        torch.full((n_e,), 64.0, device=dev, dtype=torch.float32),
+        torch.where(
+            mc <= 23,
+            torch.full((n_e,), 96.0, device=dev, dtype=torch.float32),
+            torch.where(
+                mc <= 27,
+                torch.full((n_e,), 112.0, device=dev, dtype=torch.float32),
+                torch.full((n_e,), float(w_sz), device=dev, dtype=torch.float32),
+            ),
+        ),
+    )
 
 
 def query_subgoal_compass_torch(
@@ -2270,12 +2319,20 @@ def query_subgoal_compass_torch(
         - ``d_raw (*lead,)`` fp32: unclipped ``d / 64.0`` where valid, ``nan`` otherwise.
     """
     device = pos_xy.device
-    tx = pos_xy[..., 0].float().floor().long().clamp(0, 63)
-    ty = pos_xy[..., 1].float().floor().long().clamp(0, 63)
+    if region_bfs.ndim == 4:
+        h_sz = int(region_bfs.shape[-2])
+        w_sz = int(region_bfs.shape[-1])
+        bfs4 = region_bfs
+    else:
+        dim = int(math.isqrt(int(region_bfs.shape[-1])))
+        h_sz = dim
+        w_sz = dim
+        bfs4 = region_bfs.view(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
+    tx = pos_xy[..., 0].float().floor().long().clamp(0, w_sz - 1)
+    ty = pos_xy[..., 1].float().floor().long().clamp(0, h_sz - 1)
     e_idx = env_idx.long()
     r_id = subgoal_id.long().clamp(0, SUBGOAL_NUM_REGIONS - 1)
 
-    bfs4 = region_bfs if region_bfs.ndim == 4 else region_bfs.view(-1, SUBGOAL_NUM_REGIONS, 64, 64)
     d_self = bfs4[e_idx, r_id, ty, tx].to(torch.float32)
 
     # 8-neighbor finite-difference geodesic descent matching C99 compute_bfs_descent_grad
@@ -2288,8 +2345,8 @@ def query_subgoal_compass_torch(
     )
     nx = tx.unsqueeze(-1) + dx_t
     ny = ty.unsqueeze(-1) + dy_t
-    in_b = (nx >= 0) & (nx < 64) & (ny >= 0) & (ny < 64)
-    nd = bfs4[e_idx.unsqueeze(-1), r_id.unsqueeze(-1), ny.clamp(0, 63), nx.clamp(0, 63)].to(torch.float32)
+    in_b = (nx >= 0) & (nx < w_sz) & (ny >= 0) & (ny < h_sz)
+    nd = bfs4[e_idx.unsqueeze(-1), r_id.unsqueeze(-1), ny.clamp(0, h_sz - 1), nx.clamp(0, w_sz - 1)].to(torch.float32)
 
     card_nd = torch.where(in_b[..., :4], nd[..., :4], torch.full_like(nd[..., :4], 255.0)).amin(dim=-1)
     d_self = torch.where((d_self >= 254.5) & (card_nd < 254.5), (card_nd + 1.0).clamp_max(254.0), d_self)
@@ -2322,11 +2379,19 @@ def query_subgoal_compass_torch(
     geo_ego_fwd = gx * ca + gy * sa
     geo_ego_right = -gx * sa + gy * ca
 
-    # Egocentric unit vector toward chosen region center ((rx + 0.5) * 16, (ry + 0.5) * 16)
+    # Egocentric unit vector toward chosen region center ((rx + 0.5) * reg_w, (ry + 0.5) * reg_h).
+    # Use exact seed-box dim inference (identical to C99/NumPy) when packed inside 128x128 buffers.
+    if w_sz == 128 and h_sz == 128:
+        eff_dim = infer_region_dims_torch(bfs4)
+        reg_w = eff_dim[e_idx] / float(SUBGOAL_GRID)
+        reg_h = reg_w
+    else:
+        reg_w = float(w_sz) / float(SUBGOAL_GRID)
+        reg_h = float(h_sz) / float(SUBGOAL_GRID)
     rx = (r_id % SUBGOAL_GRID).to(torch.float32)
     ry = (r_id // SUBGOAL_GRID).to(torch.float32)
-    cx = (rx + 0.5) * 16.0
-    cy = (ry + 0.5) * 16.0
+    cx = (rx + 0.5) * reg_w
+    cy = (ry + 0.5) * reg_h
     ex = cx - pos_xy[..., 0].float()
     ey = cy - pos_xy[..., 1].float()
     enorm = torch.hypot(ex, ey)
@@ -2360,6 +2425,9 @@ def build_region_pointer_feats_torch(
     *,
     slam_obs: torch.Tensor | None = None,
     spatial_mem: torch.Tensor | None = None,
+    map_w: int = 64,
+    map_h: int = 64,
+    env_dims: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build strictly D4-invariant ``(*lead, 16, 14)`` pointer features per 4x4 region.
 
@@ -2369,7 +2437,8 @@ def build_region_pointer_feats_torch(
     """
     lead = self_obs.shape[:-1]
     device = self_obs.device
-    static = region_static_feats[env_idx.long()].to(device=device, dtype=torch.float32)  # (*lead, 16, 6)
+    e_long = env_idx.long()
+    static = region_static_feats[e_long].to(device=device, dtype=torch.float32)  # (*lead, 16, 6)
 
     ego_x = self_obs[..., 0].float() * 64.0
     ego_y = self_obs[..., 1].float() * 64.0
@@ -2380,11 +2449,18 @@ def build_region_pointer_feats_torch(
     sa = (sa_raw / anorm).unsqueeze(-1)  # (*lead, 1)
 
     r_ids = torch.arange(SUBGOAL_NUM_REGIONS, device=device, dtype=torch.long)
-    cx = ((r_ids % SUBGOAL_GRID).to(torch.float32) + 0.5) * 16.0  # (16,)
-    cy = ((r_ids // SUBGOAL_GRID).to(torch.float32) + 0.5) * 16.0  # (16,)
     view_shape = (1,) * len(lead) + (SUBGOAL_NUM_REGIONS,)
-    dx = cx.view(view_shape) - ego_x.unsqueeze(-1)
-    dy = cy.view(view_shape) - ego_y.unsqueeze(-1)
+    if env_dims is not None:
+        reg_sz = (env_dims.to(device=device, dtype=torch.float32)[e_long] / float(SUBGOAL_GRID)).unsqueeze(-1)
+        cx = ((r_ids % SUBGOAL_GRID).to(torch.float32) + 0.5).view(view_shape) * reg_sz
+        cy = ((r_ids // SUBGOAL_GRID).to(torch.float32) + 0.5).view(view_shape) * reg_sz
+    else:
+        reg_w = float(map_w) / float(SUBGOAL_GRID)
+        reg_h = float(map_h) / float(SUBGOAL_GRID)
+        cx = (((r_ids % SUBGOAL_GRID).to(torch.float32) + 0.5) * reg_w).view(view_shape)
+        cy = (((r_ids // SUBGOAL_GRID).to(torch.float32) + 0.5) * reg_h).view(view_shape)
+    dx = cx - ego_x.unsqueeze(-1)
+    dy = cy - ego_y.unsqueeze(-1)
     ed = torch.hypot(dx, dy)
     has_e = ed > 1e-6
     ux = torch.where(has_e, dx / ed.clamp_min(1e-6), torch.zeros_like(dx))

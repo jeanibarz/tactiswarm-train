@@ -57,6 +57,7 @@ from sim.contract import (
     NUM_STANCE_ACTS,
     NUM_STANCE_ACTS_CQB,
     NUM_STANCE_ACTS_DYN,
+    OBS_POS_SCALE,
     RAY_FEAT_DIM,
     REW_COMBAT,
     REW_UTILITY,
@@ -281,6 +282,30 @@ def _bilinear_stencil_sample_np(
     return np.ascontiguousarray(val.transpose(0, 2, 1)).reshape(bsz, c_sz * fwd_flat.shape[0])
 
 
+def _infer_region_dims_np(bfs4: np.ndarray) -> np.ndarray:
+    """Exact NumPy counterpart to C99/Torch seed-box logical map dim inference (64/96/112/128)."""
+    n_e = int(bfs4.shape[0])
+    w_sz = int(bfs4.shape[-1])
+    h_sz = int(bfs4.shape[-2])
+    if w_sz <= 64 and h_sz <= 64:
+        return np.full((n_e,), np.float32(w_sz), dtype=np.float32)
+    xs = np.arange(32, dtype=np.int32)[None, :]
+    rx0_hit = (bfs4[:, (0, 4, 8, 12), :, :32] == 0).any(axis=(1, 2))
+    ry0_hit = (bfs4[:, (0, 1, 2, 3), :32, :] == 0).any(axis=(1, 3))
+    mx = np.where(rx0_hit, xs, -1).max(axis=-1)
+    my = np.where(ry0_hit, xs, -1).max(axis=-1)
+    mc = np.maximum(mx, my)
+    return np.where(
+        mc <= 15,
+        np.float32(64.0),
+        np.where(
+            mc <= 23,
+            np.float32(96.0),
+            np.where(mc <= 27, np.float32(112.0), np.float32(w_sz)),
+        ),
+    ).astype(np.float32)
+
+
 def _query_subgoal_compass_np(
     so_np: np.ndarray,
     bfs_np: np.ndarray,
@@ -317,21 +342,28 @@ def _query_subgoal_compass_np(
             d_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
         return compass, d_raw
-    px = so_np[:, 0] * np.float32(64.0)
-    py = so_np[:, 1] * np.float32(64.0)
-    tx = np.clip(np.floor(px).astype(np.int64), 0, 63)
-    ty = np.clip(np.floor(py).astype(np.int64), 0, 63)
+    if bfs_np.ndim == 4:
+        h_sz = int(bfs_np.shape[-2])
+        w_sz = int(bfs_np.shape[-1])
+    else:
+        dim = int(math.isqrt(int(bfs_np.shape[-1])))
+        h_sz = dim
+        w_sz = dim
+    px = so_np[:, 0] * np.float32(OBS_POS_SCALE)
+    py = so_np[:, 1] * np.float32(OBS_POS_SCALE)
+    tx = np.clip(np.floor(px).astype(np.int64), 0, w_sz - 1)
+    ty = np.clip(np.floor(py).astype(np.int64), 0, h_sz - 1)
     r_id = np.clip(sg_id_np, 0, SUBGOAL_NUM_REGIONS - 1)
     env_ok = (env_idx_np >= 0) & (env_idx_np < n_envs_bfs)
     env_safe = np.clip(env_idx_np, 0, max(n_envs_bfs - 1, 0))
     bfs_flat = bfs_np.reshape(-1)
-    er_off = (env_safe * SUBGOAL_NUM_REGIONS + r_id) * 4096
-    d_self = bfs_flat[er_off + ty * 64 + tx].astype(np.float32)
+    er_off = (env_safe * SUBGOAL_NUM_REGIONS + r_id) * (h_sz * w_sz)
+    d_self = bfs_flat[er_off + ty * w_sz + tx].astype(np.float32)
 
     nx = tx[:, None] + _SG_DX_NP[None, :]
     ny = ty[:, None] + _SG_DY_NP[None, :]
-    in_b = (nx >= 0) & (nx < 64) & (ny >= 0) & (ny < 64)
-    nd = bfs_flat[er_off[:, None] + np.clip(ny, 0, 63) * 64 + np.clip(nx, 0, 63)].astype(np.float32)
+    in_b = (nx >= 0) & (nx < w_sz) & (ny >= 0) & (ny < h_sz)
+    nd = bfs_flat[er_off[:, None] + np.clip(ny, 0, h_sz - 1) * w_sz + np.clip(nx, 0, w_sz - 1)].astype(np.float32)
     card_nd = np.where(in_b[:, :4], nd[:, :4], np.float32(255.0)).min(axis=-1)
     d_self = np.where(
         (d_self >= np.float32(254.5)) & (card_nd < np.float32(254.5)),
@@ -362,8 +394,11 @@ def _query_subgoal_compass_np(
     geo_ego_fwd = gx * ca + gy * sa
     geo_ego_right = -gx * sa + gy * ca
 
-    ex = _SG_R_CX[r_id] - px
-    ey = _SG_R_CY[r_id] - py
+    bfs4 = bfs_np if bfs_np.ndim == 4 else bfs_np.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
+    env_dims = _infer_region_dims_np(bfs4)
+    reg_scale = (env_dims[env_safe] / np.float32(64.0))
+    ex = _SG_R_CX[r_id] * reg_scale - px
+    ey = _SG_R_CY[r_id] * reg_scale - py
     enorm = np.hypot(ex, ey)
     has_e = enorm > np.float32(1e-6)
     ux = np.where(has_e, ex / np.maximum(enorm, np.float32(1e-6)), np.float32(0.0))
@@ -398,16 +433,24 @@ def _build_region_pointer_feats_subset_np(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact fp32 NumPy region dist + pointer feat builder for triggered CPU rows."""
     k_n = so_sub.shape[0]
-    px = so_sub[:, 0] * np.float32(64.0)
-    py = so_sub[:, 1] * np.float32(64.0)
-    tx = np.clip(np.floor(px).astype(np.int64), 0, 63)
-    ty = np.clip(np.floor(py).astype(np.int64), 0, 63)
-    bfs4 = bfs_np if bfs_np.ndim == 4 else bfs_np.reshape(-1, SUBGOAL_NUM_REGIONS, 64, 64)
+    if bfs_np.ndim == 4:
+        h_sz = int(bfs_np.shape[-2])
+        w_sz = int(bfs_np.shape[-1])
+        bfs4 = bfs_np
+    else:
+        dim = int(math.isqrt(int(bfs_np.shape[-1])))
+        h_sz = dim
+        w_sz = dim
+        bfs4 = bfs_np.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
+    px = so_sub[:, 0] * np.float32(OBS_POS_SCALE)
+    py = so_sub[:, 1] * np.float32(OBS_POS_SCALE)
+    tx = np.clip(np.floor(px).astype(np.int64), 0, w_sz - 1)
+    ty = np.clip(np.floor(py).astype(np.int64), 0, h_sz - 1)
     raw = bfs4[env_sub, :, ty, tx].astype(np.float32)  # (K, 16)
     nx4 = tx[:, None] + _SG_DX_NP[None, :4]
     ny4 = ty[:, None] + _SG_DY_NP[None, :4]
-    in_b4 = (nx4 >= 0) & (nx4 < 64) & (ny4 >= 0) & (ny4 < 64)
-    nd4 = bfs4[env_sub[:, None], :, np.clip(ny4, 0, 63), np.clip(nx4, 0, 63)].astype(np.float32)  # (K, 4, 16)
+    in_b4 = (nx4 >= 0) & (nx4 < w_sz) & (ny4 >= 0) & (ny4 < h_sz)
+    nd4 = bfs4[env_sub[:, None], :, np.clip(ny4, 0, h_sz - 1), np.clip(nx4, 0, w_sz - 1)].astype(np.float32)  # (K, 4, 16)
     card_min = np.where(in_b4[:, :, None], nd4, np.float32(255.0)).min(axis=1)  # (K, 16)
     raw = np.where(
         (raw >= np.float32(254.5)) & (card_min < np.float32(254.5)),
@@ -425,8 +468,10 @@ def _build_region_pointer_feats_subset_np(
     ca = ca_raw / anorm
     sa = sa_raw / anorm
 
-    dx = _SG_R_CX[None, :] - px[:, None]
-    dy = _SG_R_CY[None, :] - py[:, None]
+    env_dims = _infer_region_dims_np(bfs4)
+    reg_scale = (env_dims[env_sub] / np.float32(64.0))[:, None]
+    dx = (_SG_R_CX[None, :] * reg_scale) - px[:, None]
+    dy = (_SG_R_CY[None, :] * reg_scale) - py[:, None]
     ed = np.hypot(dx, dy)
     has_e = ed > np.float32(1e-6)
     ux = np.where(has_e, dx / np.maximum(ed, np.float32(1e-6)), np.float32(0.0))
@@ -1362,19 +1407,22 @@ def compute_static_cell_feats(
       - 3 isotropic 7x7 macro context features: ``[walk_7, spawn_blue_7, spawn_red_7]``
     """
     lead = static_tiles.shape[:-2]
+    h_sz = int(static_tiles.shape[-2])
+    w_sz = int(static_tiles.shape[-1])
     g = int(grid_size)
-    ct = MAP_W // g
+    ct_h = h_sz // g
+    ct_w = w_sz // g
     n_cells = g * g
     flat_n = 1
     for d in lead:
         flat_n *= int(d)
-    st = static_tiles.reshape(flat_n, MAP_H, MAP_W)
+    st = static_tiles.reshape(flat_n, h_sz, w_sz)
     perm_solid = (st == TILE_WALL) | (st == TILE_THIN_COVER)
     move_blk = perm_solid | (st == TILE_LOW_COVER) | (st == TILE_DOOR)
     cover_t = (st == TILE_THIN_COVER) | (st == TILE_LOW_COVER) | (st == TILE_DOOR)
 
     def _pool_cell(mask_b: torch.Tensor) -> torch.Tensor:
-        return mask_b.float().view(flat_n, g, ct, g, ct).mean(dim=(2, 4))
+        return mask_b.float().view(flat_n, g, ct_h, g, ct_w).mean(dim=(2, 4))
 
     walk_f = _pool_cell(~move_blk)
     open_f = _pool_cell(~perm_solid)
@@ -2007,7 +2055,7 @@ class SpatialWorldModelHead(nn.Module):
             d2 = ((cell_xy.unsqueeze(0) - peak_xy.unsqueeze(1)) ** 2).sum(dim=-1)  # (N, C)
             near = d2 <= min_d2
             local_mass = (p_flat * near.float()).sum(dim=-1)
-            rel_xy = ((peak_xy / float(MAP_W)) - ego_flat).clamp(-1.0, 1.0)
+            rel_xy = ((peak_xy / float(OBS_POS_SCALE)) - ego_flat).clamp(-2.0, 2.0)
             out_rel[:, slot, :] = rel_xy
             out_conf[:, slot, 0] = (local_mass * scale_any).clamp(0.0, 1.0)
             p_flat = p_flat.masked_fill(near, 0.0)
@@ -2057,7 +2105,10 @@ def extract_spatial_wm_targets(
     t_len, bsz, _ = self_obs.shape
     device = self_obs.device
     g = int(grid_size)
-    cell_tiles = MAP_W // g
+    h_map = int(static_tiles_env.shape[-2])
+    w_map = int(static_tiles_env.shape[-1])
+    cell_tiles_h = h_map // g
+    cell_tiles_w = w_map // g
     n_cells = g * g
     n_envs = static_tiles_env.shape[1]
     env_idx = stream_to_env.to(device=device, dtype=torch.long)
@@ -2069,9 +2120,9 @@ def extract_spatial_wm_targets(
     vis_blk_env = perm_solid_env | (static_tiles_env == TILE_DOOR)
     move_blk_env = vis_blk_env | (static_tiles_env == TILE_LOW_COVER)
     solid_env_g = (
-        perm_solid_env.view(t_len, n_envs, g, cell_tiles, g, cell_tiles)
+        perm_solid_env.view(t_len, n_envs, g, cell_tiles_h, g, cell_tiles_w)
         .permute(0, 1, 2, 4, 3, 5)
-        .reshape(t_len, n_envs, n_cells, cell_tiles * cell_tiles)
+        .reshape(t_len, n_envs, n_cells, cell_tiles_h * cell_tiles_w)
         .all(dim=-1)
     )  # (T, E, C)
     del perm_solid_env
@@ -2097,8 +2148,8 @@ def extract_spatial_wm_targets(
     occ_enemy_mask = enemy_alive & (~is_vis_enemy)  # (T, B, ts) strictly occluded ONLY!
     del diff_vis, d2_vis, vis_xy, rel_xy, enemies, ag, blue_enemies, red_enemies
 
-    ex_cell = (enemy_xy_n[..., 0] * float(g)).long().clamp(0, g - 1)
-    ey_cell = (enemy_xy_n[..., 1] * float(g)).long().clamp(0, g - 1)
+    ex_cell = (enemy_xy_n[..., 0] * (float(OBS_POS_SCALE) / float(w_map)) * float(g)).long().clamp(0, g - 1)
+    ey_cell = (enemy_xy_n[..., 1] * (float(OBS_POS_SCALE) / float(h_map)) * float(g)).long().clamp(0, g - 1)
     occ_cell_idx = ey_cell * g + ex_cell  # (T, B, ts)
 
     has_occ_cell = torch.zeros((t_len, bsz, n_cells), dtype=torch.bool, device=device)
@@ -2107,7 +2158,7 @@ def extract_spatial_wm_targets(
     # 3. Fast GPU clear-FOV cell mask from ray_obs (chunked over T to bound peak VRAM)
     # Test the 4 interior quadrant centers (0.25/0.75 of each cell) + cell center (0.5, 0.5)
     # so corridor cells bordering walls are properly recognized as clear-FOV without false positives!
-    cell_m = float(MAP_W) / float(g)
+    cell_m = float(w_map) / float(g)
     g_base = torch.arange(g, device=device, dtype=torch.float32)
     gy_b, gx_b = torch.meshgrid(g_base, g_base, indexing="ij")
     gx_f = gx_b.reshape(-1)  # (C,)
@@ -2145,8 +2196,8 @@ def extract_spatial_wm_targets(
         tk_c = tokens[t0:t1].float()  # (tc, B, M, 16)
         tm_c = token_mask[t0:t1]  # (tc, B, M)
 
-        ego_x = so_c[..., 0] * float(MAP_W)  # (tc, B)
-        ego_y = so_c[..., 1] * float(MAP_H)
+        ego_x = so_c[..., 0] * float(OBS_POS_SCALE)  # (tc, B)
+        ego_y = so_c[..., 1] * float(OBS_POS_SCALE)
         ca = so_c[..., 4]
         sa = so_c[..., 5]
         is_scout = (so_c[..., 12] > 0.5).float()
@@ -2189,12 +2240,12 @@ def extract_spatial_wm_targets(
         px = ego_x.unsqueeze(-1) + 0.25 * dir_cos  # (tc, B, 8)
         py = ego_y.unsqueeze(-1) + 0.25 * dir_sin
         r = SPATIAL_WM_AGENT_RADIUS
-        oob = (px < r) | (px > float(MAP_W) - r) | (py < r) | (py > float(MAP_H) - r)
-        tx0 = px.floor().long().clamp(0, MAP_W - 1)
-        ty0 = py.floor().long().clamp(0, MAP_H - 1)
+        oob = (px < r) | (px > float(w_map) - r) | (py < r) | (py > float(h_map) - r)
+        tx0 = px.floor().long().clamp(0, w_map - 1)
+        ty0 = py.floor().long().clamp(0, h_map - 1)
         # 3x3 neighbor tiles around (tx0, ty0): (tc, B, 8, 9)
-        ntx = (tx0.unsqueeze(-1) + nb_dx.view(1, 1, 1, 9)).clamp(0, MAP_W - 1)
-        nty = (ty0.unsqueeze(-1) + nb_dy.view(1, 1, 1, 9)).clamp(0, MAP_H - 1)
+        ntx = (tx0.unsqueeze(-1) + nb_dx.view(1, 1, 1, 9)).clamp(0, w_map - 1)
+        nty = (ty0.unsqueeze(-1) + nb_dy.view(1, 1, 1, 9)).clamp(0, h_map - 1)
         t_idx_9 = torch.arange(t0, t1, device=device, dtype=torch.long).view(tc, 1, 1, 1)
         e_idx_9 = env_idx.view(1, bsz, 1, 1)
         tile_blk = move_blk_env[t_idx_9, e_idx_9, nty, ntx]  # (tc, B, 8, 9)
@@ -2205,8 +2256,8 @@ def extract_spatial_wm_targets(
         afford_blocked_8dir[t0:t1] = (oob | hit_tile).float()
 
         # --- 3c. Symmetric unobstructed enemy LOS within 26.0m (static tiles + active TOK_SMOKE) ---
-        ex_c = enemy_xy_n[t0:t1, :, :, 0] * float(MAP_W)  # (tc, B, ts)
-        ey_c = enemy_xy_n[t0:t1, :, :, 1] * float(MAP_H)
+        ex_c = enemy_xy_n[t0:t1, :, :, 0] * float(OBS_POS_SCALE)  # (tc, B, ts)
+        ey_c = enemy_xy_n[t0:t1, :, :, 1] * float(OBS_POS_SCALE)
         eal_c = enemy_alive[t0:t1]  # (tc, B, ts)
         edx = ex_c - ego_x.unsqueeze(-1)
         edy = ey_c - ego_y.unsqueeze(-1)
@@ -2215,8 +2266,8 @@ def extract_spatial_wm_targets(
 
         sx_pts = ego_x.unsqueeze(-1).unsqueeze(-1) + edx.unsqueeze(-1) * los_s.view(1, 1, 1, 40)
         sy_pts = ego_y.unsqueeze(-1).unsqueeze(-1) + edy.unsqueeze(-1) * los_s.view(1, 1, 1, 40)
-        stx = sx_pts.floor().long().clamp(0, MAP_W - 1)
-        sty = sy_pts.floor().long().clamp(0, MAP_H - 1)
+        stx = sx_pts.floor().long().clamp(0, w_map - 1)
+        sty = sy_pts.floor().long().clamp(0, h_map - 1)
         t_idx_40 = torch.arange(t0, t1, device=device, dtype=torch.long).view(tc, 1, 1, 1)
         e_idx_40 = env_idx.view(1, bsz, 1, 1)
         static_clear = ~(vis_blk_env[t_idx_40, e_idx_40, sty, stx].any(dim=-1))  # (tc, B, ts)
@@ -3947,9 +3998,14 @@ class TactiSwarmAgent(nn.Module):
                 rel_ghosts = self.jepa.predict_belief_ghosts(z_opp, h_t)  # (B, K, 3)
 
             # Convert ego-relative (dx/64, dy/64) to world-space (x, y) in [0, MAP_W/H].
-            self_xy = self_obs[:, :2]  # (B, 2) normalized in [0, 1]
+            self_xy = self_obs[:, :2]  # (B, 2) normalized by OBS_POS_SCALE (64.0)
             alive = self_obs[:, 8] > 0.5
-            world_xy = (self_xy.unsqueeze(1) + rel_ghosts[..., :2]).clamp(0.01, 0.99)
+            max_wx = float(MAP_W) / float(OBS_POS_SCALE) - 0.01
+            max_wy = float(MAP_H) / float(OBS_POS_SCALE) - 0.01
+            world_xy = (self_xy.unsqueeze(1) + rel_ghosts[..., :2])
+            world_xy = torch.stack(
+                [world_xy[..., 0].clamp(0.01, max_wx), world_xy[..., 1].clamp(0.01, max_wy)], dim=-1
+            )
             confs = rel_ghosts[..., 2]
 
             ghosts: list[dict[str, float]] = []
@@ -3964,8 +4020,8 @@ class TactiSwarmAgent(nn.Module):
                     if c >= 0.15:
                         ghosts.append(
                             {
-                                "x": float(w_np[i, k, 0] * MAP_W),
-                                "y": float(w_np[i, k, 1] * MAP_H),
+                                "x": float(w_np[i, k, 0] * OBS_POS_SCALE),
+                                "y": float(w_np[i, k, 1] * OBS_POS_SCALE),
                                 "conf": c,
                             }
                         )
@@ -4519,7 +4575,7 @@ class TactiSwarmAgent(nn.Module):
                 agent_slots = ar_b % ts_sg
 
                 so_f = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
-                pos_xy = so_f[..., 0:2] * float(MAP_W)
+                pos_xy = so_f[..., 0:2] * float(OBS_POS_SCALE)
                 aim_cos = so_f[..., 4]
                 aim_sin = so_f[..., 5]
                 alive_b = so_f[..., 8] > 0.5
@@ -4561,6 +4617,8 @@ class TactiSwarmAgent(nn.Module):
                 region_dists, region_valid = query_all_region_dists_torch(
                     pos_xy, alive_b, region_bfs, env_idx
                 )
+                from src.macro import infer_region_dims_torch
+                _env_dims_t = infer_region_dims_torch(region_bfs)
                 region_feats = build_region_pointer_feats_torch(
                     self_obs,
                     region_static_feats,
@@ -4570,6 +4628,7 @@ class TactiSwarmAgent(nn.Module):
                     env_idx,
                     slam_obs=slam_obs,
                     spatial_mem=next_h_spatial_mem,
+                    env_dims=_env_dims_t,
                 )
                 sg_parts = [h_t]
                 if self.use_macro_mingru:
@@ -5341,7 +5400,7 @@ class TactiSwarmAgent(nn.Module):
         )  # (T, B, 21)
         ego_state_feat = self.spatial_wm.predict_ego_state_feat(h_in, z_phys_seq)
         so_f = self_obs_seq.float()
-        xy_m = so_f[..., 0:2] * float(MAP_W)
+        xy_m = so_f[..., 0:2] * float(OBS_POS_SCALE)
         in_cover_all = (so_f[..., 36] > 0.25).to(torch.float32)
         not_vault_all = so_f[..., 37] < 0.5
         moved_cmd_f = (move_seq != 0).to(torch.float32)
@@ -7757,7 +7816,7 @@ class SquadPolicyWrapper:
             or (self.agent.use_macro_radio and self.agent.macro_radio is not None)
         )
         if need_any_radio:
-            rx_xy = so[..., :2].float() * float(MAP_W)
+            rx_xy = so[..., :2].float() * float(OBS_POS_SCALE)
             rx_alive = so[..., 8] > 0.5
             if team_scalar is not None:
                 rx_team = torch.full((k_envs, team_size), team_scalar, dtype=torch.long, device=self.device)

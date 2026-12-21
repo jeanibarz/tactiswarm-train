@@ -84,6 +84,7 @@ from sim.contract import (
     NUM_STANCE_ACTS_CQB,
     NUM_STANCE_ACTS_DYN,
     NUM_SUBGOAL_REGIONS,
+    OBS_POS_SCALE,
     POSTURE_ACT_CROUCH,
     POSTURE_ACT_PRONE,
     RAY_FEAT_DIM,
@@ -218,6 +219,39 @@ NEURAL_OPP_SLOTS = (SLOT_LATEST_A, SLOT_SNAP_0)
 # Categorical argument validation costs ~20% of rollout wall-clock at B=640 and never fires
 # on our own logits; disable it globally for the trainer process.
 Distribution.set_default_validate_args(False)
+
+
+def _compute_retake_harvest_trigger_gpu(
+    gs_prev: torch.Tensor,
+    gs_next: torch.Tensor,
+    dones_bool: torch.Tensor,
+    env_is_retake: torch.Tensor,
+    *,
+    cleared_enabled: bool,
+    cleared_min_fuse_norm: float,
+    cleared_max_defuse_prog: float,
+) -> torch.Tensor:
+    """Return a scalar bool tensor matching ``PostPlantRetakeBank.find_all_harvest_envs().size > 0``.
+
+    Excludes ``env_is_retake`` environments so retake episodes clearing the last T-attacker do
+    not trigger spurious D2H global-state copies that CPU harvesting immediately discards.
+    """
+    prev_arm = (gs_prev[:, 7] > 0.5) | (gs_prev[:, 8] > 0.5)
+    next_arm = (gs_next[:, 7] > 0.5) | (gs_next[:, 8] > 0.5)
+    non_done_non_retake = (~dones_bool) & (~env_is_retake) & (gs_next[:, 12] > 0.0)
+    has_plant_t = ((~prev_arm) & next_arm & non_done_non_retake).any()
+    if cleared_enabled:
+        has_cleared_t = (
+            prev_arm
+            & next_arm
+            & non_done_non_retake
+            & (gs_prev[:, 11] > 0.0)
+            & (gs_next[:, 11] <= 0.0)
+            & (gs_next[:, 10] >= cleared_min_fuse_norm)
+            & (gs_next[:, 9] < cleared_max_defuse_prog)
+        ).any()
+        has_plant_t = has_plant_t | has_cleared_t
+    return has_plant_t
 
 
 # ---------------------------------------------------------------------------
@@ -1322,8 +1356,8 @@ class T3OscTracker:
             )
 
             slot = self.k % w
-            self.ring_x[slot] = so[:, 0].float() * float(MAP_W)
-            self.ring_y[slot] = so[:, 1].float() * float(MAP_H)
+            self.ring_x[slot] = so[:, 0].float() * float(OBS_POS_SCALE)
+            self.ring_y[slot] = so[:, 1].float() * float(OBS_POS_SCALE)
             self.ring_cover[slot] = alive & ((posture[t].to(torch.int32) & 7) != 0)
 
             active_move = (
@@ -1337,8 +1371,8 @@ class T3OscTracker:
             self.streak = torch.where(active_move, self.streak + 1, torch.zeros_like(self.streak))
             oldest = (self.k + 1) % w
             net = torch.hypot(
-                so_next[:, 0].float() * float(MAP_W) - self.ring_x[oldest],
-                so_next[:, 1].float() * float(MAP_H) - self.ring_y[oldest],
+                so_next[:, 0].float() * float(OBS_POS_SCALE) - self.ring_x[oldest],
+                so_next[:, 1].float() * float(OBS_POS_SCALE) - self.ring_y[oldest],
             )
             in_cover = self.ring_cover.sum(dim=0) >= T3_COVER_MIN_TICKS
             out[t] = (
@@ -2176,7 +2210,7 @@ def precompute_teacher_chunk(
     rc_phys_sq = c_gs_sq[..., 112:128] if c_gs_sq is not None else c_rc_sq
 
     so_4d = c_self_t.view(t_len, c_q, team_size, t_so_dim)
-    rx_xy_all = so_4d[..., :2].float() * float(MAP_W)
+    rx_xy_all = so_4d[..., :2].float() * float(OBS_POS_SCALE)
     rx_alive_all = so_4d[..., 8] > 0.5
     if c_team_sq is not None:
         rx_team = c_team_sq.to(device=device, dtype=torch.long)
@@ -4643,7 +4677,7 @@ class _CompiledEvalRunner:
                 subgoal_prev_armed=subgoal_prev_armed if use_subgoal_static else None,
             )
             so_3d = so_t.view(n_envs, ts, SELF_OBS_DIM)
-            rx_xy = so_3d[..., :2] * float(MAP_W)
+            rx_xy = so_3d[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so_3d[..., 8] > 0.5
             r_mask: torch.Tensor | None = None
             bus: RadioBusState | None = None
@@ -5121,8 +5155,8 @@ def run_eval_suite(
             if total_steps % 4 == 0:
                 so_act = obs.self_obs[active_envs, :n_active, :]
                 pos = np.empty((active_envs.size, n_active, 2), dtype=np.float32)
-                pos[..., 0] = so_act[..., 0] * float(MAP_W)
-                pos[..., 1] = so_act[..., 1] * float(MAP_W)
+                pos[..., 0] = so_act[..., 0] * float(OBS_POS_SCALE)
+                pos[..., 1] = so_act[..., 1] * float(OBS_POS_SCALE)
                 alive = (so_act[..., 8] > 0.5) | (so_act[..., 6] > 1e-4)
                 b_sp, b_val = compute_team_spatial_spread(pos[:, :team_size, :], alive[:, :team_size])
                 r_sp, r_val = compute_team_spatial_spread(
@@ -5332,7 +5366,7 @@ def compute_rollout_radio_mask(
         )
         rr = radio_range.index_select(0, rr_idx)
     so_3d = so_t.view(n_envs, n_ag, SELF_OBS_DIM)
-    rx_xy = so_3d[..., :2] * float(MAP_W)
+    rx_xy = so_3d[..., :2] * float(OBS_POS_SCALE)
     rx_alive = so_3d[..., 8] > 0.5
     rx_team = team_ids_t.view(n_envs, n_ag)
     radio_mask = RadioChannel.compute_mask(
@@ -7451,7 +7485,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             | (int(RULE_COMMS_VOICE_ONLY) if comms_voice_only_arg else 0)
         )
         rule_flags_or = base_rule_flags
-        base_rule_flags_clear = 0 if he_grenades_arg else int(RULE_HE_GRENADES)
+        # Clear any default-ON rule bit whose CLI switch is False so --no-* flags
+        # actually disable the rule and train_config/model heads stay consistent with the env.
+        base_rule_flags_clear = (
+            (0 if balanced_spawns else int(RULE_BALANCED_SPAWNS))
+            | (0 if realism_rules_active else int(RULE_TACTICAL_REALISM))
+            | (0 if live_swept_nav_arg else int(RULE_LIVE_SWEPT_NAV))
+            | (0 if smooth_nav_arg else int(RULE_SMOOTH_NAV))
+            | (0 if fine_aim_arg else int(RULE_FINE_AIM))
+            | (0 if smoke_cqb_los_arg else int(RULE_SMOKE_CQB_LOS))
+            | (0 if ammo_cqb_arg else int(RULE_AMMO_CQB))
+            | (0 if he_grenades_arg else int(RULE_HE_GRENADES))
+        )
         resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(base_rule_flags_clear)
         map_kw: dict[str, Any] = {}
         if map_pool != "classic" or map_id_arg is not None:
@@ -10360,6 +10405,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         gpu_dones_and_plant: torch.Tensor | None = None
         gpu_gs_prev_retake: torch.Tensor | None = None
         gpu_gs_next_retake: torch.Tensor | None = None
+        gpu_env_is_retake: torch.Tensor | None = None
+        pin_env_is_retake: torch.Tensor | None = None
+        pin_env_is_retake_np: np.ndarray | None = None
         pin_gs_retake: torch.Tensor | None = None
         pin_gs_retake_np: np.ndarray | None = None
         pin_gs_next_retake: torch.Tensor | None = None
@@ -10412,6 +10460,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if retake_bank is not None:
                 gpu_gs_prev_retake = torch.empty((n_envs, 16), dtype=torch.float32, device=device)
                 gpu_gs_next_retake = torch.empty((n_envs, 16), dtype=torch.float32, device=device)
+                gpu_env_is_retake = torch.zeros((n_envs,), dtype=torch.bool, device=device)
+                pin_env_is_retake = torch.empty((n_envs,), dtype=torch.bool, pin_memory=True)
+                pin_env_is_retake_np = pin_env_is_retake.numpy()
                 pin_gs_retake = torch.empty((n_envs, 16), dtype=torch.float32, pin_memory=True)
                 pin_gs_retake_np = pin_gs_retake.numpy()
                 pin_gs_next_retake = torch.empty((n_envs, 16), dtype=torch.float32, pin_memory=True)
@@ -10692,7 +10743,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 rc_phys = gs_env_t[:, 112:128]
                 so_3d = oso_t.view(n_opp_envs, team_size, SELF_OBS_DIM)
-                rx_xy = so_3d[..., :2] * float(MAP_W)
+                rx_xy = so_3d[..., :2] * float(OBS_POS_SCALE)
                 rx_alive = so_3d[..., 8] > 0.5
                 r_mask: torch.Tensor | None = None
                 bus: RadioBusState | None = None
@@ -11125,7 +11176,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             rc_phys = gs_sq[:, 112:128]
             so_3d = so_t.view(n_squads, team_size, SELF_OBS_DIM)
-            rx_xy = so_3d[..., :2] * float(MAP_W)
+            rx_xy = so_3d[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so_3d[..., 8] > 0.5
             rx_team = stream_team_ids_2d
 
@@ -14595,7 +14646,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mrx_alive: torch.Tensor | None = None
                         mrx_team: torch.Tensor | None = None
                         if use_macro_radio_active and learner_macro_radio_bus is not None:
-                            mrx_xy = so_t.view(n_squads, team_size, -1)[..., :2].float() * float(MAP_W)
+                            mrx_xy = so_t.view(n_squads, team_size, -1)[..., :2].float() * float(OBS_POS_SCALE)
                             mrx_alive = so_t.view(n_squads, team_size, -1)[..., 8] > 0.5
                             mrx_team = stream_team_ids_t.view(n_squads, team_size)
                             rc_phys_mr = gs_sq[:, 112:128]
@@ -14850,8 +14901,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             gs_prev_sq = (
                                 buf_gs_env[t].index_select(0, squad_to_env_t) if has_dual_envs else buf_gs_env[t]
                             )
-                            sa_xy_t = gs_prev_sq[:, 1:3] * float(MAP_W)
-                            sb_xy_t = gs_prev_sq[:, 4:6] * float(MAP_W)
+                            sa_xy_t = gs_prev_sq[:, 1:3] * float(OBS_POS_SCALE)
+                            sb_xy_t = gs_prev_sq[:, 4:6] * float(OBS_POS_SCALE)
                             arm_prev_t = torch.where(
                                 gs_prev_sq[:, 8] > 0.5,
                                 torch.full((n_squads,), 2, dtype=torch.long, device=device),
@@ -14859,7 +14910,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             )
                             alive_prev_sq = so_prev_sq[..., 8] > 0.5
                             phi_prev_sq = compute_option_potential_torch(
-                                so_prev_sq[..., 0:2] * float(MAP_W),
+                                so_prev_sq[..., 0:2] * float(OBS_POS_SCALE),
                                 sa_xy_t,
                                 sb_xy_t,
                                 cur_macro_opt_sq_t,
@@ -15365,7 +15416,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     has_prev=opp_macro_radio_bus.has_prev[slot_envs_t],
                                 )
                                 oso_3d = oso_t.view(k_slot, team_size, SELF_OBS_DIM)
-                                opp_mr_xy = oso_3d[..., :2].float() * float(MAP_W)
+                                opp_mr_xy = oso_3d[..., :2].float() * float(OBS_POS_SCALE)
                                 opp_mr_alive = oso_3d[..., 8] > 0.5
                                 opp_mr_team = opp_team_ids_t[slot_streams_t].view(k_slot, team_size)
                                 if use_cuda_sim:
@@ -15637,23 +15688,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         buf_alive_after[t].copy_(next_obs.self_obs[stream_to_env_t, stream_agent_slot_t, 8] > 0.5)
                     last_done_streams_t.copy_(buf_done[t])
                     gpu_dones_and_plant[:n_envs].copy_(dones_u8_gpu)
-                    if retake_bank is not None and gpu_gs_prev_retake is not None and gpu_gs_next_retake is not None:
+                    if (
+                        retake_bank is not None
+                        and gpu_gs_prev_retake is not None
+                        and gpu_gs_next_retake is not None
+                        and gpu_env_is_retake is not None
+                    ):
                         gpu_gs_next_retake.copy_(next_obs.global_state[:, :16])
-                        prev_arm = (gpu_gs_prev_retake[:, 7] > 0.5) | (gpu_gs_prev_retake[:, 8] > 0.5)
-                        next_arm = (gpu_gs_next_retake[:, 7] > 0.5) | (gpu_gs_next_retake[:, 8] > 0.5)
-                        has_plant_t = ((~prev_arm) & next_arm & (~dones_bool_gpu) & (gpu_gs_next_retake[:, 12] > 0.0)).any()
-                        if retake_bank.cleared_enabled:
-                            has_cleared_t = (
-                                prev_arm
-                                & next_arm
-                                & (~dones_bool_gpu)
-                                & (gpu_gs_prev_retake[:, 11] > 0.0)
-                                & (gpu_gs_next_retake[:, 11] <= 0.0)
-                                & (gpu_gs_next_retake[:, 12] > 0.0)
-                                & (gpu_gs_next_retake[:, 10] >= retake_bank.cleared_min_fuse_norm)
-                                & (gpu_gs_next_retake[:, 9] < retake_bank.cleared_max_defuse_prog)
-                            ).any()
-                            has_plant_t = has_plant_t | has_cleared_t
+                        has_plant_t = _compute_retake_harvest_trigger_gpu(
+                            gpu_gs_prev_retake,
+                            gpu_gs_next_retake,
+                            dones_bool_gpu,
+                            gpu_env_is_retake,
+                            cleared_enabled=retake_bank.cleared_enabled,
+                            cleared_min_fuse_norm=retake_bank.cleared_min_fuse_norm,
+                            cleared_max_defuse_prog=retake_bank.cleared_max_defuse_prog,
+                        )
                         gpu_dones_and_plant[n_envs].copy_(has_plant_t.to(torch.uint8))
                     else:
                         gpu_dones_and_plant[n_envs].zero_()
@@ -15918,8 +15968,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                         else torch.zeros((n_squads,), dtype=torch.long, device=device)
                                     )
                                 )
-                                sa_xy_t = gs_prev_sq[:, 1:3] * float(MAP_W)
-                                sb_xy_t = gs_prev_sq[:, 4:6] * float(MAP_W)
+                                sa_xy_t = gs_prev_sq[:, 1:3] * float(OBS_POS_SCALE)
+                                sb_xy_t = gs_prev_sq[:, 4:6] * float(OBS_POS_SCALE)
                                 arm_prev_t = torch.where(
                                     gs_prev_sq[:, 8] > 0.5,
                                     torch.full((n_squads,), 2, dtype=torch.long, device=device),
@@ -15931,8 +15981,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     (gs_next_sq[:, 7] > 0.5).long(),
                                 )
                                 sh_opt_t = compute_option_shaping_torch(
-                                    so_prev_sq[..., 0:2] * float(MAP_W),
-                                    so_next_sq[..., 0:2] * float(MAP_W),
+                                    so_prev_sq[..., 0:2] * float(OBS_POS_SCALE),
+                                    so_next_sq[..., 0:2] * float(OBS_POS_SCALE),
                                     sa_xy_t,
                                     sb_xy_t,
                                     opt_cur_use_t,
@@ -15971,7 +16021,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 else:
                                     _slice_learner_self_into_pinned(next_obs.self_obs)
                                     scratch_next_self.copy_(pin_self, non_blocking=True)
-                                next_pos_xy_sg = scratch_next_self[:, 0:2] * float(MAP_W)
+                                next_pos_xy_sg = scratch_next_self[:, 0:2] * float(OBS_POS_SCALE)
                                 next_alive_sg = scratch_next_self[:, 8] > 0.5
                                 _, sg_d_next_raw_t = query_subgoal_compass_torch(
                                     next_pos_xy_sg,
@@ -16086,6 +16136,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
                 if has_any_done:
                     restore_idxs: list[int] = []
+                    retake_mask_dirty = False
                     normal_reset_u8 = dones_u8.copy()
                     for idx in done_idxs:
                         idx_i = int(idx)
@@ -16167,7 +16218,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         ):
                             restore_idxs.append(idx_i)
                             normal_reset_u8[idx_i] = 0
-                            env_is_retake[idx_i] = True
+                            if not was_retake:
+                                env_is_retake[idx_i] = True
+                                retake_mask_dirty = True
                         else:
                             # Refresh procedural map seed & optional in-dist DR on done slot.
                             new_spec = sample_mutator_spec(
@@ -16179,7 +16232,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             )
                             env._specs[idx_i] = new_spec
                             pin_radio_range_np[idx_i] = float(new_spec.radio_range)
-                            env_is_retake[idx_i] = False
+                            if was_retake:
+                                env_is_retake[idx_i] = False
+                                retake_mask_dirty = True
 
                     if mixed_ctrl is not None:
                         mixed_ctrl.on_envs_done(dones_bool)
@@ -16297,6 +16352,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 restored_hs.append((idx_i, snap_hs))
                     # Single zero-sync async H2D for updated radio ranges and done flags.
                     env_radio_range_t.copy_(pin_radio_range, non_blocking=True)
+                    if (
+                        retake_mask_dirty
+                        and use_cuda_sim
+                        and gpu_env_is_retake is not None
+                        and pin_env_is_retake is not None
+                        and pin_env_is_retake_np is not None
+                    ):
+                        np.copyto(pin_env_is_retake_np, env_is_retake)
+                        gpu_env_is_retake.copy_(pin_env_is_retake, non_blocking=True)
                     if use_vq_radio_active and (radio_ally_dropout_prob > 0.0 or env_ally_drop.any()):
                         if cur_ally_drop_prob > 0.0:
                             env_ally_drop[done_idxs] = rng.random(done_idxs.size) < cur_ally_drop_prob
@@ -16617,7 +16681,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     r_last: torch.Tensor | None = None
                     if use_vq_radio_active and agent.vq_radio is not None and learner_radio_bus is not None:
                         so_last_3d = buf_self[t_len].view(n_squads, team_size, SELF_OBS_DIM)
-                        rx_xy_last = so_last_3d[..., :2] * float(MAP_W)
+                        rx_xy_last = so_last_3d[..., :2] * float(OBS_POS_SCALE)
                         rx_alive_last = so_last_3d[..., 8] > 0.5
                         rr_last_sq = (
                             env_radio_range_t.index_select(0, squad_to_env_t)
@@ -16672,7 +16736,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             ):
                                 so_l_f = buf_self[t_len].float()
                                 sg_compass_last, _ = query_subgoal_compass_torch(
-                                    so_l_f[:, 0:2] * float(MAP_W),
+                                    so_l_f[:, 0:2] * float(OBS_POS_SCALE),
                                     so_l_f[:, 4],
                                     so_l_f[:, 5],
                                     so_l_f[:, 8] > 0.5,
@@ -18135,6 +18199,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     record["retake_bank_size_b"] = int(retake_bank.size_b)
                 if retake_bank.cleared_enabled:
                     record["retake_bank_cleared_size"] = int(retake_bank.size_cleared)
+                    if retake_stratify_sites:
+                        record["retake_bank_cleared_size_a"] = int(retake_bank.size_cleared_a)
+                        record["retake_bank_cleared_size_b"] = int(retake_bank.size_cleared_b)
                     record["retake_cleared_restored"] = int(retake_bank.total_cleared_restored)
                 if retake_bank.total_rejected_unwinnable > 0:
                     record["retake_rejected_unwinnable"] = int(retake_bank.total_rejected_unwinnable)

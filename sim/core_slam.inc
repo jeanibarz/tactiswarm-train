@@ -5,30 +5,34 @@
  * & 16-Region (4x4) Static Geometry Helpers — Shared TS_HD for C99 == CUDA
  * ============================================================================ */
 
-TS_HD static inline int ts_popcount16(uint32_t x) {
-    x &= 0xFFFFu;
-    x = x - ((x >> 1) & 0x5555u);
-    x = (x & 0x3333u) + ((x >> 2) & 0x3333u);
-    return (int)((((x + (x >> 4)) & 0x0F0Fu) * 0x0101u) >> 8);
+TS_HD static inline int ts_popcount64(uint64_t x) {
+#ifdef __CUDA_ARCH__
+    return __popcll(static_cast<unsigned long long>(x));
+#else
+    return __builtin_popcountll((unsigned long long)x);
+#endif
 }
 
-TS_HD static inline void ts_slam_or_u32(uint32_t *dst, uint32_t bit) {
+TS_HD static inline void ts_slam_or_u64(uint64_t *dst, uint64_t bit) {
 #ifdef __CUDACC__
-    atomicOr(dst, bit);
+    atomicOr(reinterpret_cast<unsigned long long *>(dst), static_cast<unsigned long long>(bit));
 #else
     *dst |= bit;
 #endif
 }
 
-TS_HD static inline int ts_slam_own_cell(const TSAgent *a) {
+TS_HD static inline int ts_slam_own_cell(const TSAgent *a, int dim) {
+    const int cell_tiles = dim / 16;
     int tx = (int)floorf(a->x);
     int ty = (int)floorf(a->y);
     if (tx < 0) tx = 0;
-    if (tx >= TS_MAP_W) tx = TS_MAP_W - 1;
+    if (tx >= dim) tx = dim - 1;
     if (ty < 0) ty = 0;
-    if (ty >= TS_MAP_H) ty = TS_MAP_H - 1;
-    int gx = tx >> 2;
-    int gy = ty >> 2;
+    if (ty >= dim) ty = dim - 1;
+    int gx = tx / cell_tiles;
+    int gy = ty / cell_tiles;
+    if (gx > 15) gx = 15;
+    if (gy > 15) gy = 15;
     return (gy << 4) | gx;
 }
 
@@ -64,9 +68,12 @@ TS_HD static inline void ts_slam_trace_ray(
     float rdx,
     float rdy,
     float eff_vr,
-    uint32_t *clr_bits,
-    uint32_t *wall_bits
+    uint64_t *clr_bits,
+    uint64_t *wall_bits
 ) {
+    const int dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+    const int cell_tiles = dim / 16;
+
     float max_d = eff_vr;
     if ((env->spec.rule_flags & TS_RULE_SMOKE_CQB_LOS) != 0u) {
         float ts_hit = ts_ray_smoke_cutoff(
@@ -89,12 +96,16 @@ TS_HD static inline void ts_slam_trace_ray(
     int map_x = (int)floorf(eye_x);
     int map_y = (int)floorf(eye_y);
 
-    if ((unsigned)map_x < TS_MAP_W && (unsigned)map_y < TS_MAP_H) {
+    if ((unsigned)map_x < (unsigned)dim && (unsigned)map_y < (unsigned)dim) {
         uint8_t t0 = tiles[map_y * TS_MAP_W + map_x];
         if (!tile_blocks_vision(t0)) {
-            int c0 = ((map_y >> 2) << 4) | (map_x >> 2);
-            uint32_t bit0 = 1u << (((map_y & 3) << 2) | (map_x & 3));
-            ts_slam_or_u32(&clr_bits[c0], bit0);
+            int gx0 = map_x / cell_tiles;
+            int gy0 = map_y / cell_tiles;
+            int lx0 = map_x % cell_tiles;
+            int ly0 = map_y % cell_tiles;
+            int c0 = (gy0 << 4) | gx0;
+            uint64_t bit0 = 1ULL << (uint32_t)(ly0 * cell_tiles + lx0);
+            ts_slam_or_u64(&clr_bits[c0], bit0);
         }
     }
 
@@ -121,7 +132,7 @@ TS_HD static inline void ts_slam_trace_ray(
     }
 
     float t = 0.0f;
-    for (int iter = 0; iter < 140; ++iter) {
+    for (int iter = 0; iter < 280; ++iter) {
         if (side_x < side_y) {
             t = side_x;
             side_x += delta_x;
@@ -134,17 +145,21 @@ TS_HD static inline void ts_slam_trace_ray(
         if (t >= max_d) {
             break;
         }
-        if ((unsigned)map_x >= TS_MAP_W || (unsigned)map_y >= TS_MAP_H) {
+        if ((unsigned)map_x >= (unsigned)dim || (unsigned)map_y >= (unsigned)dim) {
             break;
         }
         uint8_t tile = tiles[map_y * TS_MAP_W + map_x];
-        int c = ((map_y >> 2) << 4) | (map_x >> 2);
-        uint32_t bit = 1u << (((map_y & 3) << 2) | (map_x & 3));
+        int gx = map_x / cell_tiles;
+        int gy = map_y / cell_tiles;
+        int lx = map_x % cell_tiles;
+        int ly = map_y % cell_tiles;
+        int c = (gy << 4) | gx;
+        uint64_t bit = 1ULL << (uint32_t)(ly * cell_tiles + lx);
         if (tile_blocks_vision(tile)) {
-            ts_slam_or_u32(&wall_bits[c], bit);
+            ts_slam_or_u64(&wall_bits[c], bit);
             break;
         } else {
-            ts_slam_or_u32(&clr_bits[c], bit);
+            ts_slam_or_u64(&clr_bits[c], bit);
         }
     }
 }
@@ -154,14 +169,14 @@ TS_HD static inline void ts_slam_update_cell(
     int c,
     int own_c,
     int do_reset,
-    uint32_t clr_mask,
-    uint32_t wall_mask
+    uint64_t clr_mask,
+    uint64_t wall_mask
 ) {
     float prev0 = do_reset ? 0.0f : cell_ptr[0];
     float prev1 = do_reset ? 0.0f : cell_ptr[1];
     float prev2 = do_reset ? 0.0f : cell_ptr[2];
-    float cl_now = fminf(1.0f, 0.25f * (float)ts_popcount16(clr_mask));
-    float w_now  = fminf(1.0f, 0.25f * (float)ts_popcount16(wall_mask));
+    float cl_now = fminf(1.0f, 0.25f * (float)ts_popcount64(clr_mask));
+    float w_now  = fminf(1.0f, 0.25f * (float)ts_popcount64(wall_mask));
     cell_ptr[0] = (c == own_c) ? 1.0f : (prev0 * TS_SLAM_DECAY_VISITED);
     cell_ptr[1] = fmaxf(prev1 * TS_SLAM_DECAY_CLEARED, cl_now);
     cell_ptr[2] = fmaxf(prev2, w_now);
@@ -173,17 +188,19 @@ TS_HD static inline void ts_compute_region_static_feats_1(
     int r,
     float *out_feats
 ) {
+    const int dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+    const int reg_sz = dim / 4;
     const int ry = r >> 2;
     const int rx = r & 3;
-    const int x0 = rx * 16;
-    const int y0 = ry * 16;
+    const int x0 = rx * reg_sz;
+    const int y0 = ry * reg_sz;
     int walk_cnt = 0;
     int low_cover_cnt = 0;
     int wall_cnt = 0;
 
-    for (int y = y0; y < y0 + 16; ++y) {
+    for (int y = y0; y < y0 + reg_sz; ++y) {
         const int row = y * TS_MAP_W;
-        for (int x = x0; x < x0 + 16; ++x) {
+        for (int x = x0; x < x0 + reg_sz; ++x) {
             uint8_t t = tiles[row + x];
             if (!tile_blocks_bfs_doors_open(t)) {
                 walk_cnt++;
@@ -197,21 +214,21 @@ TS_HD static inline void ts_compute_region_static_feats_1(
         }
     }
 
-    const float inv_256 = 1.0f / 256.0f;
-    out_feats[0] = (float)walk_cnt * inv_256;
-    out_feats[1] = (float)low_cover_cnt * inv_256;
-    out_feats[2] = (float)wall_cnt * inv_256;
+    const float inv_reg_area = 1.0f / (float)(reg_sz * reg_sz);
+    out_feats[0] = (float)walk_cnt * inv_reg_area;
+    out_feats[1] = (float)low_cover_cnt * inv_reg_area;
+    out_feats[2] = (float)wall_cnt * inv_reg_area;
 
     int sax_t = (int)floorf(env->site_a_x);
     int say_t = (int)floorf(env->site_a_y);
-    int sax = (sax_t >= 0) ? (sax_t >> 4) : -1;
-    int say = (say_t >= 0) ? (say_t >> 4) : -1;
+    int sax = (sax_t >= 0) ? (sax_t / reg_sz) : -1;
+    int say = (say_t >= 0) ? (say_t / reg_sz) : -1;
     out_feats[3] = (sax == rx && say == ry) ? 1.0f : 0.0f;
 
     int sbx_t = (int)floorf(env->site_b_x);
     int sby_t = (int)floorf(env->site_b_y);
-    int sbx = (sbx_t >= 0) ? (sbx_t >> 4) : -1;
-    int sby = (sby_t >= 0) ? (sby_t >> 4) : -1;
+    int sbx = (sbx_t >= 0) ? (sbx_t / reg_sz) : -1;
+    int sby = (sby_t >= 0) ? (sby_t / reg_sz) : -1;
     out_feats[4] = (sbx == rx && sby == ry) ? 1.0f : 0.0f;
 
     int dx_b = (rx < (3 - rx)) ? rx : (3 - rx);
@@ -238,11 +255,12 @@ int ts_compute_static_nav_cache(
     if (out_static_tiles) {
         memcpy(out_static_tiles, tmp.tiles, TS_MAP_CELLS);
     }
+    const int dim = ts_map_logical_dim(ts_resolve_map_id_impl(&tmp.spec));
     if (out_dist_a) {
-        compute_single_site_bfs(tmp.tiles, tmp.site_a_x, tmp.site_a_y, tmp.site_a_r, smooth_nav, out_dist_a);
+        compute_single_site_bfs(tmp.tiles, dim, tmp.site_a_x, tmp.site_a_y, tmp.site_a_r, smooth_nav, out_dist_a);
     }
     if (out_dist_b) {
-        compute_single_site_bfs(tmp.tiles, tmp.site_b_x, tmp.site_b_y, tmp.site_b_r, smooth_nav, out_dist_b);
+        compute_single_site_bfs(tmp.tiles, dim, tmp.site_b_x, tmp.site_b_y, tmp.site_b_r, smooth_nav, out_dist_b);
     }
     return 0;
 }
@@ -300,8 +318,6 @@ void ts_batch_compute_rollout_extras(
     const float max_clear = 8.0f;
     const float inv_clear = 1.0f / 8.0f;
     const float flag_dist = 4.0f;
-    const float lane_y1 = (float)TS_MAP_H * (1.0f / 3.0f);
-    const float lane_y2 = (float)TS_MAP_H * (2.0f / 3.0f);
 
 #ifdef _OPENMP
     int nt = ts_get_max_threads();
@@ -310,6 +326,9 @@ void ts_batch_compute_rollout_extras(
 #endif
     for (int e = 0; e < n_envs; ++e) {
         const TSEnv *env = &envs[e];
+        const float dim_f = (float)ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+        const float lane_y1 = dim_f * (1.0f / 3.0f);
+        const float lane_y2 = dim_f * (2.0f / 3.0f);
         const uint8_t *st = (out_nav_obs && static_tiles) ? &static_tiles[(size_t)e * TS_MAP_CELLS] : NULL;
         const uint8_t *bfs_a = &site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
         const uint8_t *bfs_b = bfs_a + TS_MAP_CELLS;
@@ -560,8 +579,8 @@ static void ts_update_slam_ledger_env(
         }
 
         const TSAgent *a = &env->agents[i];
-        uint32_t clr_bits[TS_SLAM_CELLS];
-        uint32_t wall_bits[TS_SLAM_CELLS];
+        uint64_t clr_bits[TS_SLAM_CELLS];
+        uint64_t wall_bits[TS_SLAM_CELLS];
         memset(clr_bits, 0, sizeof(clr_bits));
         memset(wall_bits, 0, sizeof(wall_bits));
 
@@ -570,7 +589,7 @@ static void ts_update_slam_ledger_env(
         int lean_side = 0;
         compute_lean_pose_agent(env, env->tiles, a, &eye_x, &eye_y, &lean_side);
         float eff_vr = compute_eff_vision_range(env, a);
-        int own_c = ts_slam_own_cell(a);
+        int own_c = ts_slam_own_cell(a, ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec)));
 
         if (a->blind_ticks == 0u) {
             float rdx_arr[TS_NUM_RAYS];
@@ -625,6 +644,7 @@ void ts_reset_slam_ledger_env(
 
 static uint8_t compute_single_region_bfs_with_q(
     const uint8_t *tiles,
+    int dim,
     int r,
     int smooth_nav,
     uint8_t *out_dist,
@@ -633,12 +653,13 @@ static uint8_t compute_single_region_bfs_with_q(
     memset(out_dist, TS_BFS_UNREACHABLE, TS_MAP_CELLS);
     int qh = 0, qt = 0;
 
+    const int reg_sz = dim / 4;
     const int ry = r >> 2;
     const int rx = r & 3;
-    const int x0 = (rx * 16 < 1) ? 1 : (rx * 16);
-    const int x1 = (rx * 16 + 15 > TS_MAP_W - 2) ? (TS_MAP_W - 2) : (rx * 16 + 15);
-    const int y0 = (ry * 16 < 1) ? 1 : (ry * 16);
-    const int y1 = (ry * 16 + 15 > TS_MAP_H - 2) ? (TS_MAP_H - 2) : (ry * 16 + 15);
+    const int x0 = (rx * reg_sz < 1) ? 1 : (rx * reg_sz);
+    const int x1 = (rx * reg_sz + reg_sz - 1 > dim - 2) ? (dim - 2) : (rx * reg_sz + reg_sz - 1);
+    const int y0 = (ry * reg_sz < 1) ? 1 : (ry * reg_sz);
+    const int y1 = (ry * reg_sz + reg_sz - 1 > dim - 2) ? (dim - 2) : (ry * reg_sz + reg_sz - 1);
 
     for (int y = y0; y <= y1; ++y) {
         int row = y * TS_MAP_W;
@@ -666,7 +687,7 @@ static uint8_t compute_single_region_bfs_with_q(
         for (int k = 0; k < 4; ++k) {
             int nx = nxs[k];
             int ny = nys[k];
-            if (nx < 1 || nx >= TS_MAP_W - 1 || ny < 1 || ny >= TS_MAP_H - 1) continue;
+            if (nx < 1 || nx >= dim - 1 || ny < 1 || ny >= dim - 1) continue;
             int nidx = ny * TS_MAP_W + nx;
             if (out_dist[nidx] != TS_BFS_UNREACHABLE) continue;
             if (tile_blocks_bfs_doors_open(tiles[nidx])) continue;
@@ -677,9 +698,9 @@ static uint8_t compute_single_region_bfs_with_q(
 
     /* Single pass over interior LOW_COVER cells: min of valid (non-LOW_COVER) 4-neighbors < 255 + 1 */
     if (!smooth_nav) {
-        for (int y = 1; y < TS_MAP_H - 1; ++y) {
+        for (int y = 1; y < dim - 1; ++y) {
             int row = y * TS_MAP_W;
-            for (int x = 1; x < TS_MAP_W - 1; ++x) {
+            for (int x = 1; x < dim - 1; ++x) {
                 int idx = row + x;
                 if (tiles[idx] != TS_TILE_LOW_COVER) continue;
                 uint8_t min_n = TS_BFS_UNREACHABLE;
@@ -709,9 +730,10 @@ static void compute_env_region_bfs(
 ) {
     uint16_t bfs_q[TS_MAP_CELLS];
     const int smooth_nav = ((env->spec.rule_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
+    const int dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
     for (int r = 0; r < TS_NUM_SUBGOAL_REGIONS; ++r) {
         uint8_t *dst_bfs = &out_bfs[(size_t)r * TS_MAP_CELLS];
-        out_walkable[r] = compute_single_region_bfs_with_q(st, r, smooth_nav, dst_bfs, bfs_q);
+        out_walkable[r] = compute_single_region_bfs_with_q(st, dim, r, smooth_nav, dst_bfs, bfs_q);
         ts_compute_region_static_feats_1(st, env, r, &out_static_feats[(size_t)r * TS_REGION_STATIC_DIM]);
     }
 }
@@ -866,6 +888,41 @@ void ts_bilinear_stencil_sample(
     }
 }
 
+/* Infer logical square map dim (64/96/112/128) from a single env's (16, H, W)
+ * region_bfs seed boxes (d == 0). Disjoint rx=0 / ry=0 upper bounds remain exact
+ * even when a 128x128 map has thick walls along the far border (x/y >= 112). */
+static inline int ts_infer_region_dim_from_bfs(const uint8_t *env_bfs) {
+    if (TS_MAP_W <= 64 && TS_MAP_H <= 64) return TS_MAP_W;
+    int max_c = -1;
+    const int rx0_regs[4] = { 0, 4, 8, 12 };
+    for (int ri = 0; ri < 4; ++ri) {
+        const uint8_t *rbfs = env_bfs + (size_t)rx0_regs[ri] * (size_t)TS_MAP_CELLS;
+        for (int y = 0; y < TS_MAP_H; ++y) {
+            const uint8_t *row = rbfs + (size_t)y * (size_t)TS_MAP_W;
+            for (int x = max_c + 1; x < 32; ++x) {
+                if (row[x] == 0u) max_c = x;
+            }
+        }
+    }
+    const int ry0_regs[4] = { 0, 1, 2, 3 };
+    for (int ri = 0; ri < 4; ++ri) {
+        const uint8_t *rbfs = env_bfs + (size_t)ry0_regs[ri] * (size_t)TS_MAP_CELLS;
+        for (int y = max_c + 1; y < 32; ++y) {
+            const uint8_t *row = rbfs + (size_t)y * (size_t)TS_MAP_W;
+            for (int x = 0; x < TS_MAP_W; ++x) {
+                if (row[x] == 0u) {
+                    max_c = y;
+                    break;
+                }
+            }
+        }
+    }
+    if (max_c <= 15) return 64;
+    if (max_c <= 23) return 96;
+    if (max_c <= 27) return 112;
+    return 128;
+}
+
 void ts_query_subgoal_compass_cpu(
     const float *self_obs,
     int so_stride,
@@ -902,8 +959,8 @@ void ts_query_subgoal_compass_cpu(
         const float py = so[1] * 64.0f;
         int tx = (int)floorf(px);
         int ty = (int)floorf(py);
-        if (tx < 0) tx = 0; else if (tx > 63) tx = 63;
-        if (ty < 0) ty = 0; else if (ty > 63) ty = 63;
+        if (tx < 0) tx = 0; else if (tx >= TS_MAP_W) tx = TS_MAP_W - 1;
+        if (ty < 0) ty = 0; else if (ty >= TS_MAP_H) ty = TS_MAP_H - 1;
 
         int r_id = (int)subgoal_id[b];
         if (r_id < 0) r_id = 0; else if (r_id >= TS_NUM_SUBGOAL_REGIONS) r_id = TS_NUM_SUBGOAL_REGIONS - 1;
@@ -962,8 +1019,10 @@ void ts_query_subgoal_compass_cpu(
         const float ca = ca_raw / an;
         const float sa = sa_raw / an;
 
-        const float cx = ((float)(r_id & 3) + 0.5f) * 16.0f;
-        const float cy = ((float)(r_id >> 2) + 0.5f) * 16.0f;
+        const uint8_t *env_bfs = &region_bfs[(size_t)e_raw * env_stride];
+        const float reg_sz = (float)(ts_infer_region_dim_from_bfs(env_bfs) >> 2);
+        const float cx = ((float)(r_id & 3) + 0.5f) * reg_sz;
+        const float cy = ((float)(r_id >> 2) + 0.5f) * reg_sz;
         const float ex = cx - px;
         const float ey = cy - py;
         const float en = hypotf(ex, ey);

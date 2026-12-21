@@ -960,6 +960,7 @@ void ts_observe_env(
 
 static void compute_single_site_bfs_with_q(
     const uint8_t *tiles,
+    int dim,
     float site_x,
     float site_y,
     float site_r,
@@ -971,13 +972,13 @@ static void compute_single_site_bfs_with_q(
     int qh = 0, qt = 0;
 
     const float r2 = site_r * site_r;
-    for (int y = 1; y < TS_MAP_H - 1; ++y) {
+    for (int y = 1; y < dim - 1; ++y) {
         float cy = (float)y + 0.5f;
         float dy = cy - site_y;
         float dy2 = dy * dy;
         if (dy2 > r2) continue;
         int row = y * TS_MAP_W;
-        for (int x = 1; x < TS_MAP_W - 1; ++x) {
+        for (int x = 1; x < dim - 1; ++x) {
             float cx = (float)x + 0.5f;
             float dx = cx - site_x;
             if (dx * dx + dy2 <= r2) {
@@ -994,9 +995,9 @@ static void compute_single_site_bfs_with_q(
         int sx = (int)floorf(site_x);
         int sy = (int)floorf(site_y);
         if (sx < 1) sx = 1;
-        if (sx > TS_MAP_W - 2) sx = TS_MAP_W - 2;
+        if (sx > dim - 2) sx = dim - 2;
         if (sy < 1) sy = 1;
-        if (sy > TS_MAP_H - 2) sy = TS_MAP_H - 2;
+        if (sy > dim - 2) sy = dim - 2;
         int idx = sy * TS_MAP_W + sx;
         out_dist[idx] = 0u;
         bfs_q[qt++] = (uint16_t)idx;
@@ -1013,7 +1014,7 @@ static void compute_single_site_bfs_with_q(
         for (int k = 0; k < 4; ++k) {
             int nx = nxs[k];
             int ny = nys[k];
-            if (nx < 1 || nx >= TS_MAP_W - 1 || ny < 1 || ny >= TS_MAP_H - 1) continue;
+            if (nx < 1 || nx >= dim - 1 || ny < 1 || ny >= dim - 1) continue;
             int nidx = ny * TS_MAP_W + nx;
             if (out_dist[nidx] != TS_BFS_UNREACHABLE) continue;
             if (tile_blocks_bfs_doors_open(tiles[nidx])) continue;
@@ -1024,9 +1025,9 @@ static void compute_single_site_bfs_with_q(
 
     /* Single pass over interior LOW_COVER cells: min of valid (non-LOW_COVER) 4-neighbors < 255 + 1 */
     if (!smooth_nav) {
-        for (int y = 1; y < TS_MAP_H - 1; ++y) {
+        for (int y = 1; y < dim - 1; ++y) {
             int row = y * TS_MAP_W;
-            for (int x = 1; x < TS_MAP_W - 1; ++x) {
+            for (int x = 1; x < dim - 1; ++x) {
                 int idx = row + x;
                 if (tiles[idx] != TS_TILE_LOW_COVER) continue;
                 uint8_t min_n = TS_BFS_UNREACHABLE;
@@ -1047,6 +1048,7 @@ static void compute_single_site_bfs_with_q(
 
 static void compute_single_site_bfs(
     const uint8_t *tiles,
+    int dim,
     float site_x,
     float site_y,
     float site_r,
@@ -1054,14 +1056,15 @@ static void compute_single_site_bfs(
     uint8_t *out_dist
 ) {
     uint16_t bfs_q[TS_MAP_CELLS];
-    compute_single_site_bfs_with_q(tiles, site_x, site_y, site_r, smooth_nav, out_dist, bfs_q);
+    compute_single_site_bfs_with_q(tiles, dim, site_x, site_y, site_r, smooth_nav, out_dist, bfs_q);
 }
 
 int ts_compute_site_bfs(const TSEnv *env, uint8_t *out_dist_a, uint8_t *out_dist_b) {
     if (!env || !out_dist_a || !out_dist_b) return -1;
     const int smooth_nav = ((env->spec.rule_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
-    compute_single_site_bfs(env->tiles, env->site_a_x, env->site_a_y, env->site_a_r, smooth_nav, out_dist_a);
-    compute_single_site_bfs(env->tiles, env->site_b_x, env->site_b_y, env->site_b_r, smooth_nav, out_dist_b);
+    const int dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+    compute_single_site_bfs(env->tiles, dim, env->site_a_x, env->site_a_y, env->site_a_r, smooth_nav, out_dist_a);
+    compute_single_site_bfs(env->tiles, dim, env->site_b_x, env->site_b_y, env->site_b_r, smooth_nav, out_dist_b);
     return 0;
 }
 

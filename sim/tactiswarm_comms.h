@@ -26,9 +26,13 @@ TS_HD static inline int ts_comms_agent_net_id(const TSEnv *env, int agent_idx) {
     return team * 2 + ((slot >= 6) ? 1 : 0);
 }
 
-TS_HD static inline float ts_comms_round_anchor(float coord) {
+TS_HD static inline float ts_comms_round_anchor_dim(float coord, int max_dim) {
     float c = floorf(coord / TS_VOICE_ANCHOR_CELL) * TS_VOICE_ANCHOR_CELL + 0.5f * TS_VOICE_ANCHOR_CELL;
-    return clampf(c, 2.0f, (float)TS_MAP_W - 2.0f);
+    return clampf(c, 2.0f, (float)max_dim - 2.0f);
+}
+
+TS_HD static inline float ts_comms_round_anchor(float coord, int is_y) {
+    return ts_comms_round_anchor_dim(coord, is_y ? TS_MAP_H : TS_MAP_W);
 }
 
 TS_HD static inline uint16_t ts_comms_subject_key(uint8_t kind, float ax, float ay, uint8_t payload) {
@@ -48,8 +52,10 @@ TS_HD static inline uint16_t ts_comms_subject_key(uint8_t kind, float ax, float 
         default: {
             int cx = (int)floorf(ax / TS_VOICE_ANCHOR_CELL);
             int cy = (int)floorf(ay / TS_VOICE_ANCHOR_CELL);
-            if (cx < 0) cx = 0; else if (cx > 15) cx = 15;
-            if (cy < 0) cy = 0; else if (cy > 15) cy = 15;
+            const int max_cx = (TS_MAP_W / 4) - 1;
+            const int max_cy = (TS_MAP_H / 4) - 1;
+            if (cx < 0) cx = 0; else if (cx > max_cx) cx = max_cx;
+            if (cy < 0) cy = 0; else if (cy > max_cy) cy = max_cy;
             return (uint16_t)(((uint32_t)cx << 8) | (uint32_t)cy);
         }
     }
@@ -292,8 +298,9 @@ TS_HD TS_NOINLINE static float ts_comms_aim_ray(
             d = te;
         }
     }
-    *out_x = clampf(a->x + ca * d, 1.5f, (float)TS_MAP_W - 1.5f);
-    *out_y = clampf(a->y + sa * d, 1.5f, (float)TS_MAP_H - 1.5f);
+    const float dim_f = (float)ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+    *out_x = clampf(a->x + ca * d, 1.5f, dim_f - 1.5f);
+    *out_y = clampf(a->y + sa * d, 1.5f, dim_f - 1.5f);
     return d;
 }
 
@@ -972,8 +979,9 @@ TS_HD TS_NOINLINE static void ts_comms_step_voice_net(TSEnv *env, const uint8_t 
                     if (dx * dx + dy * dy <= TS_VOICE_DIRECT_RANGE * TS_VOICE_DIRECT_RANGE &&
                         has_los_z(env, a->x, a->y, ts_agent_sight_z(a),
                                   adr->x, adr->y, ts_agent_sight_z(adr), NULL, NULL)) {
-                        cand.anchor_x = ts_comms_round_anchor(cand.anchor_x);
-                        cand.anchor_y = ts_comms_round_anchor(cand.anchor_y);
+                        const int comms_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+                        cand.anchor_x = ts_comms_round_anchor_dim(cand.anchor_x, comms_dim);
+                        cand.anchor_y = ts_comms_round_anchor_dim(cand.anchor_y, comms_dim);
                         ts_comms_push_rx_call(env, (int)addressee, &cand, 1);
                         ts_comms_emit_voice_sound(env, i, team);
                         env->comms.last_outcome[i] = TS_OUTCOME_DELIVERED;
@@ -1057,8 +1065,9 @@ TS_HD TS_NOINLINE static void ts_comms_step_voice_net(TSEnv *env, const uint8_t 
                 TSCallPayload deliv = net->active_call;
                 float raw_ax = deliv.anchor_x;
                 float raw_ay = deliv.anchor_y;
-                deliv.anchor_x = ts_comms_round_anchor(raw_ax);
-                deliv.anchor_y = ts_comms_round_anchor(raw_ay);
+                const int comms_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+                deliv.anchor_x = ts_comms_round_anchor_dim(raw_ax, comms_dim);
+                deliv.anchor_y = ts_comms_round_anchor_dim(raw_ay, comms_dim);
                 uint32_t rx_mask = 0u;
                 const float rr2 = env->spec.radio_range * env->spec.radio_range;
                 const float dr2 = TS_VOICE_DIRECT_RANGE * TS_VOICE_DIRECT_RANGE;

@@ -28,14 +28,14 @@ static_assert(TS_NAV_OBS_DIM == 32, "CUDA TS_NAV_OBS_DIM must be 32");
 static_assert(sizeof(TSCommsEvent) == 24, "CUDA TSCommsEvent must be exactly 24 bytes");
 static_assert(sizeof(TSCommsStats) == 128, "CUDA TSCommsStats must be exactly 128 bytes");
 static_assert(sizeof(TSCommsState) == 7680, "CUDA TSCommsState must be exactly 7680 bytes");
-static_assert(sizeof(TSEnv) == 30848, "CUDA TSEnv must be exactly 30848 bytes");
+static_assert(sizeof(TSEnv) == 55424, "CUDA TSEnv must be exactly 55424 bytes");
 static_assert(sizeof(TSEnv) % 64 == 0, "CUDA TSEnv must be 64-byte aligned");
 static_assert(offsetof(TSEnv, spec) == 0, "TSEnv::spec must be at offset 0 for zero-D2H spec sync");
 static_assert(offsetof(TSEnv, tiles) % 16 == 0, "TSEnv::tiles must be 16-byte aligned for uint4 shared loads");
 static_assert(sizeof(TSEvent) == 16, "CUDA TSEvent must be exactly 16 bytes");
 static_assert(sizeof(TSEpisodeStats) == 180, "CUDA TSEpisodeStats must be exactly 180 bytes");
 static_assert(TS_NUM_EVENT_KINDS == 17, "CUDA TS_NUM_EVENT_KINDS must remain 17");
-static_assert(TS_MAP_CELLS == 128 * 32, "BFS saturation bitmask assumes 32 cells per thread across 128 threads");
+static_assert(TS_MAP_CELLS == 128 * 128 && (TS_MAP_CELLS % 128 == 0), "BFS saturation handles 128 cells per thread across 128 threads");
 static_assert(TS_MAX_AGENTS <= 32, "k_batch_compute_audio_obs uses 32 threads (1 thread per agent)");
 
 struct ScopedCudaDevice {
@@ -257,8 +257,10 @@ __device__ static void observe_env_block(
     __shared__ float s_rdx[TS_MAX_AGENTS * TS_NUM_RAYS];
     __shared__ float s_rdy[TS_MAX_AGENTS * TS_NUM_RAYS];
 
-    /* 1. Coalesced 128-bit load of 4096-byte tile grid (256 threads x 16 bytes) */
-    reinterpret_cast<uint4 *>(s_tiles)[tid] = reinterpret_cast<const uint4 *>(env->tiles)[tid];
+    /* 1. Coalesced 128-bit load of TS_MAP_CELLS-byte tile grid */
+    for (int k = tid; k < (TS_MAP_CELLS / 16); k += 256) {
+        reinterpret_cast<uint4 *>(s_tiles)[k] = reinterpret_cast<const uint4 *>(env->tiles)[k];
+    }
     __syncthreads();
 
     /* 2. Parallel zeroing of output slices matching C99 observe_env */
@@ -1014,6 +1016,7 @@ __global__ void k_observe_single_env(
  * capped at 254 + interior LOW_COVER 4-neighbor pass), ~75x faster on GPU than 1 thread. */
 __device__ static void compute_single_site_bfs_block(
     const uint8_t *s_tiles,
+    int dim,
     float site_x,
     float site_y,
     float site_r,
@@ -1024,35 +1027,38 @@ __device__ static void compute_single_site_bfs_block(
 ) {
     const int tid = threadIdx.x;
     const float r2 = site_r * site_r;
+    const int max_idx = dim * TS_MAP_W;
 
     /* 1. Initialize s_dist to 255 and seed walkable cells inside site_r at distance 0 */
     if (tid == 0) *s_changed = 0;
     __syncthreads();
     for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
         uint8_t d = TS_BFS_UNREACHABLE;
-        int x = idx & (TS_MAP_W - 1);
-        int y = idx >> 6;
-        if (x >= 1 && x < TS_MAP_W - 1 && y >= 1 && y < TS_MAP_H - 1) {
-            float dx = ((float)x + 0.5f) - site_x;
-            float dy = ((float)y + 0.5f) - site_y;
-            if (dx * dx + dy * dy <= r2 && !tile_blocks_bfs_doors_open(s_tiles[idx])) {
-                d = 0u;
-                atomicExch(s_changed, 1);
+        if (idx < max_idx) {
+            int x = idx & (TS_MAP_W - 1);
+            int y = idx >> 7;
+            if (x >= 1 && x < dim - 1 && y >= 1 && y < dim - 1) {
+                float dx = ((float)x + 0.5f) - site_x;
+                float dy = ((float)y + 0.5f) - site_y;
+                if (dx * dx + dy * dy <= r2 && !tile_blocks_bfs_doors_open(s_tiles[idx])) {
+                    d = 0u;
+                    atomicExch(s_changed, 1);
+                }
             }
         }
         s_dist[idx] = d;
     }
     __syncthreads();
 
-    /* Fallback if no walkable cell fell inside site_r (mirrors C99 lines 3902-3912) */
+    /* Fallback if no walkable cell fell inside site_r (mirrors C99 compute_single_site_bfs_with_q) */
     if (*s_changed == 0) {
         if (tid == 0) {
             int sx = (int)floorf(site_x);
             int sy = (int)floorf(site_y);
             if (sx < 1) sx = 1;
-            if (sx > TS_MAP_W - 2) sx = TS_MAP_W - 2;
+            if (sx > dim - 2) sx = dim - 2;
             if (sy < 1) sy = 1;
-            if (sy > TS_MAP_H - 2) sy = TS_MAP_H - 2;
+            if (sy > dim - 2) sy = dim - 2;
             s_dist[sy * TS_MAP_W + sx] = 0u;
         }
         __syncthreads();
@@ -1067,11 +1073,11 @@ __device__ static void compute_single_site_bfs_block(
         const uint8_t nxt_d = (uint8_t)(level + 1u);
         int local_changed = 0;
 
-        for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
+        for (int idx = tid; idx < max_idx; idx += 128) {
             if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
             int x = idx & (TS_MAP_W - 1);
-            int y = idx >> 6;
-            if (x < 1 || x >= TS_MAP_W - 1 || y < 1 || y >= TS_MAP_H - 1) continue;
+            int y = idx >> 7;
+            if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
             if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
             if (s_dist[idx + 1] == cur_d ||
                 s_dist[idx - 1] == cur_d ||
@@ -1089,37 +1095,50 @@ __device__ static void compute_single_site_bfs_block(
     }
 
     /* If any frontier remained at level 254, saturate remaining reachable interior cells to 254.
-     * Two-phase register-buffered expansion (32 cells/thread -> 32-bit mask) avoids shared-memory
+     * Two-phase register-buffered expansion (128 cells/thread -> 4 x 32-bit masks) avoids shared-memory
      * read/write races and handles arbitrary maze path lengths up to TS_MAP_CELLS. */
     if (*s_changed != 0) {
+        constexpr int MASK_WORDS = (TS_MAP_CELLS / 128) / 32;
         for (int pass = 0; pass < TS_MAP_CELLS; ++pass) {
             if (tid == 0) *s_changed = 0;
             __syncthreads();
-            uint32_t mark_mask = 0u;
-            for (int bit = 0; bit < 32; ++bit) {
-                int idx = tid + bit * 128;
-                if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
-                int x = idx & (TS_MAP_W - 1);
-                int y = idx >> 6;
-                if (x < 1 || x >= TS_MAP_W - 1 || y < 1 || y >= TS_MAP_H - 1) continue;
-                if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                if (s_dist[idx + 1] == 254u ||
-                    s_dist[idx - 1] == 254u ||
-                    s_dist[idx + TS_MAP_W] == 254u ||
-                    s_dist[idx - TS_MAP_W] == 254u) {
-                    mark_mask |= (1u << bit);
+            uint32_t mark_mask[MASK_WORDS];
+            #pragma unroll 1
+            for (int w = 0; w < MASK_WORDS; ++w) mark_mask[w] = 0u;
+            #pragma unroll 1
+            for (int w = 0; w < MASK_WORDS; ++w) {
+                #pragma unroll 1
+                for (int bit = 0; bit < 32; ++bit) {
+                    int idx = tid + (w * 32 + bit) * 128;
+                    if (idx >= max_idx) break;
+                    if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
+                    int x = idx & (TS_MAP_W - 1);
+                    int y = idx >> 7;
+                    if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
+                    if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
+                    if (s_dist[idx + 1] == 254u ||
+                        s_dist[idx - 1] == 254u ||
+                        s_dist[idx + TS_MAP_W] == 254u ||
+                        s_dist[idx - TS_MAP_W] == 254u) {
+                        mark_mask[w] |= (1u << bit);
+                    }
                 }
             }
             __syncthreads();
-            if (mark_mask != 0u) {
-                uint32_t m = mark_mask;
-                while (m != 0u) {
-                    int bit = __ffs((int)m) - 1;
-                    s_dist[tid + bit * 128] = 254u;
-                    m &= (m - 1u);
+            int any = 0;
+            #pragma unroll 1
+            for (int w = 0; w < MASK_WORDS; ++w) {
+                uint32_t m = mark_mask[w];
+                if (m != 0u) {
+                    any = 1;
+                    while (m != 0u) {
+                        int bit = __ffs((int)m) - 1;
+                        s_dist[tid + (w * 32 + bit) * 128] = 254u;
+                        m &= (m - 1u);
+                    }
                 }
-                atomicExch(s_changed, 1);
             }
+            if (any) atomicExch(s_changed, 1);
             __syncthreads();
             if (*s_changed == 0) break;
         }
@@ -1127,11 +1146,11 @@ __device__ static void compute_single_site_bfs_block(
 
     /* 3. Parallel LOW_COVER pass: min of valid non-LOW_COVER 4-neighbors < 255 + 1 */
     if (!smooth_nav) {
-        for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
+        for (int idx = tid; idx < max_idx; idx += 128) {
             if (s_tiles[idx] != TS_TILE_LOW_COVER) continue;
             int x = idx & (TS_MAP_W - 1);
-            int y = idx >> 6;
-            if (x < 1 || x >= TS_MAP_W - 1 || y < 1 || y >= TS_MAP_H - 1) continue;
+            int y = idx >> 7;
+            if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
             uint8_t min_n = TS_BFS_UNREACHABLE;
             const int nidxs[4] = { idx + 1, idx - 1, idx + TS_MAP_W, idx - TS_MAP_W };
             for (int k = 0; k < 4; ++k) {
@@ -1147,7 +1166,7 @@ __device__ static void compute_single_site_bfs_block(
         __syncthreads();
     }
 
-    /* 4. Coalesced 128-bit store s_dist -> out_dist (128 threads x 2 uint4 = 4096 bytes) */
+    /* 4. Coalesced 128-bit store s_dist -> out_dist */
     for (int k = tid; k < (TS_MAP_CELLS / 16); k += 128) {
         reinterpret_cast<uint4 *>(out_dist)[k] = reinterpret_cast<const uint4 *>(s_dist)[k];
     }
@@ -1176,6 +1195,7 @@ __global__ void k_batch_update_nav_cache(
     for (int e = blockIdx.x; e < n_envs; e += gridDim.x) {
         const uint32_t e_flags = envs[e].spec.rule_flags;
         const int smooth_nav = ((e_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
+        const int e_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&envs[e].spec));
         bool do_static = (need_static_tiles != 0) && (
             static_dirty == nullptr ||
             static_dirty[e] != 0u ||
@@ -1264,8 +1284,8 @@ __global__ void k_batch_update_nav_cache(
             if (out_site_bfs != nullptr && (do_bfs || do_static)) {
                 uint8_t *da = &out_site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
                 uint8_t *db = da + TS_MAP_CELLS;
-                compute_single_site_bfs_block(s_tiles, s_site_params[0], s_site_params[1], s_site_params[2], smooth_nav, s_dist, &s_changed, da);
-                compute_single_site_bfs_block(s_tiles, s_site_params[3], s_site_params[4], s_site_params[5], smooth_nav, s_dist, &s_changed, db);
+                compute_single_site_bfs_block(s_tiles, e_dim, s_site_params[0], s_site_params[1], s_site_params[2], smooth_nav, s_dist, &s_changed, da);
+                compute_single_site_bfs_block(s_tiles, e_dim, s_site_params[3], s_site_params[4], s_site_params[5], smooth_nav, s_dist, &s_changed, db);
             }
             if (tid == 0) {
                 if (static_dirty != nullptr) static_dirty[e] = 0u;
@@ -1280,8 +1300,8 @@ __global__ void k_batch_update_nav_cache(
             __syncthreads();
             uint8_t *da = &out_site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
             uint8_t *db = da + TS_MAP_CELLS;
-            compute_single_site_bfs_block(s_tiles, env->site_a_x, env->site_a_y, env->site_a_r, smooth_nav, s_dist, &s_changed, da);
-            compute_single_site_bfs_block(s_tiles, env->site_b_x, env->site_b_y, env->site_b_r, smooth_nav, s_dist, &s_changed, db);
+            compute_single_site_bfs_block(s_tiles, e_dim, env->site_a_x, env->site_a_y, env->site_a_r, smooth_nav, s_dist, &s_changed, da);
+            compute_single_site_bfs_block(s_tiles, e_dim, env->site_b_x, env->site_b_y, env->site_b_r, smooth_nav, s_dist, &s_changed, db);
             if (tid == 0 && bfs_dirty != nullptr) bfs_dirty[e] = 0u;
             __syncthreads();
         }
@@ -1303,13 +1323,13 @@ __global__ void k_batch_compute_rollout_extras(
     if (e >= n_envs) return;
     const int tid = threadIdx.x;
 
+    const TSEnv *env = &envs[e];
+    const float dim_f = (float)ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
     const float max_clear = 8.0f;
     const float inv_clear = 1.0f / 8.0f;
     const float flag_dist = 4.0f;
-    const float lane_y1 = (float)TS_MAP_H * (1.0f / 3.0f);
-    const float lane_y2 = (float)TS_MAP_H * (2.0f / 3.0f);
-
-    const TSEnv *env = &envs[e];
+    const float lane_y1 = dim_f * (1.0f / 3.0f);
+    const float lane_y2 = dim_f * (2.0f / 3.0f);
     const uint8_t *bfs_a = &site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
     const uint8_t *bfs_b = bfs_a + TS_MAP_CELLS;
     const int n_agents = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
@@ -1714,8 +1734,8 @@ __device__ static void slam_update_agent_warp(
         return;
     }
 
-    __shared__ uint32_t s_clr[TS_SLAM_CELLS];
-    __shared__ uint32_t s_wall[TS_SLAM_CELLS];
+    __shared__ uint64_t s_clr[TS_SLAM_CELLS];
+    __shared__ uint64_t s_wall[TS_SLAM_CELLS];
     __shared__ float s_rdx[TS_NUM_RAYS];
     __shared__ float s_rdy[TS_NUM_RAYS];
     __shared__ float s_eye_x;
@@ -1725,8 +1745,8 @@ __device__ static void slam_update_agent_warp(
     __shared__ int s_blind;
 
     for (int c = lane; c < TS_SLAM_CELLS; c += 32) {
-        s_clr[c] = 0u;
-        s_wall[c] = 0u;
+        s_clr[c] = 0ULL;
+        s_wall[c] = 0ULL;
     }
 
     const TSAgent *a = &env->agents[i];
@@ -1738,7 +1758,7 @@ __device__ static void slam_update_agent_warp(
         s_eye_x = ex;
         s_eye_y = ey;
         s_eff_vr = compute_eff_vision_range(env, a);
-        s_own_c = ts_slam_own_cell(a);
+        s_own_c = ts_slam_own_cell(a, ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec)));
         s_blind = (a->blind_ticks > 0u) ? 1 : 0;
         if (!s_blind) {
             ts_slam_compute_ray_dirs(env, a, s_rdx, s_rdy);
@@ -1820,21 +1840,26 @@ __global__ void k_batch_compute_region_bfs(
     if (tid == 0) s_changed = 0;
     __syncthreads();
 
+    const int dim = ts_map_logical_dim(ts_resolve_map_id_impl(&envs[e].spec));
+    const int reg_sz = dim / 4;
+    const int max_idx = dim * TS_MAP_W;
     const int ry = r >> 2;
     const int rx = r & 3;
-    const int x0 = (rx * 16 < 1) ? 1 : (rx * 16);
-    const int x1 = (rx * 16 + 15 > TS_MAP_W - 2) ? (TS_MAP_W - 2) : (rx * 16 + 15);
-    const int y0 = (ry * 16 < 1) ? 1 : (ry * 16);
-    const int y1 = (ry * 16 + 15 > TS_MAP_H - 2) ? (TS_MAP_H - 2) : (ry * 16 + 15);
+    const int x0 = (rx * reg_sz < 1) ? 1 : (rx * reg_sz);
+    const int x1 = (rx * reg_sz + reg_sz - 1 > dim - 2) ? (dim - 2) : (rx * reg_sz + reg_sz - 1);
+    const int y0 = (ry * reg_sz < 1) ? 1 : (ry * reg_sz);
+    const int y1 = (ry * reg_sz + reg_sz - 1 > dim - 2) ? (dim - 2) : (ry * reg_sz + reg_sz - 1);
 
     /* 1. Initialize s_dist to 255 and seed interior walkable cells of region r at dist 0 */
     for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
         uint8_t d = TS_BFS_UNREACHABLE;
-        int x = idx & (TS_MAP_W - 1);
-        int y = idx >> 6;
-        if (x >= x0 && x <= x1 && y >= y0 && y <= y1 && !tile_blocks_bfs_doors_open(s_tiles[idx])) {
-            d = 0u;
-            atomicExch(&s_changed, 1);
+        if (idx < max_idx) {
+            int x = idx & (TS_MAP_W - 1);
+            int y = idx >> 7;
+            if (x >= x0 && x <= x1 && y >= y0 && y <= y1 && !tile_blocks_bfs_doors_open(s_tiles[idx])) {
+                d = 0u;
+                atomicExch(&s_changed, 1);
+            }
         }
         s_dist[idx] = d;
     }
@@ -1859,11 +1884,11 @@ __global__ void k_batch_compute_region_bfs(
             const uint8_t nxt_d = (uint8_t)(level + 1u);
             int local_changed = 0;
 
-            for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
+            for (int idx = tid; idx < max_idx; idx += 128) {
                 if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
                 int x = idx & (TS_MAP_W - 1);
-                int y = idx >> 6;
-                if (x < 1 || x >= TS_MAP_W - 1 || y < 1 || y >= TS_MAP_H - 1) continue;
+                int y = idx >> 7;
+                if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
                 if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
                 if (s_dist[idx + 1] == cur_d ||
                     s_dist[idx - 1] == cur_d ||
@@ -1882,34 +1907,47 @@ __global__ void k_batch_compute_region_bfs(
 
         /* Saturate remaining reachable cells at distance 254 if frontier reached level 254 */
         if (s_changed != 0) {
+            constexpr int MASK_WORDS = (TS_MAP_CELLS / 128) / 32;
             for (int pass = 0; pass < TS_MAP_CELLS; ++pass) {
                 if (tid == 0) s_changed = 0;
                 __syncthreads();
-                uint32_t mark_mask = 0u;
-                for (int bit = 0; bit < 32; ++bit) {
-                    int idx = tid + bit * 128;
-                    if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
-                    int x = idx & (TS_MAP_W - 1);
-                    int y = idx >> 6;
-                    if (x < 1 || x >= TS_MAP_W - 1 || y < 1 || y >= TS_MAP_H - 1) continue;
-                    if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                    if (s_dist[idx + 1] == 254u ||
-                        s_dist[idx - 1] == 254u ||
-                        s_dist[idx + TS_MAP_W] == 254u ||
-                        s_dist[idx - TS_MAP_W] == 254u) {
-                        mark_mask |= (1u << bit);
+                uint32_t mark_mask[MASK_WORDS];
+                #pragma unroll 1
+                for (int w = 0; w < MASK_WORDS; ++w) mark_mask[w] = 0u;
+                #pragma unroll 1
+                for (int w = 0; w < MASK_WORDS; ++w) {
+                    #pragma unroll 1
+                    for (int bit = 0; bit < 32; ++bit) {
+                        int idx = tid + (w * 32 + bit) * 128;
+                        if (idx >= max_idx) break;
+                        if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
+                        int x = idx & (TS_MAP_W - 1);
+                        int y = idx >> 7;
+                        if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
+                        if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
+                        if (s_dist[idx + 1] == 254u ||
+                            s_dist[idx - 1] == 254u ||
+                            s_dist[idx + TS_MAP_W] == 254u ||
+                            s_dist[idx - TS_MAP_W] == 254u) {
+                            mark_mask[w] |= (1u << bit);
+                        }
                     }
                 }
                 __syncthreads();
-                if (mark_mask != 0u) {
-                    uint32_t m = mark_mask;
-                    while (m != 0u) {
-                        int bit = __ffs((int)m) - 1;
-                        s_dist[tid + bit * 128] = 254u;
-                        m &= (m - 1u);
+                int any = 0;
+                #pragma unroll 1
+                for (int w = 0; w < MASK_WORDS; ++w) {
+                    uint32_t m = mark_mask[w];
+                    if (m != 0u) {
+                        any = 1;
+                        while (m != 0u) {
+                            int bit = __ffs((int)m) - 1;
+                            s_dist[tid + (w * 32 + bit) * 128] = 254u;
+                            m &= (m - 1u);
+                        }
                     }
-                    atomicExch(&s_changed, 1);
                 }
+                if (any) atomicExch(&s_changed, 1);
                 __syncthreads();
                 if (s_changed == 0) break;
             }
@@ -1917,11 +1955,11 @@ __global__ void k_batch_compute_region_bfs(
 
         /* 3. Parallel LOW_COVER pass: min of valid non-LOW_COVER 4-neighbors < 255 + 1 */
         if (!smooth_nav) {
-            for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
+            for (int idx = tid; idx < max_idx; idx += 128) {
                 if (s_tiles[idx] != TS_TILE_LOW_COVER) continue;
                 int x = idx & (TS_MAP_W - 1);
-                int y = idx >> 6;
-                if (x < 1 || x >= TS_MAP_W - 1 || y < 1 || y >= TS_MAP_H - 1) continue;
+                int y = idx >> 7;
+                if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
                 uint8_t min_n = TS_BFS_UNREACHABLE;
                 const int nidxs[4] = { idx + 1, idx - 1, idx + TS_MAP_W, idx - TS_MAP_W };
                 for (int k = 0; k < 4; ++k) {

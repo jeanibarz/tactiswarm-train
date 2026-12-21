@@ -54,8 +54,9 @@ from .contract import (
     TSEpisodeStats,
     TSEvent,
     TSMutatorSpec,
+    map_dims,
 )
-from .env import BFS_UNREACHABLE, COMMS_EVENT_DTYPE, EVENT_DTYPE, _TS_ENV_STRIDE, preset_mutator
+from .env import BFS_UNREACHABLE, COMMS_EVENT_DTYPE, EVENT_DTYPE, _TS_ENV_STRIDE, preset_mutator, resolve_map_id
 
 _CUDA_LIB: ctypes.CDLL | None = None
 _CUDA_LIB_PATH = Path(__file__).resolve().parent / "libtactiswarm_cuda.so"
@@ -1468,7 +1469,7 @@ class TactiSwarmCudaVecEnv:
         return out
 
     def get_map_tiles(self, env_idx: int = 0) -> np.ndarray:
-        """Copy (64, 64) uint8 tile map for env_idx from GPU."""
+        """Copy (MAP_H, MAP_W) uint8 tile map for env_idx from GPU."""
         batch = self._ensure_open()
         if env_idx < 0 or env_idx >= self.n_envs:
             raise IndexError(f"env_idx {env_idx} out of range [0, {self.n_envs})")
@@ -1476,6 +1477,12 @@ class TactiSwarmCudaVecEnv:
         rc = self._lib.ts_cuda_get_map_tiles(batch, int(env_idx), _u8_ptr(tiles), self._stream_ptr())
         _check_rc(rc, "ts_cuda_get_map_tiles")
         return tiles
+
+    def get_logical_map_tiles(self, env_idx: int = 0) -> np.ndarray:
+        """Return active logical ``(map_h, map_w)`` uint8 tile map cropped from ``(MAP_H, MAP_W)``."""
+        tiles = self.get_map_tiles(env_idx)
+        w, h = map_dims(resolve_map_id(self._specs[env_idx]))
+        return np.ascontiguousarray(tiles[:h, :w])
 
     def get_events(self) -> tuple[np.ndarray, np.ndarray]:
         """Copy this tick's privileged CTDE events ``(events [N, MAX_EVENTS], counts [N])`` from GPU."""

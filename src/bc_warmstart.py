@@ -2287,6 +2287,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         | (int(RULE_DYNAMIC_MOVEMENT) if dynamic_movement_arg else 0)
     )
     rule_flags_clear = 0
+    for bit in (
+        RULE_BALANCED_SPAWNS,
+        RULE_TACTICAL_REALISM,
+        RULE_LIVE_SWEPT_NAV,
+        RULE_SMOOTH_NAV,
+        RULE_FINE_AIM,
+        RULE_SMOKE_CQB_LOS,
+        RULE_AMMO_CQB,
+    ):
+        if (rule_flags_or & int(bit)) == 0:
+            rule_flags_clear |= int(bit)
     if not he_grenades_arg:
         rule_flags_or &= ~int(RULE_HE_GRENADES)
         rule_flags_clear |= int(RULE_HE_GRENADES)

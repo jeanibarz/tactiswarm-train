@@ -52,6 +52,7 @@ from sim.contract import (
     NUM_MOVE_DIRS,
     NUM_RAYS,
     NUM_STANCE_ACTS,
+    OBS_POS_SCALE,
     POSTURE_ACT_CROUCH,
     POSTURE_ACT_KEEP,
     POSTURE_ACT_PRONE,
@@ -154,7 +155,9 @@ HEAL_ALLY_MAX_HP = np.float32(0.80)            # wounded ally HP threshold for S
 HEAL_ALLY_SEARCH_DIST = np.float32(5.5)        # Smoker buddy-heal awareness radius (meters)
 HEAL_ALLY_PAUSE_DIST = np.float32(2.4)         # pause inside buddy-heal tether range (meters)
 HEAL_ALLY_STALL_TICKS = 30                     # drop buddy heal after 30 paused ticks with no med_pool drop (>20 calm_ticks)
-HEAL_ALLY_STALL_COOLDOWN = 60                  # suppress buddy-heal retries for 60 ticks (3.0s) after a stall
+HEAL_ALLY_STALL_COOLDOWN = 60                  # initial post-stall cooldown (3.0s); doubles on consecutive stalls
+HEAL_ALLY_STALL_MAX_COOLDOWN = 960             # cap exponential backoff cooldown at 960 ticks (48.0s)
+HEAL_ALLY_STALL_MAX_SHIFT = 4                  # 60 << 4 == 960 (bounds uint8 streak & shift)
 HEAL_MED_DROP_EPS = np.float32(1e-3)           # OBS_MED_POOL drops by 0.025/tick (0.75/30.0) while healing
 # Cycle-5 smart flash discipline & ballistic shield-lead thresholds
 FLASH_TARGET_MIN_DIST = np.float32(5.5)        # min enemy/memory/sound dist for flashbang (m)
@@ -292,8 +295,8 @@ _PI = np.float32(np.pi)
 _TWO_PI = np.float32(2.0 * np.pi)
 _PI_OVER_8 = np.float32(np.pi / 8.0)
 _FOUR_OVER_PI = np.float32(4.0 / np.pi)
-_MAP_W_F = np.float32(MAP_W)
-_MAP_H_F = np.float32(MAP_H)
+_MAP_W_F = np.float32(OBS_POS_SCALE)
+_MAP_H_F = np.float32(OBS_POS_SCALE)
 _INF_D2 = np.float32(1e12)
 _FOUND_D2_THRESH = np.float32(1e11)
 _DEG_9 = np.float32(np.deg2rad(9.0))
@@ -309,6 +312,7 @@ _CQB_PISTOL_MAX_RANGE = np.float32(18.0)
 _CQB_MELEE_RANGE = np.float32(2.05)
 _CQB_MELEE_BLIND_RANGE = np.float32(1.50)
 _CQB_BACKSTAB_DOT = np.float32(0.70)
+_NAV_MAX_CLEAR_M = np.float32(8.0)
 
 # Hoisted scalar constants to avoid per-tick np.float32 / np.uint8 wrapper allocations
 _F0 = np.float32(0.0)
@@ -392,6 +396,8 @@ _ALLY_LOF_DEFAULT_LAT_N = np.float32(0.85 / 32.0)
 _U8_0 = np.uint8(0)
 _U8_1 = np.uint8(1)
 _U8_2 = np.uint8(2)
+_U16_0 = np.uint16(0)
+_U16_1 = np.uint16(1)
 _STALL_WRAP_AT = np.uint8(32)
 _STALL_WRAP_TO = np.uint8(16)
 
@@ -1903,6 +1909,35 @@ def _apply_dyn_evade(
     return np.where(want, ACT_EVADE, stance_acts).astype(np.uint8)
 
 
+def _enemy_blocked_by_nav_low_cover(
+    enemy_vis: _NearestToken,
+    nav_obs: np.ndarray | None,
+    aim_cos: np.ndarray | None,
+    aim_sin: np.ndarray | None,
+) -> np.ndarray | None:
+    """Return bool mask where honest-view ``nav_obs`` shows ``LOW_COVER`` closer than ``enemy_vis``.
+
+    ``nav_obs[0..7]`` holds ego-relative move-clearance normalized over 8.0 m and
+    ``nav_obs[8..15]`` flags ``TS_TILE_LOW_COVER`` (1.0) within 4.0 m. Checking
+    ``flag_k > 0.75`` avoids false positives on allies (0.0 under
+    ``LIVE_SWEPT_NAV | SMOOTH_NAV``) and doors (0.5, which already block vision).
+    When ``nav_obs`` is unavailable there is no directional honest-view
+    ``LOW_COVER`` signal (``ray_obs`` ignores ``LOW_COVER``), so return ``None``.
+    """
+    if nav_obs is None or aim_cos is None or aim_sin is None or nav_obs.shape[-1] < 16:
+        return None
+    inv_d = _F1 / np.maximum(enemy_vis.dist, _F1E_6)
+    ex = enemy_vis.dx * inv_d
+    ey = enemy_vis.dy * inv_d
+    e_fwd = ex * aim_cos + ey * aim_sin
+    e_right = -ex * aim_sin + ey * aim_cos
+    dots = e_fwd[..., None] * _EGO_COS_F32 + e_right[..., None] * _EGO_SIN_F32
+    k_best = np.argmax(dots, axis=-1)
+    clr_k = np.take_along_axis(nav_obs[..., :8], k_best[..., None], axis=-1)[..., 0]
+    flag_k = np.take_along_axis(nav_obs[..., 8:16], k_best[..., None], axis=-1)[..., 0]
+    return (flag_k > np.float32(0.75)) & ((clr_k * _NAV_MAX_CLEAR_M) < (enemy_vis.dist - _F001))
+
+
 def _apply_ammo_cqb_decisions(
     self_obs: np.ndarray,
     move_dirs: np.ndarray,
@@ -1919,6 +1954,10 @@ def _apply_ammo_cqb_decisions(
     smoker_suppress_fire: np.ndarray,
     base_can_fire: np.ndarray,
     want_sprint: np.ndarray,
+    *,
+    nav_obs: np.ndarray | None = None,
+    aim_cos: np.ndarray | None = None,
+    aim_sin: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Opt-in RFC #128 Slice C2b ammo-economy, sidearm toggle, and opportunistic quick-knife."""
     is_pistol = self_obs[..., OBS_IS_PISTOL] > _F05
@@ -1998,7 +2037,11 @@ def _apply_ammo_cqb_decisions(
                 trigger = trigger | (((~has_shotgun) | is_pistol) & (enemy_vis.attr11 <= _F045))
             want_melee = melee_base & trigger
             if want_melee.any():
-                stance_out = np.where(want_melee, ACT_MELEE, stance_out)
+                blocked_lc = _enemy_blocked_by_nav_low_cover(enemy_vis, nav_obs, aim_cos, aim_sin)
+                if blocked_lc is not None:
+                    want_melee = want_melee & (~blocked_lc)
+                if want_melee.any():
+                    stance_out = np.where(want_melee, ACT_MELEE, stance_out)
 
     # 4) Smart Sidearm Toggle (ACT_SWITCH_SIDEARM = 6)
     switch_elig = (~draw_active) & (~vaulting) & (~he_dodge)
@@ -2631,7 +2674,8 @@ class ScriptedSquadBot:
         self._last_time: np.ndarray | None = None        # [N, T] float32
         self._stall_ticks: np.ndarray | None = None      # [N, T] uint8
         self._heal_stall_ticks: np.ndarray | None = None # [N, T] uint8 (paused ticks without OBS_MED_POOL drop)
-        self._heal_cooldown: np.ndarray | None = None    # [N, T] uint8 (post-stall buddy-heal retry backoff)
+        self._heal_cooldown: np.ndarray | None = None    # [N, T] uint16 (post-stall buddy-heal retry backoff)
+        self._heal_stall_streak: np.ndarray | None = None # [N, T] uint8 (consecutive stalls since last med_pool drop)
         self._heal_prev_paused: np.ndarray | None = None # [N, T] bool (paused for heal on previous tick)
         self._heal_prev_med: np.ndarray | None = None    # [N, T] float32 (previous OBS_MED_POOL value)
         self._heal_last_time: np.ndarray | None = None   # [N, T] float32 (heal-stall episode tracker)
@@ -2742,6 +2786,7 @@ class ScriptedSquadBot:
         self._stall_ticks = None
         self._heal_stall_ticks = None
         self._heal_cooldown = None
+        self._heal_stall_streak = None
         self._heal_prev_paused = None
         self._heal_prev_med = None
         self._heal_last_time = None
@@ -2795,6 +2840,8 @@ class ScriptedSquadBot:
                 self._heal_stall_ticks[done] = 0
                 if self._heal_cooldown is not None:
                     self._heal_cooldown[done] = 0
+                if self._heal_stall_streak is not None:
+                    self._heal_stall_streak[done] = 0
                 if self._heal_prev_paused is not None:
                     self._heal_prev_paused[done] = False
                 if self._heal_prev_med is not None:
@@ -3128,7 +3175,8 @@ class ScriptedSquadBot:
                 or self._heal_stall_ticks.shape != (n_batch, team_size)
             ):
                 self._heal_stall_ticks = np.zeros((n_batch, team_size), dtype=np.uint8)
-                self._heal_cooldown = np.zeros((n_batch, team_size), dtype=np.uint8)
+                self._heal_cooldown = np.zeros((n_batch, team_size), dtype=np.uint16)
+                self._heal_stall_streak = np.zeros((n_batch, team_size), dtype=np.uint8)
                 self._heal_prev_paused = np.zeros((n_batch, team_size), dtype=bool)
                 self._heal_prev_med = np.full((n_batch, team_size), _FM1, dtype=np.float32)
                 self._heal_last_time = np.full((n_batch, team_size), _FM1, dtype=np.float32)
@@ -3158,7 +3206,8 @@ class ScriptedSquadBot:
                 return arr
 
             self._heal_stall_ticks = _grow_h(self._heal_stall_ticks, np.uint8, 0)
-            self._heal_cooldown = _grow_h(self._heal_cooldown, np.uint8, 0)
+            self._heal_cooldown = _grow_h(self._heal_cooldown, np.uint16, 0)
+            self._heal_stall_streak = _grow_h(self._heal_stall_streak, np.uint8, 0)
             self._heal_prev_paused = _grow_h(self._heal_prev_paused, bool, False)
             self._heal_prev_med = _grow_h(self._heal_prev_med, np.float32, _FM1)
             self._heal_last_time = _grow_h(self._heal_last_time, np.float32, _FM1)
@@ -3184,8 +3233,10 @@ class ScriptedSquadBot:
 
         If a Smoker pauses beside a wounded ally for ``HEAL_ALLY_STALL_TICKS`` consecutive
         ticks without ``OBS_MED_POOL`` decreasing (e.g. ally is behind a wall, closed door,
-        or cover after #542), drop ``want_heal`` for ``HEAL_ALLY_STALL_COOLDOWN`` ticks so
-        the bot resumes normal navigation. Any real ``OBS_MED_POOL`` drop clears both timers.
+        or cover after #542), drop ``want_heal`` with exponential cooldown backoff
+        (``HEAL_ALLY_STALL_COOLDOWN`` doubling up to ``HEAL_ALLY_STALL_MAX_COOLDOWN``) so
+        a stationary blocked pair stops repeating a 30/60 pause cycle. Any real
+        ``OBS_MED_POOL`` drop clears stall, cooldown, and backoff streak immediately.
         """
         n, t = nav_dx.shape
         if n == 0 or self_obs.shape[-1] <= OBS_MED_POOL:
@@ -3213,17 +3264,20 @@ class ScriptedSquadBot:
             if idx is None:
                 stall = self._heal_stall_ticks
                 cooldown = self._heal_cooldown
+                streak = self._heal_stall_streak
                 prev_paused = self._heal_prev_paused
                 prev_med = self._heal_prev_med
                 last_time = self._heal_last_time
             else:
                 stall = self._heal_stall_ticks[idx]
                 cooldown = self._heal_cooldown[idx]
+                streak = self._heal_stall_streak[idx]
                 prev_paused = self._heal_prev_paused[idx]
                 prev_med = self._heal_prev_med[idx]
                 last_time = self._heal_last_time[idx]
             assert (
                 cooldown is not None
+                and streak is not None
                 and prev_paused is not None
                 and prev_med is not None
                 and last_time is not None
@@ -3237,7 +3291,8 @@ class ScriptedSquadBot:
             if first_init.any() or reset_ep.any():
                 clr = first_init | reset_ep
                 stall = np.where(clr, _U8_0, stall)
-                cooldown = np.where(clr, _U8_0, cooldown)
+                cooldown = np.where(clr, _U16_0, cooldown)
+                streak = np.where(clr, _U8_0, streak)
                 prev_paused = np.where(clr, False, prev_paused)
                 prev_med = np.where(clr, cur_med, prev_med)
                 last_time = np.where(clr, cur_time, last_time)
@@ -3247,19 +3302,29 @@ class ScriptedSquadBot:
                     time_advanced & (prev_med >= _F0) & (cur_med < (prev_med - HEAL_MED_DROP_EPS))
                 )
                 inc_stall = time_advanced & (~med_dropped) & prev_paused
-                dec_cd = time_advanced & (~med_dropped) & (~prev_paused) & (cooldown > _U8_0)
+                dec_cd = time_advanced & (~med_dropped) & (~prev_paused) & (cooldown > _U16_0)
                 clr_stall = time_advanced & (~med_dropped) & (~prev_paused) & (~dec_cd)
 
                 if med_dropped.any():
                     stall = np.where(med_dropped, _U8_0, stall)
-                    cooldown = np.where(med_dropped, _U8_0, cooldown)
+                    cooldown = np.where(med_dropped, _U16_0, cooldown)
+                    streak = np.where(med_dropped, _U8_0, streak)
                 if inc_stall.any():
                     nxt_stall = stall + _U8_1
                     trip = inc_stall & (nxt_stall >= np.uint8(HEAL_ALLY_STALL_TICKS))
                     stall = np.where(trip, _U8_0, np.where(inc_stall, nxt_stall, stall))
-                    cooldown = np.where(trip, np.uint8(HEAL_ALLY_STALL_COOLDOWN), cooldown)
+                    if trip.any():
+                        cd_backoff = np.minimum(
+                            np.uint16(HEAL_ALLY_STALL_COOLDOWN) << streak.astype(np.uint16),
+                            np.uint16(HEAL_ALLY_STALL_MAX_COOLDOWN),
+                        ).astype(np.uint16, copy=False)
+                        cooldown = np.where(trip, cd_backoff, cooldown)
+                        nxt_streak = np.minimum(
+                            streak + _U8_1, np.uint8(HEAL_ALLY_STALL_MAX_SHIFT)
+                        )
+                        streak = np.where(trip, nxt_streak, streak)
                 if dec_cd.any():
-                    cooldown = np.where(dec_cd, cooldown - _U8_1, cooldown)
+                    cooldown = np.where(dec_cd, cooldown - _U16_1, cooldown)
                 if clr_stall.any():
                     stall = np.where(clr_stall, _U8_0, stall)
 
@@ -3270,18 +3335,20 @@ class ScriptedSquadBot:
                 if idx is None:
                     self._heal_stall_ticks = stall
                     self._heal_cooldown = cooldown
+                    self._heal_stall_streak = streak
                     self._heal_prev_paused = prev_paused
                     self._heal_prev_med = prev_med
                     self._heal_last_time = last_time
                 else:
                     self._heal_stall_ticks[idx] = stall
                     self._heal_cooldown[idx] = cooldown
+                    self._heal_stall_streak[idx] = streak
                     self._heal_prev_paused[idx] = prev_paused
                     self._heal_prev_med[idx] = prev_med
                     self._heal_last_time[idx] = last_time
 
-            if (cooldown > _U8_0).any():
-                heal_blocked = cooldown > _U8_0
+            if (cooldown > _U16_0).any():
+                heal_blocked = cooldown > _U16_0
 
         nav_dx, nav_dy, healing_pause = _apply_smoker_buddy_heal(
             nav_dx,
@@ -5048,6 +5115,17 @@ class RushBot(ScriptedSquadBot):
                 smoker_suppress_fire,
                 base_can_fire,
                 want_sprint,
+                nav_obs=(
+                    nav_obs_t
+                    if nav_obs_t is not None
+                    else (
+                        self._extract_team_nav_obs(obs, team, team_size)
+                        if enemy_vis.any_found
+                        else None
+                    )
+                ),
+                aim_cos=aim_cos,
+                aim_sin=aim_sin,
             )
         if he_dodge_any:
             assert he_dodge_move is not None and he_away_x is not None and he_away_y is not None
@@ -5240,8 +5318,15 @@ class SiteHoldBot(ScriptedSquadBot):
         site_dy = np.where(go_b, site_b_dy, site_a_dy)
         site_dist = np.sqrt(site_dx * site_dx + site_dy * site_dy)
         # Honest-view site axis: Red anchors on outward side (+out_u), Blue stages on approach side (-out_u)
-        out_x = (self_obs[..., OBS_X] * _MAP_W_F + site_dx) - np.float32(32.0)
-        out_y = (self_obs[..., OBS_Y] * _MAP_H_F + site_dy) - np.float32(32.0)
+        _sa_x = self_obs[..., OBS_X] * _MAP_W_F + site_a_dx
+        _sa_y = self_obs[..., OBS_Y] * _MAP_H_F + site_a_dy
+        _sb_x = self_obs[..., OBS_X] * _MAP_W_F + site_b_dx
+        _sb_y = self_obs[..., OBS_Y] * _MAP_H_F + site_b_dy
+        _is_lg = np.maximum(np.maximum(_sa_x, _sb_x), np.maximum(_sa_y, _sb_y)) > _MAP_W_F
+        _ctr_x = np.where(_is_lg, np.float32(0.5) * (_sa_x + _sb_x), np.float32(32.0))
+        _ctr_y = np.where(_is_lg, np.float32(0.5) * (_sa_y + _sb_y), np.float32(32.0))
+        out_x = (self_obs[..., OBS_X] * _MAP_W_F + site_dx) - _ctr_x
+        out_y = (self_obs[..., OBS_Y] * _MAP_H_F + site_dy) - _ctr_y
         out_len = np.hypot(out_x, out_y)
         inv_out = _F1 / np.maximum(out_len, _F1E_3)
         out_ux = np.where(out_len > _F1, out_x * inv_out, _F1)
@@ -5728,6 +5813,17 @@ class SiteHoldBot(ScriptedSquadBot):
                 smoker_suppress_fire,
                 base_can_fire,
                 want_sprint,
+                nav_obs=(
+                    nav_obs_t
+                    if nav_obs_t is not None
+                    else (
+                        self._extract_team_nav_obs(obs, team, team_size)
+                        if enemy_vis.any_found
+                        else None
+                    )
+                ),
+                aim_cos=aim_cos,
+                aim_sin=aim_sin,
             )
         if he_dodge_any:
             assert he_dodge_move is not None and he_away_x is not None and he_away_y is not None
@@ -5930,9 +6026,16 @@ class TacticalFlankBot(ScriptedSquadBot):
         site_dy = np.where(go_b, site_b_dy, site_a_dy)
         site_dist = np.sqrt(site_dx * site_dx + site_dy * site_dy)
         smoke_any = smoke_tok.any_found
-        # Honest-view outward defense axis: (site_pos - map_center(32,32)) normalized
-        out_x = (self_obs[..., OBS_X] * _MAP_W_F + site_dx) - np.float32(32.0)
-        out_y = (self_obs[..., OBS_Y] * _MAP_H_F + site_dy) - np.float32(32.0)
+        # Honest-view outward defense axis: (site_pos - map_center) normalized (32,32 on 64x64; site midpoint on large maps)
+        _sa_x = self_obs[..., OBS_X] * _MAP_W_F + site_a_dx
+        _sa_y = self_obs[..., OBS_Y] * _MAP_H_F + site_a_dy
+        _sb_x = self_obs[..., OBS_X] * _MAP_W_F + site_b_dx
+        _sb_y = self_obs[..., OBS_Y] * _MAP_H_F + site_b_dy
+        _is_lg = np.maximum(np.maximum(_sa_x, _sb_x), np.maximum(_sa_y, _sb_y)) > _MAP_W_F
+        _ctr_x = np.where(_is_lg, np.float32(0.5) * (_sa_x + _sb_x), np.float32(32.0))
+        _ctr_y = np.where(_is_lg, np.float32(0.5) * (_sa_y + _sb_y), np.float32(32.0))
+        out_x = (self_obs[..., OBS_X] * _MAP_W_F + site_dx) - _ctr_x
+        out_y = (self_obs[..., OBS_Y] * _MAP_H_F + site_dy) - _ctr_y
         out_len = np.hypot(out_x, out_y)
         inv_out = _F1 / np.maximum(out_len, _F1E_3)
         out_ux = np.where(out_len > _F1, out_x * inv_out, _F1)
@@ -6632,6 +6735,17 @@ class TacticalFlankBot(ScriptedSquadBot):
                 smoker_suppress_fire,
                 base_can_fire,
                 want_sprint,
+                nav_obs=(
+                    nav_obs_t
+                    if nav_obs_t is not None
+                    else (
+                        self._extract_team_nav_obs(obs, team, team_size)
+                        if enemy_vis.any_found
+                        else None
+                    )
+                ),
+                aim_cos=aim_cos,
+                aim_sin=aim_sin,
             )
         if he_dodge_any:
             assert he_dodge_move is not None and he_away_x is not None and he_away_y is not None
@@ -7052,8 +7166,15 @@ class AdaptiveCounterBot(ScriptedSquadBot):
         site_dist = np.sqrt(site_dx * site_dx + site_dy * site_dy)
         smoke_any = smoke_tok.any_found
 
-        out_x = (self_obs[..., OBS_X] * _MAP_W_F + site_dx) - np.float32(32.0)
-        out_y = (self_obs[..., OBS_Y] * _MAP_H_F + site_dy) - np.float32(32.0)
+        _sa_x = self_obs[..., OBS_X] * _MAP_W_F + site_a_dx
+        _sa_y = self_obs[..., OBS_Y] * _MAP_H_F + site_a_dy
+        _sb_x = self_obs[..., OBS_X] * _MAP_W_F + site_b_dx
+        _sb_y = self_obs[..., OBS_Y] * _MAP_H_F + site_b_dy
+        _is_lg = np.maximum(np.maximum(_sa_x, _sb_x), np.maximum(_sa_y, _sb_y)) > _MAP_W_F
+        _ctr_x = np.where(_is_lg, np.float32(0.5) * (_sa_x + _sb_x), np.float32(32.0))
+        _ctr_y = np.where(_is_lg, np.float32(0.5) * (_sa_y + _sb_y), np.float32(32.0))
+        out_x = (self_obs[..., OBS_X] * _MAP_W_F + site_dx) - _ctr_x
+        out_y = (self_obs[..., OBS_Y] * _MAP_H_F + site_dy) - _ctr_y
         out_len = np.hypot(out_x, out_y)
         inv_out = _F1 / np.maximum(out_len, _F1E_3)
         out_ux = np.where(out_len > _F1, out_x * inv_out, _F1)
@@ -7497,18 +7618,22 @@ class AdaptiveCounterBot(ScriptedSquadBot):
         else:
             want_util = false_nt
 
-        shield_lead = _breacher_shield_lead_mask(
-            is_breacher,
-            has_shotgun,
-            shield_hp_norm,
-            is_reloading,
-            blinded,
-            channeling,
-            red_retake,
-            team,
-            site_dist,
-            enemy_vis,
-            enemy_mem,
+        shield_lead = (
+            _breacher_shield_lead_mask(
+                is_breacher,
+                has_shotgun,
+                shield_hp_norm,
+                is_reloading,
+                blinded,
+                channeling,
+                red_retake,
+                team,
+                site_dist,
+                enemy_vis,
+                enemy_mem,
+            )
+            if shield_hp_norm is not None
+            else false_nt
         )
         sl_any = bool(shield_lead.any())
 
@@ -7640,6 +7765,17 @@ class AdaptiveCounterBot(ScriptedSquadBot):
                 smoker_suppress_fire,
                 base_can_fire,
                 want_sprint,
+                nav_obs=(
+                    nav_obs_t
+                    if nav_obs_t is not None
+                    else (
+                        self._extract_team_nav_obs(obs, team, team_size)
+                        if enemy_vis.any_found
+                        else None
+                    )
+                ),
+                aim_cos=aim_cos,
+                aim_sin=aim_sin,
             )
         if he_dodge_any:
             assert he_dodge_move is not None and he_away_x is not None and he_away_y is not None

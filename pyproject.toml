@@ -14,6 +14,7 @@ dependencies = [
 package = false
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 markers = [
     "slow: end-to-end integration tests (>10s on CPU)",
     "gpu: tests requiring CUDA GPU execution",

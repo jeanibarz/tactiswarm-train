@@ -43,7 +43,7 @@ TS_HD static inline float raycast_tiles_ex(
     float t = 0.0f;
     int hit_side = 0;
 
-    for (int iter = 0; iter < 140; ++iter) {
+    for (int iter = 0; iter < 280; ++iter) {
         if (side_x < side_y) {
             t = side_x;
             side_x += delta_x;
@@ -173,7 +173,7 @@ TS_HD static inline float ts_acoustic_occlusion_pass(
     float run_start_t = 0.0f;
     float t = 0.0f;
 
-    for (int iter = 0; iter < 140; ++iter) {
+    for (int iter = 0; iter < 280; ++iter) {
         if (side_x < side_y) {
             t = side_x;
             side_x += delta_x;
@@ -514,7 +514,7 @@ TS_HD static int low_cover_occludes_dir(
     }
 
     float t_in = 0.0f;
-    for (int iter = 0; iter < 140; ++iter) {
+    for (int iter = 0; iter < 280; ++iter) {
         float t_out = fminf(fminf(side_x, side_y), dist);
         if (tile_at(tiles, map_x, map_y) == TS_TILE_LOW_COVER) {
             float z_in = z0 + dz_per_m * t_in;
@@ -620,7 +620,7 @@ TS_HD static void ts_low_cover_min_z_dir(
     }
 
     float t_in = 0.0f;
-    for (int iter = 0; iter < 140; ++iter) {
+    for (int iter = 0; iter < 280; ++iter) {
         float t_out = fminf(fminf(side_x, side_y), dist);
         if (tile_at(tiles, map_x, map_y) == TS_TILE_LOW_COVER) {
             if (check_occ && !(*io_occ_hit)) {

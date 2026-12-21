@@ -20,11 +20,33 @@ extern "C" {
 
 #define TS_ABI_VERSION      5
 
-#define TS_MAP_W            64
-#define TS_MAP_H            64
-#define TS_MAP_CELLS        (TS_MAP_W * TS_MAP_H)   /* 4096 bytes = fits in L1 cache */
-#define TS_NUM_SMALL_MAPS   10                      /* Map 0 (Outpost) + 9 small tactical maps */
-#define TS_NUM_MAPS         10                      /* Total maps currently registered (room for 10..19 large) */
+#define TS_MAP_W            128
+#define TS_MAP_H            128
+#define TS_MAP_CELLS        (TS_MAP_W * TS_MAP_H)   /* 16384 bytes */
+#define TS_NUM_SMALL_MAPS   10                      /* Map 0 (Outpost) + 9 small tactical maps (64x64) */
+#define TS_NUM_LARGE_MAPS   10                      /* Maps 10..19 large tactical maps (96..128) */
+#define TS_NUM_MAPS         20                      /* Total maps registered (0..9 small + 10..19 large) */
+
+#ifdef __CUDACC__
+#define TS_MAP_DIM_HD __host__ __device__
+#else
+#define TS_MAP_DIM_HD
+#endif
+TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
+    switch (map_id) {
+        case 10u: return 128; /* Bella Italia */
+        case 11u: return 112; /* Corporate */
+        case 12u: return 128; /* Mirage Grand */
+        case 13u: return 128; /* Dust Valley */
+        case 14u: return 112; /* Inferno Manor */
+        case 15u: return 128; /* Overpass Park */
+        case 16u: return 96;  /* Vertigo Deck */
+        case 17u: return 128; /* Cobblestone */
+        case 18u: return 112; /* Ziggurat */
+        case 19u: return 96;  /* Agency */
+        default:  return 64;  /* Maps 0..9 */
+    }
+}
 
 /* Map selection modes in TSMutatorSpec.map_select */
 #define TS_MAPSEL_EXPLICIT   0u                     /* Use spec.map_id verbatim (default) */
@@ -197,13 +219,24 @@ extern "C" {
 #define TS_RULE_HUMAN_CONT_AIM       (1u << 20) /* Human Drop-In 0.5-deg quantized aim codes 64..244 (154 = 0 deg) */
 #define TS_RULE_SMOKE_CQB_LOS        (1u << 21) /* Optical-depth smoke chord LOS (<= 2.20 m) + physical-contact tactile bump */
 #define TS_RULE_AMMO_CQB             (1u << 22) /* Finite primary reserves, Pistol sidearm, Quick-Knife CQB & reserve-preserving scavenging */
-#define TS_RULE_HE_GRENADES          (1u << 23) /* Default-ON in ts_default_mutator / Classic 5v5: Scout carries 1 bouncing HE frag grenade instead of 1 smoke (explicit rule_flags=0 restores legacy non-HE) */
+#define TS_RULE_HE_GRENADES          (1u << 23) /* Scout carries 1 bouncing HE frag grenade instead of 1 smoke */
 #define TS_RULE_DYNAMIC_MOVEMENT     (1u << 24) /* RFC #188: move-vs-shoot fire discipline (sprint-out / post-vault gun_ready_cd, 3-zone dispersion, steady_focus_q8), 4 t tagging & snappier stamina */
 /* Bit 25 reserved for TS_RULE_BLIND_FIRE; bit 27 reserved for TS_RULE_POSTURE_CONTROL */
 #define TS_RULE_TEAM_COMMS           (1u << 26) /* Team Communication RFC v7: K2 shared contacts, K3 ally status, K6 site knowledge & bomb beep, K4/K5 voice net */
-#define TS_RULE_COMMS_VOICE_ONLY     (1u << 28) /* Team Communication RFC v7 §8 Q1: opt-in voice-only preset (disables K2 auto-shared contacts; contacts spread via spoken CONTACT only) */
+#define TS_RULE_COMMS_VOICE_ONLY     (1u << 28) /* Team Communication RFC v7 §8 Q1: voice-only preset (disables K2 auto-shared contacts; contacts spread via spoken CONTACT only) */
 #define TS_RULE_LEGACY_ACOUSTICS     (1u << 29) /* Opt-out: restore unoccluded omnidirectional sound hearing through walls and closed doors */
 #define TS_RULE_LEGACY_FLASH         (1u << 30) /* Opt-out: restore legacy binary flashbang cone (40t/18t) and flat 3.0m blind range */
+
+/* Default rule_flags applied by ts_default_mutator (explicit rule_flags=0 restores legacy rules). */
+#define TS_DEFAULT_RULE_FLAGS ( \
+    TS_RULE_BALANCED_SPAWNS |   \
+    TS_RULE_TACTICAL_REALISM |  \
+    TS_RULE_LIVE_SWEPT_NAV |    \
+    TS_RULE_SMOOTH_NAV |        \
+    TS_RULE_FINE_AIM |          \
+    TS_RULE_SMOKE_CQB_LOS |     \
+    TS_RULE_AMMO_CQB |          \
+    TS_RULE_HE_GRENADES)
 
 #define TS_ACOUSTIC_MAX_OCC          3.0f
 #define TS_ACOUSTIC_STOP_SHORT       0.35f
@@ -323,7 +356,7 @@ typedef struct __attribute__((aligned(64))) {
 
     /* Ballistics & Environment Scalars to exact 64 bytes (16 B) */
     float friction;             /* Default 1.0f (<0.4 = slippery ice tactical floor) */
-    uint8_t map_id;             /* 0=Outpost (classic), 1..9=Small tactical maps (replaces unused bullet_speed_mult) */
+    uint8_t map_id;             /* 0=Outpost (classic), 1..9=Small tactical maps, 10..19=Large tactical maps (replaces unused bullet_speed_mult) */
     uint8_t map_select;         /* TS_MAPSEL_EXPLICIT=0, POOL_SMALL=1, POOL_ALL=2 */
     uint16_t map_flags;         /* TS_MAPF_* (legacy 1.0f places 0x3F80 here -> sanitized to 0) */
     float smoke_radius;         /* Default 4.5f meters */
@@ -591,7 +624,7 @@ typedef struct {
                                     * elim tokens name the eliminating ENGINE team, matching viewer WIN_REASONS blue_eliminated/red_eliminated. */
     int8_t winner;                 /* engine-keyed: -1=ongoing/draw, 0=engine-blue (displayed Red, Attack), 1=engine-red (displayed Blue, Defend), 2=DoubleLoss */
     uint8_t _pad[3];
-    /* Slice H1: Opt-in explosive (HE) grenade telemetry (+32 B packed; preserves sizeof(TSEnv) == 19584) */
+    /* Explosive (HE) grenade telemetry (+32 B packed) */
     float    he_enemy_dmg_blue;    /* clamped actual HP+armor enemy dmg by team 0 HE (excl. shield) */
     float    he_enemy_dmg_red;     /* clamped actual HP+armor enemy dmg by team 1 HE (excl. shield) */
     float    he_self_dmg;          /* clamped actual self-damage by HE */
@@ -722,7 +755,7 @@ typedef struct {
 typedef struct {
     TSMutatorSpec spec;
     uint64_t rng_state[2];         /* xoshiro128+ deterministic PRNG */
-    uint8_t tiles[TS_MAP_CELLS];   /* 64x64 tile map */
+    uint8_t tiles[TS_MAP_CELLS];   /* 128x128 padded tile map (logical dim 64..128) */
     uint8_t door_hp[TS_MAP_CELLS]; /* Per-cell door HP (3 on TS_TILE_DOOR, 0 elsewhere) */
     float site_a_x, site_a_y, site_a_r;
     float site_b_x, site_b_y, site_b_r;
@@ -904,6 +937,8 @@ void ts_preset_mutator(TSMutatorSpec *spec, int preset_id, uint32_t map_seed);
 /* Map registry helpers */
 int ts_num_maps(void);
 int ts_num_small_maps(void);
+int ts_num_large_maps(void);
+int ts_map_dim(uint8_t map_id);
 uint8_t ts_resolve_map_id(const TSMutatorSpec *spec);
 
 /* Batch lifecycle */

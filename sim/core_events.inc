@@ -4,7 +4,9 @@
  * Collision Resolution & Event Spawners
  * ============================================================================ */
 
-TS_HD static void resolve_tile_collision(const uint8_t *tiles, float *px, float *py, float *vx, float *vy) {
+TS_HD static void resolve_tile_collision_dim(
+    const uint8_t *tiles, int dim, float *px, float *py, float *vx, float *vy
+) {
     const float r = TS_AGENT_RADIUS;
     float x = *px;
     float y = *py;
@@ -55,8 +57,12 @@ TS_HD static void resolve_tile_collision(const uint8_t *tiles, float *px, float 
         }
     }
 
-    *px = clampf(x, 1.0f + r, (float)(TS_MAP_W - 1) - r);
-    *py = clampf(y, 1.0f + r, (float)(TS_MAP_H - 1) - r);
+    *px = clampf(x, 1.0f + r, (float)(dim - 1) - r);
+    *py = clampf(y, 1.0f + r, (float)(dim - 1) - r);
+}
+
+TS_HD static inline void resolve_tile_collision(const uint8_t *tiles, float *px, float *py, float *vx, float *vy) {
+    resolve_tile_collision_dim(tiles, TS_MAP_W, px, py, vx, vy);
 }
 
 /* S3.1 Smooth Navigation: CS/Source-style tangential corner-bevel slide.
@@ -65,8 +71,9 @@ TS_HD static void resolve_tile_collision(const uint8_t *tiles, float *px, float 
  * Probes laterally in two wall-safe steps (+0.65m for doorframes/corners, +1.05m
  * for 1-tile LOW_COVER pillars) so it never tunnels through thin walls and never
  * jitters along flat walls (>= 3 tiles wide). Always finishes with resolve_tile_collision. */
-TS_HD static void apply_smooth_nav_corner_slide(
+TS_HD static void apply_smooth_nav_corner_slide_dim(
     const uint8_t *tiles,
+    int dim,
     float pre_x, float pre_y,
     float mdx, float mdy,
     float want_step,
@@ -91,21 +98,21 @@ TS_HD static void apply_smooth_nav_corner_slide(
         /* Wall-safe incremental lateral step before probing +0.30m forward */
         l1x += tx * step_lat;
         l1y += ty * step_lat;
-        resolve_tile_collision(tiles, &l1x, &l1y, &dvx, &dvy);
+        resolve_tile_collision_dim(tiles, dim, &l1x, &l1y, &dvx, &dvy);
         float p1x = l1x + mdx * 0.30f;
         float p1y = l1y + mdy * 0.30f;
         dvx = 0.0f; dvy = 0.0f;
-        resolve_tile_collision(tiles, &p1x, &p1y, &dvx, &dvy);
+        resolve_tile_collision_dim(tiles, dim, &p1x, &p1y, &dvx, &dvy);
         float fwd1 = (p1x - pre_x) * mdx + (p1y - pre_y) * mdy;
 
         l2x -= tx * step_lat;
         l2y -= ty * step_lat;
         dvx = 0.0f; dvy = 0.0f;
-        resolve_tile_collision(tiles, &l2x, &l2y, &dvx, &dvy);
+        resolve_tile_collision_dim(tiles, dim, &l2x, &l2y, &dvx, &dvy);
         float p2x = l2x + mdx * 0.30f;
         float p2y = l2y + mdy * 0.30f;
         dvx = 0.0f; dvy = 0.0f;
-        resolve_tile_collision(tiles, &p2x, &p2y, &dvx, &dvy);
+        resolve_tile_collision_dim(tiles, dim, &p2x, &p2y, &dvx, &dvy);
         float fwd2 = (p2x - pre_x) * mdx + (p2y - pre_y) * mdy;
 
         if (fwd1 > 0.08f || fwd2 > 0.08f) {
@@ -133,7 +140,19 @@ TS_HD static void apply_smooth_nav_corner_slide(
     float slide_spd = 0.85f * (want_step * (float)TS_PHYSICS_HZ);
     *vx = (*vx) * 0.5f + sx * slide_spd * 0.5f;
     *vy = (*vy) * 0.5f + sy * slide_spd * 0.5f;
-    resolve_tile_collision(tiles, px, py, vx, vy);
+    resolve_tile_collision_dim(tiles, dim, px, py, vx, vy);
+}
+
+TS_HD static inline void apply_smooth_nav_corner_slide(
+    const uint8_t *tiles,
+    float pre_x, float pre_y,
+    float mdx, float mdy,
+    float want_step,
+    int agent_idx,
+    float *px, float *py,
+    float *vx, float *vy
+) {
+    apply_smooth_nav_corner_slide_dim(tiles, TS_MAP_W, pre_x, pre_y, mdx, mdy, want_step, agent_idx, px, py, vx, vy);
 }
 
 TS_HD static inline uint8_t ts_sound_priority_tier(uint8_t kind) {

@@ -89,6 +89,7 @@ from sim.contract import (
     MUTATOR_PRESETS,
     NUM_AIM_DELTAS,
     NUM_AIM_DELTAS_FINE,
+    OBS_POS_SCALE,
     NUM_RAYS,
     NUM_REW_COMPS,
     NUM_STANCE_ACTS,
@@ -154,7 +155,7 @@ from sim.contract import (
     VIS_W,
 )
 from sim.env import TactiSwarmVecEnv, _TSAgent, _TSEnvRaw, _TSSmoke, _TS_ENV_STRIDE, preset_mutator
-from src.bots import BOT_REGISTRY, make_bot
+from src.bots import BOT_REGISTRY, ScriptedSquadBot, make_bot
 from src.gpu_lock import gpu_lock
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, mask_ally_tokens
 from src.macro import (
@@ -257,6 +258,13 @@ def _needs_nav_obs(obj: Any) -> bool:
         getattr(obj, "use_nav_obs", False)
         or getattr(obj, "use_dir_move_head", False)
         or (getattr(obj, "use_move_mask", False) and getattr(obj, "ego_move_frame", False))
+    )
+
+
+def _bot_needs_nav_obs(obj: Any) -> bool:
+    """Return True if a scripted bot reads ``obs.nav_obs`` (CQB guards or nav_obs avoidance)."""
+    return isinstance(obj, ScriptedSquadBot) and bool(
+        getattr(obj, "ammo_cqb", False) or getattr(obj, "use_nav_obs_avoid", False)
     )
 
 
@@ -3257,8 +3265,8 @@ def _update_realism_step_vectorized(
                 continue
             r_obj = blue_stats[b_idx] if a_int < ts else red_stats[b_idx]
             team_sign = 1.0 if a_int < ts else -1.0
-            ax = float(post_gs_ag[e_int, a_int, 0]) * float(MAP_W)
-            ay = float(post_gs_ag[e_int, a_int, 1]) * float(MAP_H)
+            ax = float(post_gs_ag[e_int, a_int, 0]) * float(OBS_POS_SCALE)
+            ay = float(post_gs_ag[e_int, a_int, 1]) * float(OBS_POS_SCALE)
             use_post_aim = bool(post_alive[e_int, a_int])
             ca = float(post_so[e_int, a_int, 4] if use_post_aim else pre_so[e_int, a_int, 4])
             sa = float(post_so[e_int, a_int, 5] if use_post_aim else pre_so[e_int, a_int, 5])
@@ -3281,8 +3289,8 @@ def _update_realism_step_vectorized(
             ag_signs = post_gs_ag[e_int, :, 3]
             en_mask = (ag_signs != 0.0) & (ag_signs != team_sign)
             if bool(en_mask.any()):
-                ex = post_gs_ag[e_int, en_mask, 0].astype(np.float64) * float(MAP_W)
-                ey = post_gs_ag[e_int, en_mask, 1].astype(np.float64) * float(MAP_H)
+                ex = post_gs_ag[e_int, en_mask, 0].astype(np.float64) * float(OBS_POS_SCALE)
+                ey = post_gs_ag[e_int, en_mask, 1].astype(np.float64) * float(OBS_POS_SCALE)
                 if bool((((ex - best_px) ** 2 + (ey - best_py) ** 2) <= 25.0).any()):
                     r_obj.pings_within_5m += 1
 
@@ -3293,8 +3301,8 @@ def _update_realism_step_vectorized(
         m_shots = len(e_arr)
         pre_gs_ag = pre_gs[:, 16 : 16 + n_act * 4].reshape(-1, n_act, 4)
         shots_ag = pre_gs_ag[e_arr]
-        sx = shots_ag[np.arange(m_shots), a_arr, 0].astype(np.float64) * float(MAP_W)
-        sy = shots_ag[np.arange(m_shots), a_arr, 1].astype(np.float64) * float(MAP_H)
+        sx = shots_ag[np.arange(m_shots), a_arr, 0].astype(np.float64) * float(OBS_POS_SCALE)
+        sy = shots_ag[np.arange(m_shots), a_arr, 1].astype(np.float64) * float(OBS_POS_SCALE)
         use_pa = post_alive[e_arr, a_arr]
         ca = np.where(use_pa, post_so[e_arr, a_arr, 4], pre_so[e_arr, a_arr, 4]).astype(np.float64)
         sa = np.where(use_pa, post_so[e_arr, a_arr, 5], pre_so[e_arr, a_arr, 5]).astype(np.float64)
@@ -3303,8 +3311,8 @@ def _update_realism_step_vectorized(
         max_t = np.where(pre_so[e_arr, a_arr, 43] > 0.5, 20.0, 30.0)
         team_sign = np.where(a_arr < ts, 1.0, -1.0)
 
-        ag_x = shots_ag[:, :, 0].astype(np.float64) * float(MAP_W)
-        ag_y = shots_ag[:, :, 1].astype(np.float64) * float(MAP_H)
+        ag_x = shots_ag[:, :, 0].astype(np.float64) * float(OBS_POS_SCALE)
+        ag_y = shots_ag[:, :, 1].astype(np.float64) * float(OBS_POS_SCALE)
         ag_sign = shots_ag[:, :, 3].astype(np.float64)
         mx = ox[:, None] - ag_x
         my = oy[:, None] - ag_y
@@ -3443,6 +3451,8 @@ def play_matchup(
     use_nav = bool(
         _needs_nav_obs(getattr(blue, "agent", None))
         or _needs_nav_obs(getattr(red, "agent", None))
+        or _bot_needs_nav_obs(blue)
+        or _bot_needs_nav_obs(red)
     )
     use_slam = bool(
         getattr(getattr(blue, "agent", None), "use_slam_obs", False)
@@ -3598,8 +3608,8 @@ def play_matchup(
             move[:, ts:n_act], aim[:, ts:n_act], act[:, ts:n_act] = rm, ra, rs_
             if auto_posture_runner is not None:
                 auto_posture_runner.apply(move, live_e)
-            pre_x_sn = obs.self_obs[:, :n_act, 0].astype(np.float64) * float(MAP_W)
-            pre_y_sn = obs.self_obs[:, :n_act, 1].astype(np.float64) * float(MAP_H)
+            pre_x_sn = obs.self_obs[:, :n_act, 0].astype(np.float64) * float(OBS_POS_SCALE)
+            pre_y_sn = obs.self_obs[:, :n_act, 1].astype(np.float64) * float(OBS_POS_SCALE)
             pre_alive_sn = (obs.self_obs[:, :n_act, 8] > 0.5) & live_e[:, None]
             pre_vault_sn = obs.self_obs[:, :n_act, 37] > 0.5
             cmd_move_sn = move[:, :n_act].copy()
@@ -3643,8 +3653,8 @@ def play_matchup(
                 camping_tracker.before_step(live_e, pre_posture, tiles_cache)
             free_defuse_opp_e |= live_e & free_defuse_opportunity_mask(obs.global_state)
             obs, _, d = env.step(move, aim, act, auto_reset=False)
-            post_x_sn = obs.self_obs[:, :n_act, 0].astype(np.float64) * float(MAP_W)
-            post_y_sn = obs.self_obs[:, :n_act, 1].astype(np.float64) * float(MAP_H)
+            post_x_sn = obs.self_obs[:, :n_act, 0].astype(np.float64) * float(OBS_POS_SCALE)
+            post_y_sn = obs.self_obs[:, :n_act, 1].astype(np.float64) * float(OBS_POS_SCALE)
             post_alive_sn = (obs.self_obs[:, :n_act, 8] > 0.5) & live_e[:, None]
             post_vault_sn = obs.self_obs[:, :n_act, 37] > 0.5
             both_alive_sn = pre_alive_sn & post_alive_sn
@@ -3851,7 +3861,10 @@ def play_batched_matchups(
     any_he_active = any((int(sp.rule_flags) & int(RULE_HE_GRENADES)) != 0 for sp in specs)
 
     all_agents = [learner, *(ag for ag, _, _ in opp_groups.values())]
-    use_nav = any(_needs_nav_obs(ag) for ag in all_agents)
+    use_nav = (
+        any(_needs_nav_obs(ag) for ag in all_agents)
+        or any(_bot_needs_nav_obs(bot_obj) for bot_obj, _, _ in bots_inst)
+    )
     use_slam = any(bool(getattr(ag, "use_slam_obs", False)) for ag in all_agents)
     use_sg = any(bool(getattr(ag, "use_subgoal_hierarchy", False)) for ag in all_agents)
     use_aud, use_vis = _multimodal_obs_flags(all_agents)
@@ -4142,8 +4155,8 @@ def play_batched_matchups(
                         red_util_cmd[b_idx] += int(((act_r == 3) & u_r).sum())
 
             pre_so_l = obs.self_obs[env_ar_all, learner_slot_idx]
-            pre_x_l = pre_so_l[..., 0].astype(np.float64) * float(MAP_W)
-            pre_y_l = pre_so_l[..., 1].astype(np.float64) * float(MAP_H)
+            pre_x_l = pre_so_l[..., 0].astype(np.float64) * float(OBS_POS_SCALE)
+            pre_y_l = pre_so_l[..., 1].astype(np.float64) * float(OBS_POS_SCALE)
             pre_alive_l = (pre_so_l[..., 8] > 0.5) & live_e[:, None]
             pre_vault_l = pre_so_l[..., 37] > 0.5
             cmd_move_l = move[env_ar_all, learner_slot_idx]
@@ -4196,8 +4209,8 @@ def play_batched_matchups(
             free_defuse_opp_e |= live_e & free_defuse_opportunity_mask(obs.global_state)
             obs, _, d = env.step(move, aim, act, auto_reset=False)
             post_so_l = obs.self_obs[env_ar_all, learner_slot_idx]
-            post_x_l = post_so_l[..., 0].astype(np.float64) * float(MAP_W)
-            post_y_l = post_so_l[..., 1].astype(np.float64) * float(MAP_H)
+            post_x_l = post_so_l[..., 0].astype(np.float64) * float(OBS_POS_SCALE)
+            post_y_l = post_so_l[..., 1].astype(np.float64) * float(OBS_POS_SCALE)
             post_alive_l = (post_so_l[..., 8] > 0.5) & live_e[:, None]
             post_vault_l = post_so_l[..., 37] > 0.5
             both_alive_l = pre_alive_l & post_alive_l
@@ -5785,7 +5798,7 @@ def jepa_quality(
             rx_alive = None
             if use_radio and radio_bus is not None:
                 rc_phys = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
-                rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(MAP_W)
+                rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(OBS_POS_SCALE)
                 rx_alive = so.view(n_envs, ts, -1)[..., 8] > 0.5
                 radio_mask = RadioChannel.compute_mask(
                     rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
@@ -6107,7 +6120,7 @@ def vq_radio_eval(
                 else None
             )
 
-            rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(MAP_W)
+            rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so.view(n_envs, ts, -1)[..., 8] > 0.5
             radio_mask = RadioChannel.compute_mask(
                 rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
@@ -6322,7 +6335,7 @@ def vq_radio_eval(
                 if (use_nav and b_obs.nav_obs is not None)
                 else None
             )
-            rx_xy = so.view(n_chk_envs, ts_b, -1)[..., :2] * float(MAP_W)
+            rx_xy = so.view(n_chk_envs, ts_b, -1)[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so.view(n_chk_envs, ts_b, -1)[..., 8] > 0.5
             rmask = RadioChannel.compute_mask(rx_xy, rx_alive, b_team, b_bus, rule_card=rc_phys)
             blackout_mask_sum += int(rmask.sum().item())
@@ -6403,7 +6416,7 @@ def vq_radio_eval(
                 if (use_nav and p_obs.nav_obs is not None)
                 else None
             )
-            rx_xy = so.view(n_chk_envs, ts_p, -1)[..., :2] * float(MAP_W)
+            rx_xy = so.view(n_chk_envs, ts_p, -1)[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so.view(n_chk_envs, ts_p, -1)[..., 8] > 0.5
             rmask = RadioChannel.compute_mask(rx_xy, rx_alive, p_team, p_bus, rule_card=rc_phys, radio_range=5.0)
             if bool(rmask.any()):
@@ -6585,13 +6598,14 @@ def _play_voice_round_ex(
         for sp in specs:
             _apply_rule_flags(sp, agent_rf, rule_flags_clear)
     use_aud, use_vis = _multimodal_obs_flags([agent])
+    opp = make_bot(opponent_bot, seed=seed)
     env = TactiSwarmVecEnv(
         n_envs=n_episodes,
         preset_id=0,
         seed=seed,
         auto_reset=False,
         specs=specs,
-        include_nav_obs=_needs_nav_obs(agent),
+        include_nav_obs=bool(_needs_nav_obs(agent) or _bot_needs_nav_obs(opp)),
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=bool(getattr(agent, "use_slam_obs", False)),
@@ -6604,7 +6618,6 @@ def _play_voice_round_ex(
         learner = SquadPolicyWrapper(
             agent, device=device, deterministic=False, voice_film=voice_film, track_radio_codes=False
         )
-        opp = make_bot(opponent_bot, seed=seed)
         learner.reset(n_envs=n_episodes, team_size=ts)
         if hasattr(opp, "reset"):
             opp.reset(n_envs=n_episodes, team_size=ts)
@@ -6651,7 +6664,7 @@ def _play_voice_round_ex(
                 south_cnt += int((((lm == 6) | (lm == 7) | (lm == 8)) & alive_l).sum())
                 north_cnt += int((((lm == 2) | (lm == 3) | (lm == 4)) & alive_l).sum())
                 if tick < 150:
-                    y_m = obs.self_obs[:, sl_learner, 1].astype(np.float64) * float(MAP_H)
+                    y_m = obs.self_obs[:, sl_learner, 1].astype(np.float64) * float(OBS_POS_SCALE)
                     early_y_sum += float(y_m[alive_l].sum())
                     early_alive_ticks += n_al
 
@@ -6875,7 +6888,7 @@ def voice_film_eval(
                 rx_alive = None
                 if use_radio and radio_bus is not None:
                     rc_phys = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
-                    rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(MAP_W)
+                    rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(OBS_POS_SCALE)
                     rx_alive = so.view(n_envs, ts, -1)[..., 8] > 0.5
                     radio_mask = RadioChannel.compute_mask(
                         rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
@@ -7516,13 +7529,14 @@ def critic_eval(
         use_nav = _needs_nav_obs(agent)
         use_aud, use_vis = _multimodal_obs_flags([agent])
         use_critic_v3 = int(getattr(critic, "critic_version", 1)) >= 3
+        opp = make_bot(str(opponent), seed=side_seed + 1)
         env = TactiSwarmVecEnv(
             n_envs=n_ep,
             preset_id=0,
             seed=side_seed,
             auto_reset=False,
             specs=specs,
-            include_nav_obs=use_nav,
+            include_nav_obs=bool(use_nav or _bot_needs_nav_obs(opp)),
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
         )
@@ -7534,7 +7548,6 @@ def critic_eval(
             opp_sl = slice(ts, n_act) if team == 0 else slice(0, ts)
 
             obs = env.reset(seeds=side_seed * 1000 + 1)
-            opp = make_bot(str(opponent), seed=side_seed + 1)
             if hasattr(opp, "reset"):
                 opp.reset(n_envs=n_ep, team_size=ts)
             _seed_everything(side_seed)
@@ -7580,7 +7593,7 @@ def critic_eval(
                 rx_alive = None
                 if use_radio and radio_bus is not None:
                     rc_phys = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
-                    rx_xy = so.view(n_ep, ts, -1)[..., :2] * float(MAP_W)
+                    rx_xy = so.view(n_ep, ts, -1)[..., :2] * float(OBS_POS_SCALE)
                     rx_alive = so.view(n_ep, ts, -1)[..., 8] > 0.5
                     radio_mask = RadioChannel.compute_mask(
                         rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
@@ -7801,7 +7814,20 @@ def _run_strategy_rollout(
             sp.max_ticks = int(max_ticks)
         specs.append(sp)
 
-    use_nav = _needs_nav_obs(learner_or_name)
+    l_pol = make_policy(
+        learner_or_name,
+        device,
+        seed + 10,
+        temperature=temperature,
+        deterministic=deterministic,
+        compile_agent=compile_agent,
+    )
+    o_pol = make_bot(opp_name, seed=seed + 20)
+    use_nav = bool(
+        _needs_nav_obs(learner_or_name)
+        or _bot_needs_nav_obs(l_pol)
+        or _bot_needs_nav_obs(o_pol)
+    )
     use_slam = bool(getattr(learner_or_name, "use_slam_obs", False))
     use_sg = bool(getattr(learner_or_name, "use_subgoal_hierarchy", False))
     use_aud, use_vis = _multimodal_obs_flags([learner_or_name])
@@ -7820,15 +7846,6 @@ def _run_strategy_rollout(
     try:
         ts = env.team_size
         n_act = 2 * ts
-        l_pol = make_policy(
-            learner_or_name,
-            device,
-            seed + 10,
-            temperature=temperature,
-            deterministic=deterministic,
-            compile_agent=compile_agent,
-        )
-        o_pol = make_bot(opp_name, seed=seed + 20)
         obs = env.reset(seeds=int(seed) * 1000 + 1)
         if hasattr(l_pol, "reset"):
             l_pol.reset(n_envs=n_ep, team_size=ts)
@@ -7847,7 +7864,7 @@ def _run_strategy_rollout(
             raw_site_r_a[e] = float(raw.site_a_r)
             raw_site_r_b[e] = float(raw.site_b_r)
 
-        init_b_pos = obs.self_obs[:, :ts, 0:2].astype(np.float64) * float(MAP_W)
+        init_b_pos = obs.self_obs[:, :ts, 0:2].astype(np.float64) * float(OBS_POS_SCALE)
         init_b_cx = init_b_pos[:, :, 0].mean(axis=1)
         init_b_cy = init_b_pos[:, :, 1].mean(axis=1)
         d_spawn_a = np.hypot(init_b_cx - raw_sites_a[:, 0], init_b_cy - raw_sites_a[:, 1])
@@ -7884,8 +7901,8 @@ def _run_strategy_rollout(
 
             live = ~done
             so_all = obs.self_obs[:, :n_act]
-            pos_x = so_all[:, :, 0].astype(np.float64) * float(MAP_W)
-            pos_y = so_all[:, :, 1].astype(np.float64) * float(MAP_H)
+            pos_x = so_all[:, :, 0].astype(np.float64) * float(OBS_POS_SCALE)
+            pos_y = so_all[:, :, 1].astype(np.float64) * float(OBS_POS_SCALE)
             alive_all = so_all[:, :, 8] > 0.5
             armed_a_e = (obs.global_state[:, 7] > 0.5) & live
             armed_b_e = (obs.global_state[:, 8] > 0.5) & live
@@ -7906,7 +7923,7 @@ def _run_strategy_rollout(
                 near_b_ag = bal & (db < da)
                 has_both = near_a_ag.any(axis=1) & near_b_ag.any(axis=1)
                 bs_sp, bs_val = compute_team_spatial_spread(
-                    so_all[:, :ts, 0:2] * float(MAP_W), bal
+                    so_all[:, :ts, 0:2] * float(OBS_POS_SCALE), bal
                 )
                 split_now = preplant_live & has_both & bs_val & (bs_sp >= 12.0)
                 blue_split_ticks += split_now.astype(np.int32)
@@ -8326,8 +8343,8 @@ def eval_memory_probe(
                     n_bal = bal.sum(axis=1)
                     uncomm = live & (commit_site < 0) & (n_bal >= 1)
                     if bool(uncomm.any()):
-                        bx = np.where(bal, b_so[:, :, 0] * float(MAP_W), 0.0).sum(axis=1) / np.maximum(n_bal, 1)
-                        by = np.where(bal, b_so[:, :, 1] * float(MAP_H), 0.0).sum(axis=1) / np.maximum(n_bal, 1)
+                        bx = np.where(bal, b_so[:, :, 0] * float(OBS_POS_SCALE), 0.0).sum(axis=1) / np.maximum(n_bal, 1)
+                        by = np.where(bal, b_so[:, :, 1] * float(OBS_POS_SCALE), 0.0).sum(axis=1) / np.maximum(n_bal, 1)
                         go_n = uncomm & ((by < 23.0) | ((bx >= 31.0) & (by < 32.0)))
                         go_s = uncomm & ((by > 41.0) | ((bx >= 31.0) & (by >= 32.0)))
                         commit_site[go_n] = 0
@@ -9214,6 +9231,31 @@ def _run_spatial_rollout(
     track_ht_probe = bool((not both_sides) and is_neural)
     probe_stride = max(4, 2 * g_stride)
 
+    if both_sides:
+        blue_bot = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71)
+        red_bot = make_bot(str(opponent), seed=int(seed) * 100 + 72)
+        opp_red = None
+        opp_blue = None
+        l_bot_b = None
+        l_bot_r = None
+        env_bots: tuple[Any, ...] = (blue_bot, red_bot)
+    elif is_neural:
+        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 71)
+        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 72)
+        blue_bot = None
+        red_bot = None
+        l_bot_b = None
+        l_bot_r = None
+        env_bots = (opp_red, opp_blue)
+    else:
+        l_bot_b = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71)
+        l_bot_r = make_bot(str(learner_or_name), seed=int(seed) * 100 + 72)
+        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 73)
+        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 74)
+        blue_bot = None
+        red_bot = None
+        env_bots = (l_bot_b, l_bot_r, opp_red, opp_blue)
+
     use_aud, use_vis = _multimodal_obs_flags([learner_or_name])
     env = TactiSwarmVecEnv(
         n_envs=n_total,
@@ -9221,7 +9263,7 @@ def _run_spatial_rollout(
         seed=seed,
         auto_reset=False,
         specs=specs,
-        include_nav_obs=use_nav,
+        include_nav_obs=bool(use_nav or any(_bot_needs_nav_obs(b) for b in env_bots)),
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
@@ -9234,18 +9276,14 @@ def _run_spatial_rollout(
         obs = env.reset(seeds=seed_arr)
 
         if both_sides:
-            blue_bot = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71)
-            red_bot = make_bot(str(opponent), seed=int(seed) * 100 + 72)
+            assert blue_bot is not None and red_bot is not None
             if hasattr(blue_bot, "reset"):
                 blue_bot.reset(n_envs=n_ep, team_size=ts)
             if hasattr(red_bot, "reset"):
                 red_bot.reset(n_envs=n_ep, team_size=ts)
             learner_pol = None
-            opp_red = None
-            opp_blue = None
-            l_bot_b = None
-            l_bot_r = None
         elif is_neural:
+            assert opp_red is not None and opp_blue is not None
             learner_pol = make_policy(
                 learner_or_name,
                 device,
@@ -9255,27 +9293,15 @@ def _run_spatial_rollout(
                 compile_agent=compile_agent,
             )
             learner_pol.reset(n_envs=n_total, team_size=ts)
-            opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 71)
-            opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 72)
             if hasattr(opp_red, "reset"):
                 opp_red.reset(n_envs=n_ep, team_size=ts)
             if hasattr(opp_blue, "reset"):
                 opp_blue.reset(n_envs=n_ep, team_size=ts)
-            blue_bot = None
-            red_bot = None
-            l_bot_b = None
-            l_bot_r = None
         else:
             learner_pol = None
-            l_bot_b = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71)
-            l_bot_r = make_bot(str(learner_or_name), seed=int(seed) * 100 + 72)
-            opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 73)
-            opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 74)
-            for b_obj in (l_bot_b, l_bot_r, opp_red, opp_blue):
+            for b_obj in env_bots:
                 if hasattr(b_obj, "reset"):
                     b_obj.reset(n_envs=n_ep, team_size=ts)
-            blue_bot = None
-            red_bot = None
 
         _seed_everything(int(seed) * 100 + 71)
 
@@ -9595,10 +9621,10 @@ def _run_spatial_rollout(
                         en_sl = slice(ts, n_act) if ag_team == 0 else slice(0, ts)
                         en_al = gs_ag[e_int, en_sl, 2] > 1e-4
                         if bool(en_al.any()):
-                            ego_x = float(pre_so_tr[e_int, a_int, 0]) * float(MAP_W)
-                            ego_y = float(pre_so_tr[e_int, a_int, 1]) * float(MAP_H)
-                            ex = gs_ag[e_int, en_sl, 0][en_al].astype(np.float64) * float(MAP_W)
-                            ey = gs_ag[e_int, en_sl, 1][en_al].astype(np.float64) * float(MAP_H)
+                            ego_x = float(pre_so_tr[e_int, a_int, 0]) * float(OBS_POS_SCALE)
+                            ego_y = float(pre_so_tr[e_int, a_int, 1]) * float(OBS_POS_SCALE)
+                            ex = gs_ag[e_int, en_sl, 0][en_al].astype(np.float64) * float(OBS_POS_SCALE)
+                            ey = gs_ag[e_int, en_sl, 1][en_al].astype(np.float64) * float(OBS_POS_SCALE)
                             ux = ex - ego_x
                             uy = ey - ego_y
                             ud = np.hypot(ux, uy)
@@ -9726,8 +9752,8 @@ def _run_spatial_rollout(
                             continue
                         ego_x_n = float(pre_so_tr[e_i, a_i, 0])
                         ego_y_n = float(pre_so_tr[e_i, a_i, 1])
-                        ego_x = ego_x_n * float(MAP_W)
-                        ego_y = ego_y_n * float(MAP_H)
+                        ego_x = ego_x_n * float(OBS_POS_SCALE)
+                        ego_y = ego_y_n * float(OBS_POS_SCALE)
                         ca_a = float(pre_so_tr[e_i, a_i, 4])
                         sa_a = float(pre_so_tr[e_i, a_i, 5])
 
@@ -9838,8 +9864,8 @@ def _run_spatial_rollout(
                             # Derived top-K 1x1-tile point violations (apples-to-apples vs R1)
                             tk_rel = occ_topk_np[e_i, a_i, :, :2].astype(np.float64)
                             for k_i in range(3):
-                                gx = ego_x + float(tk_rel[k_i, 0]) * float(MAP_W)
-                                gy = ego_y + float(tk_rel[k_i, 1]) * float(MAP_H)
+                                gx = ego_x + float(tk_rel[k_i, 0]) * float(OBS_POS_SCALE)
+                                gy = ego_y + float(tk_rel[k_i, 1]) * float(OBS_POS_SCALE)
                                 is_oob = gx < 0.0 or gx >= float(MAP_W) or gy < 0.0 or gy >= float(MAP_H)
                                 is_sol = False
                                 is_cfov = False
@@ -9879,8 +9905,8 @@ def _run_spatial_rollout(
                             in_los_gt = False
                             for j_en in np.flatnonzero(en_alive):
                                 en_idx = en_base + int(j_en)
-                                ex_w = float(en_xy_norm[j_en, 0]) * float(MAP_W)
-                                ey_w = float(en_xy_norm[j_en, 1]) * float(MAP_H)
+                                ex_w = float(en_xy_norm[j_en, 0]) * float(OBS_POS_SCALE)
+                                ey_w = float(en_xy_norm[j_en, 1]) * float(OBS_POS_SCALE)
                                 en_p = int(pre_posture_all[e_i, en_idx]) if pre_posture_all is not None else 0
                                 en_vault = bool(pre_so_all[e_i, en_idx, 37] > 0.5)
                                 en_eye_x, en_eye_y = _lean_eye_xy(
@@ -10000,8 +10026,8 @@ def _run_spatial_rollout(
                         # Predicted ghosts in world meters
                         g_rel = ghosts_np[e_i, a_i, :, :2].astype(np.float64)
                         g_conf = ghosts_np[e_i, a_i, :, 2].astype(np.float64)
-                        g_wx = ego_x + g_rel[:, 0] * float(MAP_W)
-                        g_wy = ego_y + g_rel[:, 1] * float(MAP_H)
+                        g_wx = ego_x + g_rel[:, 0] * float(OBS_POS_SCALE)
+                        g_wy = ego_y + g_rel[:, 1] * float(OBS_POS_SCALE)
 
                         # Violations over all K slots (overall & conf > 0.5)
                         for k_i in range(k_ghosts):
@@ -10065,7 +10091,7 @@ def _run_spatial_rollout(
                         # Sort strictly occluded enemies by distance from ego ascending
                         occ_d2 = (rel_en[occ_idxs] ** 2).sum(axis=-1)
                         occ_order = occ_idxs[np.argsort(occ_d2)]
-                        occ_gt_all_xy = en_xy_norm[occ_order] * np.array([float(MAP_W), float(MAP_H)])
+                        occ_gt_all_xy = en_xy_norm[occ_order] * np.array([float(OBS_POS_SCALE), float(OBS_POS_SCALE)])
 
                         # Enemy memory tokens (TOK_ENEMY_MEM = index 2), sorted by distance from ego ascending
                         mm = (pre_tm_tr[e_i, a_i] > 0) & (pre_tok_tr[e_i, a_i, :, 2] > 0.5)
@@ -10128,10 +10154,10 @@ def _run_spatial_rollout(
             post_vault_tr = post_so_tr[..., 37] > 0.5
             both_alive_tr = pre_alive_tr & post_alive_tr
 
-            pre_x_tr = pre_so_tr[..., 0].astype(np.float64) * float(MAP_W)
-            pre_y_tr = pre_so_tr[..., 1].astype(np.float64) * float(MAP_H)
-            post_x_tr = post_so_tr[..., 0].astype(np.float64) * float(MAP_W)
-            post_y_tr = post_so_tr[..., 1].astype(np.float64) * float(MAP_H)
+            pre_x_tr = pre_so_tr[..., 0].astype(np.float64) * float(OBS_POS_SCALE)
+            pre_y_tr = pre_so_tr[..., 1].astype(np.float64) * float(OBS_POS_SCALE)
+            post_x_tr = post_so_tr[..., 0].astype(np.float64) * float(OBS_POS_SCALE)
+            post_y_tr = post_so_tr[..., 1].astype(np.float64) * float(OBS_POS_SCALE)
             disp_tr = np.hypot(post_x_tr - pre_x_tr, post_y_tr - pre_y_tr)
 
             active_move_tr = both_alive_tr & ((cmd_move_tr & 0x7F) != 0) & (~pre_vault_tr) & (~post_vault_tr)
@@ -10200,8 +10226,8 @@ def _run_spatial_rollout(
                     else:
                         t_sl = slice(0, ts) if int(learner_team_arr[e_int]) == 0 else slice(ts, n_act)
                         self_slot = a_int
-                    team_xs = pre_so_all[e_int, t_sl, 0].astype(np.float64) * float(MAP_W)
-                    team_ys = pre_so_all[e_int, t_sl, 1].astype(np.float64) * float(MAP_H)
+                    team_xs = pre_so_all[e_int, t_sl, 0].astype(np.float64) * float(OBS_POS_SCALE)
+                    team_ys = pre_so_all[e_int, t_sl, 1].astype(np.float64) * float(OBS_POS_SCALE)
                     team_al = pre_so_all[e_int, t_sl, 8] > 0.5
                     x_ag = float(pre_x_tr[e_int, a_int])
                     y_ag = float(pre_y_tr[e_int, a_int])
@@ -10801,13 +10827,17 @@ def eval_memory_wipe(
         do_wipe: bool,
         intact_snap_at_wipe: np.ndarray | None,
     ) -> dict[str, Any]:
+        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 91)
+        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 92)
         env = TactiSwarmVecEnv(
             n_envs=n_total,
             preset_id=preset_id,
             seed=seed,
             auto_reset=False,
             specs=specs,
-            include_nav_obs=use_nav,
+            include_nav_obs=bool(
+                use_nav or _bot_needs_nav_obs(opp_red) or _bot_needs_nav_obs(opp_blue)
+            ),
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
             include_slam_obs=use_slam,
@@ -10827,8 +10857,6 @@ def eval_memory_wipe(
                 compile_agent=compile_agent,
             )
             learner_pol.reset(n_envs=n_total, team_size=ts)
-            opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 91)
-            opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 92)
             if hasattr(opp_red, "reset"):
                 opp_red.reset(n_envs=n_ep, team_size=ts)
             if hasattr(opp_blue, "reset"):
@@ -11065,8 +11093,8 @@ def eval_memory_wipe(
                                 continue
                             ego_x_n = float(pre_so_tr[e_i, a_i, 0])
                             ego_y_n = float(pre_so_tr[e_i, a_i, 1])
-                            ego_x = ego_x_n * float(MAP_W)
-                            ego_y = ego_y_n * float(MAP_H)
+                            ego_x = ego_x_n * float(OBS_POS_SCALE)
+                            ego_y = ego_y_n * float(OBS_POS_SCALE)
                             ca_a = float(pre_so_tr[e_i, a_i, 4])
                             sa_a = float(pre_so_tr[e_i, a_i, 5])
                             is_scout = bool(pre_so_tr[e_i, a_i, 12] > 0.5)
@@ -11109,8 +11137,8 @@ def eval_memory_wipe(
                                 in_los_gt = False
                                 for j_en in np.flatnonzero(en_alive):
                                     en_idx = en_base + int(j_en)
-                                    ex_w = float(en_xy_norm[j_en, 0]) * float(MAP_W)
-                                    ey_w = float(en_xy_norm[j_en, 1]) * float(MAP_H)
+                                    ex_w = float(en_xy_norm[j_en, 0]) * float(OBS_POS_SCALE)
+                                    ey_w = float(en_xy_norm[j_en, 1]) * float(OBS_POS_SCALE)
                                     en_p = int(pre_posture_all[e_i, en_idx]) if pre_posture_all is not None else 0
                                     en_vault = bool(pre_so_all[e_i, en_idx, 37] > 0.5)
                                     en_eye_x, en_eye_y = _lean_eye_xy(
@@ -12014,7 +12042,7 @@ def eval_team_comms_study(
     eff_flags_or = int(rule_flags_or) | int(RULE_TEAM_COMMS)
     n_ep = max(2, int(n_episodes))
     batch_sz = min(n_ep, 16)
-    use_nav = bool(getattr(agent, "use_nav_obs", False))
+    use_nav = _needs_nav_obs(agent)
     pol = SquadPolicyWrapper(agent, device=device, deterministic=(temperature <= 0.0), temperature=temperature)
     pool_maps = MAP_POOLS.get(map_pool, (0,)) if map_id is None else (int(map_id),)
     base_specs = []
@@ -12055,17 +12083,17 @@ def eval_team_comms_study(
                 chunk_specs = base_specs[off : off + batch_sz]
                 k = len(chunk_specs)
                 seeds_arr = np.array([seed + 10_000 * seat + off + j for j in range(k)], dtype=np.uint64)
+                opp_bot = make_bot(bot_name, seed=seed + 777 + seat * 100 + off)
                 with TactiSwarmVecEnv(
                     n_envs=k,
                     specs=chunk_specs,
                     auto_reset=False,
-                    include_nav_obs=use_nav,
+                    include_nav_obs=bool(use_nav or _bot_needs_nav_obs(opp_bot)),
                     include_callout_mask=True,
                 ) as env:
                     obs = env.reset(seeds=seeds_arr)
                     ts = env.team_size
                     pol.reset(n_envs=k, team_size=ts)
-                    opp_bot = make_bot(bot_name, seed=seed + 777 + seat * 100 + off)
                     opp_bot.reset(k, ts)
                     alive_env = np.ones((k,), dtype=bool)
                     move_all = np.zeros((k, MAX_AGENTS), dtype=np.uint8)
@@ -12119,8 +12147,8 @@ def eval_team_comms_study(
                                         adr = int(ev["addressee"])
                                         if adr < 2 * ts and kd in (12, 13, 14, 15, 17):
                                             ax, ay = float(ev["anchor_x"]), float(ev["anchor_y"])
-                                            cur_x = float(obs.self_obs[e_i, adr, 0]) * float(MAP_W)
-                                            cur_y = float(obs.self_obs[e_i, adr, 1]) * float(MAP_H)
+                                            cur_x = float(obs.self_obs[e_i, adr, 0]) * float(OBS_POS_SCALE)
+                                            cur_y = float(obs.self_obs[e_i, adr, 1]) * float(OBS_POS_SCALE)
                                             d0 = math.hypot(ax - cur_x, ay - cur_y)
                                             active_reqs[(e_i, adr)] = (step_i, ax, ay, d0)
                                             req_total += 1
@@ -12129,8 +12157,8 @@ def eval_team_comms_study(
                                 for (re_i, adr), (t0, ax, ay, d0) in active_reqs.items():
                                     if re_i != e_i:
                                         continue
-                                    cur_x = float(obs.self_obs[e_i, adr, 0]) * float(MAP_W)
-                                    cur_y = float(obs.self_obs[e_i, adr, 1]) * float(MAP_H)
+                                    cur_x = float(obs.self_obs[e_i, adr, 0]) * float(OBS_POS_SCALE)
+                                    cur_y = float(obs.self_obs[e_i, adr, 1]) * float(OBS_POS_SCALE)
                                     d_now = math.hypot(ax - cur_x, ay - cur_y)
                                     if d_now <= max(2.0, d0 - 2.0):
                                         req_followed += 1
@@ -12327,24 +12355,30 @@ def evaluate_checkpoint(
     raw_ckpt_rf_or = int(raw_rf_val or 0) & ~int(RULE_HUMAN_CONT_AIM)
     if live_swept_nav is True:
         rule_flags_or = int(rule_flags_or) | int(RULE_LIVE_SWEPT_NAV)
+        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_LIVE_SWEPT_NAV)
     elif live_swept_nav is False:
         rule_flags_or = int(rule_flags_or) & ~int(RULE_LIVE_SWEPT_NAV)
+        rule_flags_clear = int(rule_flags_clear) | int(RULE_LIVE_SWEPT_NAV)
     elif bool(ckpt_train_cfg.get("live_swept_nav", False)) or (
         (raw_ckpt_rf_or & int(RULE_LIVE_SWEPT_NAV)) != 0
     ):
         rule_flags_or = int(rule_flags_or) | int(RULE_LIVE_SWEPT_NAV)
     if smooth_nav is True:
         rule_flags_or = int(rule_flags_or) | int(RULE_SMOOTH_NAV)
+        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_SMOOTH_NAV)
     elif smooth_nav is False:
         rule_flags_or = int(rule_flags_or) & ~int(RULE_SMOOTH_NAV)
+        rule_flags_clear = int(rule_flags_clear) | int(RULE_SMOOTH_NAV)
     elif bool(ckpt_train_cfg.get("smooth_nav", False)) or (
         (raw_ckpt_rf_or & int(RULE_SMOOTH_NAV)) != 0
     ):
         rule_flags_or = int(rule_flags_or) | int(RULE_SMOOTH_NAV)
     if fine_aim is True:
         rule_flags_or = int(rule_flags_or) | int(RULE_FINE_AIM)
+        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_FINE_AIM)
     elif fine_aim is False:
         rule_flags_or = int(rule_flags_or) & ~int(RULE_FINE_AIM)
+        rule_flags_clear = int(rule_flags_clear) | int(RULE_FINE_AIM)
     elif (
         int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS
         or bool(ckpt_train_cfg.get("fine_aim", False))
@@ -12353,16 +12387,20 @@ def evaluate_checkpoint(
         rule_flags_or = int(rule_flags_or) | int(RULE_FINE_AIM)
     if smoke_cqb_los is True:
         rule_flags_or = int(rule_flags_or) | int(RULE_SMOKE_CQB_LOS)
+        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_SMOKE_CQB_LOS)
     elif smoke_cqb_los is False:
         rule_flags_or = int(rule_flags_or) & ~int(RULE_SMOKE_CQB_LOS)
+        rule_flags_clear = int(rule_flags_clear) | int(RULE_SMOKE_CQB_LOS)
     elif bool(ckpt_train_cfg.get("smoke_cqb_los", False)) or (
         (raw_ckpt_rf_or & int(RULE_SMOKE_CQB_LOS)) != 0
     ):
         rule_flags_or = int(rule_flags_or) | int(RULE_SMOKE_CQB_LOS)
     if ammo_cqb is True:
         rule_flags_or = int(rule_flags_or) | int(RULE_AMMO_CQB)
+        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_AMMO_CQB)
     elif ammo_cqb is False:
         rule_flags_or = int(rule_flags_or) & ~int(RULE_AMMO_CQB)
+        rule_flags_clear = int(rule_flags_clear) | int(RULE_AMMO_CQB)
     elif (
         int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) > NUM_STANCE_ACTS
         or bool(ckpt_train_cfg.get("ammo_cqb", False))
@@ -12373,8 +12411,10 @@ def evaluate_checkpoint(
     # checkpoint trained with it (train_config or resolved rule flags).
     if dynamic_movement is True:
         rule_flags_or = int(rule_flags_or) | int(RULE_DYNAMIC_MOVEMENT)
+        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_DYNAMIC_MOVEMENT)
     elif dynamic_movement is False:
         rule_flags_or = int(rule_flags_or) & ~int(RULE_DYNAMIC_MOVEMENT)
+        rule_flags_clear = int(rule_flags_clear) | int(RULE_DYNAMIC_MOVEMENT)
     elif bool(ckpt_train_cfg.get("dynamic_movement", False)) or (
         (raw_ckpt_rf_or & int(RULE_DYNAMIC_MOVEMENT)) != 0
     ):
@@ -12382,8 +12422,10 @@ def evaluate_checkpoint(
     # Team Communication RFC v7 §6.9: auto-enable bit 26 only when comms_trained or bit 26 was saved.
     if team_comms is True:
         rule_flags_or = int(rule_flags_or) | int(RULE_TEAM_COMMS)
+        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_TEAM_COMMS)
     elif team_comms is False:
         rule_flags_or = int(rule_flags_or) & ~int(RULE_TEAM_COMMS)
+        rule_flags_clear = int(rule_flags_clear) | int(RULE_TEAM_COMMS)
     elif bool(ckpt_train_cfg.get("comms_trained", False)) or (
         (raw_ckpt_rf_or & int(RULE_TEAM_COMMS)) != 0
     ):
@@ -12418,13 +12460,13 @@ def evaluate_checkpoint(
         "resolved_rule_flags": int(resolved_rule_flags),
         "physics_era": eval_physics_era(resolved_rule_flags),
         "ego_move_frame": bool(getattr(agent, "ego_move_frame", False)),
-        "live_swept_nav": bool(int(rule_flags_or) & int(RULE_LIVE_SWEPT_NAV)),
-        "smooth_nav": bool(int(rule_flags_or) & int(RULE_SMOOTH_NAV)),
-        "fine_aim": bool(int(rule_flags_or) & int(RULE_FINE_AIM)),
-        "smoke_cqb_los": bool(int(rule_flags_or) & int(RULE_SMOKE_CQB_LOS)),
-        "ammo_cqb": bool(int(rule_flags_or) & int(RULE_AMMO_CQB)),
-        "dynamic_movement": bool(int(rule_flags_or) & int(RULE_DYNAMIC_MOVEMENT)),
-        "team_comms": bool(int(rule_flags_or) & int(RULE_TEAM_COMMS)),
+        "live_swept_nav": bool(int(resolved_rule_flags) & int(RULE_LIVE_SWEPT_NAV)),
+        "smooth_nav": bool(int(resolved_rule_flags) & int(RULE_SMOOTH_NAV)),
+        "fine_aim": bool(int(resolved_rule_flags) & int(RULE_FINE_AIM)),
+        "smoke_cqb_los": bool(int(resolved_rule_flags) & int(RULE_SMOKE_CQB_LOS)),
+        "ammo_cqb": bool(int(resolved_rule_flags) & int(RULE_AMMO_CQB)),
+        "dynamic_movement": bool(int(resolved_rule_flags) & int(RULE_DYNAMIC_MOVEMENT)),
+        "team_comms": bool(int(resolved_rule_flags) & int(RULE_TEAM_COMMS)),
         "he_grenades": he_grenades_active,
         "num_aim_deltas": int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)),
         "num_stance_acts": int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)),
