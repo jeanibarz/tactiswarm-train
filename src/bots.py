@@ -1027,6 +1027,62 @@ class _TokenIndex:
         )
         return self._select_nearest_from_mask(valid)
 
+    def nearest_wounded_ally_unblocked(
+        self,
+        self_x: np.ndarray,
+        self_y: np.ndarray,
+        blk_x: np.ndarray,
+        blk_y: np.ndarray,
+        blk_cd: np.ndarray,
+        *,
+        row_mask: np.ndarray | None = None,
+        min_hp: float = 0.01,
+        max_hp: float = 0.80,
+        max_dist: float = 5.5,
+    ) -> _NearestToken:
+        """Return nearest wounded ally not within ``HEAL_ALLY_BLOCKED_RADIUS`` of active blocked spots.
+
+        Evaluates on the lazy NumPy token state so native mode stays bit-exact with the NumPy
+        reference path without changing the ``ts_bot_tok_index`` C ABI. When ``row_mask`` is
+        given, only those ``[N, T]`` rows are considered.
+        """
+        if not self._ensure_ally():
+            return self._empty
+        hp_norm = self.tokens[..., TOK_ATTR_11]
+        valid = (
+            self._is_ally
+            & (hp_norm > np.float32(min_hp))
+            & (hp_norm < np.float32(max_hp))
+            & (self.tokens[..., TOK_DIST] <= np.float32(max_dist * float(_INV_TOK_POS_SCALE)))
+        )
+        if row_mask is not None:
+            valid = valid & row_mask[..., None]
+        if not valid.any():
+            return self._empty
+        self._ensure_geom()
+        assert self._dx_m is not None and self._dy_m is not None
+        active_blk = (blk_cd > _U16_0) & np.isfinite(blk_x) & np.isfinite(blk_y)
+        check_rows = valid.any(axis=-1) & active_blk.any(axis=-1)
+        if check_rows.any():
+            rr, cc = np.nonzero(check_rows)
+            v_sub = valid[rr, cc]
+            ab_sub = active_blk[rr, cc]
+            cwx = self_x[rr, cc, None] + self._dx_m[rr, cc]
+            cwy = self_y[rr, cc, None] + self._dy_m[rr, cc]
+            c_fin = v_sub & np.isfinite(cwx) & np.isfinite(cwy)
+            safe_cx = np.where(c_fin, cwx, _F0)[..., None]
+            safe_cy = np.where(c_fin, cwy, _F0)[..., None]
+            safe_bx = np.where(ab_sub, blk_x[rr, cc], _F0)[:, None, :]
+            safe_by = np.where(ab_sub, blk_y[rr, cc], _F0)[:, None, :]
+            dx = safe_cx - safe_bx
+            dy = safe_cy - safe_by
+            blocked_sub = (
+                c_fin[..., None] & ab_sub[:, None, :] & ((dx * dx + dy * dy) < _HEAL_BLK_R2)
+            ).any(axis=-1)
+            if blocked_sub.any():
+                valid[rr, cc] = v_sub & (~blocked_sub)
+        return self._select_nearest_from_mask(valid)
+
     def ally_in_line_of_fire(
         self,
         enemy_found: np.ndarray,
@@ -2157,6 +2213,24 @@ def _match_heal_blocked_cd(
     if not hit.any():
         return np.zeros(wounded_found.shape, dtype=np.uint16)
     return np.where(hit, blk_cd, _U16_0).max(axis=-1).astype(np.uint16, copy=False)
+
+
+def _merge_wounded_tokens(
+    base: _NearestToken, alt: _NearestToken, use_alt: np.ndarray
+) -> _NearestToken:
+    """Return a new ``_NearestToken`` replacing ``use_alt`` rows (never mutates read-only native views)."""
+    merged_found = np.where(use_alt, alt.found, base.found)
+    return _NearestToken(
+        found=merged_found,
+        dx=np.where(use_alt, alt.dx, base.dx),
+        dy=np.where(use_alt, alt.dy, base.dy),
+        dist=np.where(use_alt, alt.dist, base.dist),
+        attr15=np.where(use_alt, alt.attr15, base.attr15),
+        any_found=True,
+        all_found=bool(merged_found.all()),
+        attr14=None,
+        attr11=None,
+    )
 
 
 def _apply_smoker_buddy_heal(
@@ -3402,9 +3476,25 @@ class ScriptedSquadBot:
                 blk_y = np.where(clr3, _F_BLK_UNSET, blk_y)
                 blk_cd = np.where(clr3, _U16_0, blk_cd)
 
-            need_wounded = bool(
-                (time_advanced & prev_paused).any() or (blk_cd > _U16_0).any()
-            )
+            med_dropped = np.zeros((n, t), dtype=bool)
+            if time_advanced.any():
+                med_dropped = (
+                    time_advanced & (prev_med >= _F0) & (cur_med < (prev_med - HEAL_MED_DROP_EPS))
+                )
+                dec_blk = time_advanced[..., None] & (~med_dropped[..., None]) & (blk_cd > _U16_0)
+                if med_dropped.any():
+                    md3 = med_dropped[..., None]
+                    stall = np.where(med_dropped, _U8_0, stall)
+                    streak = np.where(med_dropped, _U8_0, streak)
+                    blk_x = np.where(md3, _F_BLK_UNSET, blk_x)
+                    blk_y = np.where(md3, _F_BLK_UNSET, blk_y)
+                    blk_cd = np.where(md3, _U16_0, blk_cd)
+                if dec_blk.any():
+                    blk_cd = np.where(dec_blk, blk_cd - _U16_1, blk_cd)
+
+            has_active_blk = bool((blk_cd > _U16_0).any())
+            need_wounded = bool((time_advanced & prev_paused).any() or has_active_blk)
+            matched_cd: np.ndarray | None = None
             if need_wounded and is_smoker.any() and tok_idx._ensure_ally():
                 wounded = tok_idx.nearest_wounded_ally(
                     min_hp=0.01,
@@ -3412,13 +3502,35 @@ class ScriptedSquadBot:
                     max_dist=float(HEAL_ALLY_SEARCH_DIST),
                 )
                 if wounded.any_found:
-                    cur_wx = self_obs[..., OBS_X] * _MAP_W_F + wounded.dx
-                    cur_wy = self_obs[..., OBS_Y] * _MAP_H_F + wounded.dy
+                    self_wx = self_obs[..., OBS_X] * _MAP_W_F
+                    self_wy = self_obs[..., OBS_Y] * _MAP_H_F
+                    cur_wx = self_wx + wounded.dx
+                    cur_wy = self_wy + wounded.dy
+                    if has_active_blk:
+                        matched_cd = _match_heal_blocked_cd(
+                            blk_x, blk_y, blk_cd, wounded.found, cur_wx, cur_wy
+                        )
+                        cand_rows = (matched_cd > _U16_0) & is_smoker
+                        if cand_rows.any():
+                            alt = tok_idx.nearest_wounded_ally_unblocked(
+                                self_wx,
+                                self_wy,
+                                blk_x,
+                                blk_y,
+                                blk_cd,
+                                row_mask=cand_rows,
+                                min_hp=0.01,
+                                max_hp=float(HEAL_ALLY_MAX_HP),
+                                max_dist=float(HEAL_ALLY_SEARCH_DIST),
+                            )
+                            use_alt = cand_rows & alt.found
+                            if use_alt.any():
+                                wounded = _merge_wounded_tokens(wounded, alt, use_alt)
+                                cur_wx = self_wx + wounded.dx
+                                cur_wy = self_wy + wounded.dy
+                                matched_cd = np.where(use_alt, _U16_0, matched_cd)
 
             if time_advanced.any():
-                med_dropped = (
-                    time_advanced & (prev_med >= _F0) & (cur_med < (prev_med - HEAL_MED_DROP_EPS))
-                )
                 if (
                     wounded is not None
                     and wounded.any_found
@@ -3436,18 +3548,8 @@ class ScriptedSquadBot:
                 else:
                     target_switched = np.zeros((n, t), dtype=bool)
                 inc_stall = time_advanced & (~med_dropped) & prev_paused & (~target_switched)
-                dec_blk = time_advanced[..., None] & (~med_dropped[..., None]) & (blk_cd > _U16_0)
                 clr_stall = time_advanced & (~med_dropped) & ((~prev_paused) | target_switched)
 
-                if med_dropped.any():
-                    md3 = med_dropped[..., None]
-                    stall = np.where(med_dropped, _U8_0, stall)
-                    streak = np.where(med_dropped, _U8_0, streak)
-                    blk_x = np.where(md3, _F_BLK_UNSET, blk_x)
-                    blk_y = np.where(md3, _F_BLK_UNSET, blk_y)
-                    blk_cd = np.where(md3, _U16_0, blk_cd)
-                if dec_blk.any():
-                    blk_cd = np.where(dec_blk, blk_cd - _U16_1, blk_cd)
                 if inc_stall.any():
                     nxt_stall = stall + _U8_1
                     trip = inc_stall & (nxt_stall >= np.uint8(HEAL_ALLY_STALL_TICKS))
@@ -3476,25 +3578,30 @@ class ScriptedSquadBot:
                             streak + _U8_1, np.uint8(HEAL_ALLY_STALL_MAX_SHIFT)
                         )
                         streak = np.where(trip, nxt_streak, streak)
+                        if (
+                            wounded is not None
+                            and wounded.any_found
+                            and cur_wx is not None
+                            and cur_wy is not None
+                        ):
+                            if matched_cd is None:
+                                matched_cd = np.zeros((n, t), dtype=np.uint16)
+                            matched_cd[tr, tc] = _match_heal_blocked_cd(
+                                blk_x[tr, tc],
+                                blk_y[tr, tc],
+                                blk_cd[tr, tc],
+                                wounded.found[tr, tc],
+                                cur_wx[tr, tc],
+                                cur_wy[tr, tc],
+                            )
                 if clr_stall.any():
                     stall = np.where(clr_stall, _U8_0, stall)
 
                 prev_med = np.where(time_advanced, cur_med, prev_med)
                 last_time = np.where(time_advanced, cur_time, last_time)
 
-            matched_cd: np.ndarray | None = None
-            if (
-                (blk_cd > _U16_0).any()
-                and wounded is not None
-                and wounded.any_found
-                and cur_wx is not None
-                and cur_wy is not None
-            ):
-                matched_cd = _match_heal_blocked_cd(
-                    blk_x, blk_y, blk_cd, wounded.found, cur_wx, cur_wy
-                )
-                if (matched_cd > _U16_0).any():
-                    heal_blocked = matched_cd > _U16_0
+            if matched_cd is not None and (matched_cd > _U16_0).any():
+                heal_blocked = matched_cd > _U16_0
 
             if upd_mask.any():
                 new_cd = matched_cd if matched_cd is not None else np.zeros((n, t), dtype=np.uint16)
