@@ -12344,10 +12344,15 @@ def _current_git_sha() -> str:
 def eval_physics_era(resolved_rule_flags: int) -> int:
     """Return the default-ON physics era stamp for ``resolved_rule_flags``.
 
-    Any active opt-out bit in ``LEGACY_PHYSICS_MASK`` stamps era ``0`` so legacy-physics
+    Any active opt-out bit in ``LEGACY_PHYSICS_MASK`` or cleared bit in
+    ``DEFAULT_RULE_FLAGS`` stamps era ``0`` so legacy or partial-default
     diagnostic evaluations never mix into current-era showcase rankings.
     """
-    return 0 if (int(resolved_rule_flags) & int(LEGACY_PHYSICS_MASK)) else int(CURRENT_PHYSICS_ERA)
+    rf = int(resolved_rule_flags)
+    default_rf = int(DEFAULT_RULE_FLAGS)
+    if (rf & int(LEGACY_PHYSICS_MASK)) or (rf & default_rf) != default_rf:
+        return 0
+    return int(CURRENT_PHYSICS_ERA)
 
 
 def evaluate_checkpoint(
