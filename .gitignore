@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.o
+runs/
+data/
+*.pt
+.pytest_cache/

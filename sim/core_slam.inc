@@ -1,0 +1,1039 @@
+/* Included by sim/tactiswarm_core.c — do not compile standalone. */
+
+/* ============================================================================
+ * Spatial R4a: Deterministic Honest-View Geometric SLAM Ledger (16x16x3)
+ * & 16-Region (4x4) Static Geometry Helpers — Shared TS_HD for C99 == CUDA
+ * ============================================================================ */
+
+TS_HD static inline int ts_popcount16(uint32_t x) {
+    x &= 0xFFFFu;
+    x = x - ((x >> 1) & 0x5555u);
+    x = (x & 0x3333u) + ((x >> 2) & 0x3333u);
+    return (int)((((x + (x >> 4)) & 0x0F0Fu) * 0x0101u) >> 8);
+}
+
+TS_HD static inline void ts_slam_or_u32(uint32_t *dst, uint32_t bit) {
+#ifdef __CUDACC__
+    atomicOr(dst, bit);
+#else
+    *dst |= bit;
+#endif
+}
+
+TS_HD static inline int ts_slam_own_cell(const TSAgent *a) {
+    int tx = (int)floorf(a->x);
+    int ty = (int)floorf(a->y);
+    if (tx < 0) tx = 0;
+    if (tx >= TS_MAP_W) tx = TS_MAP_W - 1;
+    if (ty < 0) ty = 0;
+    if (ty >= TS_MAP_H) ty = TS_MAP_H - 1;
+    int gx = tx >> 2;
+    int gy = ty >> 2;
+    return (gy << 4) | gx;
+}
+
+TS_HD static inline void ts_slam_compute_ray_dirs(
+    const TSEnv *env,
+    const TSAgent *a,
+    float *out_rdx,
+    float *out_rdy
+) {
+    float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u];
+    float fov_rad = clampf(fov_deg, 10.0f, 360.0f) * TS_DEG2RAD;
+    float start_ang = a->aim_rad - 0.5f * fov_rad;
+    float step_ang = fov_rad / (float)(TS_NUM_RAYS - 1);
+    float rdx = cosf(start_ang);
+    float rdy = sinf(start_ang);
+    float step_c = cosf(step_ang);
+    float step_s = sinf(step_ang);
+    for (int r = 0; r < TS_NUM_RAYS; ++r) {
+        out_rdx[r] = rdx;
+        out_rdy[r] = rdy;
+        float nrdx = rdx * step_c - rdy * step_s;
+        float nrdy = rdx * step_s + rdy * step_c;
+        rdx = nrdx;
+        rdy = nrdy;
+    }
+}
+
+TS_HD static inline void ts_slam_trace_ray(
+    const TSEnv *env,
+    const uint8_t *tiles,
+    float eye_x,
+    float eye_y,
+    float rdx,
+    float rdy,
+    float eff_vr,
+    uint32_t *clr_bits,
+    uint32_t *wall_bits
+) {
+    float max_d = eff_vr;
+    if ((env->spec.rule_flags & TS_RULE_SMOKE_CQB_LOS) != 0u) {
+        float ts_hit = ts_ray_smoke_cutoff(
+            env, eye_x, eye_y, rdx, rdy, max_d, TS_SMOKE_CQB_VIS_RANGE, 0, NULL
+        );
+        if (ts_hit >= 0.0f && ts_hit < max_d) {
+            max_d = ts_hit;
+        }
+    } else {
+        for (int s = 0; s < TS_MAX_SMOKES; ++s) {
+            const TSSmoke *sm = &env->smokes[s];
+            if (!sm->active) continue;
+            float ts_hit = ray_circle_intersect(eye_x, eye_y, rdx, rdy, sm->x, sm->y, sm->radius, max_d, 1);
+            if (ts_hit >= 0.0f && ts_hit < max_d) {
+                max_d = ts_hit;
+            }
+        }
+    }
+
+    int map_x = (int)floorf(eye_x);
+    int map_y = (int)floorf(eye_y);
+
+    if ((unsigned)map_x < TS_MAP_W && (unsigned)map_y < TS_MAP_H) {
+        uint8_t t0 = tiles[map_y * TS_MAP_W + map_x];
+        if (!tile_blocks_vision(t0)) {
+            int c0 = ((map_y >> 2) << 4) | (map_x >> 2);
+            uint32_t bit0 = 1u << (((map_y & 3) << 2) | (map_x & 3));
+            ts_slam_or_u32(&clr_bits[c0], bit0);
+        }
+    }
+
+    float delta_x = (fabsf(rdx) > 1e-7f) ? fabsf(1.0f / rdx) : 1e30f;
+    float delta_y = (fabsf(rdy) > 1e-7f) ? fabsf(1.0f / rdy) : 1e30f;
+
+    int step_x, step_y;
+    float side_x, side_y;
+
+    if (rdx < 0.0f) {
+        step_x = -1;
+        side_x = (eye_x - (float)map_x) * delta_x;
+    } else {
+        step_x = 1;
+        side_x = ((float)(map_x + 1) - eye_x) * delta_x;
+    }
+
+    if (rdy < 0.0f) {
+        step_y = -1;
+        side_y = (eye_y - (float)map_y) * delta_y;
+    } else {
+        step_y = 1;
+        side_y = ((float)(map_y + 1) - eye_y) * delta_y;
+    }
+
+    float t = 0.0f;
+    for (int iter = 0; iter < 140; ++iter) {
+        if (side_x < side_y) {
+            t = side_x;
+            side_x += delta_x;
+            map_x += step_x;
+        } else {
+            t = side_y;
+            side_y += delta_y;
+            map_y += step_y;
+        }
+        if (t >= max_d) {
+            break;
+        }
+        if ((unsigned)map_x >= TS_MAP_W || (unsigned)map_y >= TS_MAP_H) {
+            break;
+        }
+        uint8_t tile = tiles[map_y * TS_MAP_W + map_x];
+        int c = ((map_y >> 2) << 4) | (map_x >> 2);
+        uint32_t bit = 1u << (((map_y & 3) << 2) | (map_x & 3));
+        if (tile_blocks_vision(tile)) {
+            ts_slam_or_u32(&wall_bits[c], bit);
+            break;
+        } else {
+            ts_slam_or_u32(&clr_bits[c], bit);
+        }
+    }
+}
+
+TS_HD static inline void ts_slam_update_cell(
+    float *cell_ptr,
+    int c,
+    int own_c,
+    int do_reset,
+    uint32_t clr_mask,
+    uint32_t wall_mask
+) {
+    float prev0 = do_reset ? 0.0f : cell_ptr[0];
+    float prev1 = do_reset ? 0.0f : cell_ptr[1];
+    float prev2 = do_reset ? 0.0f : cell_ptr[2];
+    float cl_now = fminf(1.0f, 0.25f * (float)ts_popcount16(clr_mask));
+    float w_now  = fminf(1.0f, 0.25f * (float)ts_popcount16(wall_mask));
+    cell_ptr[0] = (c == own_c) ? 1.0f : (prev0 * TS_SLAM_DECAY_VISITED);
+    cell_ptr[1] = fmaxf(prev1 * TS_SLAM_DECAY_CLEARED, cl_now);
+    cell_ptr[2] = fmaxf(prev2, w_now);
+}
+
+TS_HD static inline void ts_compute_region_static_feats_1(
+    const uint8_t *tiles,
+    const TSEnv *env,
+    int r,
+    float *out_feats
+) {
+    const int ry = r >> 2;
+    const int rx = r & 3;
+    const int x0 = rx * 16;
+    const int y0 = ry * 16;
+    int walk_cnt = 0;
+    int low_cover_cnt = 0;
+    int wall_cnt = 0;
+
+    for (int y = y0; y < y0 + 16; ++y) {
+        const int row = y * TS_MAP_W;
+        for (int x = x0; x < x0 + 16; ++x) {
+            uint8_t t = tiles[row + x];
+            if (!tile_blocks_bfs_doors_open(t)) {
+                walk_cnt++;
+            }
+            if (t == TS_TILE_LOW_COVER) {
+                low_cover_cnt++;
+            }
+            if (t == TS_TILE_WALL || t == TS_TILE_THIN_COVER) {
+                wall_cnt++;
+            }
+        }
+    }
+
+    const float inv_256 = 1.0f / 256.0f;
+    out_feats[0] = (float)walk_cnt * inv_256;
+    out_feats[1] = (float)low_cover_cnt * inv_256;
+    out_feats[2] = (float)wall_cnt * inv_256;
+
+    int sax_t = (int)floorf(env->site_a_x);
+    int say_t = (int)floorf(env->site_a_y);
+    int sax = (sax_t >= 0) ? (sax_t >> 4) : -1;
+    int say = (say_t >= 0) ? (say_t >> 4) : -1;
+    out_feats[3] = (sax == rx && say == ry) ? 1.0f : 0.0f;
+
+    int sbx_t = (int)floorf(env->site_b_x);
+    int sby_t = (int)floorf(env->site_b_y);
+    int sbx = (sbx_t >= 0) ? (sbx_t >> 4) : -1;
+    int sby = (sby_t >= 0) ? (sby_t >> 4) : -1;
+    out_feats[4] = (sbx == rx && sby == ry) ? 1.0f : 0.0f;
+
+    int dx_b = (rx < (3 - rx)) ? rx : (3 - rx);
+    int dy_b = (ry < (3 - ry)) ? ry : (3 - ry);
+    out_feats[5] = (float)((dx_b < dy_b) ? dx_b : dy_b);
+}
+
+#ifndef TS_CUDA_CORE_ONLY
+int ts_compute_static_nav_cache(
+    const TSEnv *env, uint8_t *out_static_tiles, uint8_t *out_dist_a, uint8_t *out_dist_b
+) {
+    if (!env) return -1;
+    const int smooth_nav = ((env->spec.rule_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
+    TSEnv tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.spec = env->spec;
+    /* Strip dynamic/rule mutators so static geometry is strictly pre-mutator & honest-view,
+     * preserving BALANCED_SPAWNS so static spawn pads match live spawn zones and CUDA parity. */
+    tmp.spec.rule_flags = env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS;
+    TSMapSpawns spawns;
+    memset(&spawns, 0, sizeof(spawns));
+    generate_map(&tmp, &spawns);
+
+    if (out_static_tiles) {
+        memcpy(out_static_tiles, tmp.tiles, TS_MAP_CELLS);
+    }
+    if (out_dist_a) {
+        compute_single_site_bfs(tmp.tiles, tmp.site_a_x, tmp.site_a_y, tmp.site_a_r, smooth_nav, out_dist_a);
+    }
+    if (out_dist_b) {
+        compute_single_site_bfs(tmp.tiles, tmp.site_b_x, tmp.site_b_y, tmp.site_b_r, smooth_nav, out_dist_b);
+    }
+    return 0;
+}
+
+void ts_batch_compute_static_nav_cache(
+    const TSEnv *envs, int n_envs, const uint8_t *dirty_mask,
+    uint8_t *out_static_tiles, uint8_t *out_dists
+) {
+    if (!envs || n_envs <= 0 || (!out_static_tiles && !out_dists)) return;
+
+    TSActiveIndices active;
+    ts_collect_active_indices(&active, n_envs, dirty_mask);
+    if (active.count == 0) return;
+    if (active.count < 0) {
+        for (int e = 0; e < n_envs; ++e) {
+            if (dirty_mask[e] != 0u) {
+                uint8_t *st = out_static_tiles ? &out_static_tiles[(size_t)e * TS_MAP_CELLS] : NULL;
+                uint8_t *da = out_dists ? &out_dists[(size_t)e * 2u * TS_MAP_CELLS] : NULL;
+                uint8_t *db = out_dists ? (da + TS_MAP_CELLS) : NULL;
+                ts_compute_static_nav_cache(&envs[e], st, da, db);
+            }
+        }
+        return;
+    }
+
+#ifdef _OPENMP
+    int nt = ts_get_max_threads();
+    if (nt > active.count) nt = active.count;
+    #pragma omp parallel for schedule(static) if (active.count >= TS_OMP_MIN_BFS && nt > 1) num_threads(nt)
+#endif
+    for (int i = 0; i < active.count; ++i) {
+        int e = active.idx ? active.idx[i] : i;
+        uint8_t *st = out_static_tiles ? &out_static_tiles[(size_t)e * TS_MAP_CELLS] : NULL;
+        uint8_t *da = out_dists ? &out_dists[(size_t)e * 2u * TS_MAP_CELLS] : NULL;
+        uint8_t *db = out_dists ? (da + TS_MAP_CELLS) : NULL;
+        ts_compute_static_nav_cache(&envs[e], st, da, db);
+    }
+
+    ts_release_active_indices(&active);
+}
+
+void ts_batch_compute_rollout_extras(
+    const TSEnv *envs,
+    int n_envs,
+    const uint8_t *static_tiles,
+    const uint8_t *site_bfs,
+    float *out_nav_obs,
+    float *out_critic_map,
+    float *out_armed_geo_dist
+) {
+    if (!envs || !site_bfs || n_envs <= 0) return;
+    if (out_nav_obs && !static_tiles) out_nav_obs = NULL;
+    if (!out_nav_obs && !out_critic_map && !out_armed_geo_dist) return;
+
+    const float max_clear = 8.0f;
+    const float inv_clear = 1.0f / 8.0f;
+    const float flag_dist = 4.0f;
+    const float lane_y1 = (float)TS_MAP_H * (1.0f / 3.0f);
+    const float lane_y2 = (float)TS_MAP_H * (2.0f / 3.0f);
+
+#ifdef _OPENMP
+    int nt = ts_get_max_threads();
+    if (nt > n_envs) nt = n_envs;
+    #pragma omp parallel for schedule(static) if (n_envs >= TS_OMP_MIN_OBSERVE && nt > 1) num_threads(nt)
+#endif
+    for (int e = 0; e < n_envs; ++e) {
+        const TSEnv *env = &envs[e];
+        const uint8_t *st = (out_nav_obs && static_tiles) ? &static_tiles[(size_t)e * TS_MAP_CELLS] : NULL;
+        const uint8_t *bfs_a = &site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
+        const uint8_t *bfs_b = bfs_a + TS_MAP_CELLS;
+        const int n_agents = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
+        const float inv_ts = 1.0f / (float)(env->spec.team_size > 0u ? env->spec.team_size : 1u);
+        const uint8_t armed = env->armed_site;
+        const int use_live_swept = ((env->spec.rule_flags & TS_RULE_LIVE_SWEPT_NAV) != 0u) ? 1 : 0;
+        const int smooth_nav = ((env->spec.rule_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
+        const int use_ally_swept = ((env->spec.rule_flags & (TS_RULE_LIVE_SWEPT_NAV | TS_RULE_SMOOTH_NAV)) ==
+                                    (TS_RULE_LIVE_SWEPT_NAV | TS_RULE_SMOOTH_NAV)) ? 1 : 0;
+
+        float *env_nav = out_nav_obs ? &out_nav_obs[(size_t)e * TS_MAX_AGENTS * TS_NAV_OBS_DIM] : NULL;
+        float *env_cm = out_critic_map ? &out_critic_map[(size_t)e * TS_CRITIC_MAP_DIM] : NULL;
+        float *env_geo = out_armed_geo_dist ? &out_armed_geo_dist[(size_t)e * TS_MAX_AGENTS] : NULL;
+
+        if (env_cm) {
+            memset(env_cm, 0, sizeof(float) * TS_CRITIC_MAP_DIM);
+        }
+        int lane_cnt[6] = { 0, 0, 0, 0, 0, 0 };
+
+        if (!env_nav && !env_cm && env_geo && armed == 0u) {
+            for (int i = 0; i < TS_MAX_AGENTS; ++i) {
+                env_geo[i] = NAN;
+            }
+            continue;
+        }
+
+        float eye_x[TS_MAX_AGENTS];
+        float eye_y[TS_MAX_AGENTS];
+        int lean_sides[TS_MAX_AGENTS];
+        if (env_nav) {
+            for (int i = 0; i < n_agents; ++i) {
+                const TSAgent *ag = &env->agents[i];
+                if (!ag->alive) {
+                    eye_x[i] = 0.0f;
+                    eye_y[i] = 0.0f;
+                    lean_sides[i] = 0;
+                    continue;
+                }
+                float lx = ag->x, ly = ag->y;
+                int ls = 0;
+                compute_lean_pose_agent(env, env->tiles, ag, &lx, &ly, &ls);
+                eye_x[i] = lx;
+                eye_y[i] = ly;
+                lean_sides[i] = ls;
+            }
+        }
+
+        for (int i = 0; i < TS_MAX_AGENTS; ++i) {
+            if (i >= n_agents || !env->agents[i].alive) {
+                if (env_nav) {
+                    memset(&env_nav[(size_t)i * TS_NAV_OBS_DIM], 0, sizeof(float) * TS_NAV_OBS_DIM);
+                }
+                if (env_geo) {
+                    env_geo[i] = NAN;
+                }
+                continue;
+            }
+            const TSAgent *a = &env->agents[i];
+            uint8_t da = sample_agent_bfs(a, bfs_a);
+            uint8_t db = sample_agent_bfs(a, bfs_b);
+            float da_n = (da == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)da * (1.0f / 64.0f), 0.0f, 1.0f);
+            float db_n = (db == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)db * (1.0f / 64.0f), 0.0f, 1.0f);
+
+            if (env_nav) {
+                float *nav = &env_nav[(size_t)i * TS_NAV_OBS_DIM];
+                float ca = cosf(a->aim_rad);
+                float sa = sinf(a->aim_rad);
+                float fov_deg = clampf(env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u], 10.0f, 360.0f);
+                float eff_fov_cos = cosf(0.5f * fov_deg * TS_DEG2RAD);
+                uint32_t ally_mask = use_ally_swept
+                    ? compute_honest_ally_nav_mask(env, env->tiles, n_agents, i, ca, sa, eff_fov_cos, eye_x, eye_y)
+                    : 0u;
+                for (int k = 0; k < 8; ++k) {
+                    float rdx = ca * EGO_DIR_COS[k] - sa * EGO_DIR_SIN[k];
+                    float rdy = sa * EGO_DIR_COS[k] + ca * EGO_DIR_SIN[k];
+                    uint8_t ht = TS_TILE_EMPTY;
+                    float dist;
+                    if (use_live_swept) {
+                        const uint8_t *ray_tiles = (a->blind_ticks == 0u && EGO_DIR_COS[k] >= eff_fov_cos)
+                            ? env->tiles
+                            : st;
+                        dist = raycast_swept_disk_tiles(ray_tiles, a->x, a->y, rdx, rdy, max_clear, &ht);
+                    } else {
+                        dist = raycast_move_tiles(st, a->x, a->y, rdx, rdy, max_clear, &ht);
+                    }
+                    if (use_ally_swept && ally_mask != 0u) {
+                        uint32_t m = ally_mask;
+                        while (m != 0u) {
+                            int j = __builtin_ctz(m);
+                            m &= (m - 1u);
+                            const TSAgent *ally = &env->agents[j];
+                            float ta = ray_ally_swept_hit(
+                                a->x, a->y, rdx, rdy, ally->x, ally->y, TS_ALLY_SWEPT_R_COMB, dist
+                            );
+                            if (ta >= 0.0f && ta < dist) {
+                                dist = ta;
+                                ht = TS_TILE_EMPTY;
+                            }
+                        }
+                    }
+                    nav[k] = clampf(dist * inv_clear, 0.0f, 1.0f);
+                    if (dist <= flag_dist) {
+                        nav[8 + k] = (ht == TS_TILE_LOW_COVER) ? 1.0f
+                                   : ((ht == TS_TILE_DOOR) ? 0.5f : 0.0f);
+                    } else {
+                        nav[8 + k] = 0.0f;
+                    }
+                }
+                float gx_a = 0.0f, gy_a = 0.0f;
+                compute_bfs_descent_grad(a, bfs_a, da, smooth_nav, &gx_a, &gy_a);
+                nav[16] = da_n;
+                nav[17] = gx_a;
+                nav[18] = gy_a;
+                nav[19] = gx_a * ca + gy_a * sa;
+                nav[20] = -gx_a * sa + gy_a * ca;
+
+                float gx_b = 0.0f, gy_b = 0.0f;
+                compute_bfs_descent_grad(a, bfs_b, db, smooth_nav, &gx_b, &gy_b);
+                nav[21] = db_n;
+                nav[22] = gx_b;
+                nav[23] = gy_b;
+                nav[24] = gx_b * ca + gy_b * sa;
+                nav[25] = -gx_b * sa + gy_b * ca;
+
+                nav[26] = a->crouched ? 1.0f : 0.0f;
+                nav[27] = (float)lean_sides[i];
+                ts_fill_k6_nav_obs(env, a, nav);
+            }
+
+            if (env_cm) {
+                env_cm[2 * i + 0] = da_n;
+                env_cm[2 * i + 1] = db_n;
+                int lane = (a->y < lane_y1) ? 0 : ((a->y < lane_y2) ? 1 : 2);
+                int team_off = (a->team == 0u) ? 0 : 3;
+                lane_cnt[team_off + lane] += 1;
+            }
+
+            if (env_geo) {
+                uint8_t dg = (armed == 1u) ? da : ((armed == 2u) ? db : TS_BFS_UNREACHABLE);
+                env_geo[i] = (dg == TS_BFS_UNREACHABLE) ? NAN : ((float)dg * (1.0f / 64.0f));
+            }
+        }
+
+        if (env_cm) {
+            for (int k = 0; k < 6; ++k) {
+                env_cm[48 + k] = (float)lane_cnt[k] * inv_ts;
+            }
+        }
+    }
+}
+
+void ts_batch_compute_nav_obs(
+    const TSEnv *envs, int n_envs,
+    const uint8_t *static_tiles, const uint8_t *site_bfs,
+    float *out_nav_obs
+) {
+    ts_batch_compute_rollout_extras(envs, n_envs, static_tiles, site_bfs, out_nav_obs, NULL, NULL);
+}
+
+void ts_batch_compute_critic_map_feats(
+    const TSEnv *envs, int n_envs, const uint8_t *site_bfs, float *out_critic_map
+) {
+    ts_batch_compute_rollout_extras(envs, n_envs, NULL, site_bfs, NULL, out_critic_map, NULL);
+}
+
+void ts_batch_compute_multimodal_obs(
+    const TSEnv *envs,
+    int n_envs,
+    float *out_vis,
+    float *out_audio,
+    const uint8_t *vis_agent_mask
+) {
+    if (!envs || n_envs <= 0) return;
+    if (!out_vis && !out_audio) return;
+
+    const size_t vis_agent_stride = (size_t)TS_VIS_H * TS_VIS_W * TS_VIS_C;
+    const size_t vis_env_stride = (size_t)TS_MAX_AGENTS * vis_agent_stride;
+    const size_t aud_agent_stride = (size_t)TS_AUDIO_EARS * TS_AUDIO_DIM;
+    const size_t aud_env_stride = (size_t)TS_MAX_AGENTS * aud_agent_stride;
+
+#ifdef _OPENMP
+    int nt = ts_get_max_threads();
+    if (nt > n_envs) nt = n_envs;
+    #pragma omp parallel for schedule(static) if (n_envs >= TS_OMP_MIN_OBSERVE && nt > 1) num_threads(nt)
+#endif
+    for (int e = 0; e < n_envs; ++e) {
+        const TSEnv *env = &envs[e];
+        const int n_agents = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
+
+        if (out_audio) {
+            float *env_aud = &out_audio[(size_t)e * aud_env_stride];
+            for (int i = 0; i < TS_MAX_AGENTS; ++i) {
+                ts_compute_agent_audio_env(env, env->tiles, i, &env_aud[(size_t)i * aud_agent_stride]);
+            }
+        }
+
+        if (out_vis) {
+            float *env_vis = &out_vis[(size_t)e * vis_env_stride];
+            const uint8_t *env_mask = vis_agent_mask ? &vis_agent_mask[(size_t)e * TS_MAX_AGENTS] : NULL;
+            for (int i = 0; i < TS_MAX_AGENTS; ++i) {
+                if (env_mask && !env_mask[i]) continue;
+                float *dst = &env_vis[(size_t)i * vis_agent_stride];
+                if (i >= n_agents || !env->agents[i].alive) {
+                    memset(dst, 0, sizeof(float) * vis_agent_stride);
+                    continue;
+                }
+                TSVisAgentCtx ctx;
+                memset(&ctx, 0, sizeof(ctx));
+                ts_vis_prepare_agent(env, env->tiles, i, &ctx);
+                if (!ctx.alive) {
+                    memset(dst, 0, sizeof(float) * vis_agent_stride);
+                    continue;
+                }
+                if (ctx.flash_alpha >= 0.9999f) {
+                    for (size_t k = 0; k < vis_agent_stride; ++k) {
+                        dst[k] = 1.0f;
+                    }
+                    continue;
+                }
+                for (int gy = 0; gy < TS_VIS_H; ++gy) {
+                    for (int gx = 0; gx < TS_VIS_W; ++gx) {
+                        ts_vis_eval_pixel(env->tiles, &ctx, gx, gy, &dst[ts_vis_patch_offset(gx, gy)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Spatial R4: C99 Honest-View Geometric SLAM Ledger & 16-Region Nav Cache BFS
+ * ============================================================================ */
+
+static void ts_update_slam_ledger_env(
+    const TSEnv *env,
+    int do_reset,
+    float *env_slam
+) {
+    const int n_agents = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
+    const size_t agent_stride = (size_t)TS_SLAM_CELLS * TS_SLAM_CHANNELS;
+
+    for (int i = 0; i < TS_MAX_AGENTS; ++i) {
+        float *L = &env_slam[(size_t)i * agent_stride];
+        if (i >= n_agents || !env->agents[i].alive) {
+            memset(L, 0, sizeof(float) * agent_stride);
+            continue;
+        }
+
+        const TSAgent *a = &env->agents[i];
+        uint32_t clr_bits[TS_SLAM_CELLS];
+        uint32_t wall_bits[TS_SLAM_CELLS];
+        memset(clr_bits, 0, sizeof(clr_bits));
+        memset(wall_bits, 0, sizeof(wall_bits));
+
+        float eye_x = a->x;
+        float eye_y = a->y;
+        int lean_side = 0;
+        compute_lean_pose_agent(env, env->tiles, a, &eye_x, &eye_y, &lean_side);
+        float eff_vr = compute_eff_vision_range(env, a);
+        int own_c = ts_slam_own_cell(a);
+
+        if (a->blind_ticks == 0u) {
+            float rdx_arr[TS_NUM_RAYS];
+            float rdy_arr[TS_NUM_RAYS];
+            ts_slam_compute_ray_dirs(env, a, rdx_arr, rdy_arr);
+            for (int r = 0; r < TS_NUM_RAYS; ++r) {
+                ts_slam_trace_ray(
+                    env, env->tiles, eye_x, eye_y,
+                    rdx_arr[r], rdy_arr[r], eff_vr,
+                    clr_bits, wall_bits
+                );
+            }
+        }
+
+        for (int c = 0; c < TS_SLAM_CELLS; ++c) {
+            ts_slam_update_cell(&L[c * TS_SLAM_CHANNELS], c, own_c, do_reset, clr_bits[c], wall_bits[c]);
+        }
+    }
+}
+
+void ts_batch_update_slam_ledger(
+    const TSEnv *envs,
+    int n_envs,
+    const uint8_t *reset_mask,
+    const uint8_t *active_mask,
+    float *slam_ledger
+) {
+    if (!envs || !slam_ledger || n_envs <= 0) return;
+    const size_t env_stride = (size_t)TS_MAX_AGENTS * TS_SLAM_CELLS * TS_SLAM_CHANNELS;
+
+#ifdef _OPENMP
+    int nt = ts_get_max_threads();
+    if (nt > n_envs) nt = n_envs;
+    #pragma omp parallel for schedule(static) if (n_envs >= TS_OMP_MIN_OBSERVE && nt > 1) num_threads(nt)
+#endif
+    for (int e = 0; e < n_envs; ++e) {
+        if (active_mask != NULL && active_mask[e] == 0u) continue;
+        int do_reset = (reset_mask != NULL && reset_mask[e] != 0u) ? 1 : 0;
+        ts_update_slam_ledger_env(&envs[e], do_reset, &slam_ledger[(size_t)e * env_stride]);
+    }
+}
+
+void ts_reset_slam_ledger_env(
+    const TSEnv *envs,
+    int env_idx,
+    float *slam_ledger
+) {
+    if (!envs || !slam_ledger || env_idx < 0) return;
+    const size_t env_stride = (size_t)TS_MAX_AGENTS * TS_SLAM_CELLS * TS_SLAM_CHANNELS;
+    ts_update_slam_ledger_env(&envs[env_idx], 1, &slam_ledger[(size_t)env_idx * env_stride]);
+}
+
+static uint8_t compute_single_region_bfs_with_q(
+    const uint8_t *tiles,
+    int r,
+    int smooth_nav,
+    uint8_t *out_dist,
+    uint16_t *bfs_q
+) {
+    memset(out_dist, TS_BFS_UNREACHABLE, TS_MAP_CELLS);
+    int qh = 0, qt = 0;
+
+    const int ry = r >> 2;
+    const int rx = r & 3;
+    const int x0 = (rx * 16 < 1) ? 1 : (rx * 16);
+    const int x1 = (rx * 16 + 15 > TS_MAP_W - 2) ? (TS_MAP_W - 2) : (rx * 16 + 15);
+    const int y0 = (ry * 16 < 1) ? 1 : (ry * 16);
+    const int y1 = (ry * 16 + 15 > TS_MAP_H - 2) ? (TS_MAP_H - 2) : (ry * 16 + 15);
+
+    for (int y = y0; y <= y1; ++y) {
+        int row = y * TS_MAP_W;
+        for (int x = x0; x <= x1; ++x) {
+            int idx = row + x;
+            if (!tile_blocks_bfs_doors_open(tiles[idx])) {
+                out_dist[idx] = 0u;
+                bfs_q[qt++] = (uint16_t)idx;
+            }
+        }
+    }
+
+    if (qt == 0) {
+        return 0u;
+    }
+
+    while (qh < qt) {
+        int cur = (int)bfs_q[qh++];
+        uint8_t d = out_dist[cur];
+        uint8_t nd = (d < 254u) ? (uint8_t)(d + 1u) : 254u;
+        int cx = cur % TS_MAP_W;
+        int cy = cur / TS_MAP_W;
+        const int nxs[4] = { cx + 1, cx - 1, cx, cx };
+        const int nys[4] = { cy, cy, cy + 1, cy - 1 };
+        for (int k = 0; k < 4; ++k) {
+            int nx = nxs[k];
+            int ny = nys[k];
+            if (nx < 1 || nx >= TS_MAP_W - 1 || ny < 1 || ny >= TS_MAP_H - 1) continue;
+            int nidx = ny * TS_MAP_W + nx;
+            if (out_dist[nidx] != TS_BFS_UNREACHABLE) continue;
+            if (tile_blocks_bfs_doors_open(tiles[nidx])) continue;
+            out_dist[nidx] = nd;
+            bfs_q[qt++] = (uint16_t)nidx;
+        }
+    }
+
+    /* Single pass over interior LOW_COVER cells: min of valid (non-LOW_COVER) 4-neighbors < 255 + 1 */
+    if (!smooth_nav) {
+        for (int y = 1; y < TS_MAP_H - 1; ++y) {
+            int row = y * TS_MAP_W;
+            for (int x = 1; x < TS_MAP_W - 1; ++x) {
+                int idx = row + x;
+                if (tiles[idx] != TS_TILE_LOW_COVER) continue;
+                uint8_t min_n = TS_BFS_UNREACHABLE;
+                const int nidxs[4] = { idx + 1, idx - 1, idx + TS_MAP_W, idx - TS_MAP_W };
+                for (int k = 0; k < 4; ++k) {
+                    int nidx = nidxs[k];
+                    if (tiles[nidx] == TS_TILE_LOW_COVER) continue;
+                    uint8_t nd = out_dist[nidx];
+                    if (nd < min_n) min_n = nd;
+                }
+                if (min_n < TS_BFS_UNREACHABLE) {
+                    out_dist[idx] = (min_n < 254u) ? (uint8_t)(min_n + 1u) : 254u;
+                }
+            }
+        }
+    }
+
+    return 1u;
+}
+
+static void compute_env_region_bfs(
+    const uint8_t *st,
+    const TSEnv *env,
+    uint8_t *out_bfs,
+    uint8_t *out_walkable,
+    float *out_static_feats
+) {
+    uint16_t bfs_q[TS_MAP_CELLS];
+    const int smooth_nav = ((env->spec.rule_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
+    for (int r = 0; r < TS_NUM_SUBGOAL_REGIONS; ++r) {
+        uint8_t *dst_bfs = &out_bfs[(size_t)r * TS_MAP_CELLS];
+        out_walkable[r] = compute_single_region_bfs_with_q(st, r, smooth_nav, dst_bfs, bfs_q);
+        ts_compute_region_static_feats_1(st, env, r, &out_static_feats[(size_t)r * TS_REGION_STATIC_DIM]);
+    }
+}
+
+void ts_batch_compute_region_bfs(
+    const uint8_t *static_tiles,
+    const TSEnv *envs,
+    int n_envs,
+    const uint8_t *dirty_mask,
+    uint8_t *out_region_bfs,
+    uint8_t *out_region_walkable,
+    float *out_region_static_feats
+) {
+    if (!static_tiles || !envs || n_envs <= 0 ||
+        !out_region_bfs || !out_region_walkable || !out_region_static_feats) {
+        return;
+    }
+
+    TSActiveIndices active;
+    ts_collect_active_indices(&active, n_envs, dirty_mask);
+    if (active.count == 0) return;
+
+    const size_t bfs_env_stride = (size_t)TS_NUM_SUBGOAL_REGIONS * TS_MAP_CELLS;
+    const size_t feat_env_stride = (size_t)TS_NUM_SUBGOAL_REGIONS * TS_REGION_STATIC_DIM;
+
+    if (active.count < 0) {
+        for (int e = 0; e < n_envs; ++e) {
+            if (dirty_mask[e] != 0u) {
+                compute_env_region_bfs(
+                    &static_tiles[(size_t)e * TS_MAP_CELLS],
+                    &envs[e],
+                    &out_region_bfs[(size_t)e * bfs_env_stride],
+                    &out_region_walkable[(size_t)e * TS_NUM_SUBGOAL_REGIONS],
+                    &out_region_static_feats[(size_t)e * feat_env_stride]
+                );
+            }
+        }
+        return;
+    }
+
+#ifdef _OPENMP
+    int nt = ts_get_max_threads();
+    if (nt > active.count) nt = active.count;
+    #pragma omp parallel for schedule(static) if (active.count >= TS_OMP_MIN_BFS && nt > 1) num_threads(nt)
+#endif
+    for (int i = 0; i < active.count; ++i) {
+        int e = active.idx ? active.idx[i] : i;
+        compute_env_region_bfs(
+            &static_tiles[(size_t)e * TS_MAP_CELLS],
+            &envs[e],
+            &out_region_bfs[(size_t)e * bfs_env_stride],
+            &out_region_walkable[(size_t)e * TS_NUM_SUBGOAL_REGIONS],
+            &out_region_static_feats[(size_t)e * feat_env_stride]
+        );
+    }
+
+    ts_release_active_indices(&active);
+}
+
+void ts_bilinear_stencil_sample(
+    const float *grid_bhwc,
+    int bsz,
+    int h_sz,
+    int w_sz,
+    int c_sz,
+    const float *self_obs,
+    int so_stride,
+    const float *fwd_flat,
+    const float *lat_flat,
+    int n_pts,
+    int include_max,
+    float *out_feats
+) {
+    if (!grid_bhwc || !self_obs || !fwd_flat || !lat_flat || !out_feats) return;
+    if (bsz <= 0 || h_sz <= 0 || w_sz <= 0 || c_sz <= 0 || n_pts <= 0 || so_stride < 6) return;
+    const int hw = h_sz * w_sz;
+    const float inv_hw = 1.0f / (float)hw;
+    const float inv64 = 1.0f / 64.0f;
+    const int out_stride = c_sz * n_pts + c_sz * (include_max ? 2 : 1);
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        const float ego_x_n = so[0];
+        const float ego_y_n = so[1];
+        const float ca_raw = so[4];
+        const float sa_raw = so[5];
+        float h_norm = hypotf(ca_raw, sa_raw);
+        if (h_norm < 1e-6f) h_norm = 1e-6f;
+        const float ca = ca_raw / h_norm;
+        const float sa = sa_raw / h_norm;
+        const float *g = &grid_bhwc[(size_t)b * (size_t)hw * (size_t)c_sz];
+        float *dst = &out_feats[(size_t)b * (size_t)out_stride];
+
+        for (int p = 0; p < n_pts; ++p) {
+            const float fp = fwd_flat[p];
+            const float lp = lat_flat[p];
+            const float wx_n = ego_x_n + (ca * fp - sa * lp) * inv64;
+            const float wy_n = ego_y_n + (sa * fp + ca * lp) * inv64;
+            const float ix = wx_n * (float)w_sz - 0.5f;
+            const float iy = wy_n * (float)h_sz - 0.5f;
+            const int x0 = (int)floorf(ix);
+            const int y0 = (int)floorf(iy);
+            const int x1 = x0 + 1;
+            const int y1 = y0 + 1;
+            const float dx = ix - (float)x0;
+            const float dy = iy - (float)y0;
+            const float omx = 1.0f - dx;
+            const float omy = 1.0f - dy;
+
+            const int ok00 = (x0 >= 0 && x0 < w_sz && y0 >= 0 && y0 < h_sz);
+            const int ok10 = (x1 >= 0 && x1 < w_sz && y0 >= 0 && y0 < h_sz);
+            const int ok01 = (x0 >= 0 && x0 < w_sz && y1 >= 0 && y1 < h_sz);
+            const int ok11 = (x1 >= 0 && x1 < w_sz && y1 >= 0 && y1 < h_sz);
+
+            const float w00 = ok00 ? (omx * omy) : 0.0f;
+            const float w10 = ok10 ? (dx * omy) : 0.0f;
+            const float w01 = ok01 ? (omx * dy) : 0.0f;
+            const float w11 = ok11 ? (dx * dy) : 0.0f;
+
+            const float *p00 = ok00 ? &g[((size_t)y0 * (size_t)w_sz + (size_t)x0) * (size_t)c_sz] : NULL;
+            const float *p10 = ok10 ? &g[((size_t)y0 * (size_t)w_sz + (size_t)x1) * (size_t)c_sz] : NULL;
+            const float *p01 = ok01 ? &g[((size_t)y1 * (size_t)w_sz + (size_t)x0) * (size_t)c_sz] : NULL;
+            const float *p11 = ok11 ? &g[((size_t)y1 * (size_t)w_sz + (size_t)x1) * (size_t)c_sz] : NULL;
+
+            for (int c = 0; c < c_sz; ++c) {
+                float v = 0.0f;
+                if (p00) v += p00[c] * w00;
+                if (p10) v += p10[c] * w10;
+                if (p01) v += p01[c] * w01;
+                if (p11) v += p11[c] * w11;
+                dst[(size_t)c * (size_t)n_pts + (size_t)p] = v;
+            }
+        }
+
+        float *mean_dst = &dst[(size_t)c_sz * (size_t)n_pts];
+        float *max_dst = include_max ? &mean_dst[c_sz] : NULL;
+        for (int c = 0; c < c_sz; ++c) {
+            mean_dst[c] = 0.0f;
+            if (max_dst) max_dst[c] = g[c];
+        }
+        for (int i = 0; i < hw; ++i) {
+            const float *gc = &g[(size_t)i * (size_t)c_sz];
+            for (int c = 0; c < c_sz; ++c) {
+                const float v = gc[c];
+                mean_dst[c] += v;
+                if (max_dst && v > max_dst[c]) max_dst[c] = v;
+            }
+        }
+        for (int c = 0; c < c_sz; ++c) {
+            mean_dst[c] *= inv_hw;
+        }
+    }
+}
+
+void ts_query_subgoal_compass_cpu(
+    const float *self_obs,
+    int so_stride,
+    const uint8_t *region_bfs,
+    int n_envs,
+    const int64_t *env_idx,
+    const int64_t *subgoal_id,
+    const uint8_t *subgoal_valid,
+    int bsz,
+    float *out_compass,
+    float *out_d_raw
+) {
+    if (!self_obs || !region_bfs || !env_idx || !subgoal_id || !out_compass || !out_d_raw
+        || bsz <= 0 || n_envs <= 0 || so_stride < 9) {
+        return;
+    }
+    static const int dx_k[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int dy_k[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    static const float inv_k[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 0.70710678f, 0.70710678f, 0.70710678f, 0.70710678f };
+    const size_t env_stride = (size_t)TS_NUM_SUBGOAL_REGIONS * (size_t)TS_MAP_CELLS;
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        float *dst = &out_compass[(size_t)b * 6u];
+        const int alive = (so[8] > 0.5f);
+        const int sg_v = subgoal_valid ? (subgoal_valid[b] != 0u) : 1;
+        const int64_t e_raw = env_idx[b];
+        if (!alive || !sg_v || e_raw < 0 || e_raw >= (int64_t)n_envs) {
+            for (int j = 0; j < 6; ++j) dst[j] = 0.0f;
+            out_d_raw[b] = NAN;
+            continue;
+        }
+        const float px = so[0] * 64.0f;
+        const float py = so[1] * 64.0f;
+        int tx = (int)floorf(px);
+        int ty = (int)floorf(py);
+        if (tx < 0) tx = 0; else if (tx > 63) tx = 63;
+        if (ty < 0) ty = 0; else if (ty > 63) ty = 63;
+
+        int r_id = (int)subgoal_id[b];
+        if (r_id < 0) r_id = 0; else if (r_id >= TS_NUM_SUBGOAL_REGIONS) r_id = TS_NUM_SUBGOAL_REGIONS - 1;
+        const uint8_t *bfs = &region_bfs[(size_t)e_raw * env_stride + (size_t)r_id * (size_t)TS_MAP_CELLS];
+        float d_self = (float)bfs[ty * TS_MAP_W + tx];
+        if (!(d_self < 254.5f)) {
+            float min_card = 255.0f;
+            for (int k = 0; k < 4; ++k) {
+                const int nx = tx + dx_k[k];
+                const int ny = ty + dy_k[k];
+                if (nx < 0 || nx >= TS_MAP_W || ny < 0 || ny >= TS_MAP_H) continue;
+                const float nd = (float)bfs[ny * TS_MAP_W + nx];
+                if (nd < min_card) min_card = nd;
+            }
+            if (min_card < 254.5f) {
+                d_self = fminf(min_card + 1.0f, 254.0f);
+            } else {
+                for (int j = 0; j < 6; ++j) dst[j] = 0.0f;
+                out_d_raw[b] = NAN;
+                continue;
+            }
+        }
+
+        float gx = 0.0f, gy = 0.0f;
+        if (d_self > 0.0f) {
+            for (int k = 0; k < 8; ++k) {
+                const int nx = tx + dx_k[k];
+                const int ny = ty + dy_k[k];
+                if (nx < 0 || nx >= TS_MAP_W || ny < 0 || ny >= TS_MAP_H) continue;
+                if (k >= 4 &&
+                    (bfs[ty * TS_MAP_W + nx] == TS_BFS_UNREACHABLE ||
+                     bfs[ny * TS_MAP_W + tx] == TS_BFS_UNREACHABLE)) {
+                    continue;
+                }
+                const float nd = (float)bfs[ny * TS_MAP_W + nx];
+                if (nd < d_self) {
+                    const float gain = (d_self - nd) * inv_k[k];
+                    gx += gain * (float)dx_k[k];
+                    gy += gain * (float)dy_k[k];
+                }
+            }
+            const float gn = hypotf(gx, gy);
+            if (gn > 1e-6f) {
+                gx /= gn;
+                gy /= gn;
+            } else {
+                gx = 0.0f;
+                gy = 0.0f;
+            }
+        }
+
+        const float ca_raw = so[4];
+        const float sa_raw = so[5];
+        float an = hypotf(ca_raw, sa_raw);
+        if (an < 1e-6f) an = 1e-6f;
+        const float ca = ca_raw / an;
+        const float sa = sa_raw / an;
+
+        const float cx = ((float)(r_id & 3) + 0.5f) * 16.0f;
+        const float cy = ((float)(r_id >> 2) + 0.5f) * 16.0f;
+        const float ex = cx - px;
+        const float ey = cy - py;
+        const float en = hypotf(ex, ey);
+        const float ux = (en > 1e-6f) ? (ex / en) : 0.0f;
+        const float uy = (en > 1e-6f) ? (ey / en) : 0.0f;
+
+        const float d_raw = d_self * (1.0f / 64.0f);
+        dst[0] = (d_raw > 1.0f) ? 1.0f : (d_raw < 0.0f ? 0.0f : d_raw);
+        dst[1] = gx * ca + gy * sa;
+        dst[2] = -gx * sa + gy * ca;
+        dst[3] = ux * ca + uy * sa;
+        dst[4] = -ux * sa + uy * ca;
+        dst[5] = 1.0f;
+        out_d_raw[b] = d_raw;
+    }
+}
+
+void ts_spatial_mem_step_write_cpu(
+    const float *prev_mem,
+    const float *wn_out,
+    const float *gamma,
+    const float *self_obs,
+    int so_stride,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    float rho,
+    float *out_mem
+) {
+    if (!prev_mem || !wn_out || !gamma || !self_obs || !out_mem
+        || bsz <= 0 || grid_size <= 0 || mem_dim <= 0 || so_stride < 9) {
+        return;
+    }
+    const int n_cells = grid_size * grid_size;
+    const size_t stride_b = (size_t)n_cells * (size_t)mem_dim;
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        float *dst = &out_mem[(size_t)b * stride_b];
+        if (!(so[8] > 0.5f)) {
+            memset(dst, 0, stride_b * sizeof(float));
+            continue;
+        }
+        const float *src = &prev_mem[(size_t)b * stride_b];
+        for (int c = 0; c < n_cells; ++c) {
+            const float *sc = &src[(size_t)c * (size_t)mem_dim];
+            float *dc = &dst[(size_t)c * (size_t)mem_dim];
+            for (int d = 0; d < mem_dim; ++d) {
+                dc[d] = sc[d] * gamma[d];
+            }
+        }
+        int ex = (int)floorf(so[0] * (float)grid_size);
+        int ey = (int)floorf(so[1] * (float)grid_size);
+        if (ex < 0) ex = 0; else if (ex >= grid_size) ex = grid_size - 1;
+        if (ey < 0) ey = 0; else if (ey >= grid_size) ey = grid_size - 1;
+        const int cell = ey * grid_size + ex;
+        const float *w_b = &wn_out[(size_t)b * (size_t)(2 * mem_dim)];
+        const float *sc = &src[(size_t)cell * (size_t)mem_dim];
+        float *dc = &dst[(size_t)cell * (size_t)mem_dim];
+        for (int d = 0; d < mem_dim; ++d) {
+            float gl = w_b[d];
+            if (gl > 80.0f) gl = 80.0f; else if (gl < -80.0f) gl = -80.0f;
+            float gt = 1.0f / (1.0f + expf(-gl));
+            if (rho != 1.0f) {
+                float gc = (gt > 1.0f - 1e-7f) ? (1.0f - 1e-7f) : gt;
+                gt = -expm1f(rho * log1pf(-gc));
+            }
+            const float vt = tanhf(w_b[mem_dim + d]);
+            dc[d] = (1.0f - gt) * sc[d] + gt * vt;
+        }
+    }
+}
+
+#endif /* !TS_CUDA_CORE_ONLY */

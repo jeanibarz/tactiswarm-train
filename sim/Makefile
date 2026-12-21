@@ -1,0 +1,29 @@
+CC      := gcc
+CFLAGS  := -O3 -march=native -fopenmp -ffp-contract=off -fno-fast-math -Wall -Wextra -shared -fPIC
+LDFLAGS := -lm
+TARGET  := libtactiswarm.so
+SRC     := tactiswarm_core.c tactiswarm_bots.c
+HDR     := tactiswarm_core.h tactiswarm_maps.h tactiswarm_comms.h
+INC     := $(sort $(wildcard core_*.inc))
+
+NVCC        := $(shell which nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)
+CUDA_ARCH   ?= native
+NVCCFLAGS   := -O3 --std=c++17 --fmad=false --prec-div=true --prec-sqrt=true \
+               -arch=$(CUDA_ARCH) -Xcompiler -fPIC -shared
+CUDA_TARGET := libtactiswarm_cuda.so
+CUDA_SRC    := tactiswarm_core.cu
+
+.PHONY: all cuda clean
+
+all: $(TARGET)
+
+$(TARGET): $(SRC) $(HDR) $(INC)
+	$(CC) $(CFLAGS) $(SRC) $(LDFLAGS) -o $(TARGET)
+
+cuda: $(CUDA_TARGET)
+
+$(CUDA_TARGET): $(CUDA_SRC) $(SRC) $(HDR) $(INC)
+	$(NVCC) $(NVCCFLAGS) $(CUDA_SRC) -o $(CUDA_TARGET)
+
+clean:
+	rm -f $(TARGET) $(CUDA_TARGET)

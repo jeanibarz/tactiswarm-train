@@ -1,0 +1,8314 @@
+"""Scale-Agnostic Nano Tactical Swarm Model (TactiSwarmAgent) + Training-Only CTDE Critic.
+
+Architecture highlights (strictly <= 850K deployed params, < 5 ms CPU B=5):
+1. Self + 24-Ray 1D-Conv + Rule-Card encoder -> d_model=128 self query token.
+2. Permutation-invariant Masked Entity Cross-Attention (2 layers, 4 heads, NaN-safe for
+   all-zero token masks) fused with Masked Mean + Max DeepSets pooling -> h_t (128).
+   Works zero-shot across 3v3 -> 5v5 -> 8v8 -> 12v12 without changing a single weight.
+3. Factorized MinGRU temporal contexts:
+   - phys_mingru (z_phys, 32-dim): driven by JEPA dynamics loss to infer hidden physics
+     mutators (friction, speed, lag, HP) without gradient leakage from PPO.
+   - social_mingru (z_team 24-dim + z_opp 24-dim): tracks teammate intent and occluded
+     enemy beliefs across fog-of-war.
+4. Factored Multi-Discrete Actor heads: move_dir (9), aim_delta (7), stance_act (5).
+5. Mini-JEPA World Model: FiLM(z_phys)-modulated residual latent dynamics + SIGReg /
+   TC-LeWM isotropic Gaussian anti-collapse + Belief Ghost head predicting top-K=3
+   occluded enemy (rel_x, rel_y, confidence) for the 60 FPS viewer.
+6. Separate training-only CTDECritic (discarded at deployment -> 0 Arena params) predicting
+   all 6 decomposed reward components (TS_NUM_REW_COMPS).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace as dataclass_replace
+import math
+import os
+from pathlib import Path
+from typing import Any
+import uuid
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import sim.contract as _sim_contract
+from sim.contract import (
+    AIM_IDX_ZERO,
+    AUDIO_DIM,
+    AUDIO_EARS,
+    CRITIC_MAP_DIM,
+    EGO_DIR_COS,
+    EGO_DIR_SIN,
+    GLOBAL_STATE_DIM,
+    MAP_H,
+    MAP_W,
+    MAX_AGENTS,
+    MAX_PER_TEAM,
+    MAX_TOKENS,
+    NAV_OBS_DIM,
+    NUM_AIM_DELTAS,
+    NUM_AIM_DELTAS_FINE,
+    NUM_CALLOUT_ACTS,
+    NUM_MOVE_DIRS,
+    NUM_RAYS,
+    NUM_REW_COMPS,
+    NUM_STANCE_ACTS,
+    NUM_STANCE_ACTS_CQB,
+    NUM_STANCE_ACTS_DYN,
+    RAY_FEAT_DIM,
+    REW_COMBAT,
+    REW_UTILITY,
+    RULE_AMMO_CQB,
+    RULE_CARD_DIM,
+    RULE_DYNAMIC_MOVEMENT,
+    RULE_FINE_AIM,
+    SELF_OBS_DIM,
+    TILE_DOOR,
+    TILE_LOW_COVER,
+    TILE_SITE_A,
+    TILE_SITE_B,
+    TILE_SPAWN_BLUE,
+    TILE_SPAWN_RED,
+    TILE_THIN_COVER,
+    TILE_WALL,
+    TOKEN_DIM,
+    VIS_C,
+    VIS_H,
+    VIS_NUM_TOKENS,
+    VIS_W,
+)
+from src.modalities import (
+    AudioEnvelopeStem,
+    NanoPatchPixelStem,
+    resolve_vis_agent_slots,
+    sample_structured_sensor_jam,
+    unroll_staggered_pixel_stem,
+)
+from src.macro import (
+    BoundedMacroMinGRUCell,
+    MACRO_DECISION_INTERVAL,
+    MACRO_MINGRU_DIM,
+    MACRO_NUM_OPTIONS,
+    MACRO_OPTION_EMBED_DIM,
+    MACRO_RADIO_DIM,
+    MACRO_RADIO_INTERVAL,
+    MacroManager,
+    MacroRadioBusState,
+    MacroRadioChannel,
+    MacroVQRadio,
+    REGION_TOTAL_FEAT_DIM,
+    SLAM_CHANNELS,
+    SLAM_GRID,
+    SPATIAL_MEM_CELLS,
+    SPATIAL_MEM_DIM,
+    SPATIAL_MEM_GRID,
+    SUBGOAL_COMPASS_DIM,
+    SUBGOAL_DECISION_INTERVAL,
+    SUBGOAL_NUM_REGIONS,
+    SlamActorEncoder,
+    SpatialGridMemory,
+    SubgoalManager,
+    build_region_pointer_feats_torch,
+    compute_macro_triggers,
+    compute_subgoal_triggers,
+    query_all_region_dists_torch,
+    query_subgoal_compass_torch,
+)
+from src.voice_to_weights import TACTIC_DIM, VoiceFiLMParams
+from src.vq_radio import (
+    RadioBusState,
+    RadioChannel,
+    SemanticallyAnchoredVQRadio,
+    shuffle_alive_radio_embeddings,
+)
+from src.world_core import (
+    ActionEncoder,
+    CANONICAL_ACTION_DIM,
+    FiLMModulator,
+    GameAdapter,
+    GameAdapterSpec,
+    GameCritic,
+    GamePolicyHead,
+    GameState,
+    MaskedCrossAttentionBlock,
+    MinGRUCell,
+    ModularStemBank,
+    MultiGameWorldModel,
+    NavBaseStem,
+    RayBaseStem,
+    StructuredRayMLP,
+    UNIT_BEARING_DIM,
+    WorldCore,
+    ZeroGatedResidualStem,
+    ZeroGatedVisualCrossAttention,
+    _apply_cached_film,
+    _layer_init,
+    augment_tokens_with_unit_bearing,
+    load_multigame_checkpoint,
+    save_multigame_checkpoint,
+)
+
+ACTION_OH_DIM = NUM_MOVE_DIRS + NUM_AIM_DELTAS + NUM_STANCE_ACTS  # 9 + 7 + 5 = 21
+MOVE_EGO_FLAG: int = int(getattr(_sim_contract, "MOVE_EGO_FLAG", 0x80))
+STANCE_MASK_FILL: float = -1e4
+CALLOUT_MASK_FILL: float = STANCE_MASK_FILL
+DEFAULT_CALLOUT_INIT_BIAS: float = -4.0
+# Exact (11, 7) barycentric projection table mapping 11-bin fine aim actions onto the 7 coarse
+# aim columns so prev_act / ActionEncoder / JEPA stay 21-D while preserving exact angle expectation:
+#   0..6 -> identity I_7 (-45, -15, -5, 0, +5, +15, +45 deg)
+#   7 (-2.0 deg) -> 0.4*(-5) + 0.6*(0)
+#   8 (-0.5 deg) -> 0.1*(-5) + 0.9*(0)
+#   9 (+0.5 deg) -> 0.9*(0) + 0.1*(+5)
+#  10 (+2.0 deg) -> 0.6*(0) + 0.4*(+5)
+_AIM_BARY_NP = np.array(
+    [
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.4, 0.6, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.1, 0.9, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.9, 0.1, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.6, 0.4, 0.0, 0.0],
+    ],
+    dtype=np.float32,
+)
+# Previous-action stance one-hot for 7/8-action heads, folded onto the 5 legacy slots so ACTION_OH_DIM stays 21:
+# MELEE / SWITCH_SIDEARM (CQB) map to zero rows, EVADE (RFC #188) maps onto SPRINT (a high-velocity motion cue).
+_STANCE_OH_NP = np.zeros((NUM_STANCE_ACTS_DYN, NUM_STANCE_ACTS), dtype=np.float32)
+_STANCE_OH_NP[:NUM_STANCE_ACTS, :NUM_STANCE_ACTS] = np.eye(NUM_STANCE_ACTS, dtype=np.float32)
+_STANCE_OH_NP[NUM_STANCE_ACTS_DYN - 1, 1] = 1.0
+_VALID_NUM_STANCE_ACTS = (NUM_STANCE_ACTS, NUM_STANCE_ACTS_CQB, NUM_STANCE_ACTS_DYN)
+# RFC #188 self_obs slots (zero unless TS_RULE_DYNAMIC_MOVEMENT)
+_SO_EVADE_TICKS = 56
+_SO_EVADE_CD = 57
+_SO_GUN_READY = 58
+_DYN_EVADE_STAMINA = 0.25
+_AIM_BARY_CPU_F32 = torch.from_numpy(_AIM_BARY_NP)
+_AIM_BARY_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {
+    (torch.device("cpu"), torch.float32): _AIM_BARY_CPU_F32,
+}
+
+
+def _get_aim_bary_table(device: torch.device | str, dtype: torch.dtype) -> torch.Tensor:
+    """Return cached ``(11, 7)`` float barycentric LUT on ``(device, dtype)`` with zero H2D copies."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    key = (dev, dtype)
+    tbl = _AIM_BARY_CACHE.get(key)
+    if tbl is not None:
+        return tbl
+    tbl = _AIM_BARY_CPU_F32.to(device=dev, dtype=dtype)
+    if not torch.compiler.is_compiling():
+        _AIM_BARY_CACHE[key] = tbl
+        _AIM_BARY_CACHE[(tbl.device, tbl.dtype)] = tbl
+    return tbl
+_SG_DX_NP = np.array([1, -1, 0, 0, 1, 1, -1, -1], dtype=np.int64)
+_SG_DY_NP = np.array([0, 0, 1, -1, 1, -1, 1, -1], dtype=np.int64)
+_SG_DX_F32 = _SG_DX_NP.astype(np.float32)
+_SG_DY_F32 = _SG_DY_NP.astype(np.float32)
+_SG_INV_F32 = np.array(
+    [1.0, 1.0, 1.0, 1.0, 0.70710678, 0.70710678, 0.70710678, 0.70710678], dtype=np.float32
+)
+_FLANK_X_IDX = np.array([0, 1, 2, 3, 0, 0, 1, 1], dtype=np.int64)
+_FLANK_Y_IDX = np.array([0, 1, 2, 3, 2, 3, 2, 3], dtype=np.int64)
+_SG_R_CX = ((np.arange(SUBGOAL_NUM_REGIONS, dtype=np.float32) % 4) + np.float32(0.5)) * np.float32(16.0)
+_SG_R_CY = ((np.arange(SUBGOAL_NUM_REGIONS, dtype=np.float32) // 4) + np.float32(0.5)) * np.float32(16.0)
+_SLAM_OFFS_1D = np.array([-24.0, -12.0, -4.0, 0.0, 4.0, 12.0, 24.0], dtype=np.float32)
+_SLAM_FWD_FLAT, _SLAM_LAT_FLAT = (a.reshape(-1) for a in np.meshgrid(_SLAM_OFFS_1D, _SLAM_OFFS_1D, indexing="ij"))
+_SMEM_OFFS_1D = np.array([-20.0, -8.0, 0.0, 8.0, 20.0], dtype=np.float32)
+_SMEM_FWD_FLAT, _SMEM_LAT_FLAT = (a.reshape(-1) for a in np.meshgrid(_SMEM_OFFS_1D, _SMEM_OFFS_1D, indexing="ij"))
+
+
+def _bilinear_stencil_sample_np(
+    grid_nhwc: np.ndarray,
+    so_np: np.ndarray,
+    fwd_flat: np.ndarray,
+    lat_flat: np.ndarray,
+) -> np.ndarray:
+    """Exact fp32 NumPy counterpart to heading-aligned ``F.grid_sample(..., align_corners=False)``.
+
+    Returns ``(B, C * S)`` flattened in channel-major order matching PyTorch ``grid_sample``.
+    """
+    bsz, h_sz, w_sz, c_sz = grid_nhwc.shape
+    ego_x_n = so_np[:, 0:1]
+    ego_y_n = so_np[:, 1:2]
+    ca_raw = so_np[:, 4:5]
+    sa_raw = so_np[:, 5:6]
+    h_norm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
+    ca = ca_raw / h_norm
+    sa = sa_raw / h_norm
+
+    inv64 = np.float32(1.0 / 64.0)
+    wx_n = ego_x_n + (fwd_flat[None, :] * ca - lat_flat[None, :] * sa) * inv64
+    wy_n = ego_y_n + (fwd_flat[None, :] * sa + lat_flat[None, :] * ca) * inv64
+
+    ix = wx_n * np.float32(w_sz) - np.float32(0.5)
+    iy = wy_n * np.float32(h_sz) - np.float32(0.5)
+    ix0 = np.floor(ix).astype(np.int64)
+    iy0 = np.floor(iy).astype(np.int64)
+    ix1 = ix0 + 1
+    iy1 = iy0 + 1
+
+    wx1 = (ix - ix0.astype(np.float32)).astype(np.float32)
+    wx0 = np.float32(1.0) - wx1
+    wy1 = (iy - iy0.astype(np.float32)).astype(np.float32)
+    wy0 = np.float32(1.0) - wy1
+
+    vx0 = (ix0 >= 0) & (ix0 < w_sz)
+    vx1 = (ix1 >= 0) & (ix1 < w_sz)
+    vy0 = (iy0 >= 0) & (iy0 < h_sz)
+    vy1 = (iy1 >= 0) & (iy1 < h_sz)
+
+    cx0 = np.clip(ix0, 0, w_sz - 1)
+    cx1 = np.clip(ix1, 0, w_sz - 1)
+    cy0 = np.clip(iy0, 0, h_sz - 1) * w_sz
+    cy1 = np.clip(iy1, 0, h_sz - 1) * w_sz
+
+    b_off = (np.arange(bsz, dtype=np.int64) * (h_sz * w_sz))[:, None]
+    flat = grid_nhwc.reshape(bsz * h_sz * w_sz, c_sz)
+
+    val = (
+        flat[b_off + cy0 + cx0] * (wy0 * wx0 * (vy0 & vx0))[..., None]
+        + flat[b_off + cy0 + cx1] * (wy0 * wx1 * (vy0 & vx1))[..., None]
+        + flat[b_off + cy1 + cx0] * (wy1 * wx0 * (vy1 & vx0))[..., None]
+        + flat[b_off + cy1 + cx1] * (wy1 * wx1 * (vy1 & vx1))[..., None]
+    )  # (B, S, C)
+    return np.ascontiguousarray(val.transpose(0, 2, 1)).reshape(bsz, c_sz * fwd_flat.shape[0])
+
+
+def _query_subgoal_compass_np(
+    so_np: np.ndarray,
+    bfs_np: np.ndarray,
+    env_idx_np: np.ndarray,
+    sg_id_np: np.ndarray,
+    sg_valid_np: np.ndarray,
+    *,
+    use_c99: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact fp32 C99/NumPy counterpart to ``query_subgoal_compass_torch`` for eager CPU inference."""
+    bsz = so_np.shape[0]
+    n_envs_bfs = int(bfs_np.shape[0])
+    from src.macro import _get_c99_fast_lib
+    lib = _get_c99_fast_lib() if use_c99 else None
+    if lib is not None and hasattr(lib, "ts_query_subgoal_compass_cpu"):
+        import ctypes
+        so_c = np.ascontiguousarray(so_np, dtype=np.float32)
+        bfs_c = np.ascontiguousarray(bfs_np, dtype=np.uint8)
+        env_c = np.ascontiguousarray(env_idx_np, dtype=np.int64)
+        sg_c = np.ascontiguousarray(sg_id_np, dtype=np.int64)
+        sv_c = np.ascontiguousarray(sg_valid_np, dtype=np.uint8)
+        compass = np.empty((bsz, SUBGOAL_COMPASS_DIM), dtype=np.float32)
+        d_raw = np.empty((bsz,), dtype=np.float32)
+        lib.ts_query_subgoal_compass_cpu(
+            so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            int(so_c.shape[1]),
+            bfs_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            n_envs_bfs,
+            env_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            sg_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            sv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            int(bsz),
+            compass.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            d_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        return compass, d_raw
+    px = so_np[:, 0] * np.float32(64.0)
+    py = so_np[:, 1] * np.float32(64.0)
+    tx = np.clip(np.floor(px).astype(np.int64), 0, 63)
+    ty = np.clip(np.floor(py).astype(np.int64), 0, 63)
+    r_id = np.clip(sg_id_np, 0, SUBGOAL_NUM_REGIONS - 1)
+    env_ok = (env_idx_np >= 0) & (env_idx_np < n_envs_bfs)
+    env_safe = np.clip(env_idx_np, 0, max(n_envs_bfs - 1, 0))
+    bfs_flat = bfs_np.reshape(-1)
+    er_off = (env_safe * SUBGOAL_NUM_REGIONS + r_id) * 4096
+    d_self = bfs_flat[er_off + ty * 64 + tx].astype(np.float32)
+
+    nx = tx[:, None] + _SG_DX_NP[None, :]
+    ny = ty[:, None] + _SG_DY_NP[None, :]
+    in_b = (nx >= 0) & (nx < 64) & (ny >= 0) & (ny < 64)
+    nd = bfs_flat[er_off[:, None] + np.clip(ny, 0, 63) * 64 + np.clip(nx, 0, 63)].astype(np.float32)
+    card_nd = np.where(in_b[:, :4], nd[:, :4], np.float32(255.0)).min(axis=-1)
+    d_self = np.where(
+        (d_self >= np.float32(254.5)) & (card_nd < np.float32(254.5)),
+        np.minimum(card_nd + np.float32(1.0), np.float32(254.0)),
+        d_self,
+    )
+
+    alive = so_np[:, 8] > np.float32(0.5)
+    ok = alive & env_ok & (d_self < np.float32(254.5)) & sg_valid_np
+
+    d_self_u = d_self[:, None]
+    corner_ok = (nd[:, _FLANK_X_IDX] < np.float32(254.5)) & (nd[:, _FLANK_Y_IDX] < np.float32(254.5))
+    is_desc = in_b & corner_ok & (nd < d_self_u) & (d_self_u > np.float32(0.0)) & (d_self_u < np.float32(254.5))
+    gain = np.where(is_desc, (d_self_u - nd) * _SG_INV_F32[None, :], np.float32(0.0))
+    gx = gain @ _SG_DX_F32
+    gy = gain @ _SG_DY_F32
+    gnorm = np.hypot(gx, gy)
+    has_g = gnorm > np.float32(1e-6)
+    gx = np.where(has_g, gx / np.maximum(gnorm, np.float32(1e-6)), np.float32(0.0))
+    gy = np.where(has_g, gy / np.maximum(gnorm, np.float32(1e-6)), np.float32(0.0))
+
+    ca_raw = so_np[:, 4]
+    sa_raw = so_np[:, 5]
+    anorm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
+    ca = ca_raw / anorm
+    sa = sa_raw / anorm
+
+    geo_ego_fwd = gx * ca + gy * sa
+    geo_ego_right = -gx * sa + gy * ca
+
+    ex = _SG_R_CX[r_id] - px
+    ey = _SG_R_CY[r_id] - py
+    enorm = np.hypot(ex, ey)
+    has_e = enorm > np.float32(1e-6)
+    ux = np.where(has_e, ex / np.maximum(enorm, np.float32(1e-6)), np.float32(0.0))
+    uy = np.where(has_e, ey / np.maximum(enorm, np.float32(1e-6)), np.float32(0.0))
+    euclid_ego_fwd = ux * ca + uy * sa
+    euclid_ego_right = -ux * sa + uy * ca
+
+    d_raw_val = d_self * np.float32(1.0 / 64.0)
+    d_norm = np.clip(d_raw_val, np.float32(0.0), np.float32(1.0))
+    vf = ok.astype(np.float32)
+
+    compass = np.empty((bsz, SUBGOAL_COMPASS_DIM), dtype=np.float32)
+    compass[:, 0] = d_norm * vf
+    compass[:, 1] = geo_ego_fwd * vf
+    compass[:, 2] = geo_ego_right * vf
+    compass[:, 3] = euclid_ego_fwd * vf
+    compass[:, 4] = euclid_ego_right * vf
+    compass[:, 5] = vf
+    d_raw = np.where(ok, d_raw_val, np.float32(np.nan))
+    return compass, d_raw
+
+
+def _build_region_pointer_feats_subset_np(
+    so_sub: np.ndarray,
+    bfs_np: np.ndarray,
+    rfeats_np: np.ndarray,
+    env_sub: np.ndarray,
+    prev_sg_sub: np.ndarray,
+    prev_v_sub: np.ndarray,
+    slam_sub: np.ndarray | None,
+    smem_sub: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact fp32 NumPy region dist + pointer feat builder for triggered CPU rows."""
+    k_n = so_sub.shape[0]
+    px = so_sub[:, 0] * np.float32(64.0)
+    py = so_sub[:, 1] * np.float32(64.0)
+    tx = np.clip(np.floor(px).astype(np.int64), 0, 63)
+    ty = np.clip(np.floor(py).astype(np.int64), 0, 63)
+    bfs4 = bfs_np if bfs_np.ndim == 4 else bfs_np.reshape(-1, SUBGOAL_NUM_REGIONS, 64, 64)
+    raw = bfs4[env_sub, :, ty, tx].astype(np.float32)  # (K, 16)
+    nx4 = tx[:, None] + _SG_DX_NP[None, :4]
+    ny4 = ty[:, None] + _SG_DY_NP[None, :4]
+    in_b4 = (nx4 >= 0) & (nx4 < 64) & (ny4 >= 0) & (ny4 < 64)
+    nd4 = bfs4[env_sub[:, None], :, np.clip(ny4, 0, 63), np.clip(nx4, 0, 63)].astype(np.float32)  # (K, 4, 16)
+    card_min = np.where(in_b4[:, :, None], nd4, np.float32(255.0)).min(axis=1)  # (K, 16)
+    raw = np.where(
+        (raw >= np.float32(254.5)) & (card_min < np.float32(254.5)),
+        np.minimum(card_min + np.float32(1.0), np.float32(254.0)),
+        raw,
+    )
+    alive = so_sub[:, 8] > np.float32(0.5)
+    valid = alive[:, None] & (raw < np.float32(254.5))
+    geo_dist = np.where(valid, np.clip(raw * np.float32(1.0 / 64.0), np.float32(0.0), np.float32(1.0)), np.float32(1.0))
+
+    static = rfeats_np[env_sub].astype(np.float32, copy=False)  # (K, 16, 6)
+    ca_raw = so_sub[:, 4:5]
+    sa_raw = so_sub[:, 5:6]
+    anorm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
+    ca = ca_raw / anorm
+    sa = sa_raw / anorm
+
+    dx = _SG_R_CX[None, :] - px[:, None]
+    dy = _SG_R_CY[None, :] - py[:, None]
+    ed = np.hypot(dx, dy)
+    has_e = ed > np.float32(1e-6)
+    ux = np.where(has_e, dx / np.maximum(ed, np.float32(1e-6)), np.float32(0.0))
+    uy = np.where(has_e, dy / np.maximum(ed, np.float32(1e-6)), np.float32(0.0))
+    euclid_dist = np.clip(ed * np.float32(1.0 / 64.0), np.float32(0.0), np.float32(1.0))
+    ego_fwd = ux * ca + uy * sa
+    ego_right = -ux * sa + uy * ca
+
+    is_prev = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
+    pv_rows = np.flatnonzero(prev_v_sub)
+    if pv_rows.size > 0:
+        is_prev[pv_rows, np.clip(prev_sg_sub[pv_rows], 0, SUBGOAL_NUM_REGIONS - 1)] = np.float32(1.0)
+
+    if so_sub.shape[-1] > 24:
+        sa_arm = (so_sub[:, 23:24] > np.float32(0.5)) & (static[..., 3] > np.float32(0.5))
+        sb_arm = (so_sub[:, 24:25] > np.float32(0.5)) & (static[..., 4] > np.float32(0.5))
+        is_armed = (sa_arm | sb_arm).astype(np.float32)
+    else:
+        is_armed = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
+
+    if slam_sub is not None:
+        s_reg = slam_sub.reshape(k_n, 4, 4, 4, 4, -1).mean(axis=(2, 4)).reshape(k_n, SUBGOAL_NUM_REGIONS, -1)
+        mem0 = s_reg[..., 0]
+        mem1 = s_reg[..., 1] if s_reg.shape[-1] > 1 else np.zeros_like(mem0)
+    elif smem_sub is not None:
+        m_reg = smem_sub.reshape(k_n, 4, 2, 4, 2, -1).mean(axis=(2, 4)).reshape(k_n, SUBGOAL_NUM_REGIONS, -1)
+        mem0 = m_reg[..., 0]
+        mem1 = m_reg[..., 1] if m_reg.shape[-1] > 1 else np.zeros_like(mem0)
+    else:
+        mem0 = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
+        mem1 = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
+
+    out = np.empty((k_n, SUBGOAL_NUM_REGIONS, REGION_TOTAL_FEAT_DIM), dtype=np.float32)
+    out[..., :6] = static
+    out[..., 6] = geo_dist
+    out[..., 7] = euclid_dist
+    out[..., 8] = ego_fwd
+    out[..., 9] = ego_right
+    out[..., 10] = is_prev
+    out[..., 11] = is_armed
+    out[..., 12] = mem0
+    out[..., 13] = mem1
+    return out, valid
+_WORLD_CORE_FORWARD_ATTRS: frozenset[str] = frozenset(
+    {
+        "cross_attn_layers",
+        "fusion",
+        "phys_mingru",
+        "social_mingru",
+        "macro_mingru",
+        "vq_radio",
+        "macro_radio",
+    }
+)
+
+
+def agent_env_rule_flags(agent: Any) -> int:
+    """Rule bits an env must run so the sim plays every action ``agent``'s heads and stance mask allow.
+
+    ``RULE_FINE_AIM`` for more than ``NUM_AIM_DELTAS`` aim bins, ``RULE_AMMO_CQB`` for more than
+    ``NUM_STANCE_ACTS`` stance actions, and ``RULE_DYNAMIC_MOVEMENT`` (bit 24) when
+    ``agent.env_dynamic_movement`` is ``True``, or ``None`` on an 8-action head (the default
+    :func:`compute_stance_mask` reads as "EVADE valid"). Without bit 24 the sim runs EVADE as WALK.
+    Code that builds its own env ORs this into every spec. Anything without these attributes, such
+    as a scripted bot name, gets ``0``.
+    """
+    n_st = int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS))
+    env_dyn = getattr(agent, "env_dynamic_movement", None)
+    flags = 0
+    if int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS:
+        flags |= int(RULE_FINE_AIM)
+    if n_st > NUM_STANCE_ACTS:
+        flags |= int(RULE_AMMO_CQB)
+    if (n_st == NUM_STANCE_ACTS_DYN) if env_dyn is None else bool(env_dyn):
+        flags |= int(RULE_DYNAMIC_MOVEMENT)
+    return flags
+
+
+def compute_stance_mask(
+    self_obs: torch.Tensor,
+    rule_card: torch.Tensor | None = None,
+    *,
+    num_stance_acts: int = NUM_STANCE_ACTS,
+    ammo_cqb: bool | None = None,
+    dynamic_movement: bool | None = None,
+) -> torch.Tensor:
+    """Compute exact boolean validity mask ``(*, 5)``, ``(*, 7)`` or ``(*, 8)`` for stance actions.
+
+    5-action layout: ``[WALK, SPRINT, FIRE, UTILITY, PING]``.
+    7-action CQB layout appends ``[MELEE, SWITCH_SIDEARM]`` matching ``sim/tactiswarm_core.c``.
+    8-action layout (RFC #188) appends ``EVADE``. ``dynamic_movement`` says whether the env runs
+    ``TS_RULE_DYNAMIC_MOVEMENT`` (``rule_card`` only encodes bits 0..7); ``None`` means "yes" for an
+    8-action head. Callers holding an agent pass ``agent.env_dynamic_movement``, which the code that
+    builds the env sets. With ``self_obs`` of 62 floats, the weapon-ready lock (``so[58]``) and a running
+    maneuver (``so[56]``) block FIRE / UTILITY / MELEE / SWITCH; both slots are 0 without the rule.
+
+    Pure fp32 elementwise ops (zero host syncs, ``torch.compile``-friendly). On eager CPU
+    inference, uses a bit-exact vectorized NumPy fast-path to cut dispatch overhead. Mirrors the
+    C99 simulator's pre-decrement cooldown semantics (``thresh = 1.5 + action_delay_ticks``).
+    """
+    n_st = int(num_stance_acts)
+    if n_st not in _VALID_NUM_STANCE_ACTS:
+        raise ValueError(f"num_stance_acts must be one of {_VALID_NUM_STANCE_ACTS}, got {num_stance_acts}")
+    dyn_on = (n_st == NUM_STANCE_ACTS_DYN) if dynamic_movement is None else bool(dynamic_movement)
+
+    if (
+        self_obs.device.type == "cpu"
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and (rule_card is None or rule_card.device.type == "cpu")
+    ):
+        so_np = self_obs.numpy() if self_obs.dtype == torch.float32 else self_obs.float().numpy()
+        lead = so_np.shape[:-1]
+        if rule_card is None:
+            delay = np.zeros(lead, dtype=np.float32)
+        else:
+            rc_np = rule_card.numpy() if rule_card.dtype == torch.float32 else rule_card.float().numpy()
+            rc_7 = rc_np[..., 7]
+            if len(lead) == 0:
+                rc_b = rc_7.reshape(())
+            elif (
+                rc_7.ndim == len(lead) - 1
+                and rc_7.shape == lead[:-1]
+                and (len(lead) < 2 or rc_7.shape != lead[1:])
+            ):
+                rc_b = np.broadcast_to(rc_7[..., np.newaxis], lead)
+            else:
+                rc_b = np.broadcast_to(rc_7, lead)
+            delay = np.clip(np.rint(rc_b * np.float32(3.0)), np.float32(0.0), np.float32(3.0))
+
+        inv_w_cd = (
+            so_np[..., 43] * np.float32(1.0 / 10.0)
+            + so_np[..., 44] * np.float32(1.0 / 3.0)
+            + so_np[..., 45] * np.float32(1.0 / 9.0)
+        )
+        inv_w_rel = (
+            so_np[..., 43] * np.float32(1.0 / 36.0)
+            + so_np[..., 44] * np.float32(1.0 / 40.0)
+            + so_np[..., 45] * np.float32(1.0 / 34.0)
+        )
+        thresh = np.float32(1.5) + delay
+        has_cqb = so_np.shape[-1] >= 55
+        if has_cqb:
+            is_pistol = so_np[..., 50] > np.float32(0.5)
+            is_knife = so_np[..., 51] > np.float32(0.5)
+            inv_w_cd = np.where(
+                is_pistol,
+                np.float32(1.0 / 5.0),
+                np.where(is_knife, np.float32(1.0 / 9.0), inv_w_cd),
+            )
+            inv_w_rel = np.where(
+                is_pistol,
+                np.float32(1.0 / 24.0),
+                np.where(is_knife, np.float32(0.0), inv_w_rel),
+            )
+            ammo_block = (~is_knife) & (so_np[..., 32] <= np.float32(1e-4)) & (so_np[..., 33] <= np.float32(1e-4))
+            draw_block = so_np[..., 54] > thresh * np.float32(1.0 / 8.0)
+        else:
+            ammo_block = (so_np[..., 32] <= np.float32(1e-4)) & (so_np[..., 33] <= np.float32(1e-4))
+            draw_block = False
+
+        vault_block = (delay < np.float32(0.5)) & (so_np[..., 37] > np.float32(0.5))
+        has_dyn = so_np.shape[-1] > _SO_GUN_READY
+        if has_dyn:
+            # RFC #188: cooldowns tick down before the action is read, as for fire_cd (thresh = 1.5 + delay)
+            gun_lock = (so_np[..., _SO_EVADE_TICKS] > np.float32(0.0)) | (
+                so_np[..., _SO_GUN_READY] > thresh * np.float32(1.0 / 8.0)
+            )
+        else:
+            gun_lock = np.zeros(lead, dtype=np.bool_)
+        out = np.empty(lead + (n_st,), dtype=np.bool_)
+        out[..., 0] = True
+        out[..., 1] = (delay > np.float32(0.5)) | (
+            (so_np[..., 7] > np.float32(0.05)) & (so_np[..., 37] <= np.float32(0.5))
+        )
+        fire_blocked = (
+            (so_np[..., 14] > thresh * inv_w_cd)
+            | (so_np[..., 33] > thresh * inv_w_rel)
+            | ammo_block
+            | draw_block
+            | vault_block
+            | gun_lock
+        )
+        out[..., 2] = ~fire_blocked
+        out[..., 3] = (
+            (so_np[..., 13] >= np.float32(0.25)) & (so_np[..., 15] <= thresh * np.float32(0.1)) & (~gun_lock)
+        )
+        out[..., 4] = so_np[..., 16] <= thresh * np.float32(0.05)
+        if n_st >= NUM_STANCE_ACTS_CQB:
+            if ammo_cqb is False or not has_cqb:
+                out[..., 5] = False
+                out[..., 6] = False
+            else:
+                if ammo_cqb is True:
+                    cqb_on = np.ones(lead, dtype=np.bool_)
+                else:
+                    cqb_on = (
+                        is_pistol
+                        | is_knife
+                        | (so_np[..., 52] > np.float32(1e-4))
+                        | (so_np[..., 53] > np.float32(1e-4))
+                    )
+                v_melee = cqb_on & (~vault_block) & (~gun_lock) & (so_np[..., 14] <= thresh * inv_w_cd)
+                can_switch_target = (
+                    ((~is_pistol) & (so_np[..., 53] > np.float32(1e-4)))
+                    | ((is_pistol | is_knife) & (so_np[..., 52] > np.float32(1e-4)))
+                )
+                v_switch = cqb_on & (~vault_block) & (~draw_block) & (~gun_lock) & can_switch_target
+                out[..., 5] = v_melee
+                out[..., 6] = v_switch
+        if n_st == NUM_STANCE_ACTS_DYN:
+            if dyn_on and has_dyn:
+                out[..., 7] = (
+                    (so_np[..., 8] > np.float32(0.5))
+                    & (so_np[..., 37] <= np.float32(0.5))
+                    & (so_np[..., _SO_EVADE_TICKS] <= np.float32(0.0))
+                    & (so_np[..., _SO_EVADE_CD] <= thresh * np.float32(1.0 / 32.0))
+                    & (so_np[..., 7] >= np.float32(_DYN_EVADE_STAMINA))
+                )
+            else:
+                out[..., 7] = False
+        return torch.from_numpy(out)
+
+    so = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
+    lead = so.shape[:-1]
+    if rule_card is None:
+        delay = so.new_zeros(lead)
+    else:
+        rc_7 = rule_card[..., 7]
+        if rc_7.dtype != torch.float32 or rc_7.device != so.device:
+            rc_7 = rc_7.to(device=so.device, dtype=torch.float32)
+        if len(lead) == 0:
+            rc_b = rc_7.reshape(())
+        elif (
+            rc_7.ndim == len(lead) - 1
+            and rc_7.shape == lead[:-1]
+            and (len(lead) < 2 or rc_7.shape != lead[1:])
+        ):
+            rc_b = rc_7.unsqueeze(-1).expand(lead)
+        else:
+            rc_b = torch.broadcast_to(rc_7, lead)
+        delay = torch.round(rc_b * 3.0).clamp(0.0, 3.0)
+
+    inv_w_cd = so[..., 43] * (1.0 / 10.0) + so[..., 44] * (1.0 / 3.0) + so[..., 45] * (1.0 / 9.0)
+    inv_w_rel = so[..., 43] * (1.0 / 36.0) + so[..., 44] * (1.0 / 40.0) + so[..., 45] * (1.0 / 34.0)
+    thresh = 1.5 + delay
+    has_cqb = so.shape[-1] >= 55
+    if has_cqb:
+        is_pistol_t = so[..., 50] > 0.5
+        is_knife_t = so[..., 51] > 0.5
+        inv_w_cd = torch.where(is_pistol_t, 1.0 / 5.0, torch.where(is_knife_t, 1.0 / 9.0, inv_w_cd))
+        inv_w_rel = torch.where(is_pistol_t, 1.0 / 24.0, torch.where(is_knife_t, 0.0, inv_w_rel))
+        ammo_block_t = (~is_knife_t) & (so[..., 32] <= 1e-4) & (so[..., 33] <= 1e-4)
+        draw_block_t = so[..., 54] > thresh * (1.0 / 8.0)
+    else:
+        ammo_block_t = (so[..., 32] <= 1e-4) & (so[..., 33] <= 1e-4)
+        draw_block_t = False
+
+    v_walk = torch.ones(lead, dtype=torch.bool, device=so.device)
+    v_sprint = (delay > 0.5) | ((so[..., 7] > 0.05) & (so[..., 37] <= 0.5))
+    vault_block_t = (delay < 0.5) & (so[..., 37] > 0.5)
+    has_dyn = so.shape[-1] > _SO_GUN_READY
+    if has_dyn:
+        gun_lock_t = (so[..., _SO_EVADE_TICKS] > 0.0) | (so[..., _SO_GUN_READY] > thresh * (1.0 / 8.0))
+    else:
+        gun_lock_t = torch.zeros(lead, dtype=torch.bool, device=so.device)
+    fire_blocked = (
+        (so[..., 14] > thresh * inv_w_cd)
+        | (so[..., 33] > thresh * inv_w_rel)
+        | ammo_block_t
+        | draw_block_t
+        | vault_block_t
+        | gun_lock_t
+    )
+    v_fire = ~fire_blocked
+    v_util = (so[..., 13] >= 0.25) & (so[..., 15] <= thresh * 0.1) & (~gun_lock_t)
+    v_ping = so[..., 16] <= thresh * 0.05
+    if n_st == NUM_STANCE_ACTS:
+        return torch.stack([v_walk, v_sprint, v_fire, v_util, v_ping], dim=-1)
+    if ammo_cqb is False or not has_cqb:
+        v_melee = torch.zeros(lead, dtype=torch.bool, device=so.device)
+        v_switch = torch.zeros(lead, dtype=torch.bool, device=so.device)
+    else:
+        if ammo_cqb is True:
+            cqb_on_t = torch.ones(lead, dtype=torch.bool, device=so.device)
+        else:
+            cqb_on_t = is_pistol_t | is_knife_t | (so[..., 52] > 1e-4) | (so[..., 53] > 1e-4)
+        v_melee = cqb_on_t & (~vault_block_t) & (~gun_lock_t) & (so[..., 14] <= thresh * inv_w_cd)
+        can_switch_target_t = (
+            ((~is_pistol_t) & (so[..., 53] > 1e-4))
+            | ((is_pistol_t | is_knife_t) & (so[..., 52] > 1e-4))
+        )
+        v_switch = cqb_on_t & (~vault_block_t) & (~draw_block_t) & (~gun_lock_t) & can_switch_target_t
+    if n_st == NUM_STANCE_ACTS_CQB:
+        return torch.stack([v_walk, v_sprint, v_fire, v_util, v_ping, v_melee, v_switch], dim=-1)
+    if dyn_on and has_dyn:
+        v_evade = (
+            (so[..., 8] > 0.5)
+            & (so[..., 37] <= 0.5)
+            & (so[..., _SO_EVADE_TICKS] <= 0.0)
+            & (so[..., _SO_EVADE_CD] <= thresh * (1.0 / 32.0))
+            & (so[..., 7] >= _DYN_EVADE_STAMINA)
+        )
+    else:
+        v_evade = torch.zeros(lead, dtype=torch.bool, device=so.device)
+    return torch.stack([v_walk, v_sprint, v_fire, v_util, v_ping, v_melee, v_switch, v_evade], dim=-1)
+
+
+def apply_stance_mask(
+    stance_logits: torch.Tensor,
+    mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Mask invalid stance logits with ``STANCE_MASK_FILL`` (fp16/bf16/fp32-safe finite value)."""
+    if mask is None:
+        return stance_logits
+    return stance_logits.masked_fill(~mask.bool(), STANCE_MASK_FILL)
+
+
+def apply_move_mask(
+    move_logits: torch.Tensor,
+    mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Mask invalid egocentric move_dir logits with ``STANCE_MASK_FILL`` (fp16/bf16/fp32-safe finite value)."""
+    if mask is None:
+        return move_logits
+    return move_logits.masked_fill(~mask.bool(), STANCE_MASK_FILL)
+
+
+def compute_move_mask(
+    nav_obs: torch.Tensor,
+    rule_card: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute exact boolean validity mask ``(*, 9)`` for egocentric ``move_dir`` ``[IDLE, dir_0..dir_7]``.
+
+    ``IDLE`` (index 0) is unconditionally valid so cover-hold / counter-strafe is always allowed.
+    Directions ``1..8`` are valid when ``action_delay_ticks > 0`` (lag mutator safety) or swept
+    clearance ``nav_obs[..., :8] >= 0.015`` (``0.12m``, keeping vaulting ``[0.015, 0.056]`` unmasked).
+    """
+    thresh_clr = float(np.float32(0.015))
+    if (
+        nav_obs.device.type == "cpu"
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and (rule_card is None or rule_card.device.type == "cpu")
+    ):
+        nav_np = nav_obs.numpy() if nav_obs.dtype == torch.float32 else nav_obs.float().numpy()
+        lead = nav_np.shape[:-1]
+        if rule_card is None:
+            delay = np.zeros(lead, dtype=np.float32)
+        else:
+            rc_np = rule_card.numpy() if rule_card.dtype == torch.float32 else rule_card.float().numpy()
+            rc_7 = rc_np[..., 7]
+            if len(lead) == 0:
+                rc_b = rc_7.reshape(())
+            elif (
+                rc_7.ndim == len(lead) - 1
+                and rc_7.shape == lead[:-1]
+                and (len(lead) < 2 or rc_7.shape != lead[1:])
+            ):
+                rc_b = np.broadcast_to(rc_7[..., np.newaxis], lead)
+            else:
+                rc_b = np.broadcast_to(rc_7, lead)
+            delay = np.clip(np.rint(rc_b * np.float32(3.0)), np.float32(0.0), np.float32(3.0))
+
+        out = np.empty(lead + (NUM_MOVE_DIRS,), dtype=np.bool_)
+        out[..., 0] = True
+        out[..., 1:9] = (delay[..., np.newaxis] > np.float32(0.5)) | (
+            nav_np[..., :8] >= np.float32(0.015)
+        )
+        return torch.from_numpy(out)
+
+    nav = nav_obs if nav_obs.dtype == torch.float32 else nav_obs.float()
+    lead = nav.shape[:-1]
+    if rule_card is None:
+        delay = nav.new_zeros(lead)
+    else:
+        rc_7 = rule_card[..., 7]
+        if rc_7.dtype != torch.float32 or rc_7.device != nav.device:
+            rc_7 = rc_7.to(device=nav.device, dtype=torch.float32)
+        if len(lead) == 0:
+            rc_b = rc_7.reshape(())
+        elif (
+            rc_7.ndim == len(lead) - 1
+            and rc_7.shape == lead[:-1]
+            and (len(lead) < 2 or rc_7.shape != lead[1:])
+        ):
+            rc_b = rc_7.unsqueeze(-1).expand(lead)
+        else:
+            rc_b = torch.broadcast_to(rc_7, lead)
+        delay = torch.round(rc_b * 3.0).clamp(0.0, 3.0)
+
+    v_idle = torch.ones((*lead, 1), dtype=torch.bool, device=nav.device)
+    v_dirs = (delay.unsqueeze(-1) > 0.5) | (nav[..., :8] >= thresh_clr)
+    return torch.cat([v_idle, v_dirs], dim=-1)
+
+
+def default_silent_callout_mask(
+    lead_shape: Sequence[int],
+    *,
+    num_callout_acts: int = NUM_CALLOUT_ACTS,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Return all-silent bool callout mask ``(*lead_shape, num_callout_acts)`` with index 0 True."""
+    mask = torch.zeros((*lead_shape, int(num_callout_acts)), dtype=torch.bool, device=device)
+    mask[..., 0] = True
+    return mask
+
+
+def _resolve_callout_mask(
+    callout_logits: torch.Tensor,
+    callout_mask: torch.Tensor | None,
+    self_obs: torch.Tensor | None,
+) -> torch.Tensor:
+    """Resolve effective callout validity mask ``(..., C)`` bool with index 0 (SILENT) always valid.
+
+    - If ``callout_mask`` is supplied (e.g. from ``sim`` ``out_callout_mask``), uses it with slot 0 forced valid.
+    - Otherwise, inspects ``self_obs[..., 66]`` (``TS_RULE_TEAM_COMMS`` flag): where comms are off
+      (or ``self_obs`` lacks slot 66), restricts to silent-only so non-silent callouts stay masked out
+      and contribute exact zero log-prob/entropy; where comms are on, allows all callout slots.
+    """
+    lead = callout_logits.shape[:-1]
+    n_c = int(callout_logits.shape[-1])
+    if callout_mask is not None:
+        m = callout_mask.to(device=callout_logits.device, dtype=torch.bool)
+        if m.shape[-1] < n_c:
+            m = F.pad(m, (0, n_c - m.shape[-1]), value=False)
+        elif m.shape[-1] > n_c:
+            m = m[..., :n_c]
+        if m.shape[:-1] != lead:
+            m = m.reshape(*lead, n_c)
+        sil = torch.ones((*lead, 1), dtype=torch.bool, device=callout_logits.device)
+        return torch.cat([sil, m[..., 1:]], dim=-1)
+    if self_obs is not None and int(self_obs.shape[-1]) > 66:
+        comms_on = (self_obs[..., 66] > 0.5).to(device=callout_logits.device)
+        if comms_on.shape != lead:
+            comms_on = comms_on.reshape(lead)
+        sil = torch.ones((*lead, 1), dtype=torch.bool, device=callout_logits.device)
+        rest = comms_on.unsqueeze(-1).expand(*lead, max(n_c - 1, 0))
+        return torch.cat([sil, rest], dim=-1)
+    return default_silent_callout_mask(lead, num_callout_acts=n_c, device=callout_logits.device)
+
+
+def apply_callout_mask(
+    callout_logits: torch.Tensor,
+    callout_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Apply callout validity mask with NaN-safe finite fill (index 0 SILENT always valid)."""
+    if callout_mask is None:
+        return callout_logits
+    m = _resolve_callout_mask(callout_logits, callout_mask, None)
+    return callout_logits.masked_fill(~m, CALLOUT_MASK_FILL)
+
+
+def compute_callout_ppo_terms(
+    callout_logits: torch.Tensor,
+    callout_act: torch.Tensor,
+    callout_mask: torch.Tensor | None,
+    self_obs: torch.Tensor,
+    alive_mask: torch.Tensor,
+    *,
+    ent_scale: float = 0.1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute PPO callout log-prob, scaled entropy (default 0.1x), and raw entropy.
+
+    Masks out callout log-prob and entropy wherever ``self_obs[..., 66] <= 0.5`` (comms off)
+    or ``alive_mask`` is False (dead agent), ensuring zero gradient when comms are inactive.
+    """
+    cm = _resolve_callout_mask(callout_logits, callout_mask, self_obs)
+    if int(self_obs.shape[-1]) > 66:
+        comms_on = (self_obs[..., 66] > 0.5).to(device=callout_logits.device)
+        if comms_on.shape != callout_logits.shape[:-1]:
+            comms_on = comms_on.reshape(callout_logits.shape[:-1])
+        sil = torch.ones((*callout_logits.shape[:-1], 1), dtype=torch.bool, device=callout_logits.device)
+        cm = torch.cat([sil, cm[..., 1:] & comms_on.unsqueeze(-1)], dim=-1)
+    else:
+        comms_on = torch.zeros(callout_logits.shape[:-1], dtype=torch.bool, device=callout_logits.device)
+    active = comms_on & alive_mask.to(device=callout_logits.device, dtype=torch.bool)
+    active_f = active.to(dtype=torch.float32)
+    masked_logits = apply_callout_mask(callout_logits.float(), cm)
+    lp_all = F.log_softmax(masked_logits, dim=-1)
+    p_all = lp_all.exp()
+    lp_c = lp_all.gather(-1, callout_act.long().unsqueeze(-1)).squeeze(-1) * active_f
+    ent_raw = (-torch.where(cm, p_all * lp_all, torch.zeros_like(p_all)).sum(dim=-1)).clamp_min(0.0) * active_f
+    return lp_c, ent_raw * float(ent_scale), ent_raw
+
+
+def compute_call_listener_loss(
+    agent: TactiSwarmAgent,
+    feat: torch.Tensor,
+    tokens: torch.Tensor,
+    token_mask: torch.Tensor,
+    self_obs: torch.Tensor,
+    alive_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Training-only auxiliary listener loss predicting active received call kinds from ``feat``."""
+    logits = agent.predict_call_listener_logits(feat)
+    if logits is None or int(self_obs.shape[-1]) <= 66:
+        return feat.new_zeros((), dtype=torch.float32)
+    n_c = int(logits.shape[-1])
+    if n_c <= 1:
+        return feat.new_zeros((), dtype=torch.float32)
+    lead = logits.shape[:-1]
+    comms_on = (self_obs[..., 66] > 0.5).to(device=logits.device)
+    if comms_on.shape != lead:
+        comms_on = comms_on.reshape(lead)
+    valid = comms_on & alive_mask.to(device=logits.device, dtype=torch.bool)
+    valid_f = valid.to(dtype=torch.float32)
+    is_call = (
+        token_mask.bool()
+        & (tokens[..., 5] > 0.5)
+        & (tokens[..., 11] > 0.25)
+        & (tokens[..., 11] < 0.75)
+    )
+    scale = float(max(1, n_c - 1))
+    # Map non-call tokens strictly to index 0 (excluded from BCE) so non-call f12 values
+    # (e.g. ENEMY_MEM HP or ENEMY_VIS vx) never overwrite positive call labels in scatter_.
+    raw_kind_idx = (tokens[..., 12] * scale).round().clamp(0.0, scale).long()
+    kind_idx = torch.where(is_call, raw_kind_idx, torch.zeros_like(raw_kind_idx))
+    tgt = torch.zeros((*lead, n_c), device=logits.device, dtype=torch.float32)
+    tgt.scatter_(-1, kind_idx, is_call.to(dtype=torch.float32))
+    # Predict received callout kinds 1..19 (exclude SILENT index 0)
+    bce = F.binary_cross_entropy_with_logits(
+        logits.float()[..., 1:], tgt[..., 1:], reduction="none"
+    ).mean(dim=-1)
+    denom = valid_f.sum().clamp_min(1.0)
+    return (bce * valid_f).sum() / denom
+
+
+def masked_categorical_entropy(
+    logits: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute NaN-safe fp32 categorical entropy over valid actions."""
+    l = logits.float()
+    if mask is not None:
+        m = mask.bool()
+        l = l.masked_fill(~m, STANCE_MASK_FILL)
+    lp = F.log_softmax(l, dim=-1)
+    p = lp.exp()
+    if mask is not None:
+        term = torch.where(m, p * lp, torch.zeros_like(p))
+    else:
+        term = p * lp
+    return (-term.sum(dim=-1)).clamp_min(0.0)
+
+
+def masked_categorical_kl(
+    p_logits: torch.Tensor,
+    q_logits: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute NaN-safe fp32 forward KL ``KL(p || q)`` restricted to valid actions."""
+    lp_in = p_logits.float()
+    lq_in = q_logits.float()
+    if mask is not None:
+        m = mask.bool()
+        lp_in = lp_in.masked_fill(~m, STANCE_MASK_FILL)
+        lq_in = lq_in.masked_fill(~m, STANCE_MASK_FILL)
+    lp = F.log_softmax(lp_in, dim=-1)
+    lq = F.log_softmax(lq_in, dim=-1)
+    p = lp.exp()
+    if mask is not None:
+        term = torch.where(m, p * (lp - lq), torch.zeros_like(p))
+    else:
+        term = p * (lp - lq)
+    return term.sum(dim=-1).clamp_min(0.0)
+
+
+def sigreg_loss(
+    z: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    num_slices: int = 64,
+    num_knots: int = 17,
+    t_max: float = 5.0,
+) -> torch.Tensor:
+    """Sliced Isotropic Gaussian Regularization (Epps-Pulley characteristic-function test).
+
+    Matches footsies-jepa's SIGReg anti-collapse loss: pushes random 1D projections of
+    the latent distribution toward N(0, 1) without EMA target encoders or negative pairs.
+    Always computed in fp32 so bf16/fp16 AMP never loses precision in cos/sin/mean.
+    """
+    bsz, dim = z.shape
+    if bsz < 4:
+        return z.new_zeros((), dtype=torch.float32)
+
+    with torch.amp.autocast(device_type=z.device.type, enabled=False):
+        z_f = z.float()
+        directions = torch.randn(dim, num_slices, device=z.device, dtype=torch.float32)
+        directions = F.normalize(directions, dim=0)
+
+        t = torch.linspace(0.0, t_max, num_knots, device=z.device, dtype=torch.float32)
+        dt = t_max / max(num_knots - 1, 1)
+        idx_k = torch.arange(num_knots, device=z.device)
+        is_end = (idx_k == 0) | (idx_k == num_knots - 1)
+        weights = torch.where(
+            is_end,
+            torch.full((num_knots,), dt, device=z.device, dtype=torch.float32),
+            torch.full((num_knots,), 2.0 * dt, device=z.device, dtype=torch.float32),
+        )
+        gauss = torch.exp(-0.5 * t * t)
+
+        if valid_mask is not None:
+            w = valid_mask.reshape(-1).to(device=z.device, dtype=torch.float32)
+            use_mask = w.sum() >= 4.0
+            eff_w = torch.where(use_mask, w, torch.ones_like(w))
+            z_safe = torch.where(eff_w.unsqueeze(-1) > 0.5, z_f, torch.zeros_like(z_f))
+            w_norm = eff_w / eff_w.sum().clamp_min(1.0)
+            proj = z_safe @ directions  # (B, M)
+            angles = proj.unsqueeze(-1) * t.view(1, 1, -1)
+            ecf_real = (torch.cos(angles) * w_norm[:, None, None]).sum(dim=0)
+            ecf_imag = (torch.sin(angles) * w_norm[:, None, None]).sum(dim=0)
+        else:
+            proj = z_f @ directions  # (B, M)
+            angles = proj.unsqueeze(-1) * t.view(1, 1, -1)
+            ecf_real = torch.cos(angles).mean(dim=0)
+            ecf_imag = torch.sin(angles).mean(dim=0)
+
+        diff_sq = (ecf_real - gauss.unsqueeze(0)).pow(2) + ecf_imag.pow(2)
+        ep = (diff_sq * (gauss * weights).unsqueeze(0)).sum(dim=-1)
+        return ep.mean()
+
+
+def tc_sigreg_loss(
+    z_seq: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    num_slices: int = 64,
+    num_knots: int = 17,
+    t_max: float = 5.0,
+    mean_reg_weight: float = 0.1,
+    max_samples: int = 2048,
+) -> torch.Tensor:
+    """Temporally Centered SIGReg (TC-LeWM): centers per-trajectory means before SIGReg
+    so persistent map/mutator regimes are preserved instead of collapsed."""
+    if z_seq.ndim != 3 or z_seq.shape[0] < 2:
+        z_flat = z_seq.reshape(-1, z_seq.shape[-1])
+        m_flat = valid_mask.reshape(-1) if valid_mask is not None else None
+        if z_flat.shape[0] > max_samples:
+            idx = torch.randperm(z_flat.shape[0], device=z_flat.device)[:max_samples]
+            z_flat = z_flat[idx]
+            if m_flat is not None:
+                m_flat = m_flat[idx]
+        return sigreg_loss(
+            z_flat,
+            valid_mask=m_flat,
+            num_slices=num_slices,
+            num_knots=num_knots,
+            t_max=t_max,
+        )
+
+    z_f = z_seq.float()
+    if valid_mask is not None:
+        m_bool = valid_mask.to(device=z_seq.device, dtype=torch.bool)
+        m_f = m_bool.to(torch.float32).unsqueeze(-1)  # (T, B, 1)
+        z_masked = torch.where(m_bool.unsqueeze(-1), z_f, torch.zeros_like(z_f))
+        denom = m_f.sum(dim=0, keepdim=True).clamp_min(1.0)
+        z_bar = z_masked.sum(dim=0, keepdim=True) / denom
+        z_res_all = (z_masked - z_bar).reshape(-1, z_seq.shape[-1])
+        m_flat = m_bool.reshape(-1)
+        has_any = (m_f.sum(dim=0) > 0.0).to(torch.float32)
+        loss_mean = (z_bar.squeeze(0).pow(2).mean(dim=-1, keepdim=True) * has_any).sum() / has_any.sum().clamp_min(1.0)
+    else:
+        z_bar = z_f.mean(dim=0, keepdim=True)  # (1, B, D)
+        z_res_all = (z_f - z_bar).reshape(-1, z_seq.shape[-1])
+        m_flat = None
+        loss_mean = z_bar.pow(2).mean()
+
+    if z_res_all.shape[0] > max_samples:
+        idx = torch.randperm(z_res_all.shape[0], device=z_res_all.device)[:max_samples]
+        z_res_all = z_res_all[idx]
+        if m_flat is not None:
+            m_flat = m_flat[idx]
+    loss_res = sigreg_loss(
+        z_res_all,
+        valid_mask=m_flat,
+        num_slices=num_slices,
+        num_knots=num_knots,
+        t_max=t_max,
+    )
+    return (1.0 - mean_reg_weight) * loss_res + mean_reg_weight * loss_mean
+
+
+def encode_factored_action(
+    move_dir: torch.Tensor,
+    aim_delta: torch.Tensor,
+    stance_act: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
+    *,
+    num_aim_deltas: int = NUM_AIM_DELTAS_FINE,
+) -> torch.Tensor:
+    """Encode factored discrete actions into a 21-dim concatenated action vector.
+
+    When ``num_aim_deltas == NUM_AIM_DELTAS`` (7), uses legacy 7-bin one-hot encoding.
+    Otherwise (11-bin fine aim), embeds ``aim_delta`` via the ``(11, 7)`` barycentric table so
+    ``prev_act`` and JEPA dynamics keep fixed 21-D width and preserve exact angle expectation.
+    """
+    oh_m = F.one_hot(move_dir.long().clamp(0, NUM_MOVE_DIRS - 1), NUM_MOVE_DIRS).to(dtype)
+    if int(num_aim_deltas) == NUM_AIM_DELTAS:
+        oh_a = F.one_hot(aim_delta.long().clamp(0, NUM_AIM_DELTAS - 1), NUM_AIM_DELTAS).to(dtype)
+    else:
+        oh_a = F.embedding(
+            aim_delta.long().clamp(0, NUM_AIM_DELTAS_FINE - 1),
+            _get_aim_bary_table(aim_delta.device, dtype),
+        )
+    s_l = stance_act.long()
+    s_legacy = (s_l >= 0) & (s_l < NUM_STANCE_ACTS)
+    oh_s = (
+        F.one_hot(s_l.clamp(0, NUM_STANCE_ACTS - 1), NUM_STANCE_ACTS).to(dtype)
+        * s_legacy.unsqueeze(-1).to(dtype)
+    )
+    return torch.cat([oh_m, oh_a, oh_s], dim=-1)
+
+
+@dataclass
+class AgentState:
+    """Recurrent state carried per active agent across simulation ticks."""
+
+    h_phys: torch.Tensor      # (B, phys_dim)
+    h_social: torch.Tensor    # (B, team_dim + opp_dim)
+    prev_h: torch.Tensor      # (B, d_model)
+    prev_act: torch.Tensor    # (B, ACTION_OH_DIM)
+    has_prev: torch.Tensor    # (B,) bool
+    # Phase 4 Slices 4.2 & 4.3a optional macro state (None when disabled)
+    h_macro: torch.Tensor | None = None           # (B, macro_dim)
+    macro_option: torch.Tensor | None = None      # (B,) long in 0..7
+    macro_timer: torch.Tensor | None = None       # (B,) long
+    macro_prev_armed: torch.Tensor | None = None  # (B,) long in {0, 1, 2}
+    macro_prev_alive: torch.Tensor | None = None  # (B,) long
+    # Slice CT-4 optional staggered visual latch state (None when pixel stem disabled)
+    latched_vis_tokens: torch.Tensor | None = None  # (B, K_vis, d_model)
+    latched_vis_valid: torch.Tensor | None = None   # (B,) bool
+    vis_tick: torch.Tensor | None = None            # (B,) long
+    # Phase R4 optional spatial grid memory & 4x4 subgoal hierarchy state (None when disabled)
+    h_spatial_mem: torch.Tensor | None = None       # (B, 64, 4) float32
+    subgoal_id: torch.Tensor | None = None          # (B,) long in 0..15
+    subgoal_tick: torch.Tensor | None = None        # (B,) long
+    subgoal_valid: torch.Tensor | None = None       # (B,) bool
+    subgoal_prev_armed: torch.Tensor | None = None  # (B,) long in {0, 1, 2}
+
+    def reset_where(self, done_mask: torch.Tensor) -> "AgentState":
+        """Zero recurrent state for environments/agents where ``done_mask`` is True."""
+        m = done_mask.bool()
+        keep_f = (~m).to(self.h_phys.dtype).unsqueeze(-1)
+        keep_l = (~m).to(torch.long)
+        return AgentState(
+            h_phys=self.h_phys * keep_f,
+            h_social=self.h_social * keep_f,
+            prev_h=self.prev_h * keep_f,
+            prev_act=self.prev_act * keep_f,
+            has_prev=self.has_prev & (~m),
+            h_macro=(self.h_macro * (~m).to(self.h_macro.dtype).unsqueeze(-1)) if self.h_macro is not None else None,
+            macro_option=(self.macro_option * keep_l) if self.macro_option is not None else None,
+            macro_timer=(self.macro_timer * keep_l) if self.macro_timer is not None else None,
+            macro_prev_armed=(self.macro_prev_armed * keep_l) if self.macro_prev_armed is not None else None,
+            macro_prev_alive=(self.macro_prev_alive * keep_l) if self.macro_prev_alive is not None else None,
+            latched_vis_tokens=(
+                self.latched_vis_tokens * (~m).to(self.latched_vis_tokens.dtype).view(-1, 1, 1)
+                if self.latched_vis_tokens is not None
+                else None
+            ),
+            latched_vis_valid=(self.latched_vis_valid & (~m)) if self.latched_vis_valid is not None else None,
+            vis_tick=(self.vis_tick * keep_l) if self.vis_tick is not None else None,
+            h_spatial_mem=(
+                self.h_spatial_mem * (~m).float().view(-1, 1, 1).to(self.h_spatial_mem.dtype)
+                if self.h_spatial_mem is not None
+                else None
+            ),
+            subgoal_id=(self.subgoal_id * keep_l) if self.subgoal_id is not None else None,
+            subgoal_tick=(self.subgoal_tick * keep_l) if self.subgoal_tick is not None else None,
+            subgoal_valid=(self.subgoal_valid & (~m)) if self.subgoal_valid is not None else None,
+            subgoal_prev_armed=(
+                self.subgoal_prev_armed * keep_l if self.subgoal_prev_armed is not None else None
+            ),
+        )
+
+    def detach(self) -> "AgentState":
+        return AgentState(
+            h_phys=self.h_phys.detach(),
+            h_social=self.h_social.detach(),
+            prev_h=self.prev_h.detach(),
+            prev_act=self.prev_act.detach(),
+            has_prev=self.has_prev.detach(),
+            h_macro=self.h_macro.detach() if self.h_macro is not None else None,
+            macro_option=self.macro_option.detach() if self.macro_option is not None else None,
+            macro_timer=self.macro_timer.detach() if self.macro_timer is not None else None,
+            macro_prev_armed=self.macro_prev_armed.detach() if self.macro_prev_armed is not None else None,
+            macro_prev_alive=self.macro_prev_alive.detach() if self.macro_prev_alive is not None else None,
+            latched_vis_tokens=self.latched_vis_tokens.detach() if self.latched_vis_tokens is not None else None,
+            latched_vis_valid=self.latched_vis_valid.detach() if self.latched_vis_valid is not None else None,
+            vis_tick=self.vis_tick.detach() if self.vis_tick is not None else None,
+            h_spatial_mem=self.h_spatial_mem.detach() if self.h_spatial_mem is not None else None,
+            subgoal_id=self.subgoal_id.detach() if self.subgoal_id is not None else None,
+            subgoal_tick=self.subgoal_tick.detach() if self.subgoal_tick is not None else None,
+            subgoal_valid=self.subgoal_valid.detach() if self.subgoal_valid is not None else None,
+            subgoal_prev_armed=self.subgoal_prev_armed.detach() if self.subgoal_prev_armed is not None else None,
+        )
+
+
+class MiniJEPAHead(nn.Module):
+    """Action-conditioned Mini-JEPA latent predictor (FiLM-modulated by z_phys) + Belief Ghosts."""
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        phys_dim: int = 32,
+        opp_dim: int = 24,
+        dyn_hidden: int = 160,
+        num_ghosts: int = 3,
+        strip_dyn: bool = False,
+        strip_ghost: bool = False,
+        *,
+        external_dyn: bool = False,
+        clock_ratio: float = 1.0,
+    ) -> None:
+        super().__init__()
+        if not math.isfinite(float(clock_ratio)) or float(clock_ratio) <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {clock_ratio}")
+        self.d_model = d_model
+        self.phys_dim = phys_dim
+        self.opp_dim = opp_dim
+        self.dyn_hidden = dyn_hidden
+        self.num_ghosts = num_ghosts
+        self.strip_dyn = bool(strip_dyn)
+        self.strip_ghost = bool(strip_ghost)
+        self.clock_ratio = float(clock_ratio)
+        # Non-module tuple reference to (world_core, action_encoder) when backed by WorldCore.
+        # Stored in __dict__ (not _modules) so state_dict()/parameters() have zero duplicates
+        # while copy.deepcopy() preserves shared identity.
+        self._wc_refs: tuple[WorldCore, ActionEncoder] | None = None
+
+        if not self.strip_dyn and not external_dyn:
+            self.dyn_fc1: nn.Linear | None = _layer_init(nn.Linear(d_model + ACTION_OH_DIM, dyn_hidden))
+            self.dyn_ln1: nn.LayerNorm | None = nn.LayerNorm(dyn_hidden)
+            self.dyn_film: FiLMModulator | None = FiLMModulator(phys_dim, dyn_hidden)
+            self.dyn_fc2: nn.Linear | None = _layer_init(nn.Linear(dyn_hidden, dyn_hidden))
+            self.dyn_ln2: nn.LayerNorm | None = nn.LayerNorm(dyn_hidden)
+            self.dyn_out: nn.Linear | None = _layer_init(nn.Linear(dyn_hidden, d_model), std=0.01)
+        else:
+            self.dyn_fc1 = None
+            self.dyn_ln1 = None
+            self.dyn_film = None
+            self.dyn_fc2 = None
+            self.dyn_ln2 = None
+            self.dyn_out = None
+
+        # Belief Ghost decoder: (z_opp, h_t) -> top-K (rel_x, rel_y, conf_logit)
+        if not self.strip_ghost:
+            self.belief_ghost_head: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(d_model + opp_dim, 96)),
+                nn.SiLU(),
+                _layer_init(nn.Linear(96, num_ghosts * 3), std=0.1),
+            )
+        else:
+            self.belief_ghost_head = None
+
+    def predict_next(
+        self,
+        z: torch.Tensor,
+        act_oh: torch.Tensor,
+        z_phys: torch.Tensor | None = None,
+        *,
+        clock_ratio: float | None = None,
+    ) -> torch.Tensor:
+        """Predict next latent ``z_hat_{t+1} = z_t + rho_g * delta(z_t, a_t; z_phys)``."""
+        if self._wc_refs is not None:
+            wc, act_enc = self._wc_refs
+            if self.strip_dyn or wc.strip_jepa_dyn or wc.jepa_dyn is None:
+                raise RuntimeError("MiniJEPAHead dynamics predictor was export-stripped (strip_dyn=True)")
+            if act_oh.shape[-1] == act_enc.in_dim:
+                e_act = act_enc(act_oh)
+            else:
+                e_act = act_oh
+            return wc.predict_next(z, e_act, z_phys=z_phys, clock_ratio=clock_ratio)
+
+        if self.strip_dyn or self.dyn_fc1 is None or self.dyn_ln1 is None or self.dyn_film is None or self.dyn_fc2 is None or self.dyn_ln2 is None or self.dyn_out is None:
+            raise RuntimeError("MiniJEPAHead dynamics predictor was export-stripped (strip_dyn=True)")
+        rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
+        if not math.isfinite(rho) or rho <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {rho}")
+        h = F.silu(self.dyn_ln1(self.dyn_fc1(torch.cat([z, act_oh], dim=-1))))
+        h = self.dyn_film(h, z_phys)
+        h = F.silu(self.dyn_ln2(self.dyn_fc2(h)))
+        delta = self.dyn_out(h)
+        if rho == 1.0:
+            return z + delta
+        return z + rho * delta
+
+    def predict_belief_ghosts_raw(
+        self,
+        z_opp: torch.Tensor,
+        h_t: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return raw ``(..., K, 3)`` tensor ``[dx_raw, dy_raw, conf_logit]``."""
+        if self.strip_ghost or self.belief_ghost_head is None:
+            return h_t.new_zeros((*h_t.shape[:-1], self.num_ghosts, 3))
+        inp = torch.cat([h_t, z_opp], dim=-1)
+        out = self.belief_ghost_head(inp)
+        return out.view(*inp.shape[:-1], self.num_ghosts, 3)
+
+    def predict_belief_ghosts(
+        self,
+        z_opp: torch.Tensor,
+        h_t: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return viewer-ready ``(..., K, 3)`` tensor ``[rel_x in [-1,1], rel_y in [-1,1], conf in [0,1]]``."""
+        if self.strip_ghost or self.belief_ghost_head is None:
+            return h_t.new_zeros((*h_t.shape[:-1], self.num_ghosts, 3))
+        raw = self.predict_belief_ghosts_raw(z_opp, h_t)
+        rel_xy = torch.tanh(raw[..., :2])
+        conf = torch.sigmoid(raw[..., 2:3])
+        return torch.cat([rel_xy, conf], dim=-1)
+
+
+SPATIAL_WM_EGO_HORIZONS: tuple[int, ...] = (1, 2, 4)
+SPATIAL_WM_VIS_HORIZONS: tuple[int, ...] = (1, 4, 8)
+SPATIAL_WM_AGENT_RADIUS: float = 0.65
+SPATIAL_WM_VISION_RANGE: float = 26.0
+
+
+SPATIAL_WM_STATIC_FEAT_DIM: int = 14
+SPATIAL_WM_CELL_GEO_DIM: int = 32
+
+
+def compute_static_cell_feats(
+    static_tiles: torch.Tensor,
+    grid_size: int = 16,
+) -> torch.Tensor:
+    """Compute 14 strictly D4-equivariant Honest-View static blueprint features per ``G x G`` cell.
+
+    Accepts ``static_tiles`` of shape ``(*lead, MAP_H, MAP_W)`` (uint8/int) and returns
+    ``(*lead, G*G, 14)`` float32:
+      - 7 raw cell fractions: ``[walk, open, cover, spawn_blue, spawn_red, site_a, site_b]``
+      - 4 isotropic 3x3 avg-pooled context features: ``[walk_3, cover_3, spawn_blue_3, spawn_red_3]``
+      - 3 isotropic 7x7 macro context features: ``[walk_7, spawn_blue_7, spawn_red_7]``
+    """
+    lead = static_tiles.shape[:-2]
+    g = int(grid_size)
+    ct = MAP_W // g
+    n_cells = g * g
+    flat_n = 1
+    for d in lead:
+        flat_n *= int(d)
+    st = static_tiles.reshape(flat_n, MAP_H, MAP_W)
+    perm_solid = (st == TILE_WALL) | (st == TILE_THIN_COVER)
+    move_blk = perm_solid | (st == TILE_LOW_COVER) | (st == TILE_DOOR)
+    cover_t = (st == TILE_THIN_COVER) | (st == TILE_LOW_COVER) | (st == TILE_DOOR)
+
+    def _pool_cell(mask_b: torch.Tensor) -> torch.Tensor:
+        return mask_b.float().view(flat_n, g, ct, g, ct).mean(dim=(2, 4))
+
+    walk_f = _pool_cell(~move_blk)
+    open_f = _pool_cell(~perm_solid)
+    cover_f = _pool_cell(cover_t)
+    sb_f = _pool_cell(st == TILE_SPAWN_BLUE)
+    sr_f = _pool_cell(st == TILE_SPAWN_RED)
+    sa_f = _pool_cell(st == TILE_SITE_A)
+    sbf = _pool_cell(st == TILE_SITE_B)
+
+    p3 = F.avg_pool2d(
+        torch.stack([walk_f, cover_f, sb_f, sr_f], dim=1),
+        kernel_size=3,
+        stride=1,
+        padding=1,
+    )  # (N, 4, G, G)
+    p7 = F.avg_pool2d(
+        torch.stack([walk_f, sb_f, sr_f], dim=1),
+        kernel_size=7,
+        stride=1,
+        padding=3,
+    )  # (N, 3, G, G)
+    raw7 = torch.stack([walk_f, open_f, cover_f, sb_f, sr_f, sa_f, sbf], dim=1)  # (N, 7, G, G)
+    all14 = torch.cat([raw7, p3, p7], dim=1)  # (N, 14, G, G)
+    return all14.permute(0, 2, 3, 1).reshape(*lead, n_cells, SPATIAL_WM_STATIC_FEAT_DIM)
+
+
+def spatial_wm_param_count(
+    d_model: int = 128,
+    phys_dim: int = 32,
+    opp_dim: int = 24,
+    grid_size: int = 16,
+    *,
+    use_slam_obs: bool = False,
+    use_spatial_mem: bool = False,
+) -> int:
+    """Exact closed-form parameter count of ``SpatialWorldModelHead``."""
+    _ = int(grid_size)
+    n_vis_out = 1 + len(SPATIAL_WM_VIS_HORIZONS)
+    # Head 1: Strictly D4-Isotropic Multi-Scale Blueprint + Ego/Site Bilinear Query Decoder
+    #   occ_trunk: Linear(d+opp, 96) + LN(96)
+    #   occ_q_proj: Linear(96, 64) + occ_any_head: Linear(96, 1)
+    #   occ_k_net: Linear(32, 64) + LN(64) + Linear(64, 64) + occ_k_bias: Linear(64, 1)
+    p_occ = (
+        (d_model + opp_dim) * 96 + 96 + 192
+        + 96 * 64 + 64
+        + 96 + 1
+        + SPATIAL_WM_CELL_GEO_DIM * 64 + 64 + 128
+        + 64 * 64 + 64
+        + 64 + 1
+    )
+    # Head 2: ego_state_proj(d+phys->96) + ego_act_proj(24->96, no bias) + LN(96) + fc2(96->96) + LN(96) + out(96->4) + afford(d->8)
+    p_ego = (
+        (d_model + phys_dim) * 96 + 96
+        + (ACTION_OH_DIM + len(SPATIAL_WM_EGO_HORIZONS)) * 96
+        + 192
+        + 96 * 96 + 96
+        + 192
+        + 96 * 4 + 4
+        + d_model * 8 + 8
+    )
+    # Head 3: vis_net Linear(d+opp, 64) + LN(64) + Linear(64, 4)
+    p_vis = (d_model + opp_dim) * 64 + 64 + 128 + 64 * n_vis_out + n_vis_out
+    # Phase R4 additive zero-init residual branches
+    p_r4 = 0
+    if bool(use_slam_obs):
+        # occ_slam_k: 5->32 + LN(32) + 32->64 (no bias)
+        # occ_slam_bias: 5->16 + 16->1 (no bias)
+        # occ_any_slam_res: 3->1 (no bias)
+        # vis_slam_res: 30->32 + 32->4 (no bias)
+        p_r4 += (
+            (5 * 32 + 32 + 64 + 32 * 64)
+            + (5 * 16 + 16 + 16 * 1)
+            + (3 * 1)
+            + (30 * 32 + 32 + 32 * n_vis_out)
+        )
+    if bool(use_spatial_mem):
+        # occ_mem_k: 8->32 + LN(32) + 32->64 (no bias)
+        # occ_mem_bias: 8->16 + 16->1 (no bias)
+        # occ_any_mem_res: 4->1 (no bias)
+        # vis_mem_res: 40->32 + 32->4 (no bias)
+        p_r4 += (
+            (8 * 32 + 32 + 64 + 32 * 64)
+            + (8 * 16 + 16 + 16 * 1)
+            + (4 * 1)
+            + (40 * 32 + 32 + 32 * n_vis_out)
+        )
+    return int(p_occ + p_ego + p_vis + p_r4)
+
+
+class SpatialWorldModelHead(nn.Module):
+    """Phase R2 training-only spatial world-model heads (stripped at deploy -> 0 deployed params).
+
+    Three complementary heads shaping ``[h_t, z_phys, z_opp]`` without adding any inference cost:
+      1. ``OccupancyBeliefHead``: count-invariant ``G x G`` (default ``16x16``) occluded-enemy
+         spatial occupancy distribution + calibrated ``P(M > 0)`` presence head on ``[h_t, z_opp]``.
+      2. ``EgoMotionHead``: multi-step action-conditioned ego-motion ``(vel_x, vel_y, blocked, in_cover)``
+         for ``k in (1, 2, 4)`` on ``[h_t, z_phys, act_bar_k, e_k]`` + 8-dir local swept-body
+         traversability affordance head on ``h_t`` (zero privileged enemy info).
+      3. ``VisibilityAuxHead``: ``P(in_enemy_los)`` + ``P(see_enemy_in_k)`` for ``k in (1, 4, 8)``
+         on ``[h_t, z_opp]``.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        phys_dim: int = 32,
+        opp_dim: int = 24,
+        grid_size: int = 16,
+        *,
+        use_slam_obs: bool = False,
+        use_spatial_mem: bool = False,
+    ) -> None:
+        super().__init__()
+        if int(grid_size) not in (8, 16):
+            raise ValueError(f"spatial_wm_grid must be 8 or 16, got {grid_size}")
+        self.d_model = int(d_model)
+        self.phys_dim = int(phys_dim)
+        self.opp_dim = int(opp_dim)
+        self.grid_size = int(grid_size)
+        self.num_cells = self.grid_size * self.grid_size
+        self.n_ego_horizons = len(SPATIAL_WM_EGO_HORIZONS)
+        self.n_vis_horizons = len(SPATIAL_WM_VIS_HORIZONS)
+        self.use_slam_obs = bool(use_slam_obs)
+        self.use_spatial_mem = bool(use_spatial_mem)
+
+        # 1. Strictly D4-Isotropic Multi-Scale Blueprint + Ego/Site Bilinear Spatial Query Occupancy Head
+        #    Uses ONLY Honest-View ego pose + site A/B coords (self_obs) + isotropic multi-scale static
+        #    map blueprint (zero raw map world coords or world-axis biases) for zero-shot held-out transfer!
+        self.occ_trunk = nn.Sequential(
+            _layer_init(nn.Linear(self.d_model + self.opp_dim, 96)),
+            nn.LayerNorm(96),
+            nn.SiLU(),
+        )
+        self.occ_q_proj = _layer_init(nn.Linear(96, 64))
+        self.occ_any_head = _layer_init(nn.Linear(96, 1), std=0.05)
+        self.occ_k_net = nn.Sequential(
+            _layer_init(nn.Linear(SPATIAL_WM_CELL_GEO_DIM, 64)),
+            nn.LayerNorm(64),
+            nn.SiLU(),
+            _layer_init(nn.Linear(64, 64)),
+        )
+        self.occ_k_bias = _layer_init(nn.Linear(64, 1), std=0.05)
+        # Precomputed cell world centers in normalized [0, 1] map units: (C, 2)
+        c_lin = (torch.arange(self.grid_size, dtype=torch.float32) + 0.5) / float(self.grid_size)
+        cy_buf, cx_buf = torch.meshgrid(c_lin, c_lin, indexing="ij")
+        self.register_buffer(
+            "occ_cell_centers_norm",
+            torch.stack([cx_buf.reshape(-1), cy_buf.reshape(-1)], dim=-1),
+            persistent=False,
+        )
+
+        # 2. Action-conditioned multi-step ego-motion + 8-dir swept-body affordance
+        self.ego_state_proj = _layer_init(nn.Linear(self.d_model + self.phys_dim, 96))
+        self.ego_act_proj = _layer_init(
+            nn.Linear(ACTION_OH_DIM + self.n_ego_horizons, 96, bias=False)
+        )
+        self.ego_ln1 = nn.LayerNorm(96)
+        self.ego_fc2 = _layer_init(nn.Linear(96, 96))
+        self.ego_ln2 = nn.LayerNorm(96)
+        self.ego_out = _layer_init(nn.Linear(96, 4), std=0.05)
+        self.ego_afford_head = _layer_init(nn.Linear(self.d_model, 8), std=0.05)
+
+        # 3. Visibility / enemy-LOS auxiliary: [h_t, z_opp] -> [in_enemy_los, see_1, see_4, see_8]
+        self.vis_net = nn.Sequential(
+            _layer_init(nn.Linear(self.d_model + self.opp_dim, 64)),
+            nn.LayerNorm(64),
+            nn.SiLU(),
+            _layer_init(nn.Linear(64, 1 + self.n_vis_horizons), std=0.05),
+        )
+
+        # 4. Phase R4 additive zero-init residual branches (strictly at end of __init__ so legacy R3 RNG is bit-identical)
+        if self.use_slam_obs or self.use_spatial_mem:
+            vis_offs = torch.tensor([-8.0, 0.0, 8.0], dtype=torch.float32)
+            vfwd, vlat = torch.meshgrid(vis_offs, vis_offs, indexing="ij")
+            self.register_buffer("vis_crop_offsets", torch.stack([vfwd, vlat], dim=-1), persistent=False)
+        else:
+            self.vis_crop_offsets = None
+
+        if self.use_slam_obs:
+            self.occ_slam_k: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(5, 32)),
+                nn.LayerNorm(32),
+                nn.SiLU(),
+                nn.Linear(32, 64, bias=False),
+            )
+            nn.init.zeros_(self.occ_slam_k[-1].weight)
+            self.occ_slam_bias: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(5, 16)),
+                nn.SiLU(),
+                nn.Linear(16, 1, bias=False),
+            )
+            nn.init.zeros_(self.occ_slam_bias[-1].weight)
+            self.occ_any_slam_res: nn.Linear | None = nn.Linear(3, 1, bias=False)
+            nn.init.zeros_(self.occ_any_slam_res.weight)
+            self.vis_slam_res: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(30, 32)),
+                nn.SiLU(),
+                nn.Linear(32, 1 + self.n_vis_horizons, bias=False),
+            )
+            nn.init.zeros_(self.vis_slam_res[-1].weight)
+        else:
+            self.occ_slam_k = None
+            self.occ_slam_bias = None
+            self.occ_any_slam_res = None
+            self.vis_slam_res = None
+
+        if self.use_spatial_mem:
+            self.occ_mem_k: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(8, 32)),
+                nn.LayerNorm(32),
+                nn.SiLU(),
+                nn.Linear(32, 64, bias=False),
+            )
+            nn.init.zeros_(self.occ_mem_k[-1].weight)
+            self.occ_mem_bias: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(8, 16)),
+                nn.SiLU(),
+                nn.Linear(16, 1, bias=False),
+            )
+            nn.init.zeros_(self.occ_mem_bias[-1].weight)
+            self.occ_any_mem_res: nn.Linear | None = nn.Linear(4, 1, bias=False)
+            nn.init.zeros_(self.occ_any_mem_res.weight)
+            self.vis_mem_res: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(40, 32)),
+                nn.SiLU(),
+                nn.Linear(32, 1 + self.n_vis_horizons, bias=False),
+            )
+            nn.init.zeros_(self.vis_mem_res[-1].weight)
+        else:
+            self.occ_mem_k = None
+            self.occ_mem_bias = None
+            self.occ_any_mem_res = None
+            self.vis_mem_res = None
+
+    def _extract_slam_occ_feats(
+        self,
+        slam_obs: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build strictly D4-equivariant per-cell 5-ch SLAM feats ``(*lead, C, 5)`` and global 3-ch mean."""
+        lead = slam_obs.shape[:-3]
+        bsz = int(math.prod(lead)) if lead else 1
+        slam_nchw = slam_obs.reshape(bsz, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS).permute(0, 3, 1, 2).float()
+        if self.grid_size == SLAM_GRID:
+            slam_g = slam_nchw
+        elif SLAM_GRID % self.grid_size == 0:
+            k = SLAM_GRID // self.grid_size
+            slam_g = F.avg_pool2d(slam_nchw, kernel_size=k, stride=k)
+        else:
+            slam_g = F.interpolate(
+                slam_nchw, size=(self.grid_size, self.grid_size), mode="bilinear", align_corners=False
+            )
+        p3 = F.avg_pool2d(slam_g[:, :2], kernel_size=3, stride=1, padding=1)  # (N, 2, G, G)
+        feat5 = torch.cat([slam_g, p3], dim=1)  # (N, 5, G, G)
+        cell5 = feat5.permute(0, 2, 3, 1).reshape(*lead, self.num_cells, 5).to(dtype=out_dtype)
+        gmean3 = slam_nchw.mean(dim=(-2, -1)).reshape(*lead, SLAM_CHANNELS).to(dtype=out_dtype)
+        return cell5, gmean3
+
+    def _extract_mem_occ_feats(
+        self,
+        spatial_mem: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build strictly D4-equivariant per-cell 8-ch memory feats ``(*lead, C, 8)`` and global 4-ch mean."""
+        if (
+            spatial_mem.ndim >= 3
+            and spatial_mem.shape[-2] == SPATIAL_MEM_GRID
+            and spatial_mem.shape[-3] == SPATIAL_MEM_GRID
+        ):
+            lead = spatial_mem.shape[:-3]
+        else:
+            lead = spatial_mem.shape[:-2]
+        bsz = int(math.prod(lead)) if lead else 1
+        mem_8 = (
+            spatial_mem.reshape(bsz, SPATIAL_MEM_GRID, SPATIAL_MEM_GRID, SPATIAL_MEM_DIM)
+            .permute(0, 3, 1, 2)
+            .float()
+        )
+        mem_p3 = F.avg_pool2d(mem_8, kernel_size=3, stride=1, padding=1)
+        mem_cat = torch.cat([mem_8, mem_p3], dim=1)  # (N, 8, 8, 8)
+        if self.grid_size == SPATIAL_MEM_GRID:
+            mem_g = mem_cat
+        else:
+            mem_g = F.interpolate(
+                mem_cat, size=(self.grid_size, self.grid_size), mode="bilinear", align_corners=False
+            )
+        cell8 = mem_g.permute(0, 2, 3, 1).reshape(*lead, self.num_cells, 2 * SPATIAL_MEM_DIM).to(dtype=out_dtype)
+        gmean4 = mem_8.mean(dim=(-2, -1)).reshape(*lead, SPATIAL_MEM_DIM).to(dtype=out_dtype)
+        return cell8, gmean4
+
+    def _sample_ego_vis_crop(
+        self,
+        grid_nchw: torch.Tensor,
+        self_obs: torch.Tensor | None,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Sample heading-aligned 3x3 ego crop at ``{-8, 0, +8}m`` + global channel mean."""
+        bsz, n_ch = grid_nchw.shape[0], grid_nchw.shape[1]
+        if self_obs is None:
+            ego_x_n = grid_nchw.new_full((bsz,), 0.5)
+            ego_y_n = grid_nchw.new_full((bsz,), 0.5)
+            ca = grid_nchw.new_ones((bsz,))
+            sa = grid_nchw.new_zeros((bsz,))
+        else:
+            so_flat = self_obs.reshape(bsz, self_obs.shape[-1])
+            ego_x_n = so_flat[:, 0].float()
+            ego_y_n = so_flat[:, 1].float()
+            ca_raw = so_flat[:, 4].float()
+            sa_raw = so_flat[:, 5].float()
+            h_norm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
+            ca = ca_raw / h_norm
+            sa = sa_raw / h_norm
+
+        assert self.vis_crop_offsets is not None
+        fwd = self.vis_crop_offsets[..., 0]  # (3, 3)
+        lat = self.vis_crop_offsets[..., 1]  # (3, 3)
+        wx_n = ego_x_n.view(bsz, 1, 1) + (
+            fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
+        ) * (1.0 / 64.0)
+        wy_n = ego_y_n.view(bsz, 1, 1) + (
+            fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
+        ) * (1.0 / 64.0)
+        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 3, 3, 2)
+        sampled = F.grid_sample(
+            grid_nchw, grid, mode="bilinear", padding_mode="zeros", align_corners=False
+        )  # (B, C, 3, 3)
+        gmean = grid_nchw.mean(dim=(-2, -1))  # (B, C)
+        return torch.cat([sampled.reshape(bsz, 9 * n_ch), gmean], dim=-1).to(dtype=out_dtype)
+
+    def _build_cell_geo_feats(
+        self,
+        self_obs: torch.Tensor,
+        cell_static_feats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Build 32-dim strictly D4-invariant cell features ``(..., C, 32)`` from Honest-View ``self_obs`` + static blueprint."""
+        so = self_obs.float()
+        cell_xy = self.occ_cell_centers_norm.to(device=so.device, dtype=torch.float32)  # (C, 2)
+        view_c = (1,) * (so.ndim - 1) + (self.num_cells,)
+        cx = cell_xy[:, 0].view(view_c)
+        cy = cell_xy[:, 1].view(view_c)
+
+        ego_x = so[..., 0:1]
+        ego_y = so[..., 1:2]
+        ca = so[..., 4:5]
+        sa = so[..., 5:6]
+        is_red = so[..., 9:10] > 0.5  # self_obs[9] == team (0=Blue, 1=Red)
+        sa_x = ego_x + so[..., 17:18]
+        sa_y = ego_y + so[..., 18:19]
+        sb_x = ego_x + so[..., 20:21]
+        sb_y = ego_y + so[..., 21:22]
+        armed_a = so[..., 23:24]
+        armed_b = so[..., 24:25]
+
+        # 1. Ego heading-frame polar/relative coordinates (strictly rotation-invariant!)
+        dx_e = cx - ego_x
+        dy_e = cy - ego_y
+        dist_e = torch.sqrt(dx_e * dx_e + dy_e * dy_e + 1e-6)
+        fwd_e = dx_e * ca + dy_e * sa
+        lat_e = -dx_e * sa + dy_e * ca
+        cos_e = fwd_e / dist_e.clamp_min(1e-3)
+        rbf_e_near = torch.exp(-dist_e * 8.0)
+        rbf_e_mid = torch.exp(-dist_e * 3.2)
+
+        # 2. Site A / Site B distances & proximity kernels
+        dist_a = torch.sqrt((cx - sa_x).pow(2) + (cy - sa_y).pow(2) + 1e-6)
+        dist_b = torch.sqrt((cx - sb_x).pow(2) + (cy - sb_y).pow(2) + 1e-6)
+        min_ab = torch.minimum(dist_a, dist_b)
+        dist_armed = torch.where(
+            armed_a > 0.5, dist_a, torch.where(armed_b > 0.5, dist_b, min_ab)
+        )
+        rbf_min_ab = torch.exp(-min_ab * 6.0)
+        rbf_arm = torch.exp(-dist_armed * 6.0)
+
+        # 3. Honest-View static blueprint (14 channels) with team-canonicalized own/enemy spawn
+        if cell_static_feats is not None:
+            csf = cell_static_feats.to(device=so.device, dtype=torch.float32)
+            walk_f = csf[..., 0]
+            open_f = csf[..., 1]
+            cover_f = csf[..., 2]
+            sb_f, sr_f = csf[..., 3], csf[..., 4]
+            site_a_f, site_b_f = csf[..., 5], csf[..., 6]
+            walk_3, cover_3 = csf[..., 7], csf[..., 8]
+            sb_3, sr_3 = csf[..., 9], csf[..., 10]
+            walk_7 = csf[..., 11]
+            sb_7, sr_7 = csf[..., 12], csf[..., 13]
+
+            own_sp_f = torch.where(is_red, sr_f, sb_f)
+            en_sp_f = torch.where(is_red, sb_f, sr_f)
+            own_sp_3 = torch.where(is_red, sr_3, sb_3)
+            en_sp_3 = torch.where(is_red, sb_3, sr_3)
+            own_sp_7 = torch.where(is_red, sr_7, sb_7)
+            en_sp_7 = torch.where(is_red, sb_7, sr_7)
+
+            # Canonical D4-invariant map frame from static spawn centroids oriented toward Site A
+            esum = en_sp_f.sum(dim=-1, keepdim=True)
+            osum = own_sp_f.sum(dim=-1, keepdim=True)
+            has_sp = (esum > 1e-4) & (osum > 1e-4)
+            esx = torch.where(has_sp, (en_sp_f * cx).sum(dim=-1, keepdim=True) / esum.clamp_min(1e-4), 1.0 - ego_x)
+            esy = torch.where(has_sp, (en_sp_f * cy).sum(dim=-1, keepdim=True) / esum.clamp_min(1e-4), 1.0 - ego_y)
+            osx = torch.where(has_sp, (own_sp_f * cx).sum(dim=-1, keepdim=True) / osum.clamp_min(1e-4), ego_x)
+            osy = torch.where(has_sp, (own_sp_f * cy).sum(dim=-1, keepdim=True) / osum.clamp_min(1e-4), ego_y)
+        else:
+            ones = torch.ones_like(dx_e)
+            zeros = torch.zeros_like(dx_e)
+            walk_f = open_f = walk_3 = walk_7 = ones
+            cover_f = own_sp_f = en_sp_f = site_a_f = site_b_f = zeros
+            cover_3 = own_sp_3 = en_sp_3 = own_sp_7 = en_sp_7 = zeros
+            esx, esy = 1.0 - ego_x, 1.0 - ego_y
+            osx, osy = ego_x, ego_y
+
+        dist_esp = torch.sqrt((cx - esx).pow(2) + (cy - esy).pow(2) + 1e-6)
+        rbf_esp = torch.exp(-dist_esp * 4.0)
+        dist_osp = torch.sqrt((cx - osx).pow(2) + (cy - osy).pow(2) + 1e-6)
+
+        vx = esx - osx
+        vy = esy - osy
+        vl = torch.sqrt(vx * vx + vy * vy + 1e-6)
+        ux = vx / vl
+        uy = vy / vl
+        px_raw = -uy
+        py_raw = ux
+        mid_x = 0.5 * (osx + esx)
+        mid_y = 0.5 * (osy + esy)
+        sa_perp = (sa_x - mid_x) * px_raw + (sa_y - mid_y) * py_raw
+        sgn_a = torch.where(sa_perp >= 0.0, torch.ones_like(sa_perp), -torch.ones_like(sa_perp))
+        dmx = cx - mid_x
+        dmy = cy - mid_y
+        front = dmx * ux + dmy * uy
+        front_perp = (dmx * px_raw + dmy * py_raw) * sgn_a
+        border_d = (torch.minimum(torch.minimum(cx, 1.0 - cx), torch.minimum(cy, 1.0 - cy)) * 2.0).expand_as(dx_e)
+
+        return torch.stack(
+            [
+                walk_f,
+                open_f,
+                cover_f,
+                own_sp_f,
+                en_sp_f,
+                site_a_f,
+                site_b_f,
+                walk_3,
+                cover_3,
+                own_sp_3,
+                en_sp_3,
+                walk_7,
+                own_sp_7,
+                en_sp_7,
+                dist_e,
+                fwd_e,
+                lat_e,
+                cos_e,
+                rbf_e_near,
+                rbf_e_mid,
+                dist_a,
+                dist_b,
+                min_ab,
+                dist_armed,
+                rbf_min_ab,
+                rbf_arm,
+                dist_esp,
+                rbf_esp,
+                dist_osp,
+                front,
+                front_perp,
+                border_d,
+            ],
+            dim=-1,
+        )
+
+    def predict_occupancy_logits(
+        self,
+        h_t: torch.Tensor,
+        z_opp: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        cell_static_feats: torch.Tensor | None = None,
+        *,
+        slam_obs: torch.Tensor | None = None,
+        spatial_mem: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(occ_logits [..., G*G], occ_any_logit [...])`` via D4-isotropic multi-scale spatial query."""
+        feat = self.occ_trunk(torch.cat([h_t, z_opp], dim=-1))
+        occ_any = self.occ_any_head(feat).squeeze(-1)
+        q_ctx = self.occ_q_proj(feat)  # (..., 64)
+        if self_obs is None:
+            so_in = h_t.new_zeros((*h_t.shape[:-1], SELF_OBS_DIM))
+            so_in[..., 0:2] = 0.5
+            so_in[..., 4] = 1.0
+        else:
+            so_in = self_obs
+        cell_geo = self._build_cell_geo_feats(so_in, cell_static_feats=cell_static_feats).to(dtype=q_ctx.dtype)
+        k_cell = self.occ_k_net(cell_geo)  # (..., C, 64)
+
+        bias_extra: torch.Tensor | None = None
+        if self.use_slam_obs and self.occ_slam_k is not None and slam_obs is not None:
+            assert self.occ_slam_bias is not None and self.occ_any_slam_res is not None
+            slam_cell5, slam_gmean = self._extract_slam_occ_feats(slam_obs, q_ctx.dtype)
+            k_cell = k_cell + self.occ_slam_k(slam_cell5)
+            b_s = self.occ_slam_bias(slam_cell5).squeeze(-1)
+            bias_extra = b_s if bias_extra is None else (bias_extra + b_s)
+            occ_any = occ_any + self.occ_any_slam_res(slam_gmean).squeeze(-1)
+        if self.use_spatial_mem and self.occ_mem_k is not None and spatial_mem is not None:
+            assert self.occ_mem_bias is not None and self.occ_any_mem_res is not None
+            mem_cell8, mem_gmean = self._extract_mem_occ_feats(spatial_mem, q_ctx.dtype)
+            k_cell = k_cell + self.occ_mem_k(mem_cell8)
+            b_m = self.occ_mem_bias(mem_cell8).squeeze(-1)
+            bias_extra = b_m if bias_extra is None else (bias_extra + b_m)
+            occ_any = occ_any + self.occ_any_mem_res(mem_gmean).squeeze(-1)
+
+        occ_logits = (
+            (k_cell * q_ctx.unsqueeze(-2)).sum(dim=-1) * (1.0 / math.sqrt(64.0))
+            + self.occ_k_bias(k_cell).squeeze(-1)
+        )
+        if bias_extra is not None:
+            occ_logits = occ_logits + bias_extra
+        return occ_logits, occ_any
+
+    def predict_occupancy_probs(
+        self,
+        h_t: torch.Tensor,
+        z_opp: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        solid_mask: torch.Tensor | None = None,
+        cell_static_feats: torch.Tensor | None = None,
+        *,
+        slam_obs: torch.Tensor | None = None,
+        spatial_mem: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return fp32 ``(probs [..., G*G], any_prob [...])``; masks ``solid_mask`` iff provided."""
+        occ_logits, occ_any = self.predict_occupancy_logits(
+            h_t,
+            z_opp,
+            self_obs=self_obs,
+            cell_static_feats=cell_static_feats,
+            slam_obs=slam_obs,
+            spatial_mem=spatial_mem,
+        )
+        logits_f = occ_logits.float()
+        if solid_mask is not None:
+            sm = solid_mask.to(device=logits_f.device, dtype=torch.bool)
+            eff_solid = sm & (~sm.all(dim=-1, keepdim=True))
+            logits_f = logits_f.masked_fill(eff_solid, -1e9)
+        probs = F.softmax(logits_f, dim=-1)
+        any_prob = torch.sigmoid(occ_any.float())
+        return probs, any_prob
+
+    def predict_ego_state_feat(self, h_t: torch.Tensor, z_phys: torch.Tensor) -> torch.Tensor:
+        return self.ego_state_proj(torch.cat([h_t, z_phys], dim=-1))
+
+    def predict_ego_from_feat(
+        self,
+        state_feat: torch.Tensor,
+        act_bar_k: torch.Tensor,
+        horizon_idx: int,
+    ) -> torch.Tensor:
+        """Predict ``[vel_x, vel_y, blocked_logit, cover_logit]`` for horizon index ``horizon_idx``."""
+        h_oh = state_feat.new_zeros((*act_bar_k.shape[:-1], self.n_ego_horizons))
+        h_oh[..., int(horizon_idx)] = 1.0
+        act_in = torch.cat([act_bar_k.to(state_feat.dtype), h_oh], dim=-1)
+        u = F.silu(self.ego_ln1(state_feat + self.ego_act_proj(act_in)))
+        u = F.silu(self.ego_ln2(self.ego_fc2(u)))
+        return self.ego_out(u)
+
+    def predict_ego_affordance(self, h_t: torch.Tensor) -> torch.Tensor:
+        """Predict 8-dir aim-relative 0.25m swept-body blockedness logits ``(..., 8)``."""
+        return self.ego_afford_head(h_t)
+
+    def predict_visibility_logits(
+        self,
+        h_t: torch.Tensor,
+        z_opp: torch.Tensor,
+        *,
+        self_obs: torch.Tensor | None = None,
+        slam_obs: torch.Tensor | None = None,
+        spatial_mem: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return ``(..., 4)`` logits ``[in_enemy_los, see_in_1, see_in_4, see_in_8]``."""
+        out = self.vis_net(torch.cat([h_t, z_opp], dim=-1))
+        lead = h_t.shape[:-1]
+        bsz = int(math.prod(lead)) if lead else 1
+        if self.use_slam_obs and self.vis_slam_res is not None and slam_obs is not None:
+            slam_nchw = slam_obs.reshape(bsz, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS).permute(0, 3, 1, 2).float()
+            vis_s_in = self._sample_ego_vis_crop(slam_nchw, self_obs, out.dtype)
+            out = out + self.vis_slam_res(vis_s_in).reshape(*lead, 1 + self.n_vis_horizons)
+        if self.use_spatial_mem and self.vis_mem_res is not None and spatial_mem is not None:
+            mem_nchw = (
+                spatial_mem.reshape(bsz, SPATIAL_MEM_GRID, SPATIAL_MEM_GRID, SPATIAL_MEM_DIM)
+                .permute(0, 3, 1, 2)
+                .float()
+            )
+            vis_m_in = self._sample_ego_vis_crop(mem_nchw, self_obs, out.dtype)
+            out = out + self.vis_mem_res(vis_m_in).reshape(*lead, 1 + self.n_vis_horizons)
+        return out
+
+    @torch.no_grad()
+    def extract_top_k_ghosts(
+        self,
+        probs: torch.Tensor,
+        ego_xy_norm: torch.Tensor,
+        *,
+        k: int = 3,
+        min_dist_m: float = 4.0,
+        any_prob: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Extract top-K ``(rel_x, rel_y, conf)`` peaks with greedy spatial NMS from ``probs (..., G*G)``."""
+        orig_shape = probs.shape[:-1]
+        p_flat = probs.detach().float().reshape(-1, self.num_cells).clone()
+        ego_flat = ego_xy_norm.detach().float().reshape(-1, 2)
+        n_rows = p_flat.shape[0]
+        g = self.grid_size
+        cell_m = float(MAP_W) / float(g)
+        device = p_flat.device
+
+        cy = (torch.arange(g, device=device, dtype=torch.float32) + 0.5) * cell_m
+        cx = (torch.arange(g, device=device, dtype=torch.float32) + 0.5) * cell_m
+        gy_grid, gx_grid = torch.meshgrid(cy, cx, indexing="ij")
+        cell_xy = torch.stack([gx_grid.reshape(-1), gy_grid.reshape(-1)], dim=-1)  # (C, 2)
+
+        out_rel = torch.zeros((n_rows, k, 2), device=device, dtype=torch.float32)
+        out_conf = torch.zeros((n_rows, k, 1), device=device, dtype=torch.float32)
+        min_d2 = float(min_dist_m) * float(min_dist_m)
+        scale_any = (
+            any_prob.detach().float().reshape(n_rows)
+            if any_prob is not None
+            else torch.ones((n_rows,), device=device, dtype=torch.float32)
+        )
+        # Scale cell probability by local peak mass (sum within NMS radius) so confidence is meaningful in [0, 1].
+        for slot in range(k):
+            peak_val, peak_idx = p_flat.max(dim=-1)  # (N,)
+            peak_xy = cell_xy[peak_idx]  # (N, 2) in meters
+            d2 = ((cell_xy.unsqueeze(0) - peak_xy.unsqueeze(1)) ** 2).sum(dim=-1)  # (N, C)
+            near = d2 <= min_d2
+            local_mass = (p_flat * near.float()).sum(dim=-1)
+            rel_xy = ((peak_xy / float(MAP_W)) - ego_flat).clamp(-1.0, 1.0)
+            out_rel[:, slot, :] = rel_xy
+            out_conf[:, slot, 0] = (local_mass * scale_any).clamp(0.0, 1.0)
+            p_flat = p_flat.masked_fill(near, 0.0)
+
+        out = torch.cat([out_rel, out_conf], dim=-1)
+        return out.reshape(*orig_shape, k, 3)
+
+
+@torch.no_grad()
+def extract_spatial_wm_targets(
+    static_tiles_env: torch.Tensor,
+    global_state: torch.Tensor,
+    self_obs: torch.Tensor,
+    ray_obs: torch.Tensor,
+    tokens: torch.Tensor,
+    token_mask: torch.Tensor,
+    done: torch.Tensor,
+    alive: torch.Tensor,
+    team_ids: torch.Tensor,
+    stream_to_env: torch.Tensor,
+    *,
+    team_size: int,
+    grid_size: int = 16,
+    time_chunk: int = 4,
+    include_expanded_cell_sf: bool = False,
+) -> dict[str, torch.Tensor]:
+    """GPU-vectorized target extraction for Phase R2 ``SpatialWorldModelHead`` (zero host sync).
+
+    Computes all privileged training-only targets once per JEPA update outside PPO epochs:
+      - ``occ_cell_idx`` ``(T, B, ts)`` int64 & ``occ_enemy_mask`` ``(T, B, ts)`` bool:
+        strictly occluded alive enemies ONLY (no visible fallback!).
+      - ``solid_mask`` ``(T, B, G*G)`` bool: 100% permanently solid (``WALL|THIN_COVER``) cells.
+      - ``clear_fov_mask`` ``(T, B, G*G)`` bool: non-solid cells whose 4 interior quadrant centers
+        and cell center are unobstructed inside the agent's current ``ray_obs`` FOV cone with a
+        conservative 0.35m margin (guarded against ever masking an actual occluded target).
+      - ``cell_static_env`` ``(T, E, G*G, 14)`` float32: unexpanded per-env static blueprint
+        features (gather ``[:, stream_to_env[mb_idx]]`` per minibatch to avoid holding a
+        ``(T, B, G*G, 14)`` copy alive across the PPO loop).
+      - ``cell_static_feats`` ``(T, B, G*G, 14)`` float32: returned only when
+        ``include_expanded_cell_sf=True`` for callers that require the expanded layout.
+      - ``afford_blocked_8dir`` ``(T, B, 8)`` float32: exact ``r=0.65m`` swept-disk collision at
+        ``0.25m`` along ``aim + k*45 deg`` against ``static_tiles`` (Honest-View static geometry).
+      - ``in_enemy_los`` ``(T, B)`` float32: symmetric unobstructed LOS within ``26.0m`` to any
+        alive enemy (static tiles + active ``TOK_SMOKE``).
+      - ``see_enemy_k`` ``(T, B, 3)`` & ``see_valid_k`` ``(T, B, 3)`` float32 for ``k in (1, 4, 8)``.
+    """
+    t_len, bsz, _ = self_obs.shape
+    device = self_obs.device
+    g = int(grid_size)
+    cell_tiles = MAP_W // g
+    n_cells = g * g
+    n_envs = static_tiles_env.shape[1]
+    env_idx = stream_to_env.to(device=device, dtype=torch.long)
+
+    # 1. Coarse GxG static-tile masks per (T, E) -> gather solid_mask (bool) to (T, B, G*G).
+    #    Defer compute_static_cell_feats() until after the chunk loop so its (T, E, C, 14)
+    #    allocation and pool temporaries never overlap with the visibility/FOV intermediates.
+    perm_solid_env = (static_tiles_env == TILE_WALL) | (static_tiles_env == TILE_THIN_COVER)
+    vis_blk_env = perm_solid_env | (static_tiles_env == TILE_DOOR)
+    move_blk_env = vis_blk_env | (static_tiles_env == TILE_LOW_COVER)
+    solid_env_g = (
+        perm_solid_env.view(t_len, n_envs, g, cell_tiles, g, cell_tiles)
+        .permute(0, 1, 2, 4, 3, 5)
+        .reshape(t_len, n_envs, n_cells, cell_tiles * cell_tiles)
+        .all(dim=-1)
+    )  # (T, E, C)
+    del perm_solid_env
+    solid_mask = solid_env_g[:, env_idx, :]  # (T, B, C), fresh tensor from advanced indexing
+
+    # 2. Strictly occluded alive enemies from global_state + TOK_ENEMY_VIS exclusion
+    n_active = 2 * team_size
+    ag = global_state[..., 16 : 16 + 4 * n_active].reshape(t_len, bsz, n_active, 4)
+    blue_enemies = ag[:, :, team_size:n_active, :]
+    red_enemies = ag[:, :, :team_size, :]
+    is_blue = (team_ids.to(device=device) == 0).view(1, bsz, 1, 1)
+    enemies = torch.where(is_blue, blue_enemies, red_enemies)  # (T, B, ts, 4)
+    enemy_xy_n = enemies[..., :2].float()  # [0, 1]
+    enemy_alive = enemies[..., 2].float() > 1e-4  # (T, B, ts)
+
+    ego_xy_n = self_obs[..., :2].float()  # (T, B, 2)
+    rel_xy = (enemy_xy_n - ego_xy_n.unsqueeze(2)).clamp(-1.0, 1.0)
+    vis_tok_mask = (tokens[..., 1] > 0.5) & (token_mask > 0)  # (T, B, M)
+    vis_xy = tokens[..., 6:8].float() * 0.5  # (dx/64, dy/64)
+    diff_vis = rel_xy.unsqueeze(3) - vis_xy.unsqueeze(2)  # (T, B, ts, M, 2)
+    d2_vis = (diff_vis * diff_vis).sum(dim=-1).masked_fill(~vis_tok_mask.unsqueeze(2), 1e6)
+    is_vis_enemy = d2_vis.min(dim=-1).values < (0.03 * 0.03)
+    occ_enemy_mask = enemy_alive & (~is_vis_enemy)  # (T, B, ts) strictly occluded ONLY!
+    del diff_vis, d2_vis, vis_xy, rel_xy, enemies, ag, blue_enemies, red_enemies
+
+    ex_cell = (enemy_xy_n[..., 0] * float(g)).long().clamp(0, g - 1)
+    ey_cell = (enemy_xy_n[..., 1] * float(g)).long().clamp(0, g - 1)
+    occ_cell_idx = ey_cell * g + ex_cell  # (T, B, ts)
+
+    has_occ_cell = torch.zeros((t_len, bsz, n_cells), dtype=torch.bool, device=device)
+    has_occ_cell.scatter_(2, occ_cell_idx, occ_enemy_mask)
+
+    # 3. Fast GPU clear-FOV cell mask from ray_obs (chunked over T to bound peak VRAM)
+    # Test the 4 interior quadrant centers (0.25/0.75 of each cell) + cell center (0.5, 0.5)
+    # so corridor cells bordering walls are properly recognized as clear-FOV without false positives!
+    cell_m = float(MAP_W) / float(g)
+    g_base = torch.arange(g, device=device, dtype=torch.float32)
+    gy_b, gx_b = torch.meshgrid(g_base, g_base, indexing="ij")
+    gx_f = gx_b.reshape(-1)  # (C,)
+    gy_f = gy_b.reshape(-1)  # (C,)
+    quad_offs = ((0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75), (0.50, 0.50))
+    pts_list = [
+        torch.stack([(gx_f + ox) * cell_m, (gy_f + oy) * cell_m], dim=-1)
+        for ox, oy in quad_offs
+    ]
+    pts_xy = torch.cat(pts_list, dim=0)  # (5*C, 2)
+
+    clear_fov_mask = torch.zeros((t_len, bsz, n_cells), dtype=torch.bool, device=device)
+    in_enemy_los = torch.zeros((t_len, bsz), dtype=torch.float32, device=device)
+    afford_blocked_8dir = torch.zeros((t_len, bsz, 8), dtype=torch.float32, device=device)
+
+    # Precompute 8 aim-relative unit vectors (cos(k*pi/4), sin(k*pi/4)) and 3x3 tile offsets
+    k_ang = torch.arange(8, device=device, dtype=torch.float32) * (math.pi * 0.25)
+    k_cos = torch.cos(k_ang)
+    k_sin = torch.sin(k_ang)
+    nb_off = torch.tensor([-1, 0, 1], device=device, dtype=torch.long)
+    nb_dy, nb_dx = torch.meshgrid(nb_off, nb_off, indexing="ij")
+    nb_dy = nb_dy.reshape(9)
+    nb_dx = nb_dx.reshape(9)
+
+    # 40-step uniform LOS samples (max step 26/40 = 0.65m < 1.0m tile width)
+    los_s = (torch.arange(40, device=device, dtype=torch.float32) + 0.5) / 40.0  # (40,)
+
+    chunk = max(1, int(time_chunk))
+    for t0 in range(0, t_len, chunk):
+        t1 = min(t_len, t0 + chunk)
+        tc = t1 - t0
+        so_c = self_obs[t0:t1].float()  # (tc, B, 50)
+        ro_c = ray_obs[t0:t1].float()  # (tc, B, 24, 2)
+        gs_c = global_state[t0:t1].float()  # (tc, B, 128)
+        tk_c = tokens[t0:t1].float()  # (tc, B, M, 16)
+        tm_c = token_mask[t0:t1]  # (tc, B, M)
+
+        ego_x = so_c[..., 0] * float(MAP_W)  # (tc, B)
+        ego_y = so_c[..., 1] * float(MAP_H)
+        ca = so_c[..., 4]
+        sa = so_c[..., 5]
+        is_scout = (so_c[..., 12] > 0.5).float()
+        # Protocol-A safe base FOV from privileged global_state[115] * 100.0 (fallback 100 deg if 0)
+        base_fov_deg = gs_c[..., 115] * 100.0
+        base_fov_deg = torch.where(base_fov_deg > 1.0, base_fov_deg, torch.full_like(base_fov_deg, 100.0))
+        eff_fov_rad = (base_fov_deg + 20.0 * is_scout).clamp(10.0, 360.0) * (math.pi / 180.0)
+        is_blind = so_c[..., 40] > 0.0
+        eff_vr = torch.where(is_blind, torch.full_like(ego_x, 3.0), torch.full_like(ego_x, SPATIAL_WM_VISION_RANGE))
+
+        # --- 3a. Clear-FOV cells via ray_obs ---
+        dx_p = pts_xy[:, 0].view(1, 1, -1) - ego_x.unsqueeze(-1)  # (tc, B, P)
+        dy_p = pts_xy[:, 1].view(1, 1, -1) - ego_y.unsqueeze(-1)
+        dist_p = torch.hypot(dx_p, dy_p)
+        fwd_p = dx_p * ca.unsqueeze(-1) + dy_p * sa.unsqueeze(-1)
+        lat_p = -dx_p * sa.unsqueeze(-1) + dy_p * ca.unsqueeze(-1)
+        ang_p = torch.atan2(lat_p, fwd_p)
+        u_p = (ang_p / eff_fov_rad.unsqueeze(-1) + 0.5) * float(NUM_RAYS - 1)
+        u_lo = u_p.floor().long().clamp(0, NUM_RAYS - 1)
+        u_hi = u_p.ceil().long().clamp(0, NUM_RAYS - 1)
+        ray_dist_m = ro_c[..., 0] * eff_vr.unsqueeze(-1)  # (tc, B, 24)
+        rd_lo = torch.gather(ray_dist_m, 2, u_lo)
+        rd_hi = torch.gather(ray_dist_m, 2, u_hi)
+        rd_min = torch.minimum(rd_lo, rd_hi)
+        pt_clear = (
+            (fwd_p > 0.0)
+            & (u_p >= 0.5)
+            & (u_p <= float(NUM_RAYS - 1) - 0.5)
+            & ((dist_p + 0.35) < rd_min)
+            & (~is_blind.unsqueeze(-1))
+        )
+        # All 5 interior sample points (4 quadrant centers + cell center) clear and cell non-solid
+        cell_clr = pt_clear.view(tc, bsz, 5, n_cells).all(dim=2) & (~solid_mask[t0:t1])
+        clear_fov_mask[t0:t1] = cell_clr
+
+        # --- 3b. 8-dir aim-relative 0.25m swept-body local blockedness (Honest-View static tiles) ---
+        # Direction k: angle = aim + k*pi/4 -> cos = ca*k_cos - sa*k_sin, sin = sa*k_cos + ca*k_sin
+        dir_cos = ca.unsqueeze(-1) * k_cos.view(1, 1, 8) - sa.unsqueeze(-1) * k_sin.view(1, 1, 8)
+        dir_sin = sa.unsqueeze(-1) * k_cos.view(1, 1, 8) + ca.unsqueeze(-1) * k_sin.view(1, 1, 8)
+        px = ego_x.unsqueeze(-1) + 0.25 * dir_cos  # (tc, B, 8)
+        py = ego_y.unsqueeze(-1) + 0.25 * dir_sin
+        r = SPATIAL_WM_AGENT_RADIUS
+        oob = (px < r) | (px > float(MAP_W) - r) | (py < r) | (py > float(MAP_H) - r)
+        tx0 = px.floor().long().clamp(0, MAP_W - 1)
+        ty0 = py.floor().long().clamp(0, MAP_H - 1)
+        # 3x3 neighbor tiles around (tx0, ty0): (tc, B, 8, 9)
+        ntx = (tx0.unsqueeze(-1) + nb_dx.view(1, 1, 1, 9)).clamp(0, MAP_W - 1)
+        nty = (ty0.unsqueeze(-1) + nb_dy.view(1, 1, 1, 9)).clamp(0, MAP_H - 1)
+        t_idx_9 = torch.arange(t0, t1, device=device, dtype=torch.long).view(tc, 1, 1, 1)
+        e_idx_9 = env_idx.view(1, bsz, 1, 1)
+        tile_blk = move_blk_env[t_idx_9, e_idx_9, nty, ntx]  # (tc, B, 8, 9)
+        cx_cl = px.unsqueeze(-1).clamp(ntx.float(), (ntx + 1).float())
+        cy_cl = py.unsqueeze(-1).clamp(nty.float(), (nty + 1).float())
+        d2_tile = (px.unsqueeze(-1) - cx_cl).pow(2) + (py.unsqueeze(-1) - cy_cl).pow(2)
+        hit_tile = (tile_blk & (d2_tile < (r * r))).any(dim=-1)
+        afford_blocked_8dir[t0:t1] = (oob | hit_tile).float()
+
+        # --- 3c. Symmetric unobstructed enemy LOS within 26.0m (static tiles + active TOK_SMOKE) ---
+        ex_c = enemy_xy_n[t0:t1, :, :, 0] * float(MAP_W)  # (tc, B, ts)
+        ey_c = enemy_xy_n[t0:t1, :, :, 1] * float(MAP_H)
+        eal_c = enemy_alive[t0:t1]  # (tc, B, ts)
+        edx = ex_c - ego_x.unsqueeze(-1)
+        edy = ey_c - ego_y.unsqueeze(-1)
+        ed2 = edx * edx + edy * edy
+        in_range = eal_c & (ed2 <= (SPATIAL_WM_VISION_RANGE * SPATIAL_WM_VISION_RANGE))
+
+        sx_pts = ego_x.unsqueeze(-1).unsqueeze(-1) + edx.unsqueeze(-1) * los_s.view(1, 1, 1, 40)
+        sy_pts = ego_y.unsqueeze(-1).unsqueeze(-1) + edy.unsqueeze(-1) * los_s.view(1, 1, 1, 40)
+        stx = sx_pts.floor().long().clamp(0, MAP_W - 1)
+        sty = sy_pts.floor().long().clamp(0, MAP_H - 1)
+        t_idx_40 = torch.arange(t0, t1, device=device, dtype=torch.long).view(tc, 1, 1, 1)
+        e_idx_40 = env_idx.view(1, bsz, 1, 1)
+        static_clear = ~(vis_blk_env[t_idx_40, e_idx_40, sty, stx].any(dim=-1))  # (tc, B, ts)
+
+        # Analytic smoke circle occlusion against segment (0, 0) -> (edx, edy)
+        sm_mask = (tm_c > 0) & (tk_c[..., 3] > 0.5)  # (tc, B, M)
+        sm_x = tk_c[..., 6] * 32.0  # relative to ego in meters
+        sm_y = tk_c[..., 7] * 32.0
+        sm_r2 = (tk_c[..., 11] * 10.0).pow(2)
+        # Project smoke center onto segment (0,0)->(edx, edy): t_proj = clamp((sm.d)/ed2, 0, 1)
+        dot_sd = sm_x.unsqueeze(2) * edx.unsqueeze(3) + sm_y.unsqueeze(2) * edy.unsqueeze(3)  # (tc, B, ts, M)
+        t_proj = (dot_sd / ed2.unsqueeze(3).clamp_min(1e-6)).clamp(0.0, 1.0)
+        px_seg = t_proj * edx.unsqueeze(3)
+        py_seg = t_proj * edy.unsqueeze(3)
+        dist2_sm = (sm_x.unsqueeze(2) - px_seg).pow(2) + (sm_y.unsqueeze(2) - py_seg).pow(2)
+        smoke_hit = (sm_mask.unsqueeze(2) & (dist2_sm <= sm_r2.unsqueeze(2))).any(dim=-1)  # (tc, B, ts)
+        in_enemy_los[t0:t1] = (in_range & static_clear & (~smoke_hit)).any(dim=-1).float()
+
+    del vis_blk_env, move_blk_env
+
+    # Safety guard: never mark a cell containing an actual occluded target as solid or clear-FOV
+    solid_mask.masked_fill_(has_occ_cell, False)
+    clear_fov_mask.masked_fill_(has_occ_cell, False)
+    clear_fov_mask.masked_fill_(solid_mask, False)
+    cell_static_env = compute_static_cell_feats(static_tiles_env, grid_size=g)  # (T, E, C, 14)
+
+    # 4. Future visibility targets: P(see_enemy_in_k) for k in (1, 4, 8) (zero survivorship bias)
+    has_vis_now = vis_tok_mask.any(dim=-1)  # (T, B) bool
+    alive_b = alive.bool()
+    not_done = ~done.bool()
+    n_vh = len(SPATIAL_WM_VIS_HORIZONS)
+    see_enemy_k = torch.zeros((t_len, bsz, n_vh), dtype=torch.float32, device=device)
+    see_valid_k = torch.zeros((t_len, bsz, n_vh), dtype=torch.float32, device=device)
+    for h_i, k_h in enumerate(SPATIAL_WM_VIS_HORIZONS):
+        if t_len <= k_h:
+            continue
+        n_s = t_len - k_h
+        cont = torch.ones((n_s, bsz), dtype=torch.bool, device=device)
+        seen_any = torch.zeros((n_s, bsz), dtype=torch.bool, device=device)
+        for j in range(k_h):
+            cont = cont & not_done[j : j + n_s]
+            seen_any = seen_any | (cont & alive_b[j + 1 : j + 1 + n_s] & has_vis_now[j + 1 : j + 1 + n_s])
+        see_enemy_k[:n_s, :, h_i] = seen_any.float()
+        see_valid_k[:n_s, :, h_i] = (alive_b[:n_s] & cont).float()
+
+    out = {
+        "occ_cell_idx": occ_cell_idx,
+        "occ_enemy_mask": occ_enemy_mask,
+        "solid_mask": solid_mask,
+        "clear_fov_mask": clear_fov_mask,
+        "cell_static_env": cell_static_env,
+        "afford_blocked_8dir": afford_blocked_8dir,
+        "in_enemy_los": in_enemy_los,
+        "see_enemy_k": see_enemy_k,
+        "see_valid_k": see_valid_k,
+    }
+    if include_expanded_cell_sf:
+        out["cell_static_feats"] = cell_static_env[:, env_idx, :, :]  # (T, B, C, 14)
+    return out
+
+
+def directional_move_head_param_count(
+    d_model: int = 128,
+    ctx_dim: int = 16,
+    hidden_dim: int = 24,
+    feat_dim: int = 11,
+) -> int:
+    """Exact parameter count for ``DirectionalMoveHead`` (2,760 for default ``d_model=128``)."""
+    return (
+        (int(d_model) * int(ctx_dim) + int(ctx_dim))
+        + (int(feat_dim) * int(hidden_dim) + int(hidden_dim))
+        + (int(ctx_dim) * int(hidden_dim))
+        + int(hidden_dim)
+    )
+
+
+class DirectionalMoveHead(nn.Module):
+    """Lightweight weight-shared per-direction residual logit head (RFC #120 Slice N2).
+
+    Scores each of the 8 egocentric movement directions ``k=0..7`` (``move_dir=1..8``)
+    with a shared MLP over 11 local geometric / alignment / history features modulated
+    by a compact projection of the actor trunk feature ``feat``.
+
+    Strict Single-Zero Boundary: ``out_proj`` (bias-free) is zero-initialized so newly
+    attached heads yield exact step-0 ``KL == 0.0`` while producing non-zero step-1
+    gradients into ``out_proj.weight``.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        ctx_dim: int = 16,
+        hidden_dim: int = 24,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.ctx_dim = int(ctx_dim)
+        self.hidden_dim = int(hidden_dim)
+
+        self.ctx_proj = _layer_init(nn.Linear(self.d_model, self.ctx_dim, bias=True))
+        self.dir_proj = _layer_init(nn.Linear(11, self.hidden_dim, bias=True))
+        self.ctx_to_hidden = _layer_init(nn.Linear(self.ctx_dim, self.hidden_dim, bias=False))
+        self.out_proj = nn.Linear(self.hidden_dim, 1, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+        geo_mat_np = np.asarray([EGO_DIR_COS, EGO_DIR_SIN], dtype=np.float32)  # (2, 8)
+        left_idx_np = np.asarray([7, 0, 1, 2, 3, 4, 5, 6], dtype=np.int64)
+        right_idx_np = np.asarray([1, 2, 3, 4, 5, 6, 7, 0], dtype=np.int64)
+        fwd_cone_np = np.asarray([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+        self.register_buffer("geo_mat", torch.from_numpy(geo_mat_np.copy()), persistent=False)
+        self.register_buffer("left_idx", torch.from_numpy(left_idx_np.copy()), persistent=False)
+        self.register_buffer("right_idx", torch.from_numpy(right_idx_np.copy()), persistent=False)
+        self.register_buffer("fwd_cone", torch.from_numpy(fwd_cone_np.copy()), persistent=False)
+
+        self._geo_mat_np = geo_mat_np
+        self._left_idx_np = left_idx_np
+        self._right_idx_np = right_idx_np
+        self._fwd_cone_np = fwd_cone_np
+
+    def forward(
+        self,
+        feat: torch.Tensor,
+        nav_obs: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        subgoal_compass: torch.Tensor | None = None,
+        prev_act: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute residual logits ``delta_dirs`` of shape ``(*lead, 8)`` for ``move_dir=1..8``."""
+        if (
+            feat.device.type == "cpu"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and feat.ndim == 2
+            and feat.dtype == torch.float32
+            and nav_obs.device.type == "cpu"
+            and nav_obs.ndim == 2
+            and (self_obs is None or (self_obs.device.type == "cpu" and self_obs.ndim == 2))
+            and (subgoal_compass is None or (subgoal_compass.device.type == "cpu" and subgoal_compass.ndim == 2))
+            and (prev_act is None or (prev_act.device.type == "cpu" and prev_act.ndim == 2))
+            and isinstance(self.ctx_proj.weight, torch.Tensor)
+            and isinstance(self.ctx_proj.bias, torch.Tensor)
+            and isinstance(self.ctx_to_hidden.weight, torch.Tensor)
+            and isinstance(self.dir_proj.weight, torch.Tensor)
+            and isinstance(self.dir_proj.bias, torch.Tensor)
+            and isinstance(self.out_proj.weight, torch.Tensor)
+            and self.ctx_proj.weight.device.type == "cpu"
+            and self.ctx_proj.weight.dtype == torch.float32
+        ):
+            feat_np = feat.detach().numpy()
+            nav_np = (
+                nav_obs.detach().numpy()
+                if nav_obs.dtype == torch.float32
+                else nav_obs.detach().float().numpy()
+            )
+            bsz = int(feat_np.shape[0])
+
+            clr = nav_np[:, :8]
+            tile = nav_np[:, 8:16]
+            is_low_cover = (tile > 0.75).astype(np.float32, copy=False)
+            is_door = ((tile > 0.25) & (tile < 0.75)).astype(np.float32, copy=False)
+
+            so_np: np.ndarray | None = None
+            if self_obs is not None:
+                so_np = (
+                    self_obs.detach().numpy()
+                    if self_obs.dtype == torch.float32
+                    else self_obs.detach().float().numpy()
+                )
+
+            u = np.empty((bsz, 8, 11), dtype=np.float32)
+            u[:, :, 0] = clr
+            u[:, :, 1] = clr[:, self._left_idx_np]
+            u[:, :, 2] = clr[:, self._right_idx_np]
+            u[:, :, 3] = is_low_cover
+            u[:, :, 4] = is_door
+            if so_np is not None and so_np.shape[-1] > 7:
+                u[:, :, 5] = (
+                    is_low_cover
+                    * (so_np[:, 7:8] >= 0.25).astype(np.float32, copy=False)
+                    * self._fwd_cone_np[None, :]
+                )
+            else:
+                u[:, :, 5] = 0.0
+            u[:, :, 6] = nav_np[:, 19:21] @ self._geo_mat_np
+            u[:, :, 7] = nav_np[:, 24:26] @ self._geo_mat_np
+            if subgoal_compass is not None and subgoal_compass.shape[-1] >= 6:
+                sg_np = (
+                    subgoal_compass.detach().numpy()
+                    if subgoal_compass.dtype == torch.float32
+                    else subgoal_compass.detach().float().numpy()
+                )
+                u[:, :, 8] = (sg_np[:, 1:3] @ self._geo_mat_np) * (
+                    sg_np[:, 5:6] > 0.5
+                ).astype(np.float32, copy=False)
+            else:
+                u[:, :, 8] = 0.0
+            if prev_act is not None and prev_act.shape[-1] >= 9:
+                pa_np = (
+                    prev_act.detach().numpy()
+                    if prev_act.dtype == torch.float32
+                    else prev_act.detach().float().numpy()
+                )
+                was_prev_dir = pa_np[:, 1:9]
+                u[:, :, 9] = was_prev_dir
+                if so_np is not None and so_np.shape[-1] >= 4:
+                    spd = np.hypot(so_np[:, 2:3], so_np[:, 3:4]) * np.float32(10.0)
+                    not_vault = (
+                        np.float32(1.0) - so_np[:, 37:38]
+                        if so_np.shape[-1] > 37
+                        else np.float32(1.0)
+                    )
+                    inst_slip = (
+                        np.clip(np.float32(1.0) - spd / np.float32(2.2), np.float32(0.0), np.float32(1.0))
+                        * not_vault
+                    )
+                    u[:, :, 10] = was_prev_dir * inst_slip
+                else:
+                    u[:, :, 10] = 0.0
+            else:
+                u[:, :, 9] = 0.0
+                u[:, :, 10] = 0.0
+
+            w_ctx = self.ctx_proj.weight.detach().numpy()
+            b_ctx = self.ctx_proj.bias.detach().numpy()
+            w_c2h = self.ctx_to_hidden.weight.detach().numpy()
+            w_dir = self.dir_proj.weight.detach().numpy()
+            b_dir = self.dir_proj.bias.detach().numpy()
+            w_out = self.out_proj.weight.detach().numpy()
+
+            ctx = feat_np @ w_ctx.T + b_ctx
+            h_ctx = ctx @ w_c2h.T
+            h = u @ w_dir.T + b_dir + h_ctx[:, None, :]
+            h = h / (np.float32(1.0) + np.exp(-np.clip(h, np.float32(-80.0), np.float32(80.0))))
+            out_np = h @ w_out[0]
+            out_np = out_np - out_np.mean(axis=-1, keepdims=True)
+            return torch.from_numpy(np.ascontiguousarray(out_np, dtype=np.float32))
+
+        nav_f = nav_obs if nav_obs.dtype == torch.float32 else nav_obs.float()
+        geo_mat = self.geo_mat if self.geo_mat.dtype == torch.float32 else self.geo_mat.float()
+        fwd_cone = self.fwd_cone if self.fwd_cone.dtype == torch.float32 else self.fwd_cone.float()
+
+        clr = nav_f[..., :8]
+        clr_left = clr[..., self.left_idx]
+        clr_right = clr[..., self.right_idx]
+        tile = nav_f[..., 8:16]
+        is_low_cover = (tile > 0.75).to(dtype=torch.float32)
+        is_door = ((tile > 0.25) & (tile < 0.75)).to(dtype=torch.float32)
+
+        so_f = (
+            (self_obs if self_obs.dtype == torch.float32 else self_obs.float())
+            if self_obs is not None
+            else None
+        )
+        if so_f is not None and so_f.shape[-1] > 7:
+            vault_ready = is_low_cover * (so_f[..., 7:8] >= 0.25).to(dtype=torch.float32) * fwd_cone
+        else:
+            vault_ready = torch.zeros_like(clr)
+
+        align_geo_a = torch.matmul(nav_f[..., 19:21], geo_mat)
+        align_geo_b = torch.matmul(nav_f[..., 24:26], geo_mat)
+
+        if subgoal_compass is not None and subgoal_compass.shape[-1] >= 6:
+            sg_f = subgoal_compass if subgoal_compass.dtype == torch.float32 else subgoal_compass.float()
+            align_sg = torch.matmul(sg_f[..., 1:3], geo_mat) * (sg_f[..., 5:6] > 0.5).to(dtype=torch.float32)
+        else:
+            align_sg = torch.zeros_like(clr)
+
+        if prev_act is not None and prev_act.shape[-1] >= 9:
+            pa_f = prev_act if prev_act.dtype == torch.float32 else prev_act.float()
+            was_prev_dir = pa_f[..., 1:9]
+            if so_f is not None and so_f.shape[-1] >= 4:
+                spd = torch.hypot(so_f[..., 2:3], so_f[..., 3:4]) * 10.0
+                not_vault = (1.0 - so_f[..., 37:38]) if so_f.shape[-1] > 37 else 1.0
+                inst_slip = torch.clamp(1.0 - spd / 2.2, 0.0, 1.0) * not_vault
+                prev_dir_slip = was_prev_dir * inst_slip
+            else:
+                prev_dir_slip = torch.zeros_like(clr)
+        else:
+            was_prev_dir = torch.zeros_like(clr)
+            prev_dir_slip = torch.zeros_like(clr)
+
+        u = torch.stack(
+            (
+                clr,
+                clr_left,
+                clr_right,
+                is_low_cover,
+                is_door,
+                vault_ready,
+                align_geo_a,
+                align_geo_b,
+                align_sg,
+                was_prev_dir,
+                prev_dir_slip,
+            ),
+            dim=-1,
+        )
+        if u.dtype != feat.dtype:
+            u = u.to(dtype=feat.dtype)
+
+        h_ctx = self.ctx_to_hidden(self.ctx_proj(feat)).unsqueeze(-2)
+        h = F.silu(self.dir_proj(u) + h_ctx)
+        delta = self.out_proj(h).squeeze(-1)
+        # Zero-center across the 8 ego movement directions so DirectionalMoveHead
+        # purely routes among moving directions 1..8 and can never hijack move-vs-IDLE.
+        return delta - delta.mean(dim=-1, keepdim=True)
+
+
+class TactiSwarmAgent(nn.Module):
+    """Scale-Agnostic Nano Tactical Swarm Agent (deployed policy + JEPA + Belief Ghosts).
+
+    Strict Nano Arena budget: <= 850,000 total parameters and < 5 ms CPU B=5 latency.
+    """
+
+    def __init__(
+        self,
+        self_obs_dim: int = SELF_OBS_DIM,
+        num_rays: int = NUM_RAYS,
+        ray_feat_dim: int = RAY_FEAT_DIM,
+        token_dim: int = TOKEN_DIM,
+        rule_card_dim: int = RULE_CARD_DIM,
+        d_model: int = 128,
+        num_heads: int = 4,
+        attn_dim: int = 64,
+        num_attn_layers: int = 2,
+        ffn_dim: int = 192,
+        phys_dim: int = 32,
+        team_dim: int = 24,
+        opp_dim: int = 24,
+        dyn_hidden: int = 160,
+        num_ghosts: int = 3,
+        use_jepa: bool = True,
+        use_vq_radio: bool = False,
+        use_voice_film: bool = False,
+        tactic_dim: int = TACTIC_DIM,
+        use_stance_mask: bool = False,
+        multiscale_mingru: bool = False,
+        use_nav_obs: bool = False,
+        nav_obs_dim: int = NAV_OBS_DIM,
+        strip_jepa_dyn: bool = False,
+        use_macro_mingru: bool = False,
+        macro_dim: int = MACRO_MINGRU_DIM,
+        use_macro_manager: bool = False,
+        use_macro_radio: bool = False,
+        use_world_core: bool = False,
+        action_embed_dim: int = CANONICAL_ACTION_DIM,
+        clock_ratio: float = 1.0,
+        use_visual_cross_attn: bool = False,
+        use_audio_stem: bool = False,
+        use_pixel_stem: bool = False,
+        visual_refresh_stride: int = 1,
+        audio_dim: int = AUDIO_DIM,
+        audio_ears: int = AUDIO_EARS,
+        use_spatial_wm: bool = False,
+        spatial_wm_grid: int = 16,
+        strip_belief_ghost: bool = False,
+        ego_move_frame: bool = False,
+        use_local_geo_skip: bool = False,
+        use_structured_rays: bool = False,
+        use_slam_obs: bool = False,
+        use_spatial_mem: bool = False,
+        use_subgoal_hierarchy: bool = False,
+        subgoal_interval: int = SUBGOAL_DECISION_INTERVAL,
+        use_move_mask: bool = False,
+        num_aim_deltas: int = NUM_AIM_DELTAS,
+        use_dir_move_head: bool = False,
+        use_unit_bearing_enc: bool = False,
+        num_stance_acts: int = NUM_STANCE_ACTS,
+        armed_relative_nav: bool = False,
+        use_callout_head: bool = False,
+        num_callout_acts: int = NUM_CALLOUT_ACTS,
+        comms_trained: bool = False,
+    ) -> None:
+        super().__init__()
+        if bool(armed_relative_nav) and (
+            not bool(use_nav_obs) or bool(use_world_core) or int(nav_obs_dim) < 26
+        ):
+            raise ValueError(
+                "armed_relative_nav needs use_nav_obs=True, nav_obs_dim >= 26 and use_world_core=False"
+            )
+        if not math.isfinite(float(clock_ratio)) or float(clock_ratio) <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {clock_ratio}")
+        if int(visual_refresh_stride) < 1:
+            raise ValueError(f"visual_refresh_stride must be >= 1, got {visual_refresh_stride}")
+        if (bool(use_audio_stem) or bool(use_pixel_stem)) and not bool(use_world_core):
+            raise ValueError(
+                "use_audio_stem and use_pixel_stem require TactiSwarmAgent(use_world_core=True)"
+            )
+        if bool(use_local_geo_skip) and not bool(use_nav_obs):
+            raise ValueError("use_local_geo_skip requires use_nav_obs=True")
+        if bool(use_subgoal_hierarchy) and bool(use_macro_manager):
+            raise ValueError("use_subgoal_hierarchy and use_macro_manager are mutually exclusive")
+        if int(subgoal_interval) < 1:
+            raise ValueError(f"subgoal_interval must be >= 1, got {subgoal_interval}")
+        if int(num_aim_deltas) not in (NUM_AIM_DELTAS, NUM_AIM_DELTAS_FINE):
+            raise ValueError(
+                f"num_aim_deltas must be {NUM_AIM_DELTAS} or {NUM_AIM_DELTAS_FINE}, got {num_aim_deltas}"
+            )
+        if int(num_stance_acts) not in _VALID_NUM_STANCE_ACTS:
+            raise ValueError(f"num_stance_acts must be one of {_VALID_NUM_STANCE_ACTS}, got {num_stance_acts}")
+        if int(num_callout_acts) < 2:
+            raise ValueError(f"num_callout_acts must be >= 2, got {num_callout_acts}")
+        if bool(use_dir_move_head) and (not bool(use_nav_obs) or not bool(ego_move_frame)):
+            raise ValueError("use_dir_move_head requires use_nav_obs=True and ego_move_frame=True")
+        if bool(use_dir_move_head) and int(nav_obs_dim) < 26:
+            raise ValueError(f"use_dir_move_head requires nav_obs_dim >= 26, got {nav_obs_dim}")
+        if bool(use_unit_bearing_enc) and int(token_dim) < 10:
+            raise ValueError(f"use_unit_bearing_enc requires token_dim >= 10, got {token_dim}")
+        self.self_obs_dim = self_obs_dim
+        self.num_rays = num_rays
+        self.ray_feat_dim = ray_feat_dim
+        self.token_dim = token_dim
+        self.rule_card_dim = rule_card_dim
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.attn_dim = attn_dim
+        self.num_attn_layers = num_attn_layers
+        self.ffn_dim = ffn_dim
+        self.phys_dim = phys_dim
+        self.team_dim = team_dim
+        self.opp_dim = opp_dim
+        self.social_dim = team_dim + opp_dim
+        self.dyn_hidden = dyn_hidden
+        self.num_ghosts = num_ghosts
+        self.use_jepa = use_jepa
+        self.use_vq_radio = bool(use_vq_radio)
+        self.use_voice_film = bool(use_voice_film)
+        self.tactic_dim = int(tactic_dim)
+        self.use_stance_mask = bool(use_stance_mask)
+        self.multiscale_mingru = bool(multiscale_mingru)
+        self.use_nav_obs = bool(use_nav_obs)
+        self.nav_obs_dim = int(nav_obs_dim)
+        self.strip_jepa_dyn = bool(strip_jepa_dyn)
+        self.use_macro_mingru = bool(use_macro_mingru)
+        self.macro_dim = int(macro_dim)
+        self.use_macro_manager = bool(use_macro_manager)
+        self.use_macro_radio = bool(use_macro_radio)
+        self.use_world_core = bool(use_world_core)
+        self.action_embed_dim = int(action_embed_dim)
+        self.clock_ratio = float(clock_ratio)
+        self.use_audio_stem = bool(use_audio_stem)
+        self.use_pixel_stem = bool(use_pixel_stem)
+        self.use_visual_cross_attn = bool(use_visual_cross_attn or self.use_pixel_stem)
+        self.visual_refresh_stride = int(visual_refresh_stride)
+        self.audio_dim = int(audio_dim)
+        self.audio_ears = int(audio_ears)
+        self.use_spatial_wm = bool(use_spatial_wm)
+        self.spatial_wm_grid = int(spatial_wm_grid)
+        self.strip_belief_ghost = bool(strip_belief_ghost)
+        self.ego_move_frame = bool(ego_move_frame)
+        self.use_local_geo_skip = bool(use_local_geo_skip)
+        self.use_structured_rays = bool(use_structured_rays)
+        self.use_slam_obs = bool(use_slam_obs)
+        self.use_spatial_mem = bool(use_spatial_mem)
+        self.use_subgoal_hierarchy = bool(use_subgoal_hierarchy)
+        self.subgoal_interval = int(subgoal_interval)
+        self.use_move_mask = bool(use_move_mask)
+        self.num_aim_deltas = int(num_aim_deltas)
+        self.use_dir_move_head = bool(use_dir_move_head)
+        self.use_unit_bearing_enc = bool(use_unit_bearing_enc)
+        self.num_stance_acts = int(num_stance_acts)
+        self.armed_relative_nav = bool(armed_relative_nav)
+        self.use_callout_head = bool(use_callout_head)
+        self.num_callout_acts = int(num_callout_acts)
+        self.comms_trained = bool(comms_trained)
+        # Whether the env this agent plays in runs TS_RULE_DYNAMIC_MOVEMENT (bit 24). No observation carries
+        # that bit (``rule_card`` encodes bits 0..7 only), so whoever builds the env sets it here; every stance
+        # mask then masks EVADE when it is False. Runtime-only: not a buffer, not saved in checkpoints. ``None``
+        # keeps the old default (EVADE maskable-valid for an 8-action head, which training always runs with).
+        self.env_dynamic_movement: bool | None = None
+
+        ray_in_dim = num_rays * ray_feat_dim
+        entity_in_dim = token_dim + (UNIT_BEARING_DIM if self.use_unit_bearing_enc else 0)
+
+        if self.use_world_core:
+            # Tier 1: Decoupled additive base stems inside LN_base + post-base zero-gated
+            # residual modality stems + isolated zero-gated visual cross-attention hook.
+            base_stems: dict[str, nn.Module] = {
+                "proprio": _layer_init(nn.Linear(self_obs_dim, d_model, bias=False)),
+                "ray": RayBaseStem(
+                    ray_in_dim,
+                    d_model=d_model,
+                    use_structured_rays=self.use_structured_rays,
+                    num_rays=num_rays,
+                ),
+            }
+            if self.use_nav_obs:
+                base_stems["nav"] = NavBaseStem(self.nav_obs_dim, d_model=d_model)
+            base_stems["rule"] = _layer_init(nn.Linear(rule_card_dim, d_model, bias=False))
+
+            self.stems: ModularStemBank | None = ModularStemBank(
+                base_stems,
+                d_model=d_model,
+                use_visual_cross_attn=self.use_visual_cross_attn,
+                num_heads=num_heads,
+                attn_dim=attn_dim,
+            )
+            if self.use_audio_stem:
+                self.stems.register_residual_stem(
+                    "audio",
+                    AudioEnvelopeStem(
+                        audio_dim=self.audio_dim,
+                        d_model=d_model,
+                        num_ears=self.audio_ears,
+                    ),
+                    apply_norm=False,
+                )
+            self.pixel_stem: NanoPatchPixelStem | None = (
+                NanoPatchPixelStem(d_model=d_model) if self.use_pixel_stem else None
+            )
+            self.entity_encoder = nn.Sequential(
+                _layer_init(nn.Linear(entity_in_dim, d_model)),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+            self.action_encoder: ActionEncoder | None = ActionEncoder(
+                ACTION_OH_DIM,
+                action_embed_dim=self.action_embed_dim,
+            )
+
+            # Tier 2: Universal clock-aware game-agnostic WorldCore.
+            self.world_core: WorldCore | None = WorldCore(
+                d_model=d_model,
+                num_heads=num_heads,
+                attn_dim=attn_dim,
+                num_attn_layers=num_attn_layers,
+                ffn_dim=ffn_dim,
+                phys_dim=phys_dim,
+                team_dim=team_dim,
+                opp_dim=opp_dim,
+                action_embed_dim=self.action_embed_dim,
+                dyn_hidden=dyn_hidden,
+                multiscale_mingru=self.multiscale_mingru,
+                strip_jepa_dyn=self.strip_jepa_dyn,
+                use_vq_radio=self.use_vq_radio,
+                use_macro_mingru=self.use_macro_mingru,
+                macro_dim=self.macro_dim,
+                use_macro_radio=self.use_macro_radio,
+                clock_ratio=self.clock_ratio,
+            )
+
+            # Tier 3: TactiSwarm SMDP Macro Manager, Actor Heads, Belief Ghosts & Voice-FiLM.
+            mgr_in_dim = (
+                d_model
+                + (self.macro_dim if self.use_macro_mingru else 0)
+                + (MACRO_RADIO_DIM if self.use_macro_radio else 0)
+            )
+            self.macro_manager: MacroManager | None = (
+                MacroManager(in_dim=mgr_in_dim) if self.use_macro_manager else None
+            )
+
+            actor_in_dim = (
+                d_model
+                + phys_dim
+                + self.social_dim
+                + (self.macro_dim if self.use_macro_mingru else 0)
+                + (MACRO_OPTION_EMBED_DIM if self.use_macro_manager else 0)
+                + (MACRO_RADIO_DIM if self.use_macro_radio else 0)
+            )
+            self.actor_trunk = nn.Sequential(
+                _layer_init(nn.Linear(actor_in_dim, d_model)),
+                nn.SiLU(),
+            )
+            self.move_head = _layer_init(nn.Linear(d_model, NUM_MOVE_DIRS), std=0.01)
+            self.aim_head = _layer_init(nn.Linear(d_model, self.num_aim_deltas), std=0.01)
+            self.stance_head = _layer_init(nn.Linear(d_model, self.num_stance_acts), std=0.01)
+
+            self.jepa = MiniJEPAHead(
+                d_model=d_model,
+                phys_dim=phys_dim,
+                opp_dim=opp_dim,
+                dyn_hidden=dyn_hidden,
+                num_ghosts=num_ghosts,
+                strip_dyn=self.strip_jepa_dyn,
+                strip_ghost=self.strip_belief_ghost,
+                external_dyn=True,
+                clock_ratio=self.clock_ratio,
+            )
+            assert self.world_core is not None and self.action_encoder is not None
+            object.__setattr__(self.jepa, "_wc_refs", (self.world_core, self.action_encoder))
+            social_film_in_dim = 2 * d_model  # Game-agnostic [h_t, dh_t] slice (256d)
+        else:
+            self.stems = None
+            self.action_encoder = None
+            self.world_core = None
+            self.pixel_stem = None
+
+            # Preserve exact legacy module creation order for bit-identical RNG initialization.
+            # 1. Lightweight MLP over the 24-ray visibility/cover fan (48 -> 48).
+            # Using pure Linear layers avoids oneDNN Conv1d CPU multi-thread thrashing at B=5.
+            if self.use_structured_rays:
+                self.ray_encoder: nn.Module = StructuredRayMLP(
+                    num_rays=num_rays,
+                    ray_feat_dim=ray_feat_dim,
+                    win_hidden=8,
+                    out_dim=48,
+                )
+            else:
+                self.ray_encoder = nn.Sequential(
+                    _layer_init(nn.Linear(ray_in_dim, 48)),
+                    nn.SiLU(),
+                )
+
+            # Tier 2A / Phase 4 Slice 4.1: optional static geodesic compass + 360-deg move clearance.
+            self.nav_encoder: nn.Sequential | None = (
+                nn.Sequential(
+                    _layer_init(nn.Linear(self.nav_obs_dim, 32)),
+                    nn.SiLU(),
+                )
+                if self.use_nav_obs
+                else None
+            )
+            nav_embed_dim = 32 if self.use_nav_obs else 0
+
+            # Self + Ray + (optional Nav) + Rule-Card -> d_model self token.
+            self.self_encoder = nn.Sequential(
+                _layer_init(nn.Linear(self_obs_dim + 48 + nav_embed_dim + rule_card_dim, d_model)),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+
+            # 2. Permutation-equivariant entity token encoder + 2x Masked Cross-Attention + DeepSets.
+            self.entity_encoder = nn.Sequential(
+                _layer_init(nn.Linear(entity_in_dim, d_model)),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+            self.cross_attn_layers = nn.ModuleList(
+                [
+                    MaskedCrossAttentionBlock(
+                        d_model=d_model, num_heads=num_heads, attn_dim=attn_dim, ffn_dim=ffn_dim
+                    )
+                    for _ in range(num_attn_layers)
+                ]
+            )
+            # Fuse [attended_self (D), masked_mean (D), masked_max (D)] -> h_t (D).
+            self.fusion = nn.Sequential(
+                _layer_init(nn.Linear(3 * d_model, d_model)),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+
+            # 3. Factorized MinGRU temporal contexts.
+            ctx_in_dim = 2 * d_model + ACTION_OH_DIM  # [h_t, dh_t, prev_act_oh]
+            if self.multiscale_mingru:
+                self.phys_mingru = MinGRUCell(
+                    ctx_in_dim,
+                    phys_dim,
+                    gate_bias_range=(-1.0, -4.0),
+                    clock_ratio=self.clock_ratio,
+                )
+                self.social_mingru = MinGRUCell(
+                    ctx_in_dim,
+                    self.social_dim,
+                    gate_bias_range=(-1.0, -4.0),
+                    gate_bias_blocks=(team_dim, opp_dim),
+                    clock_ratio=self.clock_ratio,
+                )
+            else:
+                self.phys_mingru = MinGRUCell(ctx_in_dim, phys_dim, clock_ratio=self.clock_ratio)
+                self.social_mingru = MinGRUCell(ctx_in_dim, self.social_dim, clock_ratio=self.clock_ratio)
+
+            # 3b. Phase 4 Slice 4.2 optional bounded slow-timescale macro_mingru (fed h_t only).
+            self.macro_mingru: BoundedMacroMinGRUCell | None = (
+                BoundedMacroMinGRUCell(
+                    in_dim=d_model,
+                    hidden_dim=self.macro_dim,
+                    clock_ratio=self.clock_ratio,
+                )
+                if self.use_macro_mingru
+                else None
+            )
+
+            # 3c. Phase 4 Slice 4.3b optional 1 Hz 4-bit Macro VQ-Radio.
+            macro_tx_in = d_model + (self.macro_dim if self.use_macro_mingru else 0)
+            self.macro_radio: MacroVQRadio | None = (
+                MacroVQRadio(in_dim=macro_tx_in) if self.use_macro_radio else None
+            )
+
+            # 3d. Phase 4 Slice 4.3a optional team-correlated SMDP Macro Manager.
+            mgr_in_dim = (
+                d_model
+                + (self.macro_dim if self.use_macro_mingru else 0)
+                + (MACRO_RADIO_DIM if self.use_macro_radio else 0)
+            )
+            self.macro_manager: MacroManager | None = (
+                MacroManager(in_dim=mgr_in_dim) if self.use_macro_manager else None
+            )
+
+            # 4. Factored Multi-Discrete Actor heads.
+            actor_in_dim = (
+                d_model
+                + phys_dim
+                + self.social_dim
+                + (self.macro_dim if self.use_macro_mingru else 0)
+                + (MACRO_OPTION_EMBED_DIM if self.use_macro_manager else 0)
+                + (MACRO_RADIO_DIM if self.use_macro_radio else 0)
+            )
+            self.actor_trunk = nn.Sequential(
+                _layer_init(nn.Linear(actor_in_dim, d_model)),
+                nn.SiLU(),
+            )
+            self.move_head = _layer_init(nn.Linear(d_model, NUM_MOVE_DIRS), std=0.01)
+            self.aim_head = _layer_init(nn.Linear(d_model, self.num_aim_deltas), std=0.01)
+            self.stance_head = _layer_init(nn.Linear(d_model, self.num_stance_acts), std=0.01)
+
+            # 5. Mini-JEPA dynamics + Belief Ghost decoder (always present for viewer & JEPA training).
+            self.jepa = MiniJEPAHead(
+                d_model=d_model,
+                phys_dim=phys_dim,
+                opp_dim=opp_dim,
+                dyn_hidden=dyn_hidden,
+                num_ghosts=num_ghosts,
+                strip_dyn=self.strip_jepa_dyn,
+                strip_ghost=self.strip_belief_ghost,
+                clock_ratio=self.clock_ratio,
+            )
+
+            # 6. Phase 2D optional Semantically-Anchored VQ-Radio bottleneck.
+            self.vq_radio: SemanticallyAnchoredVQRadio | None = (
+                SemanticallyAnchoredVQRadio(d_model=d_model, team_dim=team_dim, out_dim=team_dim)
+                if self.use_vq_radio
+                else None
+            )
+            social_film_in_dim = ctx_in_dim
+
+        # 5b. Phase R2 training-only spatial world-model heads (stripped at export -> 0 deployed params).
+        self.spatial_wm: SpatialWorldModelHead | None = (
+            SpatialWorldModelHead(
+                d_model=d_model,
+                phys_dim=phys_dim,
+                opp_dim=opp_dim,
+                grid_size=self.spatial_wm_grid,
+                use_slam_obs=self.use_slam_obs,
+                use_spatial_mem=self.use_spatial_mem,
+            )
+            if (self.use_spatial_wm and not self.strip_jepa_dyn)
+            else None
+        )
+
+        # 7. Phase 2D optional Voice-to-Weights FiLM modulators (precomputed once per round).
+        # Bias-free projection guarantees exact identity (scale=1, shift=0) when z_tactic == 0.
+        if self.use_voice_film:
+            self.voice_film_attn: FiLMModulator | None = FiLMModulator(self.tactic_dim, d_model, bias=False)
+            self.voice_film_social_in: FiLMModulator | None = FiLMModulator(
+                self.tactic_dim, social_film_in_dim, bias=False
+            )
+            self.voice_film_social_out: FiLMModulator | None = FiLMModulator(self.tactic_dim, self.social_dim, bias=False)
+            self.voice_film_actor: FiLMModulator | None = FiLMModulator(self.tactic_dim, d_model, bias=False)
+        else:
+            self.voice_film_attn = None
+            self.voice_film_social_in = None
+            self.voice_film_social_out = None
+            self.voice_film_actor = None
+
+        # 8. Spatial R3 optional local-geometry residual skip into actor trunk output.
+        # Placed strictly at the end of __init__ so legacy RNG order is bit-identical when False.
+        if self.use_local_geo_skip:
+            self.local_geo_skip: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(self.nav_obs_dim, 32)),
+                nn.SiLU(),
+                nn.Linear(32, d_model, bias=False),
+            )
+            nn.init.zeros_(self.local_geo_skip[2].weight)
+        else:
+            self.local_geo_skip = None
+
+        # 9. Spatial R4 optional modules (placed strictly at end of __init__ for bit-identical legacy RNG).
+        self.slam_encoder: SlamActorEncoder | None = (
+            SlamActorEncoder(d_model=d_model) if self.use_slam_obs else None
+        )
+        self.spatial_mem: SpatialGridMemory | None = (
+            SpatialGridMemory(d_model=d_model) if self.use_spatial_mem else None
+        )
+        if self.use_subgoal_hierarchy:
+            sg_in_dim = (
+                d_model
+                + (self.macro_dim if self.use_macro_mingru else 0)
+                + (MACRO_RADIO_DIM if self.use_macro_radio else 0)
+            )
+            self.subgoal_manager: SubgoalManager | None = SubgoalManager(
+                in_dim=sg_in_dim,
+                region_feat_dim=REGION_TOTAL_FEAT_DIM,
+                key_dim=32,
+                num_regions=SUBGOAL_NUM_REGIONS,
+            )
+            self.subgoal_compass_skip: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(SUBGOAL_COMPASS_DIM, 32)),
+                nn.SiLU(),
+                nn.Linear(32, d_model, bias=False),
+            )
+            nn.init.zeros_(self.subgoal_compass_skip[2].weight)
+        else:
+            self.subgoal_manager = None
+            self.subgoal_compass_skip = None
+
+        # 10. RFC #120 Slice N2 optional directional move residual head.
+        # Placed strictly at the end of __init__ so legacy RNG order is bit-identical when False.
+        self.dir_move_head: DirectionalMoveHead | None = (
+            DirectionalMoveHead(d_model=d_model) if self.use_dir_move_head else None
+        )
+
+        # 11. ``--armed-relative-nav``: the armed site's nav block (armed_relative_nav_features), added
+        # to the nav encoder's first layer through its own bias-free projection. Zero-initialised, so
+        # a checkpoint that gains it plays bit-identically until training moves these weights. Created
+        # last, so the RNG order of every earlier module is unchanged.
+        self.armed_nav_proj: nn.Linear | None = (
+            nn.Linear(ARMED_REL_NAV_DIM, 32, bias=False) if self.armed_relative_nav else None
+        )
+        if self.armed_nav_proj is not None:
+            nn.init.zeros_(self.armed_nav_proj.weight)
+
+        # 12. Team Communication RFC v7 Slice M2 + K5: optional 4th action head (callout, 20 values),
+        # zero-initialized received-call kind embedding (gated on TOK_PING & f11==0.5), and
+        # training-only auxiliary listener head predicting received call kinds.
+        # Created strictly last so legacy RNG order is bit-identical when use_callout_head=False.
+        # Initialized with silent bias (bias[0]=0, bias[1:]=-4.0) so untrained policies stay silent.
+        if self.use_callout_head:
+            self.callout_head: nn.Linear | None = _layer_init(
+                nn.Linear(d_model, self.num_callout_acts), std=0.01
+            )
+            with torch.no_grad():
+                assert self.callout_head.bias is not None
+                self.callout_head.bias.fill_(DEFAULT_CALLOUT_INIT_BIAS)
+                self.callout_head.bias[0] = 0.0
+            self.call_kind_emb: nn.Embedding | None = nn.Embedding(self.num_callout_acts, d_model)
+            nn.init.zeros_(self.call_kind_emb.weight)
+            self.call_listener_head: nn.Linear | None = _layer_init(
+                nn.Linear(d_model, self.num_callout_acts), std=0.01
+            )
+        else:
+            self.callout_head = None
+            self.call_kind_emb = None
+            self.call_listener_head = None
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if name in _WORLD_CORE_FORWARD_ATTRS and self.__dict__.get("use_world_core", False):
+                wc = self._modules.get("world_core")
+                if wc is not None:
+                    return getattr(wc, name)
+            raise
+
+    def bind_world_core(self, world_core: WorldCore) -> None:
+        """Bind a shared ``WorldCore`` instance onto this ``TactiSwarmAgent(use_world_core=True)``.
+
+        Updates ``self.world_core`` and refreshes ``self.jepa._wc_refs`` so Mini-JEPA dynamics
+        and temporal recurrence operate on the shared core in-place.
+        """
+        if not self.use_world_core or self.world_core is None or self.action_encoder is None:
+            raise RuntimeError("bind_world_core requires TactiSwarmAgent(use_world_core=True)")
+        checks = (
+            ("d_model", self.d_model, world_core.d_model),
+            ("phys_dim", self.phys_dim, world_core.phys_dim),
+            ("team_dim", self.team_dim, world_core.team_dim),
+            ("opp_dim", self.opp_dim, world_core.opp_dim),
+            ("action_embed_dim", self.action_embed_dim, world_core.action_embed_dim),
+            ("use_macro_mingru", self.use_macro_mingru, world_core.use_macro_mingru),
+            ("use_vq_radio", self.use_vq_radio, world_core.use_vq_radio),
+            ("use_macro_radio", self.use_macro_radio, world_core.use_macro_radio),
+        )
+        for field_name, a_val, wc_val in checks:
+            if a_val != wc_val:
+                raise ValueError(
+                    f"Cannot bind incompatible WorldCore: {field_name} mismatch "
+                    f"(agent={a_val}, world_core={wc_val})"
+                )
+        self.world_core = world_core
+        object.__setattr__(self.jepa, "_wc_refs", (self.world_core, self.action_encoder))
+
+    def set_clock_ratio(self, clock_ratio: float) -> None:
+        """Update continuous tick-rate ratio ``rho_g = dt_g / 0.05s`` across all temporal modules."""
+        rho = float(clock_ratio)
+        if not math.isfinite(rho) or rho <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {clock_ratio}")
+        self.clock_ratio = rho
+        self.jepa.clock_ratio = rho
+        if self.use_world_core and self.world_core is not None:
+            self.world_core.set_clock_ratio(rho)
+        else:
+            self.phys_mingru.clock_ratio = rho
+            self.social_mingru.clock_ratio = rho
+            if self.macro_mingru is not None:
+                self.macro_mingru.clock_ratio = rho
+
+    def encode_action(
+        self,
+        act: torch.Tensor,
+        keep_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode raw game action vector into canonical ``e_act ∈ R^{32}`` (or masked raw action in legacy mode)."""
+        if self.use_world_core and self.action_encoder is not None:
+            return self.action_encoder(act, keep_mask=keep_mask)
+        if keep_mask is None:
+            return act
+        km = keep_mask.to(device=act.device, dtype=act.dtype)
+        if km.ndim == act.ndim - 1:
+            km = km.unsqueeze(-1)
+        return act * km
+
+    def register_residual_stem(
+        self,
+        name: str,
+        encoder: nn.Module,
+        *,
+        apply_norm: bool = True,
+    ) -> ZeroGatedResidualStem:
+        """Attach a post-base zero-gated residual modality stem (WorldCore mode only)."""
+        if not self.use_world_core or self.stems is None:
+            raise RuntimeError("register_residual_stem requires TactiSwarmAgent(use_world_core=True)")
+        return self.stems.register_residual_stem(name, encoder, apply_norm=apply_norm)
+
+    def attach_visual_cross_attn(
+        self,
+        *,
+        num_heads: int | None = None,
+        attn_dim: int | None = None,
+    ) -> ZeroGatedVisualCrossAttention:
+        """Attach the isolated zero-gated visual cross-attention branch (WorldCore mode only)."""
+        if not self.use_world_core or self.stems is None:
+            raise RuntimeError("attach_visual_cross_attn requires TactiSwarmAgent(use_world_core=True)")
+        self.use_visual_cross_attn = True
+        return self.stems.attach_visual_cross_attn(num_heads=num_heads, attn_dim=attn_dim)
+
+    def attach_audio_stem(
+        self,
+        *,
+        audio_dim: int | None = None,
+        audio_ears: int | None = None,
+    ) -> ZeroGatedResidualStem:
+        """Attach zero-gated ``AudioEnvelopeStem`` (10,944 + 128 params) with exact step-0 KL == 0."""
+        if not self.use_world_core or self.stems is None:
+            raise RuntimeError("attach_audio_stem requires TactiSwarmAgent(use_world_core=True)")
+        if audio_dim is not None:
+            self.audio_dim = int(audio_dim)
+        if audio_ears is not None:
+            self.audio_ears = int(audio_ears)
+        self.use_audio_stem = True
+        if "audio" in self.stems.residual_stems:
+            existing = self.stems.residual_stems["audio"]
+            assert isinstance(existing, ZeroGatedResidualStem)
+            return existing
+        return self.stems.register_residual_stem(
+            "audio",
+            AudioEnvelopeStem(
+                audio_dim=self.audio_dim,
+                d_model=self.d_model,
+                num_ears=self.audio_ears,
+            ),
+            apply_norm=False,
+        )
+
+    def attach_pixel_stem(
+        self,
+        *,
+        visual_refresh_stride: int | None = None,
+    ) -> tuple[NanoPatchPixelStem, ZeroGatedVisualCrossAttention]:
+        """Attach ``NanoPatchPixelStem`` (45,504 params) + isolated ``ZeroGatedVisualCrossAttention``."""
+        if not self.use_world_core or self.stems is None:
+            raise RuntimeError("attach_pixel_stem requires TactiSwarmAgent(use_world_core=True)")
+        if visual_refresh_stride is not None:
+            if int(visual_refresh_stride) < 1:
+                raise ValueError(f"visual_refresh_stride must be >= 1, got {visual_refresh_stride}")
+            self.visual_refresh_stride = int(visual_refresh_stride)
+        vca = self.attach_visual_cross_attn()
+        self.use_pixel_stem = True
+        if self.pixel_stem is None:
+            self.pixel_stem = NanoPatchPixelStem(d_model=self.d_model).to(
+                device=self.stems.base_bias.device,
+                dtype=self.stems.base_bias.dtype,
+            )
+        return self.pixel_stem, vca
+
+    def multimodal_stem_parameters(self) -> list[nn.Parameter]:
+        """Return trainable parameters belonging exclusively to attached multimodal stems & visual attn."""
+        params: list[nn.Parameter] = []
+        if self.stems is not None:
+            if "audio" in self.stems.residual_stems:
+                params.extend(self.stems.residual_stems["audio"].parameters())
+            if self.stems.visual_cross_attn is not None:
+                params.extend(self.stems.visual_cross_attn.parameters())
+        if self.pixel_stem is not None:
+            params.extend(self.pixel_stem.parameters())
+        return params
+
+    def encode_vis_sequence(
+        self,
+        vis_seq: torch.Tensor,
+        done_prev_seq: torch.Tensor,
+        init_state: AgentState | None = None,
+        *,
+        agent_slots: torch.Tensor | None = None,
+        team_size: int | None = None,
+        stride: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Causal minibatch visual encoding matching sequential staggered ``act``/``forward`` bit-for-bit."""
+        if self.pixel_stem is None:
+            raise RuntimeError("encode_vis_sequence requires TactiSwarmAgent(use_pixel_stem=True)")
+        eff_stride = self.visual_refresh_stride if stride is None else int(stride)
+        return unroll_staggered_pixel_stem(
+            self.pixel_stem,
+            vis_seq,
+            done_prev_seq,
+            stride=eff_stride,
+            init_latched_tokens=init_state.latched_vis_tokens if init_state is not None else None,
+            init_latched_valid=init_state.latched_vis_valid if init_state is not None else None,
+            init_vis_tick=init_state.vis_tick if init_state is not None else None,
+            agent_slots=agent_slots,
+            team_size=team_size,
+        )
+
+    def precompute_voice_film(self, z_tactic: torch.Tensor | None) -> VoiceFiLMParams | None:
+        """Precompute cached FiLM scale/shift tensors once per round from ``z_tactic (*, tactic_dim)``."""
+        if not self.use_voice_film or z_tactic is None:
+            return None
+        z = z_tactic.unsqueeze(0) if z_tactic.ndim == 1 else z_tactic
+        assert self.voice_film_attn is not None
+        assert self.voice_film_social_in is not None
+        assert self.voice_film_social_out is not None
+        assert self.voice_film_actor is not None
+        ag, ab = self.voice_film_attn.proj(z).chunk(2, dim=-1)
+        sig, sib = self.voice_film_social_in.proj(z).chunk(2, dim=-1)
+        sog, sob = self.voice_film_social_out.proj(z).chunk(2, dim=-1)
+        acg, acb = self.voice_film_actor.proj(z).chunk(2, dim=-1)
+        return VoiceFiLMParams(
+            attn_scale=1.0 + ag,
+            attn_shift=ab,
+            social_in_scale=1.0 + sig,
+            social_in_shift=sib,
+            social_out_scale=1.0 + sog,
+            social_out_shift=sob,
+            actor_scale=1.0 + acg,
+            actor_shift=acb,
+            z_tactic=z,
+        )
+
+    def count_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def init_state(
+        self,
+        batch_size: int,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> AgentState:
+        return AgentState(
+            h_phys=torch.zeros((batch_size, self.phys_dim), device=device, dtype=dtype),
+            h_social=torch.zeros((batch_size, self.social_dim), device=device, dtype=dtype),
+            prev_h=torch.zeros((batch_size, self.d_model), device=device, dtype=dtype),
+            prev_act=torch.zeros((batch_size, ACTION_OH_DIM), device=device, dtype=dtype),
+            has_prev=torch.zeros((batch_size,), device=device, dtype=torch.bool),
+            h_macro=(
+                torch.zeros((batch_size, self.macro_dim), device=device, dtype=dtype)
+                if self.use_macro_mingru
+                else None
+            ),
+            macro_option=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_macro_manager
+                else None
+            ),
+            macro_timer=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_macro_manager
+                else None
+            ),
+            macro_prev_armed=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_macro_manager
+                else None
+            ),
+            macro_prev_alive=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_macro_manager
+                else None
+            ),
+            latched_vis_tokens=(
+                torch.zeros((batch_size, VIS_NUM_TOKENS, self.d_model), device=device, dtype=dtype)
+                if self.use_pixel_stem
+                else None
+            ),
+            latched_vis_valid=(
+                torch.zeros((batch_size,), device=device, dtype=torch.bool)
+                if self.use_pixel_stem
+                else None
+            ),
+            vis_tick=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_pixel_stem
+                else None
+            ),
+            h_spatial_mem=(
+                torch.zeros((batch_size, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM), device=device, dtype=torch.float32)
+                if self.use_spatial_mem
+                else None
+            ),
+            subgoal_id=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_subgoal_hierarchy
+                else None
+            ),
+            subgoal_tick=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_subgoal_hierarchy
+                else None
+            ),
+            subgoal_valid=(
+                torch.zeros((batch_size,), device=device, dtype=torch.bool)
+                if self.use_subgoal_hierarchy
+                else None
+            ),
+            subgoal_prev_armed=(
+                torch.zeros((batch_size,), device=device, dtype=torch.long)
+                if self.use_subgoal_hierarchy
+                else None
+            ),
+        )
+
+    def _adapt_self_obs(self, self_obs: torch.Tensor) -> torch.Tensor:
+        """Adapt trailing ``self_obs`` width to ``self.self_obs_dim`` via slice or right zero-pad."""
+        in_dim = int(self_obs.shape[-1])
+        if in_dim == self.self_obs_dim:
+            return self_obs
+        if in_dim > self.self_obs_dim:
+            return self_obs[..., : self.self_obs_dim]
+        return F.pad(self_obs, (0, self.self_obs_dim - in_dim))
+
+    def _adapt_nav_obs(self, nav_obs: torch.Tensor) -> torch.Tensor:
+        """Adapt trailing ``nav_obs`` width to ``self.nav_obs_dim`` via slice or right zero-pad."""
+        in_dim = int(nav_obs.shape[-1])
+        if in_dim == self.nav_obs_dim:
+            return nav_obs
+        if in_dim > self.nav_obs_dim:
+            return nav_obs[..., : self.nav_obs_dim]
+        return F.pad(nav_obs, (0, self.nav_obs_dim - in_dim))
+
+    def _adapt_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Adapt trailing ``tokens`` width to ``self.token_dim`` via slice or right zero-pad."""
+        in_dim = int(tokens.shape[-1])
+        if in_dim == self.token_dim:
+            return tokens
+        if in_dim > self.token_dim:
+            return tokens[..., : self.token_dim]
+        return F.pad(tokens, (0, self.token_dim - in_dim))
+
+    def _apply_call_kind_emb(
+        self, ent: torch.Tensor, tokens: torch.Tensor, token_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Add zero-init call-kind embedding strictly to received-call tokens (slot 5, f11==0.5)."""
+        if self.call_kind_emb is None:
+            return ent
+        is_call = (
+            token_mask.bool()
+            & (tokens[..., 5] > 0.5)
+            & (tokens[..., 11] > 0.25)
+            & (tokens[..., 11] < 0.75)
+        )
+        scale = float(max(1, self.num_callout_acts - 1))
+        kind_idx = (
+            (tokens[..., 12] * scale)
+            .round()
+            .clamp(0.0, scale)
+            .long()
+        )
+        emb = self.call_kind_emb(kind_idx).to(dtype=ent.dtype)
+        return ent + emb * is_call.unsqueeze(-1).to(dtype=ent.dtype)
+
+    def predict_call_listener_logits(self, feat: torch.Tensor) -> torch.Tensor | None:
+        """Training-only auxiliary listener head predicting active received callout kinds."""
+        if self.call_listener_head is None:
+            return None
+        return self.call_listener_head(feat)
+
+    def encode_obs(
+        self,
+        self_obs: torch.Tensor,
+        ray_obs: torch.Tensor,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        rule_card: torch.Tensor,
+        voice_film: VoiceFiLMParams | None = None,
+        nav_obs: torch.Tensor | None = None,
+        *,
+        extra_stems: Mapping[str, torch.Tensor] | None = None,
+        visual_tokens: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
+        drop_base_stems: Sequence[str] | Mapping[str, torch.Tensor] | None = None,
+        audio_obs: torch.Tensor | None = None,
+        vis_obs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode observation batch ``(B, ...)`` into permutation-invariant representation ``h_t (B, D)``."""
+        bsz = self_obs.shape[0]
+        self_obs = self._adapt_self_obs(self_obs)
+        tokens = self._adapt_tokens(tokens)
+        if rule_card.ndim == 1:
+            rule_card = rule_card.unsqueeze(0).expand(bsz, -1)
+        elif rule_card.shape[0] == 1 and bsz > 1:
+            rule_card = rule_card.expand(bsz, -1)
+
+        if self.use_world_core:
+            assert self.stems is not None and self.world_core is not None
+            base_inputs: dict[str, torch.Tensor] = {
+                "proprio": self_obs,
+                "ray": ray_obs,
+                "rule": rule_card,
+            }
+            if self.use_nav_obs:
+                if nav_obs is None:
+                    nav_in = self_obs.new_zeros((bsz, self.nav_obs_dim))
+                else:
+                    nav_in = self._adapt_nav_obs(nav_obs.reshape(bsz, -1)).to(dtype=self_obs.dtype)
+                base_inputs["nav"] = nav_in
+            eff_extra = extra_stems
+            if audio_obs is not None and self.use_audio_stem:
+                if eff_extra is None:
+                    eff_extra = {"audio": audio_obs}
+                elif "audio" not in eff_extra:
+                    eff_extra = dict(eff_extra)
+                    eff_extra["audio"] = audio_obs
+            eff_vis_tokens = visual_tokens
+            if eff_vis_tokens is None and vis_obs is not None and self.pixel_stem is not None:
+                eff_vis_tokens = self.pixel_stem(vis_obs)
+            q = self.stems(
+                base_inputs,
+                extra_inputs=eff_extra,
+                visual_tokens=eff_vis_tokens,
+                visual_mask=visual_mask,
+                drop_base_stems=drop_base_stems,
+            )
+            if voice_film is not None and self.use_voice_film:
+                q = _apply_cached_film(q, voice_film.attn_scale, voice_film.attn_shift)
+            tok_in = (
+                augment_tokens_with_unit_bearing(tokens, token_mask)
+                if self.use_unit_bearing_enc
+                else tokens
+            )
+            ent = self.entity_encoder(tok_in)
+            ent = self._apply_call_kind_emb(ent, tokens, token_mask)
+            return self.world_core.fuse_entities(q, ent, token_mask)
+
+        # Ray fan MLP: (B, 24, 2) -> (B, 48) -> (B, 48)
+        ray_feat = (
+            self.ray_encoder(ray_obs.reshape(bsz, self.num_rays, self.ray_feat_dim))
+            if self.use_structured_rays
+            else self.ray_encoder(ray_obs.reshape(bsz, -1))
+        )
+
+        if self.use_nav_obs and self.nav_encoder is not None:
+            if nav_obs is None:
+                nav_in = self_obs.new_zeros((bsz, self.nav_obs_dim))
+            else:
+                nav_in = self._adapt_nav_obs(nav_obs.reshape(bsz, -1)).to(dtype=self_obs.dtype)
+            if self.armed_nav_proj is not None:
+                nav_pre = self.nav_encoder[0](nav_in) + self.armed_nav_proj(
+                    armed_relative_nav_features(self_obs, nav_in)
+                )
+                nav_feat = self.nav_encoder[1](nav_pre)
+            else:
+                nav_feat = self.nav_encoder(nav_in)
+            q_in = torch.cat([self_obs, ray_feat, nav_feat, rule_card], dim=-1)
+        else:
+            q_in = torch.cat([self_obs, ray_feat, rule_card], dim=-1)
+
+        q = self.self_encoder(q_in)  # (B, D)
+        if voice_film is not None and self.use_voice_film:
+            q = _apply_cached_film(q, voice_film.attn_scale, voice_film.attn_shift)
+
+        # Entity tokens: (B, M, 16[+4]) -> (B, M, D)
+        tok_in = (
+            augment_tokens_with_unit_bearing(tokens, token_mask)
+            if self.use_unit_bearing_enc
+            else tokens
+        )
+        ent = self.entity_encoder(tok_in)
+        ent = self._apply_call_kind_emb(ent, tokens, token_mask)
+        mask_bool_3d = token_mask.bool().unsqueeze(-1)  # (B, M, 1)
+        mask_f_3d = mask_bool_3d.to(ent.dtype)  # (B, M, 1)
+
+        # 2-layer Masked Cross-Attention (self queries entities).
+        for layer in self.cross_attn_layers:
+            q = layer(q, ent, mask_bool_3d, mask_f_3d)
+
+        # Masked DeepSets Mean + Max pooling (NaN-safe for all-zero masks).
+        tok_count = mask_f_3d.sum(dim=1)  # (B, 1)
+        mean_pool = (ent * mask_f_3d).sum(dim=1) / tok_count.clamp_min(1.0)
+
+        neg_val = -1e4 if ent.dtype == torch.float16 else -1e9
+        max_raw = ent.masked_fill(~mask_bool_3d, neg_val).max(dim=1).values
+        has_any = tok_count > 0.0  # (B, 1)
+        max_pool = torch.where(has_any, max_raw, torch.zeros_like(max_raw))
+
+        return self.fusion(torch.cat([q, mean_pool, max_pool], dim=-1))
+
+    def step_context(
+        self,
+        h_t: torch.Tensor,
+        state: AgentState,
+        voice_film: VoiceFiLMParams | None = None,
+        radio_vec: torch.Tensor | None = None,
+        *,
+        clock_ratio: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, AgentState]:
+        """Advance factorized phys & social MinGRUs by 1 step.
+
+        Returns ``(z_phys, z_team, z_opp, next_state)`` (with ``prev_act`` carried until
+        updated by ``update_state_action`` or ``act``).
+        """
+        rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
+        if not math.isfinite(rho) or rho <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {rho}")
+        has_prev_f = state.has_prev.to(h_t.dtype).unsqueeze(-1)
+        if self.use_world_core:
+            assert self.world_core is not None and self.action_encoder is not None
+            e_act = self.action_encoder(state.prev_act, keep_mask=has_prev_f)
+            z_phys, z_team, z_opp, next_h_phys, next_h_social = self.world_core.step_temporal(
+                h_t,
+                state.prev_h,
+                state.has_prev,
+                e_act,
+                state.h_phys,
+                state.h_social,
+                clock_ratio=rho,
+                voice_film=voice_film,
+                use_voice_film=self.use_voice_film,
+                radio_vec=radio_vec,
+            )
+        else:
+            dh = (h_t - state.prev_h) * has_prev_f
+            if rho != 1.0:
+                dh = dh / rho
+            ctx_in = torch.cat([h_t, dh, state.prev_act], dim=-1)
+
+            z_phys, next_h_phys = self.phys_mingru.step(ctx_in, state.h_phys, clock_ratio=rho)
+            social_in = (
+                _apply_cached_film(ctx_in, voice_film.social_in_scale, voice_film.social_in_shift)
+                if (voice_film is not None and self.use_voice_film)
+                else ctx_in
+            )
+            z_social, next_h_social = self.social_mingru.step(social_in, state.h_social, clock_ratio=rho)
+            if voice_film is not None and self.use_voice_film:
+                z_social = _apply_cached_film(z_social, voice_film.social_out_scale, voice_film.social_out_shift)
+            z_team = z_social[..., : self.team_dim]
+            z_opp = z_social[..., self.team_dim :]
+            if radio_vec is not None:
+                z_team = z_team + radio_vec
+
+        next_state = dataclass_replace(
+            state,
+            h_phys=next_h_phys,
+            h_social=next_h_social,
+            prev_h=h_t.detach(),
+            has_prev=torch.ones_like(state.has_prev),
+        )
+        return z_phys, z_team, z_opp, next_state
+
+    def unroll_spatial_mem(
+        self,
+        h_seq: torch.Tensor,
+        self_obs_seq: torch.Tensor,
+        done_prev_seq: torch.Tensor,
+        init_state: AgentState,
+        *,
+        restore_h_mem: torch.Tensor | None = None,
+        clock_ratio: float | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Exact fp32 O(log T) parallel scan unroll for Phase R4b ``SpatialGridMemory``."""
+        if not self.use_spatial_mem or self.spatial_mem is None:
+            return None, None
+        rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
+        init_h_mem = (
+            init_state.h_spatial_mem
+            if init_state.h_spatial_mem is not None
+            else torch.zeros(
+                (h_seq.shape[1], SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM),
+                device=h_seq.device,
+                dtype=torch.float32,
+            )
+        )
+        return self.spatial_mem.unroll_write(
+            h_seq,
+            self_obs_seq,
+            done_prev_seq,
+            init_h_mem,
+            restore_h_mem=restore_h_mem,
+            clock_ratio=rho,
+        )
+
+    def step_macro_context(
+        self,
+        h_t: torch.Tensor,
+        state: AgentState,
+        *,
+        clock_ratio: float | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Advance Phase 4 Slice 4.2 ``macro_mingru`` (fed ``h_t (128)`` only)."""
+        if self.use_world_core and self.world_core is not None:
+            return self.world_core.step_macro(h_t, state.h_macro, clock_ratio=clock_ratio)
+        if not self.use_macro_mingru or self.macro_mingru is None:
+            return None, None
+        h_prev = (
+            state.h_macro
+            if state.h_macro is not None
+            else h_t.new_zeros((h_t.shape[0], self.macro_dim))
+        )
+        return self.macro_mingru.step(h_t, h_prev, clock_ratio=clock_ratio)
+
+    def unroll_macro_context(
+        self,
+        h_seq: torch.Tensor,
+        done_prev_seq: torch.Tensor,
+        init_state: AgentState,
+        *,
+        restore_h_macro: torch.Tensor | None = None,
+        clock_ratio: float | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Exact fp32 O(log T) parallel scan unroll for ``macro_mingru`` (fed ``h_seq`` only)."""
+        if self.use_world_core and self.world_core is not None:
+            return self.world_core.unroll_macro(
+                h_seq,
+                done_prev_seq,
+                init_state.h_macro,
+                restore_h_macro=restore_h_macro,
+                clock_ratio=clock_ratio,
+            )
+        if not self.use_macro_mingru or self.macro_mingru is None:
+            return None, None
+        h_init = (
+            init_state.h_macro
+            if init_state.h_macro is not None
+            else h_seq.new_zeros((h_seq.shape[1], self.macro_dim))
+        )
+        if restore_h_macro is None:
+            return self.macro_mingru.unroll(h_seq, done_prev_seq, h_init, clock_ratio=clock_ratio)
+        cell = self.macro_mingru
+        t_len = h_seq.shape[0]
+        in_dtype = h_seq.dtype
+        u_gate_all, cand_all = cell.proj(h_seq).chunk(2, dim=-1)
+        g_all = cell._bounded_gate(u_gate_all, clock_ratio=clock_ratio)
+        u_all = cand_all.float()
+        keep = (~done_prev_seq.bool()).to(torch.float32).unsqueeze(-1)  # (T, B, 1)
+
+        a = (1.0 - g_all) * keep
+        b = g_all * u_all + (1.0 - g_all) * (1.0 - keep) * restore_h_macro.float()
+        b0 = a[0] * h_init.float() + b[0]
+        if t_len == 1:
+            return cell.norm(b0.to(in_dtype)).unsqueeze(0), b0
+        b = torch.cat([b0.unsqueeze(0), b[1:]], dim=0)
+
+        step = 1
+        while step < t_len:
+            b = torch.cat([b[:step], a[step:] * b[:-step] + b[step:]], dim=0)
+            if (step << 1) < t_len:
+                a = torch.cat([a[:step], a[step:] * a[:-step]], dim=0)
+            step <<= 1
+        return cell.norm(b.to(in_dtype)), b[-1]
+
+    def unroll_context(
+        self,
+        h_seq: torch.Tensor,
+        prev_act_seq: torch.Tensor,
+        done_prev_seq: torch.Tensor,
+        init_state: AgentState,
+        voice_film: VoiceFiLMParams | None = None,
+        radio_vec_seq: torch.Tensor | None = None,
+        *,
+        restore_h_phys: torch.Tensor | None = None,
+        restore_h_social: torch.Tensor | None = None,
+        restore_prev_h: torch.Tensor | None = None,
+        restore_has_prev: torch.Tensor | None = None,
+        return_state: bool = False,
+        clock_ratio: float | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Fast vectorized MinGRU unroll over ``(T, B, ...)`` sequence chunks.
+
+        Args:
+            h_seq: ``(T, B, D)`` encoded representations.
+            prev_act_seq: ``(T, B, 21)`` one-hot previous actions (zeroed when ``done_prev_seq[t]``
+                unless restored via ``restore_has_prev``).
+            done_prev_seq: ``(T, B)`` bool True when step ``t`` starts a fresh episode.
+            init_state: ``AgentState`` at the start of the chunk.
+            restore_h_phys: Optional ``(T, B, phys_dim)`` recurrent state to restore on ``done_prev_seq`` ticks.
+            restore_h_social: Optional ``(T, B, team_dim + opp_dim)`` recurrent state to restore on ``done_prev_seq`` ticks.
+            restore_prev_h: Optional ``(T, B, D)`` previous embedding to restore when ``done_prev_seq & restore_has_prev``.
+            restore_has_prev: Optional ``(T, B)`` bool indicating a non-zero restored episode start on ``done_prev_seq`` ticks.
+            return_state: When True, also return ``(h_phys_last, h_social_last)`` final
+                MinGRU hidden states so callers (e.g. online teacher distillation) can carry
+                exact multi-chunk recurrence across consecutive rollouts.
+            clock_ratio: Optional override for continuous tick-rate ratio ``rho_g = dt_g / 0.05s``.
+        Returns:
+            ``(z_phys_seq, z_team_seq, z_opp_seq)`` each ``(T, B, *)``, or
+            ``(z_phys_seq, z_team_seq, z_opp_seq, h_phys_last, h_social_last)`` if ``return_state=True``.
+        """
+        rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
+        if not math.isfinite(rho) or rho <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {rho}")
+        if self.use_world_core:
+            assert self.world_core is not None and self.action_encoder is not None
+            e_act_seq = self.action_encoder(prev_act_seq)
+            z_phys_seq, z_team_seq, z_opp_seq, h_phys_last, h_social_last = self.world_core.unroll_temporal(
+                h_seq,
+                e_act_seq,
+                done_prev_seq,
+                init_state.h_phys,
+                init_state.h_social,
+                init_state.prev_h,
+                init_state.has_prev,
+                clock_ratio=rho,
+                voice_film=voice_film,
+                use_voice_film=self.use_voice_film,
+                radio_vec_seq=radio_vec_seq,
+                restore_h_phys=restore_h_phys,
+                restore_h_social=restore_h_social,
+                restore_prev_h=restore_prev_h,
+                restore_has_prev=restore_has_prev,
+            )
+            if return_state:
+                return z_phys_seq, z_team_seq, z_opp_seq, h_phys_last, h_social_last
+            return z_phys_seq, z_team_seq, z_opp_seq
+
+        done_b = done_prev_seq.bool()
+        keep = (~done_b).to(h_seq.dtype).unsqueeze(-1)
+        prev_h_seq = torch.cat([init_state.prev_h.unsqueeze(0), h_seq[:-1].detach()], dim=0)
+        # On step 0, if init_state.has_prev is False, zero dh as well.
+        step0_keep = init_state.has_prev.to(h_seq.dtype).unsqueeze(-1) * keep[0]
+        keep_dh = torch.cat([step0_keep.unsqueeze(0), keep[1:]], dim=0)
+        if restore_has_prev is not None:
+            rst_m = done_b & restore_has_prev.bool()
+            if restore_prev_h is not None:
+                prev_h_seq = torch.where(rst_m.unsqueeze(-1), restore_prev_h.to(h_seq.dtype), prev_h_seq)
+            keep_dh = torch.where(rst_m.unsqueeze(-1), torch.ones_like(keep_dh), keep_dh)
+        dh_seq = (h_seq - prev_h_seq) * keep_dh
+        if rho != 1.0:
+            dh_seq = dh_seq / rho
+        ctx_in = torch.cat([h_seq, dh_seq, prev_act_seq * keep_dh], dim=-1)
+
+        z_phys_seq, h_phys_last = self.phys_mingru.unroll(
+            ctx_in, done_prev_seq, init_state.h_phys, reset_h_seq=restore_h_phys, clock_ratio=rho
+        )
+        social_in = (
+            _apply_cached_film(ctx_in, voice_film.social_in_scale, voice_film.social_in_shift)
+            if (voice_film is not None and self.use_voice_film)
+            else ctx_in
+        )
+        z_social_seq, h_social_last = self.social_mingru.unroll(
+            social_in, done_prev_seq, init_state.h_social, reset_h_seq=restore_h_social, clock_ratio=rho
+        )
+        if voice_film is not None and self.use_voice_film:
+            z_social_seq = _apply_cached_film(z_social_seq, voice_film.social_out_scale, voice_film.social_out_shift)
+        z_team_seq = z_social_seq[..., : self.team_dim]
+        z_opp_seq = z_social_seq[..., self.team_dim :]
+        if radio_vec_seq is not None:
+            z_team_seq = z_team_seq + radio_vec_seq
+        if return_state:
+            return z_phys_seq, z_team_seq, z_opp_seq, h_phys_last, h_social_last
+        return z_phys_seq, z_team_seq, z_opp_seq
+
+    def actor_logits(
+        self,
+        h_t: torch.Tensor,
+        z_phys: torch.Tensor,
+        z_team: torch.Tensor,
+        z_opp: torch.Tensor,
+        voice_film: VoiceFiLMParams | None = None,
+        *,
+        self_obs: torch.Tensor | None = None,
+        rule_card: torch.Tensor | None = None,
+        nav_obs: torch.Tensor | None = None,
+        stance_mask: torch.Tensor | None = None,
+        raw_stance_logits: bool = False,
+        move_mask: torch.Tensor | None = None,
+        raw_move_logits: bool = False,
+        z_macro: torch.Tensor | None = None,
+        macro_option: torch.Tensor | None = None,
+        macro_radio_vec: torch.Tensor | None = None,
+        slam_obs: torch.Tensor | None = None,
+        spatial_mem: torch.Tensor | None = None,
+        subgoal_compass: torch.Tensor | None = None,
+        prev_act: torch.Tensor | None = None,
+        ammo_cqb: bool | None = None,
+        callout_mask: torch.Tensor | None = None,
+        raw_callout_logits: bool = False,
+        return_callout: bool = False,
+    ) -> Any:
+        """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
+        # When JEPA is enabled, detach z_phys into the actor so PPO never leaks policy bias
+        # into the physics-identification context.
+        z_phys_in = z_phys.detach() if self.use_jepa else z_phys
+        parts = [h_t, z_phys_in, z_team, z_opp]
+        if self.use_macro_mingru:
+            zm = (
+                (z_macro if z_macro.dtype == h_t.dtype else z_macro.to(dtype=h_t.dtype))
+                if z_macro is not None
+                else h_t.new_zeros((*h_t.shape[:-1], self.macro_dim))
+            )
+            parts.append(zm)
+        if self.use_macro_manager and self.macro_manager is not None:
+            if macro_option is not None:
+                if self_obs is not None:
+                    is_red = self_obs[..., 9] > 0.5
+                else:
+                    is_red = torch.zeros(h_t.shape[:-1], dtype=torch.bool, device=h_t.device)
+                opt_emb = self.macro_manager.embed_option(macro_option, is_red)
+                if opt_emb.dtype != h_t.dtype:
+                    opt_emb = opt_emb.to(dtype=h_t.dtype)
+            else:
+                opt_emb = h_t.new_zeros((*h_t.shape[:-1], MACRO_OPTION_EMBED_DIM))
+            parts.append(opt_emb)
+        if self.use_macro_radio:
+            mr = (
+                (macro_radio_vec if macro_radio_vec.dtype == h_t.dtype else macro_radio_vec.to(dtype=h_t.dtype))
+                if macro_radio_vec is not None
+                else h_t.new_zeros((*h_t.shape[:-1], MACRO_RADIO_DIM))
+            )
+            parts.append(mr)
+        feat = self.actor_trunk(torch.cat(parts, dim=-1))
+        if self.use_local_geo_skip and self.local_geo_skip is not None and nav_obs is not None:
+            nav_in = self._adapt_nav_obs(nav_obs)
+            if nav_in.dtype != feat.dtype:
+                nav_in = nav_in.to(dtype=feat.dtype)
+            feat = feat + self.local_geo_skip(nav_in)
+        if self.use_slam_obs and self.slam_encoder is not None and slam_obs is not None and self_obs is not None:
+            slam_res = self.slam_encoder(slam_obs, self_obs)
+            if slam_res.dtype != feat.dtype:
+                slam_res = slam_res.to(dtype=feat.dtype)
+            feat = feat + slam_res
+        if self.use_spatial_mem and self.spatial_mem is not None and spatial_mem is not None and self_obs is not None:
+            mem_res = self.spatial_mem.read_actor(spatial_mem, self_obs)
+            if mem_res.dtype != feat.dtype:
+                mem_res = mem_res.to(dtype=feat.dtype)
+            feat = feat + mem_res
+        if self.use_subgoal_hierarchy and self.subgoal_compass_skip is not None and subgoal_compass is not None:
+            sg_c = subgoal_compass if subgoal_compass.dtype == feat.dtype else subgoal_compass.to(dtype=feat.dtype)
+            sg_v = (sg_c[..., 5:6] > 0.5).to(dtype=feat.dtype)
+            feat = feat + self.subgoal_compass_skip(sg_c) * sg_v
+        if voice_film is not None and self.use_voice_film:
+            feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
+        move_logits = self.move_head(feat)
+        if self.use_dir_move_head and self.dir_move_head is not None and self.ego_move_frame and nav_obs is not None:
+            nav_dir = self._adapt_nav_obs(nav_obs)
+            delta_dirs = self.dir_move_head(
+                feat,
+                nav_dir,
+                self_obs=self_obs,
+                subgoal_compass=subgoal_compass if self.use_subgoal_hierarchy else None,
+                prev_act=prev_act,
+            )
+            if delta_dirs.dtype != move_logits.dtype:
+                delta_dirs = delta_dirs.to(dtype=move_logits.dtype)
+            move_logits = torch.cat([move_logits[..., :1], move_logits[..., 1:] + delta_dirs], dim=-1)
+        if self.use_move_mask and self.ego_move_frame and not raw_move_logits:
+            m_mask = (
+                move_mask
+                if move_mask is not None
+                else (compute_move_mask(nav_obs, rule_card) if nav_obs is not None else None)
+            )
+            move_logits = apply_move_mask(move_logits, m_mask)
+        stance_logits = self.stance_head(feat)
+        if self.use_stance_mask and not raw_stance_logits:
+            if stance_mask is not None:
+                mask = stance_mask
+            elif self_obs is not None:
+                if self.num_stance_acts == NUM_STANCE_ACTS and ammo_cqb is None:
+                    mask = compute_stance_mask(self_obs, rule_card)
+                else:
+                    mask = compute_stance_mask(
+                        self_obs,
+                        rule_card,
+                        num_stance_acts=self.num_stance_acts,
+                        ammo_cqb=ammo_cqb,
+                        dynamic_movement=self.env_dynamic_movement,
+                    )
+            else:
+                mask = None
+            stance_logits = apply_stance_mask(stance_logits, mask)
+        aim_logits = self.aim_head(feat)
+        if not return_callout:
+            return move_logits, aim_logits, stance_logits
+        callout_logits: torch.Tensor | None = None
+        if self.use_callout_head and self.callout_head is not None:
+            callout_logits = self.callout_head(feat)
+            if not raw_callout_logits:
+                cm = _resolve_callout_mask(callout_logits, callout_mask, self_obs)
+                callout_logits = apply_callout_mask(callout_logits, cm)
+        return move_logits, aim_logits, stance_logits, callout_logits
+
+    def predict_belief_ghosts(
+        self,
+        *args: Any,
+        hidden: AgentState | None = None,
+        state: AgentState | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Predict top-K Belief Ghosts.
+
+        Supports two calling conventions:
+          1. Internal / training API: ``predict_belief_ghosts(z_opp, h_t)`` -> tensor
+             ``(..., K, 3)`` with ``(rel_x in [-1, 1], rel_y in [-1, 1], conf in [0, 1])``.
+          2. Viewer API (``viewer/server.py``):
+             ``predict_belief_ghosts(self_obs, ray_obs, tokens, token_mask, rule_card, hidden=...)``
+             -> list of world-space ``{"x": float, "y": float, "conf": float}`` dicts.
+        """
+        if len(args) == 2 and not kwargs:
+            z_opp, h_t = args
+            return self.jepa.predict_belief_ghosts(z_opp, h_t)
+
+        if "z_opp" in kwargs and "h_t" in kwargs:
+            return self.jepa.predict_belief_ghosts(kwargs["z_opp"], kwargs["h_t"])
+
+        if len(args) >= 5:
+            self_obs, ray_obs, tokens, token_mask, rule_card = args[:5]
+            st = state if state is not None else hidden
+            bsz = self_obs.shape[0]
+            if st is None or not isinstance(st, AgentState) or st.h_phys.shape[0] != bsz:
+                st = self.init_state(bsz, device=self_obs.device, dtype=self_obs.dtype)
+            h_t = self.encode_obs(
+                self_obs, ray_obs, tokens, token_mask, rule_card, nav_obs=kwargs.get("nav_obs")
+            )
+            _, _, z_opp, _ = self.step_context(h_t, st)
+            if self.jepa.strip_ghost and self.spatial_wm is not None:
+                occ_p, any_p = self.spatial_wm.predict_occupancy_probs(h_t, z_opp, self_obs=self_obs)
+                rel_ghosts = self.spatial_wm.extract_top_k_ghosts(
+                    occ_p, self_obs[:, :2], k=self.num_ghosts, any_prob=any_p
+                )
+            else:
+                rel_ghosts = self.jepa.predict_belief_ghosts(z_opp, h_t)  # (B, K, 3)
+
+            # Convert ego-relative (dx/64, dy/64) to world-space (x, y) in [0, MAP_W/H].
+            self_xy = self_obs[:, :2]  # (B, 2) normalized in [0, 1]
+            alive = self_obs[:, 8] > 0.5
+            world_xy = (self_xy.unsqueeze(1) + rel_ghosts[..., :2]).clamp(0.01, 0.99)
+            confs = rel_ghosts[..., 2]
+
+            ghosts: list[dict[str, float]] = []
+            w_np = world_xy.detach().cpu().numpy()
+            c_np = confs.detach().cpu().numpy()
+            a_np = alive.detach().cpu().numpy()
+            for i in range(bsz):
+                if not bool(a_np[i]):
+                    continue
+                for k in range(self.num_ghosts):
+                    c = float(c_np[i, k])
+                    if c >= 0.15:
+                        ghosts.append(
+                            {
+                                "x": float(w_np[i, k, 0] * MAP_W),
+                                "y": float(w_np[i, k, 1] * MAP_H),
+                                "conf": c,
+                            }
+                        )
+            return ghosts
+
+        raise TypeError(
+            "predict_belief_ghosts expects (z_opp, h_t) or "
+            "(self_obs, ray_obs, tokens, token_mask, rule_card, hidden=...)"
+        )
+
+    def forward(
+        self,
+        self_obs: torch.Tensor,
+        ray_obs: torch.Tensor,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        rule_card: torch.Tensor,
+        state: AgentState | None = None,
+        hidden: AgentState | None = None,
+        return_beliefs: bool = False,
+        voice_film: VoiceFiLMParams | None = None,
+        radio_prev_emb: torch.Tensor | None = None,
+        radio_mask: torch.Tensor | None = None,
+        radio_vec: torch.Tensor | None = None,
+        nav_obs: torch.Tensor | None = None,
+        macro_option: torch.Tensor | None = None,
+        macro_radio_vec: torch.Tensor | None = None,
+        macro_radio_prev_emb: torch.Tensor | None = None,
+        macro_radio_prev_code: torch.Tensor | None = None,
+        macro_radio_mask: torch.Tensor | None = None,
+        team_size: int | None = None,
+        deterministic_macro: bool = False,
+        macro_temperature: float = 1.0,
+        skip_macro_radio_tx: bool = False,
+        extra_stems: Mapping[str, torch.Tensor] | None = None,
+        visual_tokens: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
+        drop_base_stems: Sequence[str] | Mapping[str, torch.Tensor] | None = None,
+        clock_ratio: float | None = None,
+        audio_obs: torch.Tensor | None = None,
+        vis_obs: torch.Tensor | None = None,
+        vis_agent_slots: torch.Tensor | None = None,
+        stance_mask: torch.Tensor | None = None,
+        raw_stance_logits: bool = False,
+        slam_obs: torch.Tensor | None = None,
+        region_bfs: torch.Tensor | None = None,
+        region_static_feats: torch.Tensor | None = None,
+        stream_env_idx: torch.Tensor | None = None,
+        deterministic_subgoal: bool = False,
+        subgoal_temperature: float = 1.0,
+        return_subgoal_extras: bool = True,
+        move_mask: torch.Tensor | None = None,
+        raw_move_logits: bool = False,
+        ammo_cqb: bool | None = None,
+        callout_mask: torch.Tensor | None = None,
+        raw_callout_logits: bool = False,
+    ) -> dict[str, Any]:
+        """Single-tick forward pass for a batch of ``B`` agents (e.g., B=3, 5, 8, 12 or N*A)."""
+        bsz = self_obs.shape[0]
+        st = state if state is not None else hidden
+        if st is None or not isinstance(st, AgentState) or st.h_phys.shape[0] != bsz:
+            st = self.init_state(bsz, device=self_obs.device, dtype=self_obs.dtype)
+
+        eff_vis_tokens = visual_tokens
+        eff_vis_mask = visual_mask
+        next_latched_vis_tokens = st.latched_vis_tokens
+        next_latched_vis_valid = st.latched_vis_valid
+        next_vis_tick = st.vis_tick
+
+        if (
+            self.use_pixel_stem
+            and self.pixel_stem is not None
+            and vis_obs is not None
+            and eff_vis_tokens is None
+        ):
+            stride = max(1, int(self.visual_refresh_stride))
+            cur_tick = (
+                st.vis_tick
+                if st.vis_tick is not None
+                else torch.zeros((bsz,), device=self_obs.device, dtype=torch.long)
+            )
+            if stride <= 1:
+                eff_vis_tokens = self.pixel_stem(vis_obs)
+                next_latched_vis_tokens = eff_vis_tokens.detach()
+                next_latched_vis_valid = torch.ones((bsz,), device=self_obs.device, dtype=torch.bool)
+                next_vis_tick = (cur_tick + 1).detach()
+            else:
+                slots = resolve_vis_agent_slots(
+                    bsz,
+                    stride,
+                    self_obs.device,
+                    agent_slots=vis_agent_slots,
+                    team_size=team_size,
+                )
+                refresh_mask = (cur_tick % stride) == slots
+                prev_tok = (
+                    st.latched_vis_tokens
+                    if st.latched_vis_tokens is not None
+                    else self_obs.new_zeros((bsz, self.pixel_stem.num_tokens, self.d_model))
+                )
+                prev_valid = (
+                    st.latched_vis_valid
+                    if st.latched_vis_valid is not None
+                    else torch.zeros((bsz,), device=self_obs.device, dtype=torch.bool)
+                )
+                if bool(refresh_mask.any()):
+                    ref_idx = torch.nonzero(refresh_mask, as_tuple=False).squeeze(-1)
+                    fresh_tok = self.pixel_stem(vis_obs.index_select(0, ref_idx))
+                    latched_tok = prev_tok.to(dtype=fresh_tok.dtype).clone()
+                    latched_tok.index_copy_(0, ref_idx, fresh_tok)
+                    latched_valid = prev_valid | refresh_mask
+                else:
+                    latched_tok = prev_tok
+                    latched_valid = prev_valid
+                eff_vis_tokens = latched_tok
+                if eff_vis_mask is None:
+                    eff_vis_mask = latched_valid.unsqueeze(-1).expand(bsz, self.pixel_stem.num_tokens)
+                next_latched_vis_tokens = latched_tok.detach()
+                next_latched_vis_valid = latched_valid.detach()
+                next_vis_tick = (cur_tick + 1).detach()
+
+        h_t = self.encode_obs(
+            self_obs,
+            ray_obs,
+            tokens,
+            token_mask,
+            rule_card,
+            voice_film=voice_film,
+            nav_obs=nav_obs,
+            extra_stems=extra_stems,
+            visual_tokens=eff_vis_tokens,
+            visual_mask=eff_vis_mask,
+            drop_base_stems=drop_base_stems,
+            audio_obs=audio_obs,
+        )
+
+        r_t = radio_vec
+        if (
+            r_t is None
+            and self.use_vq_radio
+            and self.vq_radio is not None
+            and radio_prev_emb is not None
+            and radio_mask is not None
+        ):
+            r_t = self.vq_radio.receive(h_t, radio_prev_emb, radio_mask)
+        r_t = gate_vq_radio_by_team_comms(r_t, self_obs)
+
+        z_phys, z_team, z_opp, next_state = self.step_context(
+            h_t, st, voice_film=voice_film, radio_vec=r_t, clock_ratio=clock_ratio
+        )
+        next_state.latched_vis_tokens = next_latched_vis_tokens
+        next_state.latched_vis_valid = next_latched_vis_valid
+        next_state.vis_tick = next_vis_tick
+
+        # Slice 4.2: bounded slow-timescale macro_mingru (fed h_t only)
+        z_macro, next_h_macro = self.step_macro_context(h_t, st, clock_ratio=clock_ratio)
+        if next_h_macro is not None:
+            next_state.h_macro = next_h_macro
+
+        # Phase R4b: D4-equivariant 8x8x4 spatial grid memory step write
+        next_h_spatial_mem: torch.Tensor | None = None
+        if self.use_spatial_mem and self.spatial_mem is not None:
+            rho_sm = self.clock_ratio if clock_ratio is None else float(clock_ratio)
+            prev_sm = (
+                st.h_spatial_mem
+                if st.h_spatial_mem is not None
+                else torch.zeros(
+                    (bsz, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM),
+                    device=self_obs.device,
+                    dtype=torch.float32,
+                )
+            )
+            if (
+                self_obs.device.type == "cpu"
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+            ):
+                sm_mod = self.spatial_mem
+                g_sz = sm_mod.grid_size
+                d_md = sm_mod.mem_dim
+                so_np = self_obs.numpy() if self_obs.dtype == torch.float32 else self_obs.float().numpy()
+                prev_np = prev_sm.numpy() if prev_sm.dtype == torch.float32 else prev_sm.float().numpy()
+                wn_out = sm_mod.write_net(h_t).float().numpy()
+                d_logit_np = sm_mod.decay_logit.detach().float().numpy()
+                gamma_np = (1.0 / (1.0 + np.exp(-np.clip(d_logit_np, -80.0, 80.0)))).astype(np.float32)
+                if rho_sm != 1.0:
+                    gamma_np = np.power(gamma_np, np.float32(rho_sm)).astype(np.float32)
+                from src.macro import _get_c99_fast_lib
+                _c99_lib = _get_c99_fast_lib()
+                if _c99_lib is not None and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu"):
+                    import ctypes
+                    prev_c = np.ascontiguousarray(prev_np, dtype=np.float32)
+                    wn_c = np.ascontiguousarray(wn_out, dtype=np.float32)
+                    g_c = np.ascontiguousarray(gamma_np, dtype=np.float32)
+                    so_c = np.ascontiguousarray(so_np, dtype=np.float32)
+                    out_sm = np.empty_like(prev_c)
+                    _c99_lib.ts_spatial_mem_step_write_cpu(
+                        prev_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        wn_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        int(so_c.shape[1]),
+                        int(bsz),
+                        int(g_sz),
+                        int(d_md),
+                        float(rho_sm),
+                        out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    )
+                    next_h_spatial_mem = torch.from_numpy(out_sm)
+                else:
+                    g_logit = wn_out[:, :d_md]
+                    v_raw = wn_out[:, d_md:]
+                    g_t = (1.0 / (1.0 + np.exp(-np.clip(g_logit, -80.0, 80.0)))).astype(np.float32)
+                    if rho_sm != 1.0:
+                        g_t = (-np.expm1(np.float32(rho_sm) * np.log1p(-np.clip(g_t, 0.0, 1.0 - 1e-7)))).astype(np.float32)
+                    v_t = np.tanh(v_raw).astype(np.float32)
+
+                    ex = np.clip(np.floor(so_np[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                    ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                    c_t = ey * g_sz + ex
+                    alive_np = so_np[:, 8] > np.float32(0.5)
+
+                    out_sm = prev_np * gamma_np[None, None, :]
+                    b_ar = np.arange(bsz, dtype=np.int64)
+                    out_sm[b_ar, c_t, :] = (np.float32(1.0) - g_t) * prev_np[b_ar, c_t, :] + g_t * v_t
+                    if not bool(alive_np.all()):
+                        out_sm[~alive_np] = np.float32(0.0)
+                    next_h_spatial_mem = torch.from_numpy(out_sm)
+            else:
+                next_h_spatial_mem = self.spatial_mem.step_write(h_t, self_obs, prev_sm, clock_ratio=rho_sm)
+            next_state.h_spatial_mem = next_h_spatial_mem
+
+        # Slice 4.3b: 1 Hz 4-bit Macro VQ-Radio receive & transmit
+        mr_t = macro_radio_vec
+        if (
+            mr_t is None
+            and self.use_macro_radio
+            and self.macro_radio is not None
+            and macro_radio_prev_emb is not None
+            and macro_radio_prev_code is not None
+            and macro_radio_mask is not None
+        ):
+            mr_t = self.macro_radio.receive(macro_radio_prev_emb, macro_radio_prev_code, macro_radio_mask)
+
+        # Slice 4.3a: captain-correlated SMDP Macro Manager on team-visible triggers
+        active_opt: torch.Tensor | None = macro_option
+        macro_logp: torch.Tensor | None = None
+        macro_triggered: torch.Tensor | None = None
+        macro_switched: torch.Tensor | None = None
+        macro_cap_feat: torch.Tensor | None = None
+        if self.use_macro_manager and self.macro_manager is not None:
+            ts = int(team_size) if (team_size is not None and int(team_size) > 0 and bsz % int(team_size) == 0) else bsz
+            e_sz = max(1, bsz // max(ts, 1))
+            so_team = self_obs.view(e_sz, ts, -1)
+            alive_team = so_team[..., 8] > 0.5
+            armed_a_env = (so_team[..., 23] > 0.5).any(dim=1)
+            armed_b_env = (so_team[..., 24] > 0.5).any(dim=1)
+            cur_armed_env = armed_a_env.long() + armed_b_env.long() * 2
+            cur_alive_env = alive_team.sum(dim=1).long()
+            has_prev_env = st.has_prev.view(e_sz, ts)[:, 0]
+            prev_opt_env = (
+                st.macro_option.view(e_sz, ts)[:, 0]
+                if st.macro_option is not None
+                else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
+            )
+            prev_timer_env = (
+                st.macro_timer.view(e_sz, ts)[:, 0]
+                if st.macro_timer is not None
+                else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
+            )
+            prev_armed_env = (
+                st.macro_prev_armed.view(e_sz, ts)[:, 0]
+                if st.macro_prev_armed is not None
+                else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
+            )
+            prev_alive_env = (
+                st.macro_prev_alive.view(e_sz, ts)[:, 0]
+                if st.macro_prev_alive is not None
+                else cur_alive_env
+            )
+
+            if active_opt is None:
+                any_alive_env = cur_alive_env > 0
+                trig_env = (
+                    compute_macro_triggers(
+                        has_prev_env,
+                        prev_timer_env,
+                        prev_armed_env,
+                        cur_armed_env,
+                        prev_alive_env,
+                        cur_alive_env,
+                        interval=MACRO_DECISION_INTERVAL,
+                    )
+                    & any_alive_env
+                )
+                macro_triggered = trig_env
+                use_cpu_eager_skip = (self_obs.device.type == "cpu") and (not torch.compiler.is_compiling())
+                if (not use_cpu_eager_skip) or bool(trig_env.any()):
+                    mgr_parts = [h_t]
+                    if self.use_macro_mingru:
+                        mgr_parts.append(
+                            z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
+                        )
+                    if self.use_macro_radio:
+                        mgr_parts.append(
+                            mr_t if mr_t is not None else h_t.new_zeros((bsz, MACRO_RADIO_DIM))
+                        )
+                    mgr_feat = torch.cat(mgr_parts, dim=-1).view(e_sz, ts, -1)
+                    is_red_env = (so_team[..., 9] > 0.5).any(dim=1)
+                    opt_env, macro_logp, macro_cap_feat, macro_switched = self.macro_manager.select_team_options(
+                        mgr_feat,
+                        alive_team,
+                        is_red_env,
+                        trig_env,
+                        prev_opt_env,
+                        deterministic=deterministic_macro,
+                        temperature=macro_temperature,
+                    )
+                    # Only count a switch after t == 0 (t == 0 is initial selection, not a mid-episode switch)
+                    macro_switched = macro_switched & has_prev_env
+                    active_opt = opt_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz)
+                    next_timer_env = torch.where(
+                        trig_env,
+                        torch.ones_like(prev_timer_env),
+                        torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env),
+                    )
+                    next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
+                    next_state.macro_option = active_opt.detach()
+                    next_state.macro_timer = next_timer_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                    next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                    next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                else:
+                    # Eager CPU fast path (39/40 non-decision ticks): hold latched option with zero manager forward!
+                    if (
+                        st.macro_option is not None
+                        and st.macro_timer is not None
+                        and st.macro_prev_armed is not None
+                        and st.macro_prev_alive is not None
+                        and bool(any_alive_env.all())
+                    ):
+                        active_opt = st.macro_option
+                        next_state.macro_option = st.macro_option
+                        next_state.macro_timer = st.macro_timer + 1
+                        # Since trig_env is False and any_alive_env is True, cur_armed_env == prev_armed_env
+                        next_state.macro_prev_armed = st.macro_prev_armed
+                        next_state.macro_prev_alive = (
+                            st.macro_prev_alive
+                            if bool((cur_alive_env == prev_alive_env).all())
+                            else cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                        )
+                    else:
+                        active_opt = (
+                            st.macro_option
+                            if st.macro_option is not None
+                            else prev_opt_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz)
+                        )
+                        next_timer_env = torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env)
+                        next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
+                        next_state.macro_option = active_opt.detach()
+                        next_state.macro_timer = next_timer_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                        next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                        next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+            else:
+                any_alive_env = cur_alive_env > 0
+                next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
+                next_state.macro_option = active_opt.long().detach()
+                next_state.macro_timer = (
+                    torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env)
+                    .unsqueeze(1)
+                    .expand(e_sz, ts)
+                    .reshape(bsz)
+                    .detach()
+                )
+                next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+
+        # Phase R4: D4-equivariant 4x4 geometry-derived Subgoal Hierarchy
+        sg_compass: torch.Tensor | None = None
+        sg_d_raw: torch.Tensor | None = None
+        sg_id_out: torch.Tensor | None = None
+        sg_valid_out: torch.Tensor | None = None
+        sg_trig_out: torch.Tensor | None = None
+        sg_switched_out: torch.Tensor | None = None
+        sg_lp_out: torch.Tensor | None = None
+        sg_region_feats_out: torch.Tensor | None = None
+        sg_region_valid_out: torch.Tensor | None = None
+        sg_feat_out: torch.Tensor | None = None
+        if (
+            self.use_subgoal_hierarchy
+            and self.subgoal_manager is not None
+            and region_bfs is not None
+            and region_static_feats is not None
+        ):
+            dev = self_obs.device
+            if team_size is not None and int(team_size) > 0 and bsz % int(team_size) == 0:
+                ts_sg = int(team_size)
+            elif region_bfs.shape[0] > 0 and bsz % int(region_bfs.shape[0]) == 0:
+                ts_sg = max(1, bsz // int(region_bfs.shape[0]))
+            else:
+                ts_sg = max(1, bsz)
+
+            use_cpu_sg_fast = (
+                (not return_subgoal_extras)
+                and (dev.type == "cpu")
+                and (region_bfs.device.type == "cpu")
+                and (region_static_feats.device.type == "cpu")
+                and (not torch.is_grad_enabled())
+                and (not torch.compiler.is_compiling())
+            )
+            if use_cpu_sg_fast:
+                so_np = self_obs.numpy() if self_obs.dtype == torch.float32 else self_obs.float().numpy()
+                bfs_np = region_bfs.numpy()
+                rfeats_np = (
+                    region_static_feats.numpy()
+                    if region_static_feats.dtype == torch.float32
+                    else region_static_feats.float().numpy()
+                )
+                ar_np = np.arange(bsz, dtype=np.int64)
+                env_np = (
+                    stream_env_idx.detach().cpu().numpy().astype(np.int64, copy=False).reshape(bsz)
+                    if stream_env_idx is not None
+                    else (ar_np // ts_sg)
+                )
+                slots_np = ar_np % ts_sg
+                alive_np = so_np[:, 8] > np.float32(0.5)
+                cur_armed_np = (so_np[:, 23] > np.float32(0.5)).astype(np.int64) + (
+                    so_np[:, 24] > np.float32(0.5)
+                ).astype(np.int64) * 2
+                prev_sg_np = st.subgoal_id.numpy() if st.subgoal_id is not None else np.zeros(bsz, dtype=np.int64)
+                prev_tk_np = st.subgoal_tick.numpy() if st.subgoal_tick is not None else np.zeros(bsz, dtype=np.int64)
+                prev_v_np = st.subgoal_valid.numpy() if st.subgoal_valid is not None else np.zeros(bsz, dtype=np.bool_)
+                prev_arm_np = (
+                    st.subgoal_prev_armed.numpy()
+                    if st.subgoal_prev_armed is not None
+                    else np.zeros(bsz, dtype=np.int64)
+                )
+
+                k_int = max(1, int(self.subgoal_interval))
+                phase_np = slots_np % k_int
+                trig_np = alive_np & (
+                    ((prev_tk_np % k_int) == phase_np)
+                    | ((cur_armed_np != prev_arm_np) & prev_v_np)
+                    | ((prev_tk_np >= k_int) & (~prev_v_np))
+                )
+
+                trig_rows = np.flatnonzero(trig_np)
+                if trig_rows.size > 0:
+                    new_sg_np = prev_sg_np.copy()
+                    new_v_np = prev_v_np.copy()
+                    sg_sw_np = np.zeros(bsz, dtype=np.bool_)
+                    slam_sub = (
+                        (slam_obs.numpy() if slam_obs.dtype == torch.float32 else slam_obs.float().numpy())[trig_rows]
+                        if slam_obs is not None
+                        else None
+                    )
+                    smem_sub = (
+                        (
+                            next_h_spatial_mem.numpy()
+                            if next_h_spatial_mem.dtype == torch.float32
+                            else next_h_spatial_mem.float().numpy()
+                        )[trig_rows]
+                        if next_h_spatial_mem is not None
+                        else None
+                    )
+                    rf_sub_np, rv_sub_np = _build_region_pointer_feats_subset_np(
+                        so_np[trig_rows],
+                        bfs_np,
+                        rfeats_np,
+                        env_np[trig_rows],
+                        prev_sg_np[trig_rows],
+                        prev_v_np[trig_rows],
+                        slam_sub,
+                        smem_sub,
+                    )
+                    t_idx_t = torch.from_numpy(trig_rows)
+                    sg_parts_t = [h_t.index_select(0, t_idx_t)]
+                    if self.use_macro_mingru:
+                        sg_parts_t.append(
+                            z_macro.index_select(0, t_idx_t)
+                            if z_macro is not None
+                            else h_t.new_zeros((trig_rows.size, self.macro_dim))
+                        )
+                    if self.use_macro_radio:
+                        sg_parts_t.append(
+                            mr_t.index_select(0, t_idx_t)
+                            if mr_t is not None
+                            else h_t.new_zeros((trig_rows.size, MACRO_RADIO_DIM))
+                        )
+                    mf_sub = torch.cat(sg_parts_t, dim=-1) if len(sg_parts_t) > 1 else sg_parts_t[0]
+                    rf_sub_t = torch.from_numpy(rf_sub_np)
+                    rv_sub_t = torch.from_numpy(rv_sub_np)
+                    has_any_t = rv_sub_t.any(dim=-1)
+                    eff_mask_t = torch.where(has_any_t.unsqueeze(-1), rv_sub_t, torch.ones_like(rv_sub_t))
+                    logits_t = self.subgoal_manager.masked_logits(mf_sub, rf_sub_t, rv_sub_t).float()
+                    if subgoal_temperature != 1.0:
+                        logits_t = logits_t * (1.0 / max(float(subgoal_temperature), 1e-3))
+                    if deterministic_subgoal:
+                        chosen_t = logits_t.masked_fill(~eff_mask_t, float("-inf")).argmax(dim=-1)
+                    else:
+                        q_sg = torch.empty_like(logits_t).exponential_()
+                        chosen_t = (logits_t - q_sg.clamp_min(1e-30).log()).masked_fill(
+                            ~eff_mask_t, float("-inf")
+                        ).argmax(dim=-1)
+                    ch_np = chosen_t.numpy()
+                    ha_np = has_any_t.numpy()
+                    new_sg_np[trig_rows] = np.where(ha_np, ch_np, prev_sg_np[trig_rows])
+                    new_v_np[trig_rows] = ha_np
+                    sg_sw_np[trig_rows] = ha_np & prev_v_np[trig_rows] & (ch_np != prev_sg_np[trig_rows])
+                    new_sg = torch.from_numpy(new_sg_np)
+                    new_sg_valid = torch.from_numpy(new_v_np)
+                    sg_switched = torch.from_numpy(sg_sw_np)
+                else:
+                    new_sg_np = prev_sg_np
+                    new_v_np = prev_v_np
+                    new_sg = st.subgoal_id if st.subgoal_id is not None else torch.from_numpy(new_sg_np)
+                    new_sg_valid = st.subgoal_valid if st.subgoal_valid is not None else torch.from_numpy(new_v_np)
+                    sg_switched = torch.zeros((bsz,), dtype=torch.bool)
+
+                sg_c_np, sg_d_np = _query_subgoal_compass_np(so_np, bfs_np, env_np, new_sg_np, new_v_np)
+                sg_trig = torch.from_numpy(trig_np)
+                sg_lp = torch.zeros((bsz,), dtype=torch.float32)
+                sg_compass = torch.from_numpy(sg_c_np)
+                sg_d_raw = torch.from_numpy(sg_d_np)
+                region_feats = None
+                region_valid = None
+                mgr_feat_sg = None
+
+                next_state.subgoal_id = new_sg
+                next_state.subgoal_tick = torch.from_numpy(prev_tk_np + 1)
+                next_state.subgoal_valid = new_sg_valid
+                next_state.subgoal_prev_armed = (
+                    st.subgoal_prev_armed
+                    if (st.subgoal_prev_armed is not None and bool(np.array_equal(cur_armed_np, prev_arm_np)))
+                    else torch.from_numpy(cur_armed_np)
+                )
+
+                sg_id_out = new_sg
+                sg_valid_out = new_sg_valid
+                sg_trig_out = sg_trig
+                sg_switched_out = sg_switched
+                sg_lp_out = sg_lp
+                sg_region_feats_out = region_feats
+                sg_region_valid_out = region_valid
+                sg_feat_out = mgr_feat_sg
+            else:
+                ar_b = torch.arange(bsz, device=dev, dtype=torch.long)
+                if stream_env_idx is not None:
+                    env_idx = stream_env_idx.to(device=dev, dtype=torch.long).reshape(bsz)
+                else:
+                    env_idx = ar_b // ts_sg
+                agent_slots = ar_b % ts_sg
+
+                so_f = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
+                pos_xy = so_f[..., 0:2] * float(MAP_W)
+                aim_cos = so_f[..., 4]
+                aim_sin = so_f[..., 5]
+                alive_b = so_f[..., 8] > 0.5
+                armed_a_b = so_f[..., 23] > 0.5
+                armed_b_b = so_f[..., 24] > 0.5
+                cur_armed = armed_a_b.long() + armed_b_b.long() * 2
+
+                prev_sg_id = (
+                    st.subgoal_id
+                    if st.subgoal_id is not None
+                    else torch.zeros((bsz,), device=dev, dtype=torch.long)
+                )
+                prev_sg_tick = (
+                    st.subgoal_tick
+                    if st.subgoal_tick is not None
+                    else torch.zeros((bsz,), device=dev, dtype=torch.long)
+                )
+                prev_sg_valid = (
+                    st.subgoal_valid
+                    if st.subgoal_valid is not None
+                    else torch.zeros((bsz,), device=dev, dtype=torch.bool)
+                )
+                prev_sg_armed = (
+                    st.subgoal_prev_armed
+                    if st.subgoal_prev_armed is not None
+                    else torch.zeros((bsz,), device=dev, dtype=torch.long)
+                )
+
+                sg_trig = compute_subgoal_triggers(
+                    prev_sg_tick,
+                    alive_b,
+                    prev_sg_armed,
+                    cur_armed,
+                    prev_sg_valid,
+                    agent_slots,
+                    interval=self.subgoal_interval,
+                )
+
+                region_dists, region_valid = query_all_region_dists_torch(
+                    pos_xy, alive_b, region_bfs, env_idx
+                )
+                region_feats = build_region_pointer_feats_torch(
+                    self_obs,
+                    region_static_feats,
+                    region_dists,
+                    prev_sg_id,
+                    prev_sg_valid,
+                    env_idx,
+                    slam_obs=slam_obs,
+                    spatial_mem=next_h_spatial_mem,
+                )
+                sg_parts = [h_t]
+                if self.use_macro_mingru:
+                    sg_parts.append(
+                        z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
+                    )
+                if self.use_macro_radio:
+                    sg_parts.append(
+                        mr_t if mr_t is not None else h_t.new_zeros((bsz, MACRO_RADIO_DIM))
+                    )
+                mgr_feat_sg = torch.cat(sg_parts, dim=-1) if len(sg_parts) > 1 else h_t
+                # SubgoalManager.select_subgoals returns (new_subgoal, new_valid, logp, switched)
+                new_sg, new_sg_valid, sg_lp, sg_switched = self.subgoal_manager.select_subgoals(
+                    mgr_feat_sg,
+                    region_feats,
+                    region_valid,
+                    sg_trig,
+                    prev_sg_id,
+                    prev_sg_valid,
+                    deterministic=deterministic_subgoal,
+                    temperature=subgoal_temperature,
+                )
+
+                sg_compass, sg_d_raw = query_subgoal_compass_torch(
+                    pos_xy, aim_cos, aim_sin, alive_b, region_bfs, env_idx, new_sg, new_sg_valid
+                )
+                next_state.subgoal_id = new_sg.detach()
+                next_state.subgoal_tick = (prev_sg_tick + 1).detach()
+                next_state.subgoal_valid = new_sg_valid.detach()
+                next_state.subgoal_prev_armed = cur_armed.detach()
+
+                sg_id_out = new_sg
+                sg_valid_out = new_sg_valid
+                sg_trig_out = sg_trig
+                sg_switched_out = sg_switched
+                sg_lp_out = sg_lp
+                sg_region_feats_out = region_feats
+                sg_region_valid_out = region_valid
+                sg_feat_out = mgr_feat_sg
+
+        callout_logits: torch.Tensor | None = None
+        if self.use_callout_head and self.callout_head is not None:
+            move_logits, aim_logits, stance_logits, callout_logits = self.actor_logits(
+                h_t,
+                z_phys,
+                z_team,
+                z_opp,
+                voice_film=voice_film,
+                self_obs=self_obs,
+                rule_card=rule_card,
+                nav_obs=nav_obs,
+                stance_mask=stance_mask,
+                raw_stance_logits=raw_stance_logits,
+                move_mask=move_mask,
+                raw_move_logits=raw_move_logits,
+                z_macro=z_macro,
+                macro_option=active_opt,
+                macro_radio_vec=mr_t,
+                slam_obs=slam_obs,
+                spatial_mem=next_h_spatial_mem,
+                subgoal_compass=sg_compass,
+                prev_act=(
+                    st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
+                    if self.use_dir_move_head
+                    else None
+                ),
+                ammo_cqb=ammo_cqb,
+                callout_mask=callout_mask,
+                raw_callout_logits=raw_callout_logits,
+                return_callout=True,
+            )
+        else:
+            move_logits, aim_logits, stance_logits = self.actor_logits(
+                h_t,
+                z_phys,
+                z_team,
+                z_opp,
+                voice_film=voice_film,
+                self_obs=self_obs,
+                rule_card=rule_card,
+                nav_obs=nav_obs,
+                stance_mask=stance_mask,
+                raw_stance_logits=raw_stance_logits,
+                move_mask=move_mask,
+                raw_move_logits=raw_move_logits,
+                z_macro=z_macro,
+                macro_option=active_opt,
+                macro_radio_vec=mr_t,
+                slam_obs=slam_obs,
+                spatial_mem=next_h_spatial_mem,
+                subgoal_compass=sg_compass,
+                prev_act=(
+                    st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
+                    if self.use_dir_move_head
+                    else None
+                ),
+                ammo_cqb=ammo_cqb,
+            )
+
+        out: dict[str, Any] = {
+            "h_t": h_t,
+            "z_phys": z_phys,
+            "z_team": z_team,
+            "z_opp": z_opp,
+            "move_logits": move_logits,
+            "aim_logits": aim_logits,
+            "stance_logits": stance_logits,
+            "act_logits": stance_logits,
+            "state": next_state,
+            "hidden": next_state,
+        }
+        if callout_logits is not None:
+            out["callout_logits"] = callout_logits
+        if next_h_spatial_mem is not None:
+            out["spatial_mem"] = next_h_spatial_mem
+        if z_macro is not None:
+            out["z_macro"] = z_macro
+        if active_opt is not None:
+            out["macro_option"] = active_opt
+        if macro_logp is not None:
+            out["macro_log_prob"] = macro_logp
+        if macro_triggered is not None:
+            out["macro_triggered"] = macro_triggered
+        if macro_switched is not None:
+            out["macro_switched"] = macro_switched
+        if macro_cap_feat is not None:
+            out["macro_feat"] = macro_cap_feat
+        if sg_id_out is not None:
+            out["subgoal_id"] = sg_id_out
+            out["subgoal_valid"] = sg_valid_out
+            out["subgoal_triggered"] = sg_trig_out
+            out["subgoal_switched"] = sg_switched_out
+            out["subgoal_log_prob"] = sg_lp_out
+            out["subgoal_compass"] = sg_compass
+            out["subgoal_d_raw"] = sg_d_raw
+            if sg_region_feats_out is not None:
+                out["subgoal_region_feats"] = sg_region_feats_out
+            if sg_region_valid_out is not None:
+                out["subgoal_region_valid"] = sg_region_valid_out
+            if sg_feat_out is not None:
+                out["subgoal_feat"] = sg_feat_out
+        if self.use_macro_radio and self.macro_radio is not None:
+            if not skip_macro_radio_tx:
+                mr_tx_in = (
+                    torch.cat([h_t, z_macro], dim=-1)
+                    if (self.use_macro_mingru and z_macro is not None)
+                    else (torch.cat([h_t, h_t.new_zeros((bsz, self.macro_dim))], dim=-1) if self.use_macro_mingru else h_t)
+                )
+                mr_tx = self.macro_radio.transmit(mr_tx_in)
+                out["macro_radio_code_ids"] = mr_tx["code_ids"]
+                out["macro_radio_z_q"] = mr_tx["z_q"]
+                out["macro_radio_z_e"] = mr_tx["z_e"]
+                out["macro_radio_z_q_hard"] = mr_tx["z_q_hard"]
+            if mr_t is not None:
+                out["macro_radio_vec"] = mr_t
+        if self.use_vq_radio and self.vq_radio is not None:
+            tx_out = self.vq_radio.transmit(h_t, z_team)
+            out["radio_code_ids"] = tx_out["code_ids"]
+            out["radio_z_q"] = tx_out["z_q"]
+            out["radio_z_e"] = tx_out["z_e"]
+            out["radio_dists_sq"] = tx_out["dists_sq"]
+            if r_t is not None:
+                out["radio_vec"] = r_t
+        if return_beliefs:
+            out["belief_ghosts"] = self.jepa.predict_belief_ghosts(z_opp, h_t)
+        return out
+
+    @torch.no_grad()
+    def act(
+        self,
+        self_obs: torch.Tensor,
+        ray_obs: torch.Tensor,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        rule_card: torch.Tensor,
+        state: AgentState | None = None,
+        hidden: AgentState | None = None,
+        deterministic: bool = False,
+        return_beliefs: bool = False,
+        voice_film: VoiceFiLMParams | None = None,
+        radio_prev_emb: torch.Tensor | None = None,
+        radio_mask: torch.Tensor | None = None,
+        radio_vec: torch.Tensor | None = None,
+        nav_obs: torch.Tensor | None = None,
+        temperature: float = 1.0,
+        macro_option: torch.Tensor | None = None,
+        macro_radio_vec: torch.Tensor | None = None,
+        macro_radio_prev_emb: torch.Tensor | None = None,
+        macro_radio_prev_code: torch.Tensor | None = None,
+        macro_radio_mask: torch.Tensor | None = None,
+        team_size: int | None = None,
+        skip_macro_radio_tx: bool = False,
+        extra_stems: Mapping[str, torch.Tensor] | None = None,
+        visual_tokens: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
+        drop_base_stems: Sequence[str] | Mapping[str, torch.Tensor] | None = None,
+        clock_ratio: float | None = None,
+        audio_obs: torch.Tensor | None = None,
+        vis_obs: torch.Tensor | None = None,
+        vis_agent_slots: torch.Tensor | None = None,
+        return_log_prob: bool = True,
+        slam_obs: torch.Tensor | None = None,
+        region_bfs: torch.Tensor | None = None,
+        region_static_feats: torch.Tensor | None = None,
+        stream_env_idx: torch.Tensor | None = None,
+        return_subgoal_extras: bool | None = None,
+        ammo_cqb: bool | None = None,
+        callout_mask: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Fast inference step returning sampled/greedy factored actions, log_prob, and updated state."""
+        if self.use_stance_mask:
+            if self.num_stance_acts == NUM_STANCE_ACTS and ammo_cqb is None:
+                sm = compute_stance_mask(self_obs, rule_card)
+            else:
+                sm = compute_stance_mask(
+                    self_obs,
+                    rule_card,
+                    num_stance_acts=self.num_stance_acts,
+                    ammo_cqb=ammo_cqb,
+                    dynamic_movement=self.env_dynamic_movement,
+                )
+        else:
+            sm = None
+        mm = (
+            compute_move_mask(nav_obs, rule_card)
+            if (self.use_move_mask and self.ego_move_frame and nav_obs is not None)
+            else None
+        )
+        out = self.forward(
+            self_obs,
+            ray_obs,
+            tokens,
+            token_mask,
+            rule_card,
+            state=state,
+            hidden=hidden,
+            return_beliefs=return_beliefs,
+            voice_film=voice_film,
+            radio_prev_emb=radio_prev_emb,
+            radio_mask=radio_mask,
+            radio_vec=radio_vec,
+            nav_obs=nav_obs,
+            macro_option=macro_option,
+            macro_radio_vec=macro_radio_vec,
+            macro_radio_prev_emb=macro_radio_prev_emb,
+            macro_radio_prev_code=macro_radio_prev_code,
+            macro_radio_mask=macro_radio_mask,
+            team_size=team_size,
+            deterministic_macro=deterministic,
+            macro_temperature=temperature,
+            skip_macro_radio_tx=skip_macro_radio_tx,
+            extra_stems=extra_stems,
+            visual_tokens=visual_tokens,
+            visual_mask=visual_mask,
+            drop_base_stems=drop_base_stems,
+            clock_ratio=clock_ratio,
+            audio_obs=audio_obs,
+            vis_obs=vis_obs,
+            vis_agent_slots=vis_agent_slots,
+            stance_mask=sm,
+            raw_stance_logits=(temperature != 1.0),
+            slam_obs=slam_obs,
+            region_bfs=region_bfs,
+            region_static_feats=region_static_feats,
+            stream_env_idx=stream_env_idx,
+            deterministic_subgoal=deterministic,
+            subgoal_temperature=temperature,
+            return_subgoal_extras=(return_log_prob if return_subgoal_extras is None else bool(return_subgoal_extras)),
+            move_mask=mm,
+            raw_move_logits=(temperature != 1.0),
+            ammo_cqb=ammo_cqb,
+            callout_mask=callout_mask,
+            raw_callout_logits=(temperature != 1.0),
+        )
+        m_raw = out["move_logits"]
+        a_raw = out["aim_logits"]
+        s_raw = out["stance_logits"]
+        m_logits_f = m_raw if m_raw.dtype == torch.float32 else m_raw.float()
+        a_logits_f = a_raw if a_raw.dtype == torch.float32 else a_raw.float()
+        s_logits_f = s_raw if s_raw.dtype == torch.float32 else s_raw.float()
+        c_raw = out.get("callout_logits")
+        c_logits_f: torch.Tensor | None = None
+        cm: torch.Tensor | None = None
+        if c_raw is not None:
+            c_logits_f = c_raw if c_raw.dtype == torch.float32 else c_raw.float()
+            cm = _resolve_callout_mask(c_logits_f, callout_mask, self_obs)
+        if temperature != 1.0:
+            inv_t = 1.0 / max(float(temperature), 1e-3)
+            m_logits_f = m_logits_f * inv_t
+            a_logits_f = a_logits_f * inv_t
+            s_logits_f = s_logits_f * inv_t
+            if mm is not None:
+                m_logits_f = apply_move_mask(m_logits_f, mm)
+                out["move_logits"] = apply_move_mask(out["move_logits"], mm)
+            if sm is not None:
+                s_logits_f = apply_stance_mask(s_logits_f, sm)
+                masked_raw_s = apply_stance_mask(out["stance_logits"], sm)
+                out["stance_logits"] = masked_raw_s
+                out["act_logits"] = masked_raw_s
+            if c_logits_f is not None and cm is not None:
+                c_logits_f = apply_callout_mask(c_logits_f * inv_t, cm)
+                out["callout_logits"] = apply_callout_mask(out["callout_logits"], cm)
+
+        callout: torch.Tensor | None = None
+        if deterministic:
+            m_det = m_logits_f.masked_fill(~mm.bool(), float("-inf")) if mm is not None else m_logits_f
+            move = m_det.argmax(dim=-1)
+            aim = a_logits_f.argmax(dim=-1)
+            stance = s_logits_f.argmax(dim=-1)
+            if c_logits_f is not None:
+                c_det = c_logits_f.masked_fill(~cm.bool(), float("-inf")) if cm is not None else c_logits_f
+                callout = c_det.argmax(dim=-1)
+        else:
+            # Fused fp32 Gumbel-Max sampling (exact Categorical without Distribution overhead).
+            q_m = torch.empty_like(m_logits_f).exponential_()
+            m_gumbel = apply_move_mask(m_logits_f - q_m.clamp_min(1e-30).log(), mm)
+            move = m_gumbel.argmax(dim=-1)
+            q_a = torch.empty_like(a_logits_f).exponential_()
+            aim = (a_logits_f - q_a.clamp_min(1e-30).log()).argmax(dim=-1)
+            q_s = torch.empty_like(s_logits_f).exponential_()
+            s_gumbel = s_logits_f - q_s.clamp_min(1e-30).log()
+            if sm is not None:
+                s_gumbel = apply_stance_mask(s_gumbel, sm)
+            stance = s_gumbel.argmax(dim=-1)
+            if c_logits_f is not None:
+                q_c = torch.empty_like(c_logits_f).exponential_()
+                c_gumbel = apply_callout_mask(c_logits_f - q_c.clamp_min(1e-30).log(), cm)
+                callout = c_gumbel.argmax(dim=-1)
+
+        if return_log_prob:
+            lp_m = F.log_softmax(m_logits_f, dim=-1)
+            lp_a = F.log_softmax(a_logits_f, dim=-1)
+            lp_s = F.log_softmax(s_logits_f, dim=-1)
+            log_prob = (
+                lp_m.gather(-1, move.unsqueeze(-1)).squeeze(-1)
+                + lp_a.gather(-1, aim.unsqueeze(-1)).squeeze(-1)
+                + lp_s.gather(-1, stance.unsqueeze(-1)).squeeze(-1)
+            )
+            if c_logits_f is not None and callout is not None and cm is not None:
+                lp_c, _ = self.callout_log_prob_and_entropy(c_logits_f, callout, callout_mask=cm)
+                log_prob = log_prob + lp_c
+        else:
+            log_prob = torch.zeros((self_obs.shape[0],), device=self_obs.device, dtype=torch.float32)
+
+        # Record taken action into next_state.prev_act via a single scatter (or lean CPU NumPy fill).
+        bsz_a = self_obs.shape[0]
+        if (
+            self_obs.device.type == "cpu"
+            and self_obs.dtype == torch.float32
+            and not torch.compiler.is_compiling()
+        ):
+            m_np = move.numpy()
+            a_np = aim.numpy()
+            s_np = stance.numpy()
+            pa_np = np.zeros((bsz_a, ACTION_OH_DIM), dtype=np.float32)
+            ar_np = np.arange(bsz_a, dtype=np.int64)
+            pa_np[ar_np, m_np] = 1.0
+            if self.num_aim_deltas == NUM_AIM_DELTAS:
+                pa_np[ar_np, a_np + NUM_MOVE_DIRS] = 1.0
+            else:
+                pa_np[:, NUM_MOVE_DIRS : NUM_MOVE_DIRS + NUM_AIM_DELTAS] = _AIM_BARY_NP[
+                    np.clip(a_np, 0, NUM_AIM_DELTAS_FINE - 1)
+                ]
+            s_off = NUM_MOVE_DIRS + NUM_AIM_DELTAS
+            if self.num_stance_acts == NUM_STANCE_ACTS:
+                pa_np[ar_np, s_np + s_off] = 1.0
+            else:
+                pa_np[:, s_off : s_off + NUM_STANCE_ACTS] = _STANCE_OH_NP[
+                    np.clip(s_np, 0, NUM_STANCE_ACTS_DYN - 1)
+                ]
+            prev_act = torch.from_numpy(pa_np)
+            sim_move = (
+                torch.from_numpy(np.where(m_np > 0, m_np | MOVE_EGO_FLAG, m_np))
+                if self.ego_move_frame
+                else move
+            )
+        else:
+            prev_act = self_obs.new_zeros((bsz_a, ACTION_OH_DIM))
+            m_l = move if move.dtype == torch.long else move.long()
+            a_l = aim if aim.dtype == torch.long else aim.long()
+            s_l = stance if stance.dtype == torch.long else stance.long()
+            # RFC #188: EVADE (7) is fed back as SPRINT, matching _STANCE_OH_NP
+            s_l = torch.where(s_l == NUM_STANCE_ACTS_DYN - 1, torch.ones_like(s_l), s_l)
+            s_off = NUM_MOVE_DIRS + NUM_AIM_DELTAS
+            s_idx = s_l.clamp(0, NUM_STANCE_ACTS - 1) + s_off
+            if self.num_aim_deltas == NUM_AIM_DELTAS:
+                act_idx = torch.stack(
+                    [
+                        m_l,
+                        a_l + NUM_MOVE_DIRS,
+                        s_idx,
+                    ],
+                    dim=1,
+                )
+                if self.num_stance_acts == NUM_STANCE_ACTS:
+                    prev_act.scatter_(1, act_idx, 1.0)
+                else:
+                    s_val = ((s_l >= 0) & (s_l < NUM_STANCE_ACTS)).to(prev_act.dtype)
+                    ones_col = torch.ones_like(s_val)
+                    act_val = torch.stack([ones_col, ones_col, s_val], dim=1)
+                    prev_act.scatter_(1, act_idx, act_val)
+            else:
+                ms_idx = torch.stack(
+                    [
+                        m_l,
+                        s_idx,
+                    ],
+                    dim=1,
+                )
+                if self.num_stance_acts == NUM_STANCE_ACTS:
+                    prev_act.scatter_(1, ms_idx, 1.0)
+                else:
+                    s_val = ((s_l >= 0) & (s_l < NUM_STANCE_ACTS)).to(prev_act.dtype)
+                    ms_val = torch.stack([torch.ones_like(s_val), s_val], dim=1)
+                    prev_act.scatter_(1, ms_idx, ms_val)
+                prev_act[:, NUM_MOVE_DIRS : NUM_MOVE_DIRS + NUM_AIM_DELTAS] = F.embedding(
+                    a_l.clamp(0, NUM_AIM_DELTAS_FINE - 1),
+                    _get_aim_bary_table(prev_act.device, prev_act.dtype),
+                )
+            sim_move = torch.where(move > 0, move | MOVE_EGO_FLAG, move) if self.ego_move_frame else move
+        updated_state = dataclass_replace(out["state"], prev_act=prev_act)
+        out["state"] = updated_state
+        out["hidden"] = updated_state
+        out["move_dir"] = move
+        out["sim_move_dir"] = sim_move
+        out["aim_delta"] = aim
+        out["stance_act"] = stance
+        if callout is not None:
+            out["callout_act"] = callout
+        out["log_prob"] = log_prob
+        return out
+
+    @staticmethod
+    def callout_log_prob_and_entropy(
+        callout_logits: torch.Tensor,
+        callout_act: torch.Tensor,
+        callout_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact fp32 callout log-probability and entropy, strictly zeroed when only SILENT is valid.
+
+        Per Team Communication RFC v7 §6.6, when comms are off (all-silent mask) both log-prob and
+        entropy evaluate to exact ``0.0`` with zero gradient so the head is inert until active.
+        """
+        c_f = callout_logits.float()
+        if callout_mask is not None:
+            cm = _resolve_callout_mask(c_f, callout_mask, None)
+            c_masked = apply_callout_mask(c_f, cm)
+            lp_all = F.log_softmax(c_masked, dim=-1)
+            p_all = lp_all.exp()
+            ent = (-torch.where(cm, p_all * lp_all, torch.zeros_like(p_all)).sum(dim=-1)).clamp_min(0.0)
+            active = cm[..., 1:].any(dim=-1)
+            lp = lp_all.gather(-1, callout_act.long().unsqueeze(-1)).squeeze(-1)
+            zeros = torch.zeros_like(lp)
+            return torch.where(active, lp, zeros), torch.where(active, ent, zeros)
+        lp_all = F.log_softmax(c_f, dim=-1)
+        ent = (-(lp_all.exp() * lp_all).sum(dim=-1)).clamp_min(0.0)
+        lp = lp_all.gather(-1, callout_act.long().unsqueeze(-1)).squeeze(-1)
+        return lp, ent
+
+    @staticmethod
+    def factored_log_prob_and_head_entropies(
+        move_logits: torch.Tensor,
+        aim_logits: torch.Tensor,
+        stance_logits: torch.Tensor,
+        move_dir: torch.Tensor,
+        aim_delta: torch.Tensor,
+        stance_act: torch.Tensor,
+        stance_mask: torch.Tensor | None = None,
+        move_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute exact fp32 factored log-probability and per-head entropies."""
+        if move_mask is not None:
+            mm = move_mask.bool()
+            m_f = apply_move_mask(move_logits.float(), mm)
+            lp_m = F.log_softmax(m_f, dim=-1)
+            p_m = lp_m.exp()
+            ent_m = (-torch.where(mm, p_m * lp_m, torch.zeros_like(p_m)).sum(dim=-1)).clamp_min(0.0)
+        else:
+            lp_m = F.log_softmax(move_logits.float(), dim=-1)
+            ent_m = -(lp_m.exp() * lp_m).sum(dim=-1)
+        lp_a = F.log_softmax(aim_logits.float(), dim=-1)
+        if stance_mask is not None:
+            sm = stance_mask.bool()
+            s_f = apply_stance_mask(stance_logits.float(), sm)
+            lp_s = F.log_softmax(s_f, dim=-1)
+            p_s = lp_s.exp()
+            ent_s = (-torch.where(sm, p_s * lp_s, torch.zeros_like(p_s)).sum(dim=-1)).clamp_min(0.0)
+        else:
+            lp_s = F.log_softmax(stance_logits.float(), dim=-1)
+            ent_s = -(lp_s.exp() * lp_s).sum(dim=-1)
+
+        log_prob = (
+            lp_m.gather(-1, move_dir.long().unsqueeze(-1)).squeeze(-1)
+            + lp_a.gather(-1, aim_delta.long().unsqueeze(-1)).squeeze(-1)
+            + lp_s.gather(-1, stance_act.long().unsqueeze(-1)).squeeze(-1)
+        )
+        ent_a = -(lp_a.exp() * lp_a).sum(dim=-1)
+        return log_prob, ent_m, ent_a, ent_s
+
+    @staticmethod
+    def factored_log_prob_and_entropy(
+        move_logits: torch.Tensor,
+        aim_logits: torch.Tensor,
+        stance_logits: torch.Tensor,
+        move_dir: torch.Tensor,
+        aim_delta: torch.Tensor,
+        stance_act: torch.Tensor,
+        stance_mask: torch.Tensor | None = None,
+        move_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact factored log-probability and total entropy across the 3 action heads."""
+        lp, ent_m, ent_a, ent_s = TactiSwarmAgent.factored_log_prob_and_head_entropies(
+            move_logits,
+            aim_logits,
+            stance_logits,
+            move_dir,
+            aim_delta,
+            stance_act,
+            stance_mask=stance_mask,
+            move_mask=move_mask,
+        )
+        return lp, ent_m + ent_a + ent_s
+
+    def compute_jepa_losses(
+        self,
+        z_seq: torch.Tensor,
+        move_seq: torch.Tensor,
+        aim_seq: torch.Tensor,
+        stance_seq: torch.Tensor,
+        done_seq: torch.Tensor,
+        z_phys_seq: torch.Tensor,
+        z_opp_seq: torch.Tensor,
+        alive_seq: torch.Tensor | None = None,
+        ghost_targets: torch.Tensor | None = None,
+        ghost_valid: torch.Tensor | None = None,
+        horizon: int = 3,
+        tc_sigreg: bool = True,
+        dyn_weight: float = 1.0,
+        sigreg_weight: float = 0.05,
+        belief_weight: float = 0.5,
+    ) -> dict[str, torch.Tensor]:
+        """Compute Mini-JEPA dynamics + SIGReg/TC-LeWM + Belief Ghost supervision losses.
+
+        Args:
+            z_seq: ``(T, B, D)`` sequence of encoded ``h_t`` representations.
+            move_seq, aim_seq, stance_seq: ``(T, B)`` discrete actions.
+            done_seq: ``(T, B)`` bool True when episode terminates after step ``t``.
+            z_phys_seq: ``(T, B, phys_dim)`` physics context sequence.
+            z_opp_seq: ``(T, B, opp_dim)`` opponent context sequence.
+            alive_seq: optional ``(T, B)`` bool mask of active alive agents.
+            ghost_targets: optional ``(T, B, K, 2)`` privileged relative enemy coords in ``[-1, 1]``.
+            ghost_valid: optional ``(T, B, K)`` float/bool mask for present ghost targets.
+        """
+        t_len, bsz, _ = z_seq.shape
+        dtype = z_seq.dtype
+
+        if alive_seq is None:
+            alive_f = torch.ones((t_len, bsz), device=z_seq.device, dtype=dtype)
+        else:
+            alive_f = alive_seq.to(dtype)
+
+        # 1. SIGReg / TC-LeWM anti-collapse regularization.
+        if tc_sigreg:
+            loss_sigreg = tc_sigreg_loss(z_seq, valid_mask=alive_seq)
+        else:
+            z_flat = z_seq.reshape(-1, self.d_model)
+            m_flat = alive_seq.reshape(-1) if alive_seq is not None else None
+            if z_flat.shape[0] > 2048:
+                idx = torch.randperm(z_flat.shape[0], device=z_seq.device)[:2048]
+                z_flat = z_flat[idx]
+                if m_flat is not None:
+                    m_flat = m_flat[idx]
+            loss_sigreg = sigreg_loss(z_flat, valid_mask=m_flat)
+
+        # 2. Multi-step FiLM(z_phys)-conditioned JEPA latent dynamics prediction.
+        act_oh_seq = encode_factored_action(
+            move_seq, aim_seq, stance_seq, dtype=dtype, num_aim_deltas=self.num_aim_deltas
+        )  # (T, B, 21)
+        h = min(max(horizon, 1), max(t_len - 1, 1))
+        loss_dyn = z_seq.new_zeros(())
+        cos_sim = z_seq.new_zeros(())
+
+        if t_len >= 2 and not self.jepa.strip_dyn:
+            n_starts = max(t_len - h, 1)
+            z_pred = z_seq[:n_starts].reshape(-1, self.d_model)
+            z_phys_in = z_phys_seq[:n_starts].reshape(-1, self.phys_dim)
+            valid = alive_f[:n_starts].clone()
+
+            act_dyn_seq = (
+                self.action_encoder(act_oh_seq)
+                if (self.use_world_core and self.action_encoder is not None)
+                else act_oh_seq
+            )
+            act_dyn_dim = act_dyn_seq.shape[-1]
+            weight_sum = 0.0
+            for k in range(h):
+                valid = valid * (~done_seq[k : k + n_starts].bool()).to(dtype) * alive_f[k + 1 : k + 1 + n_starts]
+                mask = valid.reshape(-1)
+                denom = mask.sum().clamp_min(1.0)
+
+                act_k = act_dyn_seq[k : k + n_starts].reshape(-1, act_dyn_dim)
+                if self.use_world_core and self.world_core is not None:
+                    z_pred = self.world_core.predict_next(z_pred, act_k, z_phys=z_phys_in)
+                else:
+                    z_pred = self.jepa.predict_next(z_pred, act_k, z_phys=z_phys_in)
+                z_tgt = z_seq[k + 1 : k + 1 + n_starts].reshape(-1, self.d_model).detach()
+
+                mse_row = (z_pred - z_tgt).pow(2).mean(dim=-1)
+                decay = 0.85**k
+                loss_dyn = loss_dyn + decay * (mse_row * mask).sum() / denom
+                with torch.no_grad():
+                    cos = F.cosine_similarity(z_pred, z_tgt, dim=-1)
+                    cos_sim = cos_sim + (cos * mask).sum() / denom
+                weight_sum += decay
+
+            loss_dyn = loss_dyn / max(weight_sum, 1e-6)
+            cos_sim = cos_sim / max(h, 1)
+
+        # 3. Belief Ghost supervision (privileged hidden enemy coords during training).
+        loss_belief = z_seq.new_zeros(())
+        if (
+            ghost_targets is not None
+            and ghost_valid is not None
+            and belief_weight > 0.0
+            and not self.jepa.strip_ghost
+        ):
+            raw = self.jepa.predict_belief_ghosts_raw(z_opp_seq, z_seq)  # (T, B, K, 3)
+            pred_xy = torch.tanh(raw[..., :2])
+            conf_logits = raw[..., 2]
+
+            gv = ghost_valid.to(dtype)  # (T, B, K)
+            agent_m = alive_f.unsqueeze(-1)  # (T, B, 1)
+            slot_m = agent_m.expand_as(gv)
+
+            bce_all = F.binary_cross_entropy_with_logits(conf_logits, gv, reduction="none")
+            loss_conf = (bce_all * slot_m).sum() / slot_m.sum().clamp_min(1.0)
+
+            coord_m = gv * agent_m
+            coord_err = F.smooth_l1_loss(pred_xy, ghost_targets.to(dtype), reduction="none").mean(dim=-1)
+            loss_coord = (coord_err * coord_m).sum() / coord_m.sum().clamp_min(1.0)
+            loss_belief = loss_conf + 2.0 * loss_coord
+
+        total = dyn_weight * loss_dyn + sigreg_weight * loss_sigreg + belief_weight * loss_belief
+        return {
+            "total": total,
+            "dyn": loss_dyn,
+            "sigreg": loss_sigreg,
+            "belief": loss_belief,
+            "cos_sim": cos_sim,
+        }
+
+    def compute_spatial_wm_losses(
+        self,
+        h_seq: torch.Tensor,
+        z_phys_seq: torch.Tensor,
+        z_opp_seq: torch.Tensor,
+        self_obs_seq: torch.Tensor,
+        move_seq: torch.Tensor,
+        aim_seq: torch.Tensor,
+        stance_seq: torch.Tensor,
+        done_seq: torch.Tensor,
+        alive_seq: torch.Tensor,
+        occ_cell_idx: torch.Tensor,
+        occ_enemy_mask: torch.Tensor,
+        solid_mask: torch.Tensor,
+        clear_fov_mask: torch.Tensor,
+        afford_blocked_8dir: torch.Tensor,
+        in_enemy_los: torch.Tensor,
+        see_enemy_k: torch.Tensor,
+        see_valid_k: torch.Tensor,
+        cell_static_feats: torch.Tensor | None = None,
+        *,
+        occ_weight: float = 0.35,
+        ego_weight: float = 0.30,
+        vis_weight: float = 0.25,
+        fov_mass_weight: float = 8.0,
+        solid_mass_weight: float = 2.5,
+        afford_weight: float = 0.75,
+        h_grad_scale: float = 0.15,
+        ego_move_frame: bool | None = None,
+        slam_obs_seq: torch.Tensor | None = None,
+        spatial_mem_seq: torch.Tensor | None = None,
+        mem_grad_scale: float = 0.75,
+    ) -> dict[str, torch.Tensor]:
+        """Compute Phase R2 training-only spatial world-model losses (branchless, torch.compile-safe).
+
+        All reductions run in fp32 with ``.clamp_min(1.0)`` denominators for AMP & empty-mask safety.
+        ``h_grad_scale`` bounds auxiliary gradients back into shared PPO backbone ``(h_seq, z_opp_seq)``
+        while preserving full ``1.0`` gradients into ``spatial_wm`` and ``phys_mingru`` (``z_phys_seq``).
+        """
+        zero_f = h_seq.new_zeros((), dtype=torch.float32)
+        if self.spatial_wm is None:
+            return {"total": zero_f, "occ": zero_f, "ego": zero_f, "vis": zero_f}
+
+        t_len = h_seq.shape[0]
+        alive_f = alive_seq.to(torch.float32)
+        alive_denom = alive_f.sum().clamp_min(1.0)
+        done_b = done_seq.bool()
+
+        # Scale auxiliary gradient into shared PPO backbone (h_seq, z_opp_seq); keep full 1.0 into z_phys_seq
+        gs = float(h_grad_scale)
+        if gs >= 1.0:
+            h_in = h_seq
+            z_opp_in = z_opp_seq
+        elif gs <= 0.0:
+            h_in = h_seq.detach()
+            z_opp_in = z_opp_seq.detach()
+        else:
+            h_in = h_seq * gs + h_seq.detach() * (1.0 - gs)
+            z_opp_in = z_opp_seq * gs + z_opp_seq.detach() * (1.0 - gs)
+
+        if spatial_mem_seq is not None:
+            mgs = float(mem_grad_scale)
+            if mgs >= 1.0:
+                mem_in: torch.Tensor | None = spatial_mem_seq
+            elif mgs <= 0.0:
+                mem_in = spatial_mem_seq.detach()
+            else:
+                mem_in = spatial_mem_seq * mgs + spatial_mem_seq.detach() * (1.0 - mgs)
+        else:
+            mem_in = None
+
+        # --- 1. Unmasked D4-Isotropic Occupancy Belief CE + Impossible-Mass Barrier + P(M > 0) ---
+        occ_logits, occ_any_logit = self.spatial_wm.predict_occupancy_logits(
+            h_in,
+            z_opp_in,
+            self_obs=self_obs_seq,
+            cell_static_feats=cell_static_feats,
+            slam_obs=slam_obs_seq,
+            spatial_mem=mem_in,
+        )
+        occ_logits_f = occ_logits.float()
+        log_probs = F.log_softmax(occ_logits_f, dim=-1)
+        probs = log_probs.exp()
+
+        gathered_lp = torch.gather(log_probs, dim=-1, index=occ_cell_idx.long())  # (T, B, ts)
+        m_occ = occ_enemy_mask.to(torch.float32)
+        n_occ = m_occ.sum(dim=-1)  # (T, B)
+        has_occ = (n_occ > 0.5).to(torch.float32)
+        occ_valid = alive_f * has_occ
+        nll_tb = -(gathered_lp * m_occ).sum(dim=-1) / n_occ.clamp_min(1.0)
+        loss_occ_ce = (nll_tb * occ_valid).sum() / occ_valid.sum().clamp_min(1.0)
+
+        solid_b = solid_mask.bool()
+        fov_b = clear_fov_mask.bool() & (~solid_b)
+        has_sol = alive_f * solid_b.any(dim=-1).to(torch.float32)
+        has_fov = alive_f * fov_b.any(dim=-1).to(torch.float32)
+        p_sol = (probs * solid_b.to(torch.float32)).sum(dim=-1)
+        p_fov = (probs * fov_b.to(torch.float32)).sum(dim=-1)
+        loss_occ_sol = (-torch.log((1.0 - p_sol).clamp_min(1e-4)) * has_sol).sum() / has_sol.sum().clamp_min(1.0)
+        loss_occ_fov = (-torch.log((1.0 - p_fov).clamp_min(1e-4)) * has_fov).sum() / has_fov.sum().clamp_min(1.0)
+
+        loss_occ_any = (
+            F.binary_cross_entropy_with_logits(occ_any_logit.float(), has_occ, reduction="none") * alive_f
+        ).sum() / alive_denom
+        loss_occ_reg = 1e-4 * (occ_logits_f.pow(2).mean(dim=-1) * alive_f).sum() / alive_denom
+        loss_occ = (
+            loss_occ_ce
+            + float(solid_mass_weight) * loss_occ_sol
+            + float(fov_mass_weight) * loss_occ_fov
+            + 0.15 * loss_occ_any
+            + loss_occ_reg
+        )
+
+        # --- 2. Multi-Step Action-Conditioned Ego-Motion (k in {1, 2, 4}) + 8-Dir Affordance ---
+        eff_ego = self.ego_move_frame if ego_move_frame is None else bool(ego_move_frame)
+        act_oh_seq = encode_factored_action(
+            move_seq, aim_seq, stance_seq, dtype=torch.float32, num_aim_deltas=self.num_aim_deltas
+        )  # (T, B, 21)
+        ego_state_feat = self.spatial_wm.predict_ego_state_feat(h_in, z_phys_seq)
+        so_f = self_obs_seq.float()
+        xy_m = so_f[..., 0:2] * float(MAP_W)
+        in_cover_all = (so_f[..., 36] > 0.25).to(torch.float32)
+        not_vault_all = so_f[..., 37] < 0.5
+        moved_cmd_f = (move_seq != 0).to(torch.float32)
+
+        h_weights = (1.0, 0.85, 0.70)
+        ego_dyn_acc = zero_f
+        ego_w_sum = 0.0
+        for h_idx, k_h in enumerate(SPATIAL_WM_EGO_HORIZONS):
+            if t_len <= k_h:
+                continue
+            n_k = t_len - k_h
+            # Mean action one-hot over [t, t+k)
+            act_sum = act_oh_seq[:n_k]
+            cmd_sum = moved_cmd_f[:n_k]
+            valid_k = alive_f[:n_k].clone()
+            for j in range(k_h):
+                if j > 0:
+                    act_sum = act_sum + act_oh_seq[j : j + n_k]
+                    cmd_sum = cmd_sum + moved_cmd_f[j : j + n_k]
+                valid_k = valid_k * (~done_b[j : j + n_k]).to(torch.float32) * alive_f[j + 1 : j + 1 + n_k]
+            act_bar = act_sum * (1.0 / float(k_h))
+
+            pred_k = self.spatial_wm.predict_ego_from_feat(ego_state_feat[:n_k], act_bar, h_idx).float()
+            dxy_m = xy_m[k_h:t_len] - xy_m[:n_k]
+            if eff_ego:
+                ca_t = so_f[:n_k, ..., 4]
+                sa_t = so_f[:n_k, ..., 5]
+                norm_h = torch.hypot(ca_t, sa_t).clamp_min(1e-6)
+                ca_u = ca_t / norm_h
+                sa_u = sa_t / norm_h
+                dfwd = dxy_m[..., 0] * ca_u + dxy_m[..., 1] * sa_u
+                dlat = -dxy_m[..., 0] * sa_u + dxy_m[..., 1] * ca_u
+                vel_tgt = torch.stack([dfwd, dlat], dim=-1) * (1.0 / float(k_h))
+            else:
+                vel_tgt = dxy_m * (1.0 / float(k_h))
+            v_denom = valid_k.sum().clamp_min(1.0)
+
+            vel_err = F.smooth_l1_loss(pred_k[..., 0:2], vel_tgt, beta=0.1, reduction="none").mean(dim=-1)
+            loss_vel_k = (vel_err * valid_k).sum() / v_denom
+
+            disp_k = torch.hypot(dxy_m[..., 0], dxy_m[..., 1])
+            blk_tgt = (disp_k < (0.05 * float(k_h))).to(torch.float32)
+            attempted_k = ((cmd_sum * (1.0 / float(k_h))) >= 0.5) & not_vault_all[:n_k] & not_vault_all[k_h:t_len]
+            blk_valid = valid_k * attempted_k.to(torch.float32)
+            blk_pw = pred_k.new_tensor(3.0)
+            blk_bce = F.binary_cross_entropy_with_logits(
+                pred_k[..., 2], blk_tgt, pos_weight=blk_pw, reduction="none"
+            )
+            loss_blk_k = (blk_bce * blk_valid).sum() / blk_valid.sum().clamp_min(1.0)
+
+            cov_bce = F.binary_cross_entropy_with_logits(
+                pred_k[..., 3], in_cover_all[k_h:t_len], reduction="none"
+            )
+            loss_cov_k = (cov_bce * valid_k).sum() / v_denom
+
+            wk = h_weights[h_idx]
+            ego_dyn_acc = ego_dyn_acc + wk * (2.0 * loss_vel_k + 1.0 * loss_blk_k + 0.5 * loss_cov_k)
+            ego_w_sum += wk
+
+        loss_ego_dyn = ego_dyn_acc / max(ego_w_sum, 1e-6)
+        afford_logits = self.spatial_wm.predict_ego_affordance(h_in).float()
+        afford_pw = afford_logits.new_tensor(2.0)
+        afford_bce = F.binary_cross_entropy_with_logits(
+            afford_logits, afford_blocked_8dir.float(), pos_weight=afford_pw, reduction="none"
+        ).mean(dim=-1)
+        loss_afford = (afford_bce * alive_f).sum() / alive_denom
+        loss_ego = loss_ego_dyn + float(afford_weight) * loss_afford
+
+        # --- 3. Visibility / Enemy-LOS Auxiliary ---
+        vis_logits = self.spatial_wm.predict_visibility_logits(
+            h_in,
+            z_opp_in,
+            self_obs=self_obs_seq,
+            slam_obs=slam_obs_seq,
+            spatial_mem=mem_in,
+        ).float()  # (T, B, 4)
+        loss_los = (
+            F.binary_cross_entropy_with_logits(vis_logits[..., 0], in_enemy_los.float(), reduction="none") * alive_f
+        ).sum() / alive_denom
+        see_bce = F.binary_cross_entropy_with_logits(
+            vis_logits[..., 1:], see_enemy_k.float(), reduction="none"
+        )  # (T, B, 3)
+        see_val = see_valid_k.float()
+        loss_see_per_h = (see_bce * see_val).sum(dim=(0, 1)) / see_val.sum(dim=(0, 1)).clamp_min(1.0)
+        loss_see = loss_see_per_h.mean()
+        loss_vis = loss_los + loss_see
+
+        total = float(occ_weight) * loss_occ + float(ego_weight) * loss_ego + float(vis_weight) * loss_vis
+        return {
+            "total": total,
+            "occ": loss_occ,
+            "ego": loss_ego,
+            "vis": loss_vis,
+        }
+
+    def export_deployed_state_dict(
+        self,
+        *,
+        strip_jepa_dyn: bool = True,
+        strip_training_heads: bool = True,
+        strip_belief_ghost: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        """Return ``(agent_config, state_dict)`` for deployment, stripping inference-dead
+        ``jepa.dyn_*`` and training-only ``spatial_wm.*`` heads (0 deployed params delta)
+        and optionally stripping legacy ``jepa.belief_ghost_head.*``."""
+        cfg = self.config_dict()
+        sd = {k: v.detach().cpu() for k, v in self.state_dict().items()}
+        if strip_jepa_dyn:
+            cfg["strip_jepa_dyn"] = True
+            sd = {
+                k: v
+                for k, v in sd.items()
+                if not (k.startswith("jepa.dyn_") or k.startswith("world_core.jepa_dyn."))
+            }
+        if strip_training_heads:
+            cfg["use_spatial_wm"] = False
+            sd = {k: v for k, v in sd.items() if not k.startswith("spatial_wm.")}
+        if strip_belief_ghost:
+            cfg["strip_belief_ghost"] = True
+            sd = {k: v for k, v in sd.items() if not k.startswith("jepa.belief_ghost_head.")}
+        return cfg, sd
+
+    def config_dict(self) -> dict[str, Any]:
+        return {
+            "self_obs_dim": self.self_obs_dim,
+            "num_rays": self.num_rays,
+            "ray_feat_dim": self.ray_feat_dim,
+            "token_dim": self.token_dim,
+            "rule_card_dim": self.rule_card_dim,
+            "d_model": self.d_model,
+            "num_heads": self.num_heads,
+            "attn_dim": self.attn_dim,
+            "num_attn_layers": self.num_attn_layers,
+            "ffn_dim": self.ffn_dim,
+            "phys_dim": self.phys_dim,
+            "team_dim": self.team_dim,
+            "opp_dim": self.opp_dim,
+            "dyn_hidden": self.dyn_hidden,
+            "num_ghosts": self.num_ghosts,
+            "use_jepa": self.use_jepa,
+            "use_vq_radio": self.use_vq_radio,
+            "use_voice_film": self.use_voice_film,
+            "tactic_dim": self.tactic_dim,
+            "use_stance_mask": self.use_stance_mask,
+            "multiscale_mingru": self.multiscale_mingru,
+            "use_nav_obs": self.use_nav_obs,
+            "nav_obs_dim": self.nav_obs_dim,
+            "strip_jepa_dyn": self.strip_jepa_dyn,
+            "use_macro_mingru": self.use_macro_mingru,
+            "macro_dim": self.macro_dim,
+            "use_macro_manager": self.use_macro_manager,
+            "use_macro_radio": self.use_macro_radio,
+            "use_world_core": self.use_world_core,
+            "action_embed_dim": self.action_embed_dim,
+            "clock_ratio": self.clock_ratio,
+            "use_visual_cross_attn": self.use_visual_cross_attn,
+            "use_audio_stem": self.use_audio_stem,
+            "use_pixel_stem": self.use_pixel_stem,
+            "visual_refresh_stride": self.visual_refresh_stride,
+            "audio_dim": self.audio_dim,
+            "audio_ears": self.audio_ears,
+            "use_spatial_wm": self.use_spatial_wm,
+            "spatial_wm_grid": self.spatial_wm_grid,
+            "strip_belief_ghost": self.strip_belief_ghost,
+            "ego_move_frame": self.ego_move_frame,
+            "use_local_geo_skip": self.use_local_geo_skip,
+            "use_structured_rays": self.use_structured_rays,
+            "use_slam_obs": self.use_slam_obs,
+            "use_spatial_mem": self.use_spatial_mem,
+            "use_subgoal_hierarchy": self.use_subgoal_hierarchy,
+            "subgoal_interval": self.subgoal_interval,
+            "use_move_mask": self.use_move_mask,
+            "num_aim_deltas": self.num_aim_deltas,
+            "use_dir_move_head": self.use_dir_move_head,
+            "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
+            "num_stance_acts": self.num_stance_acts,
+            "armed_relative_nav": bool(self.armed_relative_nav),
+            "use_callout_head": bool(self.use_callout_head),
+            "num_callout_acts": int(self.num_callout_acts),
+            "comms_trained": bool(self.comms_trained),
+        }
+
+
+# Width of the opt-in ``--armed-relative-nav`` input block (actor nav encoder and critic).
+ARMED_REL_NAV_DIM = 5
+# self_obs slots of the armed flags (1.0 when that site's bomb is armed) and nav_obs blocks per site:
+# [geodesic distance / 64, gradient x, gradient y, gradient forward, gradient right].
+_SO_ARMED_A_IDX, _SO_ARMED_B_IDX = 23, 24
+_NAV_SITE_A = slice(16, 21)
+_NAV_SITE_B = slice(21, 26)
+
+
+def gate_vq_radio_by_team_comms(
+    radio_vec: torch.Tensor | None,
+    self_obs: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """RFC Team Communication v7 §6.9: zero VQ-Radio messages per env when TS_RULE_TEAM_COMMS is on (so[66] > 0.5)."""
+    if radio_vec is None or self_obs is None or self_obs.shape[-1] <= 66:
+        return radio_vec
+    keep = (self_obs[..., 66:67] <= 0.5).to(dtype=radio_vec.dtype)
+    return radio_vec * keep
+
+
+def armed_relative_nav_features(self_obs: torch.Tensor, nav_obs: torch.Tensor) -> torch.Tensor:
+    """The armed site's navigation block, ``[..., 5]``, selected by the armed flags.
+
+    ``nav_obs[16:21]`` when site A is armed, ``nav_obs[21:26]`` when site B is armed, zeros
+    before a plant (and for dead agents, whose ``self_obs`` is zero-filled). The inputs already
+    hold both blocks and the flags; this hands the policy the flag-selected one ready-made.
+    It reads the flags from the ``self_obs`` it is given, so a probe that swaps the flags
+    (``free_defuse_probe --swap-armed-flags``) swaps these features too.
+    """
+    dtype = nav_obs.dtype if nav_obs.is_floating_point() else torch.float32
+    nav = nav_obs.to(dtype=dtype)
+    arm_a = (self_obs[..., _SO_ARMED_A_IDX : _SO_ARMED_A_IDX + 1] > 0.5).to(dtype=dtype)
+    arm_b = (self_obs[..., _SO_ARMED_B_IDX : _SO_ARMED_B_IDX + 1] > 0.5).to(dtype=dtype)
+    return nav[..., _NAV_SITE_A] * arm_a + nav[..., _NAV_SITE_B] * arm_b * (1.0 - arm_a)
+
+
+# Width of the opt-in ``CTDECritic(armed_geo_agg=True)`` input block: 6 features per C-core team.
+ARMED_GEO_AGG_DIM = 12
+# "Near the armed site": within 16 geodesic tiles, in the critic map's 1/64-tile units.
+_ARMED_GEO_NEAR = 16.0 / 64.0
+
+
+def armed_geo_agg_features(global_state: torch.Tensor, critic_map_feats: torch.Tensor) -> torch.Tensor:
+    """Team-aggregated, alive-masked geodesic distances to the bomb sites, ``[..., 12]``.
+
+    The v3 critic map stores every agent slot's geodesic distance to sites A and B
+    (``critic_map[2i]``, ``critic_map[2i + 1]``, in units of 64 tiles, 1.0 = unreachable or
+    64+ tiles). A dead slot is written as 0.0, which reads as "standing on the site". To
+    read "how far is the nearest living defender from the armed bomb" the critic must
+    mask slots by alive and team (``global_state[16 + 4i + 3]``: +1 team 0, -1 team 1,
+    0 dead) and pick the column the armed flag (``global_state[7]``, ``[8]``) selects.
+    This computes that masked aggregate explicitly. It adds no information the critic
+    does not already receive; it changes the representation only.
+
+    For C-core team 0 (Red, T-Attack) then team 1 (Blue, CT-Defend), six features:
+    nearest living member to site A, to site B, to the armed site; mean living distance
+    to the armed site; living members within 16 tiles of the armed site divided by team
+    size; and 1.0 if nobody on the team is alive. With no living member, or no bomb
+    armed, distances read 1.0 (far) and the near count reads 0.
+    """
+    n = MAX_AGENTS
+    dtype = critic_map_feats.dtype
+    gs = global_state.to(dtype=dtype)
+    sign = gs[..., 16 : 16 + 4 * n].unflatten(-1, (n, 4))[..., 3]
+    dist = critic_map_feats[..., : 2 * n].unflatten(-1, (n, 2))
+    d_a, d_b = dist[..., 0], dist[..., 1]
+    arm_a = gs[..., 7:8]
+    arm_b = gs[..., 8:9]
+    unarmed = (1.0 - (arm_a + arm_b)).clamp(0.0, 1.0)
+    d_armed = d_a * arm_a + d_b * arm_b + unarmed
+    team_size = (gs[..., 13:14] * float(MAX_PER_TEAM)).clamp(min=1.0)
+    one = torch.ones_like(d_a)
+    feats: list[torch.Tensor] = []
+    for member in (sign > 0.5, sign < -0.5):
+        m_f = member.to(dtype=dtype)
+        cnt = m_f.sum(dim=-1, keepdim=True)
+        none_alive = (cnt < 0.5).to(dtype=dtype)
+
+        def _nearest(d: torch.Tensor, member: torch.Tensor = member) -> torch.Tensor:
+            return torch.where(member, d, one).amin(dim=-1, keepdim=True)
+
+        mean_armed = (d_armed * m_f).sum(dim=-1, keepdim=True) / cnt.clamp(min=1.0) + none_alive
+        near = ((d_armed <= _ARMED_GEO_NEAR).to(dtype=dtype) * m_f).sum(dim=-1, keepdim=True) * (1.0 - unarmed)
+        feats += [_nearest(d_a), _nearest(d_b), _nearest(d_armed), mean_armed, near / team_size, none_alive]
+    return torch.cat(feats, dim=-1)
+
+
+# ``--value-hlgauss`` (issue #311): a distributional head for the ``round_win`` channel, trained by
+# cross-entropy (as KL) on an HL-Gauss target (Farebrother et al. 2024, "Stop Regressing"). Bins live
+# in RAW return space: round_win pays only terminal rewards in {+1, -1, -0.5}, so its lambda-returns
+# stay within [-1, 1]. The range is padded to [-2.5, 2.5] so the warm start (a Gaussian as wide as the
+# return spread around each state's old value, see ``CTDECritic.init_hlgauss_head``) is not truncated;
+# bins stay ~0.05 wide. Fixed before any training run.
+HLG_NUM_BINS = 101
+HLG_V_MIN = -2.5
+HLG_V_MAX = 2.5
+HLG_SIGMA_BINS = 0.75  # Gaussian std in bin widths (the paper's sigma/zeta)
+
+
+def hlgauss_bin_edges(device: torch.device | str | None = None) -> torch.Tensor:
+    """``HLG_NUM_BINS + 1`` evenly spaced bin edges over ``[HLG_V_MIN, HLG_V_MAX]`` (fp32)."""
+    return torch.linspace(HLG_V_MIN, HLG_V_MAX, HLG_NUM_BINS + 1, dtype=torch.float32, device=device)
+
+
+def hlgauss_target(y: torch.Tensor, edges: torch.Tensor, sigma: float) -> torch.Tensor:
+    """HL-Gauss target: the mass of ``N(clamp(y), sigma^2)`` in each bin, renormalised to the range.
+
+    ``y`` (any shape, raw return units) -> ``(*y.shape, K)`` probabilities that sum to 1. ``edges``
+    must span ``[HLG_V_MIN, HLG_V_MAX]``; the clamp uses those Python constants, not ``edges[0]``,
+    so a compiled loss reads no tensor value back to the host.
+    """
+    yc = y.float().clamp(HLG_V_MIN, HLG_V_MAX).unsqueeze(-1)
+    cdf = 0.5 * (1.0 + torch.special.erf((edges - yc) / (sigma * math.sqrt(2.0))))
+    mass = cdf[..., 1:] - cdf[..., :-1]
+    return mass / (cdf[..., -1:] - cdf[..., :1]).clamp_min(1e-12)
+
+
+class CTDECritic(nn.Module):
+    """Training-only Centralized-Training Decentralized-Execution (CTDE) Multi-Component Critic.
+
+    Discarded at deployment (0 Arena parameters).
+    - v1 (default): ``global_state (128)`` + ``h_t (128)`` + ``rule_card (16)`` (in_dim=272).
+    - v2: ``global_state (128)`` + ``self_obs (50)`` + ``alive_now (1)`` + ``h_t (128)`` +
+      ``z_social (48)`` + ``rule_card (16)`` (in_dim=371), with optional PopArt/ValueNorm.
+    Predicts all 6 decomposed value heads matching ``TS_NUM_REW_COMPS``:
+        [round_win, site_prog, plant_defuse, anti_stall, utility, combat].
+    """
+
+    def __init__(
+        self,
+        global_state_dim: int = GLOBAL_STATE_DIM,
+        d_model: int = 128,
+        rule_card_dim: int = RULE_CARD_DIM,
+        hidden_dim: int = 256,
+        num_rew_comps: int = NUM_REW_COMPS,
+        critic_version: int = 1,
+        self_obs_dim: int = SELF_OBS_DIM,
+        social_dim: int = 48,
+        use_value_norm: bool = False,
+        vn_beta: float = 0.01,
+        vn_std_floor: float = 1e-2,
+        critic_map_dim: int = CRITIC_MAP_DIM,
+        macro_ctx_dim: int = 0,
+        armed_geo_agg: bool = False,
+        armed_relative_nav: bool = False,
+        value_hlgauss: bool = False,
+    ) -> None:
+        super().__init__()
+        if critic_version not in (1, 2, 3):
+            raise ValueError(f"critic_version must be 1, 2, or 3, got {critic_version}")
+        if int(macro_ctx_dim) < 0:
+            raise ValueError(f"macro_ctx_dim must be >= 0, got {macro_ctx_dim}")
+        self.global_state_dim = global_state_dim
+        self.d_model = d_model
+        self.rule_card_dim = rule_card_dim
+        self.hidden_dim = hidden_dim
+        self.num_rew_comps = num_rew_comps
+        self.critic_version = int(critic_version)
+        self.self_obs_dim = int(self_obs_dim)
+        self.social_dim = int(social_dim)
+        self.use_value_norm = bool(use_value_norm)
+        self.vn_beta = float(vn_beta)
+        self.vn_std_floor = float(vn_std_floor)
+        self.critic_map_dim = int(critic_map_dim)
+        self.macro_ctx_dim = int(macro_ctx_dim)
+        self.armed_geo_agg = bool(armed_geo_agg)
+        if self.armed_geo_agg and (self.critic_version != 3 or self.critic_map_dim < 2 * MAX_AGENTS):
+            raise ValueError("armed_geo_agg needs critic_version=3 with the per-slot critic map")
+        self.armed_geo_agg_dim = ARMED_GEO_AGG_DIM if self.armed_geo_agg else 0
+        self.armed_relative_nav = bool(armed_relative_nav)
+        if self.armed_relative_nav and self.critic_version < 2:
+            raise ValueError("armed_relative_nav needs critic_version >= 2 (per-agent critic input)")
+
+        if self.critic_version == 1:
+            in_dim = global_state_dim + d_model + rule_card_dim + self.macro_ctx_dim
+        elif self.critic_version == 2:
+            in_dim = (
+                global_state_dim
+                + self.self_obs_dim
+                + 1
+                + d_model
+                + self.social_dim
+                + rule_card_dim
+                + self.macro_ctx_dim
+            )
+        else:
+            in_dim = (
+                global_state_dim
+                + self.self_obs_dim
+                + 1
+                + d_model
+                + self.social_dim
+                + rule_card_dim
+                + self.critic_map_dim
+                + self.armed_geo_agg_dim
+                + self.macro_ctx_dim
+            )
+
+        self.net = nn.Sequential(
+            _layer_init(nn.Linear(in_dim, hidden_dim)),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            _layer_init(nn.Linear(hidden_dim, hidden_dim)),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            _layer_init(nn.Linear(hidden_dim, num_rew_comps), std=1.0),
+        )
+        # ``--armed-relative-nav``: this agent's armed-site nav block (current tick, zero when dead or
+        # before a plant), added to the first layer through its own zero-initialised projection, so a
+        # critic that gains it predicts bit-identical values until training moves these weights.
+        self.armed_nav_proj: nn.Linear | None = (
+            nn.Linear(ARMED_REL_NAV_DIM, hidden_dim, bias=False) if self.armed_relative_nav else None
+        )
+        if self.armed_nav_proj is not None:
+            nn.init.zeros_(self.armed_nav_proj.weight)
+
+        # ``--value-hlgauss``: K logits over round_win return bins, read from the same penultimate
+        # activation as ``net[-1]``. ``net[-1]``'s round_win row stays (old checkpoints load strictly,
+        # probes hook ``net[6]``) but no longer feeds any value or loss.
+        self.value_hlgauss = bool(value_hlgauss)
+        self.hlg_head: nn.Linear | None = nn.Linear(hidden_dim, HLG_NUM_BINS) if self.value_hlgauss else None
+        if self.value_hlgauss:
+            edges = hlgauss_bin_edges()
+            self.register_buffer("hlg_edges", edges, persistent=False)
+            self.register_buffer("hlg_centers", 0.5 * (edges[1:] + edges[:-1]), persistent=False)
+            self.hlg_sigma = HLG_SIGMA_BINS * (HLG_V_MAX - HLG_V_MIN) / HLG_NUM_BINS
+
+        if self.use_value_norm:
+            self.register_buffer("vn_ema_mean", torch.zeros(num_rew_comps, dtype=torch.float32))
+            self.register_buffer("vn_ema_sq", torch.zeros(num_rew_comps, dtype=torch.float32))
+            self.register_buffer("vn_debias", torch.zeros(num_rew_comps, dtype=torch.float32))
+            self.register_buffer("vn_mean", torch.zeros(num_rew_comps, dtype=torch.float32))
+            self.register_buffer("vn_std", torch.ones(num_rew_comps, dtype=torch.float32))
+        if self.value_hlgauss:
+            self.init_hlgauss_head()
+
+    @torch.no_grad()
+    def init_hlgauss_head(self) -> None:
+        """Warm-start the HL-Gauss head from the scalar round_win head ``net[-1]`` row 0.
+
+        That row predicts a raw value ``v(x) = u . pen + a`` (``u``, ``a`` fold in the ValueNorm
+        statistics). Logits ``c_k v(x) / s^2 - c_k^2 / (2 s^2)`` are linear in ``pen`` and give, for
+        every state, a discretised ``N(v(x), s^2)`` over the bin centres ``c_k``: its mean is the old
+        value (to ~1e-3 while ``|v| <= 1``), so PPO reads the same round_win values at step 0. With
+        ``s = vn_std[0]`` (the return spread ValueNorm tracks) the trunk's step-0 gradient also
+        equals the scalar MSE's: ``W^T (p - q) = (v - y) u / s^2``. Training then sharpens it."""
+        assert self.hlg_head is not None
+        w0 = self.net[-1].weight[0].detach().float()
+        b0 = self.net[-1].bias[0].detach().float()
+        if self.use_value_norm:
+            std0, m0 = self.vn_std[0].float(), self.vn_mean[0].float()
+            u, a = std0 * w0, std0 * b0 + m0
+            s = max(float(std0), 4.0 * self.hlg_sigma)
+        else:
+            u, a, s = w0, b0, 0.5
+        c = self.hlg_centers.to(device=w0.device)
+        inv = 1.0 / (s * s)
+        self.hlg_head.weight.copy_((c * inv).unsqueeze(-1) * u.unsqueeze(0))
+        self.hlg_head.bias.copy_(c * inv * a - c * c * (0.5 * inv))
+
+    def _hlg_logits(self, pen: torch.Tensor) -> torch.Tensor:
+        """fp32 HL-Gauss logits (autocast off: bf16 logits would blur the bins)."""
+        assert self.hlg_head is not None
+        with torch.autocast(device_type=pen.device.type, enabled=False):
+            return F.linear(pen.float(), self.hlg_head.weight.float(), self.hlg_head.bias.float())
+
+    def _hlg_mean(self, logits: torch.Tensor) -> torch.Tensor:
+        """Raw-return mean of the HL-Gauss distribution, fp32, shape ``logits.shape[:-1]``."""
+        return (torch.softmax(logits.float(), dim=-1) * self.hlg_centers).sum(dim=-1)
+
+    def _adapt_self_obs(self, self_obs: torch.Tensor) -> torch.Tensor:
+        """Adapt trailing ``self_obs`` width to ``self.self_obs_dim`` via slice or right zero-pad."""
+        in_dim = int(self_obs.shape[-1])
+        if in_dim == self.self_obs_dim:
+            return self_obs
+        if in_dim > self.self_obs_dim:
+            return self_obs[..., : self.self_obs_dim]
+        return F.pad(self_obs, (0, self.self_obs_dim - in_dim))
+
+    def _build_input(
+        self,
+        global_state: torch.Tensor,
+        h_t: torch.Tensor,
+        rule_card: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        alive_now: torch.Tensor | None = None,
+        z_social: torch.Tensor | None = None,
+        critic_map_feats: torch.Tensor | None = None,
+        macro_ctx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.critic_version == 1:
+            if self.macro_ctx_dim > 0:
+                mc = (
+                    macro_ctx.to(dtype=h_t.dtype)
+                    if macro_ctx is not None
+                    else h_t.new_zeros((*h_t.shape[:-1], self.macro_ctx_dim))
+                )
+                return torch.cat([global_state, h_t, rule_card, mc], dim=-1)
+            return torch.cat([global_state, h_t, rule_card], dim=-1)
+
+        lead = h_t.shape[:-1]
+        dtype = h_t.dtype
+        so = (
+            self._adapt_self_obs(self_obs).to(dtype=dtype)
+            if self_obs is not None
+            else h_t.new_zeros((*lead, self.self_obs_dim))
+        )
+        if alive_now is None:
+            if self_obs is not None:
+                alive_f = (self_obs[..., 8:9] > 0.5).to(dtype=dtype)
+            else:
+                alive_f = h_t.new_zeros((*lead, 1))
+        else:
+            alive_f = alive_now.to(dtype=dtype)
+            if alive_f.ndim == h_t.ndim - 1:
+                alive_f = alive_f.unsqueeze(-1)
+        zs = (
+            z_social.to(dtype=dtype)
+            if z_social is not None
+            else h_t.new_zeros((*lead, self.social_dim))
+        )
+        parts = [global_state.to(dtype=dtype), so, alive_f, h_t, zs, rule_card.to(dtype=dtype)]
+        if self.critic_version == 3:
+            cm = (
+                critic_map_feats.to(dtype=dtype)
+                if critic_map_feats is not None
+                else h_t.new_zeros((*lead, self.critic_map_dim))
+            )
+            parts.append(cm)
+            if self.armed_geo_agg:
+                if critic_map_feats is None:
+                    raise ValueError("CTDECritic(armed_geo_agg=True) needs critic_map_feats")
+                parts.append(armed_geo_agg_features(global_state, cm))
+        if self.macro_ctx_dim > 0:
+            mc = (
+                macro_ctx.to(dtype=dtype)
+                if macro_ctx is not None
+                else h_t.new_zeros((*lead, self.macro_ctx_dim))
+            )
+            parts.append(mc)
+        return torch.cat(parts, dim=-1)
+
+    def _forward_parts(
+        self,
+        global_state: torch.Tensor,
+        h_t: torch.Tensor,
+        rule_card: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        alive_now: torch.Tensor | None = None,
+        z_social: torch.Tensor | None = None,
+        critic_map_feats: torch.Tensor | None = None,
+        macro_ctx: torch.Tensor | None = None,
+        armed_nav_feats: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """``(net outputs, HL-Gauss logits or None)``. Without ``value_hlgauss`` the outputs are
+        computed exactly as before the head existed."""
+        if self.hlg_head is None:
+            out = self._forward_net(
+                global_state, h_t, rule_card, self_obs, alive_now, z_social,
+                critic_map_feats, macro_ctx, armed_nav_feats,
+            )
+            return out, None
+        x = self._build_input(
+            global_state,
+            h_t,
+            rule_card,
+            self_obs=self_obs,
+            alive_now=alive_now,
+            z_social=z_social,
+            critic_map_feats=critic_map_feats,
+            macro_ctx=macro_ctx,
+        )
+        if self.armed_nav_proj is None:
+            pen = self.net[:-1](x)
+        else:
+            if armed_nav_feats is None:
+                raise ValueError("CTDECritic(armed_relative_nav=True) needs armed_nav_feats")
+            h0 = self.net[0](x) + self.armed_nav_proj(armed_nav_feats.to(dtype=x.dtype))
+            pen = self.net[1:-1](h0)
+        return self.net[-1](pen), self._hlg_logits(pen)
+
+    def forward_normalized(
+        self,
+        global_state: torch.Tensor,
+        h_t: torch.Tensor,
+        rule_card: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        alive_now: torch.Tensor | None = None,
+        z_social: torch.Tensor | None = None,
+        critic_map_feats: torch.Tensor | None = None,
+        macro_ctx: torch.Tensor | None = None,
+        armed_nav_feats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return raw network outputs (normalized value space when ``use_value_norm=True``).
+
+        With ``value_hlgauss`` the round_win column is the HL-Gauss mean, normalized like the rest."""
+        out, logits = self._forward_parts(
+            global_state,
+            h_t,
+            rule_card,
+            self_obs=self_obs,
+            alive_now=alive_now,
+            z_social=z_social,
+            critic_map_feats=critic_map_feats,
+            macro_ctx=macro_ctx,
+            armed_nav_feats=armed_nav_feats,
+        )
+        if logits is None:
+            return out
+        v0 = self._hlg_mean(logits)
+        if self.use_value_norm:
+            v0 = (v0 - self.vn_mean[0]) / self.vn_std[0]
+        return torch.cat([v0.unsqueeze(-1).to(out.dtype), out[..., 1:]], dim=-1)
+
+    def _forward_net(
+        self,
+        global_state: torch.Tensor,
+        h_t: torch.Tensor,
+        rule_card: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        alive_now: torch.Tensor | None = None,
+        z_social: torch.Tensor | None = None,
+        critic_map_feats: torch.Tensor | None = None,
+        macro_ctx: torch.Tensor | None = None,
+        armed_nav_feats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The network without the HL-Gauss head (the pre-``value_hlgauss`` ``forward_normalized``)."""
+        x = self._build_input(
+            global_state,
+            h_t,
+            rule_card,
+            self_obs=self_obs,
+            alive_now=alive_now,
+            z_social=z_social,
+            critic_map_feats=critic_map_feats,
+            macro_ctx=macro_ctx,
+        )
+        if self.armed_nav_proj is None:
+            return self.net(x)
+        if armed_nav_feats is None:
+            raise ValueError("CTDECritic(armed_relative_nav=True) needs armed_nav_feats")
+        h0 = self.net[0](x) + self.armed_nav_proj(armed_nav_feats.to(dtype=x.dtype))
+        return self.net[1:](h0)
+
+    def forward(
+        self,
+        global_state: torch.Tensor,
+        h_t: torch.Tensor,
+        rule_card: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        alive_now: torch.Tensor | None = None,
+        z_social: torch.Tensor | None = None,
+        critic_map_feats: torch.Tensor | None = None,
+        macro_ctx: torch.Tensor | None = None,
+        armed_nav_feats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return denormalized decomposed value predictions ``(..., TS_NUM_REW_COMPS)``.
+
+        With ``value_hlgauss`` the round_win column is the HL-Gauss mean in raw return units."""
+        v_norm, logits = self._forward_parts(
+            global_state,
+            h_t,
+            rule_card,
+            self_obs=self_obs,
+            alive_now=alive_now,
+            z_social=z_social,
+            critic_map_feats=critic_map_feats,
+            macro_ctx=macro_ctx,
+            armed_nav_feats=armed_nav_feats,
+        )
+        vals = v_norm.float() * self.vn_std + self.vn_mean if self.use_value_norm else v_norm
+        if logits is None:
+            return vals
+        v0 = self._hlg_mean(logits).unsqueeze(-1)
+        return torch.cat([v0.to(vals.dtype), vals[..., 1:]], dim=-1)
+
+    def scalar_value(
+        self,
+        global_state: torch.Tensor,
+        h_t: torch.Tensor,
+        rule_card: torch.Tensor,
+        weights: torch.Tensor,
+        self_obs: torch.Tensor | None = None,
+        alive_now: torch.Tensor | None = None,
+        z_social: torch.Tensor | None = None,
+        critic_map_feats: torch.Tensor | None = None,
+        macro_ctx: torch.Tensor | None = None,
+        armed_nav_feats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        vals = self.forward(
+            global_state,
+            h_t,
+            rule_card,
+            self_obs=self_obs,
+            alive_now=alive_now,
+            z_social=z_social,
+            critic_map_feats=critic_map_feats,
+            macro_ctx=macro_ctx,
+            armed_nav_feats=armed_nav_feats,
+        )
+        return (vals * weights).sum(dim=-1)
+
+    @torch.no_grad()
+    def update_value_norm(
+        self,
+        returns: torch.Tensor,
+        alive_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Branchless fp32 debiased EMA update for per-channel ValueNorm statistics.
+
+        Team-level channels ``0..3`` include all ticks; agent-local channels
+        ``REW_UTILITY`` (4) and ``REW_COMBAT`` (5) are masked by ``alive_mask``.
+        """
+        if not self.use_value_norm:
+            return
+        ret = returns.float().reshape(-1, self.num_rew_comps)
+        if ret.shape[0] == 0:
+            return
+
+        w = torch.ones_like(ret)
+        if alive_mask is not None:
+            am = alive_mask.reshape(-1).to(device=ret.device, dtype=torch.float32)
+            if REW_UTILITY < self.num_rew_comps:
+                w[:, REW_UTILITY] = am
+            if REW_COMBAT < self.num_rew_comps:
+                w[:, REW_COMBAT] = am
+
+        ret_safe = torch.where(w > 0.5, ret, torch.zeros_like(ret))
+        count = w.sum(dim=0)
+        has_data = count > 0.0
+        denom = count.clamp_min(1.0)
+        batch_mean = (ret_safe * w).sum(dim=0) / denom
+        batch_sq = (ret_safe.pow(2) * w).sum(dim=0) / denom
+
+        beta_c = torch.where(
+            has_data,
+            ret.new_full((self.num_rew_comps,), self.vn_beta),
+            ret.new_zeros((self.num_rew_comps,)),
+        )
+        one_m_b = 1.0 - beta_c
+        self.vn_ema_mean.mul_(one_m_b).add_(beta_c * batch_mean)
+        self.vn_ema_sq.mul_(one_m_b).add_(beta_c * batch_sq)
+        self.vn_debias.mul_(one_m_b).add_(beta_c)
+
+        initialized = self.vn_debias > 0.0
+        deb = self.vn_debias.clamp_min(1e-8)
+        mean = torch.where(initialized, self.vn_ema_mean / deb, torch.zeros_like(self.vn_mean))
+        sq = torch.where(initialized, self.vn_ema_sq / deb, torch.ones_like(self.vn_std))
+        var = (sq - mean.pow(2)).clamp_min(0.0)
+        std = torch.where(
+            initialized,
+            var.sqrt().clamp_min(self.vn_std_floor),
+            torch.ones_like(self.vn_std),
+        )
+        self.vn_mean.copy_(mean)
+        self.vn_std.copy_(std)
+
+    def compute_value_loss(
+        self,
+        global_state: torch.Tensor,
+        h_t: torch.Tensor,
+        rule_card: torch.Tensor,
+        returns: torch.Tensor,
+        comp_weights: torch.Tensor,
+        *,
+        self_obs: torch.Tensor | None = None,
+        alive_now: torch.Tensor | None = None,
+        z_social: torch.Tensor | None = None,
+        alive_mask: torch.Tensor | None = None,
+        critic_map_feats: torch.Tensor | None = None,
+        macro_ctx: torch.Tensor | None = None,
+        armed_nav_feats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute per-channel (optionally ValueNorm-normalized & dead-masked) value loss.
+
+        With ``value_hlgauss`` the round_win term is ``KL(target || predicted)`` over the bins, against
+        the HL-Gauss target of the raw return (the cross-entropy minus the target's entropy: the same
+        gradient, and a loss that floors at 0 like the MSE it replaces); its MSE term is dropped."""
+        v_out, logits = self._forward_parts(
+            global_state,
+            h_t,
+            rule_card,
+            self_obs=self_obs,
+            alive_now=alive_now,
+            z_social=z_social,
+            critic_map_feats=critic_map_feats,
+            macro_ctx=macro_ctx,
+            armed_nav_feats=armed_nav_feats,
+        )
+        v_pred = v_out.float().reshape(-1, self.num_rew_comps)
+        ret = returns.float().reshape(-1, self.num_rew_comps)
+        if self.use_value_norm:
+            target = (ret - self.vn_mean) / self.vn_std
+        else:
+            target = ret
+
+        w = torch.ones_like(v_pred)
+        if alive_mask is not None:
+            am = alive_mask.reshape(-1).to(device=v_pred.device, dtype=torch.float32)
+            if REW_UTILITY < self.num_rew_comps:
+                w[:, REW_UTILITY] = am
+            if REW_COMBAT < self.num_rew_comps:
+                w[:, REW_COMBAT] = am
+
+        err = 0.5 * (v_pred - target).pow(2)
+        err_safe = torch.where(w > 0.5, err, torch.zeros_like(err))
+        per_chan = err_safe.sum(dim=0) / w.sum(dim=0).clamp_min(1.0)
+        if logits is not None:
+            q = hlgauss_target(ret[:, 0], self.hlg_edges, self.hlg_sigma)
+            log_p = torch.log_softmax(logits.float().reshape(-1, HLG_NUM_BINS), dim=-1)
+            kl = (torch.xlogy(q, q) - q * log_p).sum(dim=-1)
+            per_chan = torch.cat([kl.mean().reshape(1), per_chan[1:]])
+        cw = comp_weights.to(device=v_pred.device, dtype=torch.float32).reshape(-1)
+        return (per_chan * cw).mean()
+
+    def config_dict(self) -> dict[str, Any]:
+        return {
+            "global_state_dim": self.global_state_dim,
+            "d_model": self.d_model,
+            "rule_card_dim": self.rule_card_dim,
+            "hidden_dim": self.hidden_dim,
+            "num_rew_comps": self.num_rew_comps,
+            "critic_version": self.critic_version,
+            "self_obs_dim": self.self_obs_dim,
+            "social_dim": self.social_dim,
+            "use_value_norm": self.use_value_norm,
+            "vn_beta": self.vn_beta,
+            "vn_std_floor": self.vn_std_floor,
+            "critic_map_dim": self.critic_map_dim,
+            "macro_ctx_dim": self.macro_ctx_dim,
+            "armed_geo_agg": self.armed_geo_agg,
+            "armed_relative_nav": self.armed_relative_nav,
+            "value_hlgauss": self.value_hlgauss,
+        }
+
+
+def save_checkpoint(
+    path: str | Path,
+    agent: TactiSwarmAgent,
+    critic: CTDECritic | None = None,
+    config: dict[str, Any] | None = None,
+    step: int = 0,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Save deployed agent weights (+ optional training-only CTDE critic) atomically."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "agent_config": agent.config_dict(),
+        "agent_state_dict": {k: v.detach().cpu() for k, v in agent.state_dict().items()},
+        "critic_config": critic.config_dict() if critic is not None else None,
+        "critic_state_dict": (
+            {k: v.detach().cpu() for k, v in critic.state_dict().items()} if critic is not None else None
+        ),
+        "train_config": config or {},
+        "step": int(step),
+        "meta": meta or {},
+    }
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        torch.save(payload, tmp)
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _splice_named_input_blocks(
+    dst_linear: nn.Linear,
+    src_weight: torch.Tensor,
+    src_bias: torch.Tensor | None,
+    src_blocks: Sequence[tuple[str, int]],
+    dst_blocks: Sequence[tuple[str, int]],
+) -> list[str]:
+    """Function-preserving named-block column splice into ``dst_linear`` (Slice CT-1).
+
+    Zeroes ``dst_linear.weight``, copies each shared semantic input block from its
+    source column slice to its destination column slice (zero-padding any widened block
+    such as ``self_obs_dim``), and copies ``src_bias`` verbatim so forward outputs match
+    the parent checkpoint bit-for-bit at step 0.
+    """
+    src_offsets: dict[str, tuple[int, int]] = {}
+    cur = 0
+    for name, width in src_blocks:
+        w = int(width)
+        if w > 0:
+            src_offsets[name] = (cur, cur + w)
+            cur += w
+    if cur != int(src_weight.shape[1]):
+        raise ValueError(
+            f"Source block widths sum to {cur}, expected src_weight.shape[1]={int(src_weight.shape[1])}"
+        )
+
+    dst_offsets: dict[str, tuple[int, int]] = {}
+    cur_dst = 0
+    for name, width in dst_blocks:
+        w = int(width)
+        if w > 0:
+            dst_offsets[name] = (cur_dst, cur_dst + w)
+            cur_dst += w
+    if cur_dst != int(dst_linear.weight.shape[1]):
+        raise ValueError(
+            f"Target block widths sum to {cur_dst}, expected dst_linear.in_features={int(dst_linear.weight.shape[1])}"
+        )
+
+    spliced_blocks: list[str] = []
+    with torch.no_grad():
+        dst_linear.weight.zero_()
+        for name, (d0, d1) in dst_offsets.items():
+            if name in src_offsets:
+                s0, s1 = src_offsets[name]
+                src_w = s1 - s0
+                dst_w = d1 - d0
+                if dst_w < src_w:
+                    raise ValueError(
+                        f"Cannot shrink input block {name!r} from {src_w} to {dst_w} during upgrade"
+                    )
+                dst_linear.weight[:, d0 : d0 + src_w].copy_(
+                    src_weight[:, s0:s1].to(device=dst_linear.weight.device, dtype=dst_linear.weight.dtype)
+                )
+                if dst_w > src_w:
+                    spliced_blocks.append(f"{name}(+{dst_w - src_w})")
+            else:
+                spliced_blocks.append(f"{name}(+{d1 - d0})")
+        if dst_linear.bias is not None and src_bias is not None:
+            dst_linear.bias.copy_(src_bias.to(device=dst_linear.bias.device, dtype=dst_linear.bias.dtype))
+    return spliced_blocks
+
+
+def _self_encoder_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    blocks: list[tuple[str, int]] = [
+        ("self_obs", int(cfg["self_obs_dim"])),
+        ("ray_feat", 48),
+    ]
+    if bool(cfg.get("use_nav_obs", False)):
+        blocks.append(("nav_feat", 32))
+    blocks.append(("rule_card", int(cfg["rule_card_dim"])))
+    return blocks
+
+
+def _entity_encoder_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    blocks: list[tuple[str, int]] = [("tokens", int(cfg["token_dim"]))]
+    if bool(cfg.get("use_unit_bearing_enc", False)):
+        blocks.append(("unit_bearing", UNIT_BEARING_DIM))
+    return blocks
+
+
+def _actor_trunk_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    base_dim = int(cfg["d_model"]) + int(cfg["phys_dim"]) + int(cfg["team_dim"]) + int(cfg["opp_dim"])
+    blocks: list[tuple[str, int]] = [("base", base_dim)]
+    if bool(cfg.get("use_macro_mingru", False)):
+        blocks.append(("macro_mingru", int(cfg.get("macro_dim", MACRO_MINGRU_DIM))))
+    if bool(cfg.get("use_macro_manager", False)):
+        blocks.append(("macro_manager", MACRO_OPTION_EMBED_DIM))
+    if bool(cfg.get("use_macro_radio", False)):
+        blocks.append(("macro_radio", MACRO_RADIO_DIM))
+    return blocks
+
+
+def _macro_radio_tx_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    blocks: list[tuple[str, int]] = [("h_t", int(cfg["d_model"]))]
+    if bool(cfg.get("use_macro_mingru", False)):
+        blocks.append(("macro_mingru", int(cfg.get("macro_dim", MACRO_MINGRU_DIM))))
+    return blocks
+
+
+def _macro_manager_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    blocks: list[tuple[str, int]] = [("h_t", int(cfg["d_model"]))]
+    if bool(cfg.get("use_macro_mingru", False)):
+        blocks.append(("macro_mingru", int(cfg.get("macro_dim", MACRO_MINGRU_DIM))))
+    if bool(cfg.get("use_macro_radio", False)):
+        blocks.append(("macro_radio", MACRO_RADIO_DIM))
+    return blocks
+
+
+def upgrade_agent_checkpoint(
+    src_agent: TactiSwarmAgent,
+    target_config: Mapping[str, Any] | None = None,
+    device: str | torch.device | None = None,
+    *,
+    return_report: bool = False,
+    fine_aim_init_bias: float = -3.5,
+    cqb_stance_init_bias: float = -3.5,
+    callout_init_bias: float = DEFAULT_CALLOUT_INIT_BIAS,
+    **overrides: Any,
+) -> TactiSwarmAgent | tuple[TactiSwarmAgent, dict[str, Any]]:
+    """Upgrade ``src_agent`` to a superset configuration with exact step-0 logit parity (Slice CT-1).
+
+    Applies named semantic block column splicing across all four cross-coupled matrices
+    (``self_encoder[0]``, ``actor_trunk[0]``, ``macro_radio.tx_encoder[0]``, and
+    ``macro_manager.policy_net[0]``) while enforcing the Single-Zero Boundary Rule:
+      - Newly added ``vq_radio`` sets ``rx_out`` to orthogonal ``std=0.1`` and zeroes post-LN
+        ``rx_norm.weight = 0, bias = 0`` so step 0 is exact ``0.0`` without a step-2 LayerNorm jump.
+      - Newly added ``macro_radio`` re-initializes ``rx_proj[-1]`` to orthogonal ``std=0.1`` while
+        zero-splicing downstream ``macro_radio`` columns so no double-zero gradient saddle occurs.
+    """
+    if device is None:
+        first_param = next(src_agent.parameters(), None)
+        resolved_device = first_param.device if first_param is not None else torch.device("cpu")
+    else:
+        resolved_device = torch.device(device)
+
+    src_cfg = src_agent.config_dict()
+    dst_cfg: dict[str, Any] = dict(src_cfg)
+    if target_config is not None:
+        for k, v in target_config.items():
+            if k not in dst_cfg:
+                raise ValueError(f"Unknown TactiSwarmAgent config key in upgrade_agent_checkpoint: {k!r}")
+            if v is not None:
+                dst_cfg[k] = v
+    for k, v in overrides.items():
+        if k not in dst_cfg:
+            raise ValueError(f"Unknown TactiSwarmAgent config key in upgrade_agent_checkpoint: {k!r}")
+        if v is not None:
+            dst_cfg[k] = v
+
+    # Normalize integer and boolean fields
+    int_keys = (
+        "self_obs_dim",
+        "num_rays",
+        "ray_feat_dim",
+        "token_dim",
+        "rule_card_dim",
+        "d_model",
+        "num_heads",
+        "attn_dim",
+        "num_attn_layers",
+        "ffn_dim",
+        "phys_dim",
+        "team_dim",
+        "opp_dim",
+        "dyn_hidden",
+        "num_ghosts",
+        "tactic_dim",
+        "nav_obs_dim",
+        "macro_dim",
+        "action_embed_dim",
+        "visual_refresh_stride",
+        "audio_dim",
+        "audio_ears",
+        "spatial_wm_grid",
+        "subgoal_interval",
+        "num_aim_deltas",
+        "num_stance_acts",
+        "num_callout_acts",
+    )
+    bool_keys = (
+        "use_jepa",
+        "use_vq_radio",
+        "use_voice_film",
+        "use_stance_mask",
+        "multiscale_mingru",
+        "use_nav_obs",
+        "strip_jepa_dyn",
+        "use_macro_mingru",
+        "use_macro_manager",
+        "use_macro_radio",
+        "use_world_core",
+        "use_visual_cross_attn",
+        "use_audio_stem",
+        "use_pixel_stem",
+        "use_spatial_wm",
+        "strip_belief_ghost",
+        "ego_move_frame",
+        "use_local_geo_skip",
+        "use_structured_rays",
+        "use_slam_obs",
+        "use_spatial_mem",
+        "use_subgoal_hierarchy",
+        "use_move_mask",
+        "use_dir_move_head",
+        "use_unit_bearing_enc",
+        "armed_relative_nav",
+        "use_callout_head",
+        "comms_trained",
+    )
+    for k in int_keys:
+        dst_cfg[k] = int(dst_cfg[k])
+    for k in bool_keys:
+        dst_cfg[k] = bool(dst_cfg[k])
+    if dst_cfg["use_pixel_stem"]:
+        dst_cfg["use_visual_cross_attn"] = True
+    dst_cfg["clock_ratio"] = float(dst_cfg["clock_ratio"])
+
+    if bool(src_cfg["use_world_core"]) != bool(dst_cfg["use_world_core"]):
+        raise ValueError(
+            "upgrade_agent_checkpoint cannot flip use_world_core "
+            f"(src={src_cfg['use_world_core']}, target={dst_cfg['use_world_core']}); "
+            "use tools.migrate_to_world_core.migrate_agent_to_world_core for legacy -> WorldCore v1 conversion"
+        )
+    if bool(src_cfg["use_world_core"]) and dst_cfg["action_embed_dim"] != src_cfg["action_embed_dim"]:
+        raise ValueError(
+            f"Cannot change action_embed_dim during upgrade "
+            f"(src={src_cfg['action_embed_dim']}, target={dst_cfg['action_embed_dim']})"
+        )
+
+    # Validate invariant backbone dimensions.
+    fixed_keys = (
+        "num_rays",
+        "ray_feat_dim",
+        "rule_card_dim",
+        "d_model",
+        "num_heads",
+        "attn_dim",
+        "num_attn_layers",
+        "ffn_dim",
+        "phys_dim",
+        "team_dim",
+        "opp_dim",
+        "dyn_hidden",
+        "num_ghosts",
+        "use_structured_rays",
+        "ego_move_frame",
+    )
+    for k in fixed_keys:
+        if dst_cfg[k] != src_cfg[k]:
+            raise ValueError(
+                f"upgrade_agent_checkpoint requires matching {k} (src={src_cfg[k]}, target={dst_cfg[k]})"
+            )
+    if src_cfg["use_voice_film"] and dst_cfg["tactic_dim"] != src_cfg["tactic_dim"]:
+        raise ValueError(
+            f"Cannot change tactic_dim on an agent with existing Voice-FiLM weights "
+            f"(src={src_cfg['tactic_dim']}, target={dst_cfg['tactic_dim']})"
+        )
+    if src_cfg["use_nav_obs"] and dst_cfg["nav_obs_dim"] < src_cfg["nav_obs_dim"]:
+        raise ValueError(
+            f"Cannot shrink nav_obs_dim on an agent with existing nav_encoder weights "
+            f"(src={src_cfg['nav_obs_dim']}, target={dst_cfg['nav_obs_dim']})"
+        )
+    if dst_cfg["use_local_geo_skip"] and not dst_cfg["use_nav_obs"]:
+        raise ValueError("use_local_geo_skip requires use_nav_obs=True")
+    if dst_cfg["use_dir_move_head"] and (not dst_cfg["use_nav_obs"] or not dst_cfg["ego_move_frame"]):
+        raise ValueError("use_dir_move_head requires use_nav_obs=True and ego_move_frame=True")
+    if dst_cfg["use_dir_move_head"] and dst_cfg["nav_obs_dim"] < 26:
+        raise ValueError(f"use_dir_move_head requires nav_obs_dim >= 26, got {dst_cfg['nav_obs_dim']}")
+    if dst_cfg["use_unit_bearing_enc"] and dst_cfg["token_dim"] < 10:
+        raise ValueError(f"use_unit_bearing_enc requires token_dim >= 10, got {dst_cfg['token_dim']}")
+    if dst_cfg["use_subgoal_hierarchy"] and dst_cfg["use_macro_manager"]:
+        raise ValueError("use_subgoal_hierarchy and use_macro_manager are mutually exclusive")
+    if dst_cfg["subgoal_interval"] < 1:
+        raise ValueError(f"subgoal_interval must be >= 1, got {dst_cfg['subgoal_interval']}")
+    if src_cfg["use_macro_mingru"] and dst_cfg["macro_dim"] != src_cfg["macro_dim"]:
+        raise ValueError(
+            f"Cannot change macro_dim on an agent with existing macro_mingru weights "
+            f"(src={src_cfg['macro_dim']}, target={dst_cfg['macro_dim']})"
+        )
+    if src_cfg["use_audio_stem"] and (
+        dst_cfg["audio_dim"] != src_cfg["audio_dim"] or dst_cfg["audio_ears"] != src_cfg["audio_ears"]
+    ):
+        raise ValueError(
+            f"Cannot change audio_dim/audio_ears on an agent with existing AudioEnvelopeStem weights "
+            f"(src=({src_cfg['audio_ears']}, {src_cfg['audio_dim']}), "
+            f"target=({dst_cfg['audio_ears']}, {dst_cfg['audio_dim']}))"
+        )
+    if (dst_cfg["use_audio_stem"] or dst_cfg["use_pixel_stem"]) and not dst_cfg["use_world_core"]:
+        raise ValueError(
+            "Cannot attach use_audio_stem or use_pixel_stem onto a legacy agent (use_world_core=False); "
+            "migrate to WorldCore v1 first via tools.migrate_to_world_core.migrate_agent_to_world_core"
+        )
+    if dst_cfg["self_obs_dim"] < src_cfg["self_obs_dim"]:
+        raise ValueError(
+            f"Cannot shrink self_obs_dim during upgrade (src={src_cfg['self_obs_dim']}, target={dst_cfg['self_obs_dim']})"
+        )
+    if dst_cfg["token_dim"] < src_cfg["token_dim"]:
+        raise ValueError(
+            f"Cannot shrink token_dim during upgrade (src={src_cfg['token_dim']}, target={dst_cfg['token_dim']})"
+        )
+    if dst_cfg["num_aim_deltas"] not in (NUM_AIM_DELTAS, NUM_AIM_DELTAS_FINE):
+        raise ValueError(
+            f"num_aim_deltas must be {NUM_AIM_DELTAS} or {NUM_AIM_DELTAS_FINE}, got {dst_cfg['num_aim_deltas']}"
+        )
+    if dst_cfg["num_aim_deltas"] < src_cfg["num_aim_deltas"]:
+        raise ValueError(
+            f"Cannot shrink num_aim_deltas during upgrade "
+            f"(src={src_cfg['num_aim_deltas']}, target={dst_cfg['num_aim_deltas']})"
+        )
+    if dst_cfg["num_stance_acts"] not in _VALID_NUM_STANCE_ACTS:
+        raise ValueError(
+            f"num_stance_acts must be one of {_VALID_NUM_STANCE_ACTS}, got {dst_cfg['num_stance_acts']}"
+        )
+    if dst_cfg["num_stance_acts"] < src_cfg["num_stance_acts"]:
+        raise ValueError(
+            f"Cannot shrink num_stance_acts during upgrade "
+            f"(src={src_cfg['num_stance_acts']}, target={dst_cfg['num_stance_acts']})"
+        )
+    if dst_cfg["num_callout_acts"] < 2:
+        raise ValueError(f"num_callout_acts must be >= 2, got {dst_cfg['num_callout_acts']}")
+    if src_cfg["use_callout_head"] and dst_cfg["num_callout_acts"] < src_cfg["num_callout_acts"]:
+        raise ValueError(
+            f"Cannot shrink num_callout_acts during upgrade "
+            f"(src={src_cfg['num_callout_acts']}, target={dst_cfg['num_callout_acts']})"
+        )
+    if src_cfg["strip_jepa_dyn"] and not dst_cfg["strip_jepa_dyn"]:
+        raise ValueError(
+            "Cannot restore stripped MiniJEPA dynamics weights from a deployed checkpoint (strip_jepa_dyn=True)"
+        )
+    if src_cfg["strip_belief_ghost"] and not dst_cfg["strip_belief_ghost"]:
+        raise ValueError(
+            "Cannot restore stripped BeliefGhostHead weights from a deployed checkpoint (strip_belief_ghost=True)"
+        )
+    if src_cfg["use_spatial_wm"] and dst_cfg["use_spatial_wm"] and dst_cfg["spatial_wm_grid"] != src_cfg["spatial_wm_grid"]:
+        raise ValueError(
+            f"Cannot change spatial_wm_grid on an agent with existing SpatialWorldModelHead weights "
+            f"(src={src_cfg['spatial_wm_grid']}, target={dst_cfg['spatial_wm_grid']})"
+        )
+
+    additive_module_flags = (
+        "use_nav_obs",
+        "use_vq_radio",
+        "use_voice_film",
+        "use_macro_mingru",
+        "use_macro_manager",
+        "use_macro_radio",
+        "use_visual_cross_attn",
+        "use_audio_stem",
+        "use_pixel_stem",
+        "use_local_geo_skip",
+        "use_slam_obs",
+        "use_spatial_mem",
+        "use_subgoal_hierarchy",
+        "use_dir_move_head",
+        "use_unit_bearing_enc",
+        "armed_relative_nav",
+        "use_callout_head",
+    )
+    for flag in additive_module_flags:
+        if bool(src_cfg[flag]) and not bool(dst_cfg[flag]):
+            raise ValueError(
+                f"Cannot disable already-enabled module {flag}=True -> False in upgrade_agent_checkpoint"
+            )
+
+    added_modules = [f for f in additive_module_flags if (not bool(src_cfg[f]) and bool(dst_cfg[f]))]
+    if not bool(src_cfg["use_spatial_wm"]) and bool(dst_cfg["use_spatial_wm"]) and not dst_cfg["strip_jepa_dyn"]:
+        added_modules.append("use_spatial_wm")
+    if dst_cfg["self_obs_dim"] > src_cfg["self_obs_dim"]:
+        added_modules.append(f"self_obs_dim({src_cfg['self_obs_dim']}->{dst_cfg['self_obs_dim']})")
+    if dst_cfg["token_dim"] > src_cfg["token_dim"]:
+        added_modules.append(f"token_dim({src_cfg['token_dim']}->{dst_cfg['token_dim']})")
+    if src_cfg["use_nav_obs"] and dst_cfg["nav_obs_dim"] > src_cfg["nav_obs_dim"]:
+        added_modules.append(f"nav_obs_dim({src_cfg['nav_obs_dim']}->{dst_cfg['nav_obs_dim']})")
+    if dst_cfg["num_aim_deltas"] > src_cfg["num_aim_deltas"]:
+        added_modules.append(f"num_aim_deltas({src_cfg['num_aim_deltas']}->{dst_cfg['num_aim_deltas']})")
+    if dst_cfg["num_stance_acts"] > src_cfg["num_stance_acts"]:
+        added_modules.append(f"num_stance_acts({src_cfg['num_stance_acts']}->{dst_cfg['num_stance_acts']})")
+    if src_cfg["use_callout_head"] and dst_cfg["num_callout_acts"] > src_cfg["num_callout_acts"]:
+        added_modules.append(f"num_callout_acts({src_cfg['num_callout_acts']}->{dst_cfg['num_callout_acts']})")
+
+    was_upgraded = bool(
+        added_modules
+        or (dst_cfg["strip_jepa_dyn"] != src_cfg["strip_jepa_dyn"])
+        or (dst_cfg["clock_ratio"] != src_cfg["clock_ratio"])
+        or (dst_cfg["visual_refresh_stride"] != src_cfg["visual_refresh_stride"])
+        or (dst_cfg["use_spatial_wm"] != src_cfg["use_spatial_wm"])
+        or (dst_cfg["strip_belief_ghost"] != src_cfg["strip_belief_ghost"])
+        or (dst_cfg["subgoal_interval"] != src_cfg["subgoal_interval"])
+        or (dst_cfg["use_move_mask"] != src_cfg["use_move_mask"])
+        or (dst_cfg["comms_trained"] != src_cfg["comms_trained"])
+    )
+    upgraded = TactiSwarmAgent(**dst_cfg).to(resolved_device)
+    upgraded.env_dynamic_movement = getattr(src_agent, "env_dynamic_movement", None)
+    src_sd = src_agent.state_dict()
+
+    spliced_weight_keys: set[str] = set()
+    spliced_tensors: dict[str, list[str]] = {}
+    is_wc = bool(dst_cfg["use_world_core"])
+
+    if is_wc:
+        if dst_cfg["self_obs_dim"] > src_cfg["self_obs_dim"]:
+            assert upgraded.stems is not None
+            prop_lin = upgraded.stems.base_stems["proprio"]
+            assert isinstance(prop_lin, nn.Linear)
+            spliced_tensors["stems.base_stems.proprio.weight"] = _splice_named_input_blocks(
+                prop_lin,
+                src_sd["stems.base_stems.proprio.weight"],
+                None,
+                [("self_obs", int(src_cfg["self_obs_dim"]))],
+                [("self_obs", int(dst_cfg["self_obs_dim"]))],
+            )
+            spliced_weight_keys.add("stems.base_stems.proprio.weight")
+    elif _self_encoder_blocks(src_cfg) != _self_encoder_blocks(dst_cfg):
+        se_linear = upgraded.self_encoder[0]
+        assert isinstance(se_linear, nn.Linear)
+        spliced_tensors["self_encoder.0.weight"] = _splice_named_input_blocks(
+            se_linear,
+            src_sd["self_encoder.0.weight"],
+            src_sd.get("self_encoder.0.bias"),
+            _self_encoder_blocks(src_cfg),
+            _self_encoder_blocks(dst_cfg),
+        )
+        spliced_weight_keys.update({"self_encoder.0.weight", "self_encoder.0.bias"})
+
+    if src_cfg["use_nav_obs"] and dst_cfg["nav_obs_dim"] > src_cfg["nav_obs_dim"]:
+        if is_wc:
+            assert upgraded.stems is not None
+            nav_stem = upgraded.stems.base_stems["nav"]
+            assert isinstance(nav_stem, NavBaseStem)
+            nav_lin = nav_stem.encoder[0]
+            assert isinstance(nav_lin, nn.Linear)
+            nav_w_key = "stems.base_stems.nav.encoder.0.weight"
+            nav_b_key = "stems.base_stems.nav.encoder.0.bias"
+        else:
+            assert upgraded.nav_encoder is not None
+            nav_lin = upgraded.nav_encoder[0]
+            assert isinstance(nav_lin, nn.Linear)
+            nav_w_key = "nav_encoder.0.weight"
+            nav_b_key = "nav_encoder.0.bias"
+        spliced_tensors[nav_w_key] = _splice_named_input_blocks(
+            nav_lin,
+            src_sd[nav_w_key],
+            src_sd.get(nav_b_key),
+            [("nav_obs", int(src_cfg["nav_obs_dim"]))],
+            [("nav_obs", int(dst_cfg["nav_obs_dim"]))],
+        )
+        spliced_weight_keys.update({nav_w_key, nav_b_key})
+
+        if src_cfg["use_local_geo_skip"] and dst_cfg["use_local_geo_skip"]:
+            assert upgraded.local_geo_skip is not None
+            lgs_lin = upgraded.local_geo_skip[0]
+            assert isinstance(lgs_lin, nn.Linear)
+            lgs_w_key = "local_geo_skip.0.weight"
+            lgs_b_key = "local_geo_skip.0.bias"
+            spliced_tensors[lgs_w_key] = _splice_named_input_blocks(
+                lgs_lin,
+                src_sd[lgs_w_key],
+                src_sd.get(lgs_b_key),
+                [("nav_obs", int(src_cfg["nav_obs_dim"]))],
+                [("nav_obs", int(dst_cfg["nav_obs_dim"]))],
+            )
+            spliced_weight_keys.update({lgs_w_key, lgs_b_key})
+
+    if _entity_encoder_blocks(src_cfg) != _entity_encoder_blocks(dst_cfg):
+        ent_lin = upgraded.entity_encoder[0]
+        assert isinstance(ent_lin, nn.Linear)
+        spliced_tensors["entity_encoder.0.weight"] = _splice_named_input_blocks(
+            ent_lin,
+            src_sd["entity_encoder.0.weight"],
+            src_sd.get("entity_encoder.0.bias"),
+            _entity_encoder_blocks(src_cfg),
+            _entity_encoder_blocks(dst_cfg),
+        )
+        spliced_weight_keys.update({"entity_encoder.0.weight", "entity_encoder.0.bias"})
+
+    if _actor_trunk_blocks(src_cfg) != _actor_trunk_blocks(dst_cfg):
+        at_linear = upgraded.actor_trunk[0]
+        assert isinstance(at_linear, nn.Linear)
+        spliced_tensors["actor_trunk.0.weight"] = _splice_named_input_blocks(
+            at_linear,
+            src_sd["actor_trunk.0.weight"],
+            src_sd.get("actor_trunk.0.bias"),
+            _actor_trunk_blocks(src_cfg),
+            _actor_trunk_blocks(dst_cfg),
+        )
+        spliced_weight_keys.update({"actor_trunk.0.weight", "actor_trunk.0.bias"})
+
+    if src_cfg["use_macro_radio"] and dst_cfg["use_macro_radio"]:
+        if _macro_radio_tx_blocks(src_cfg) != _macro_radio_tx_blocks(dst_cfg):
+            assert upgraded.macro_radio is not None
+            mr_tx_linear = upgraded.macro_radio.tx_encoder[0]
+            assert isinstance(mr_tx_linear, nn.Linear)
+            mr_prefix = "world_core.macro_radio" if is_wc else "macro_radio"
+            w_key = f"{mr_prefix}.tx_encoder.0.weight"
+            b_key = f"{mr_prefix}.tx_encoder.0.bias"
+            spliced_tensors[w_key] = _splice_named_input_blocks(
+                mr_tx_linear,
+                src_sd[w_key],
+                src_sd.get(b_key),
+                _macro_radio_tx_blocks(src_cfg),
+                _macro_radio_tx_blocks(dst_cfg),
+            )
+            spliced_weight_keys.update({w_key, b_key})
+
+    if src_cfg["use_macro_manager"] and dst_cfg["use_macro_manager"]:
+        if _macro_manager_blocks(src_cfg) != _macro_manager_blocks(dst_cfg):
+            assert upgraded.macro_manager is not None
+            mm_linear = upgraded.macro_manager.policy_net[0]
+            assert isinstance(mm_linear, nn.Linear)
+            spliced_tensors["macro_manager.policy_net.0.weight"] = _splice_named_input_blocks(
+                mm_linear,
+                src_sd["macro_manager.policy_net.0.weight"],
+                src_sd.get("macro_manager.policy_net.0.bias"),
+                _macro_manager_blocks(src_cfg),
+                _macro_manager_blocks(dst_cfg),
+            )
+            spliced_weight_keys.update(
+                {"macro_manager.policy_net.0.weight", "macro_manager.policy_net.0.bias"}
+            )
+
+    if src_cfg["use_subgoal_hierarchy"] and dst_cfg["use_subgoal_hierarchy"]:
+        if _macro_manager_blocks(src_cfg) != _macro_manager_blocks(dst_cfg):
+            assert upgraded.subgoal_manager is not None
+            sg_linear = upgraded.subgoal_manager.q_net[0]
+            assert isinstance(sg_linear, nn.Linear)
+            spliced_tensors["subgoal_manager.q_net.0.weight"] = _splice_named_input_blocks(
+                sg_linear,
+                src_sd["subgoal_manager.q_net.0.weight"],
+                src_sd.get("subgoal_manager.q_net.0.bias"),
+                _macro_manager_blocks(src_cfg),
+                _macro_manager_blocks(dst_cfg),
+            )
+            spliced_weight_keys.update(
+                {"subgoal_manager.q_net.0.weight", "subgoal_manager.q_net.0.bias"}
+            )
+
+    if dst_cfg["num_aim_deltas"] > src_cfg["num_aim_deltas"]:
+        src_na = int(src_cfg["num_aim_deltas"])
+        dst_na = int(dst_cfg["num_aim_deltas"])
+        with torch.no_grad():
+            src_w = src_sd["aim_head.weight"].to(
+                device=upgraded.aim_head.weight.device, dtype=upgraded.aim_head.weight.dtype
+            )
+            upgraded.aim_head.weight.zero_()
+            upgraded.aim_head.weight[:src_na].copy_(src_w)
+            if upgraded.aim_head.bias is not None:
+                upgraded.aim_head.bias.fill_(float(fine_aim_init_bias))
+                src_b = src_sd.get("aim_head.bias")
+                if src_b is not None:
+                    upgraded.aim_head.bias[:src_na].copy_(
+                        src_b.to(device=upgraded.aim_head.bias.device, dtype=upgraded.aim_head.bias.dtype)
+                    )
+        spliced_tensors["aim_head.weight"] = [f"rows(0:{src_na})<-src", f"rows({src_na}:{dst_na})<-zero"]
+        spliced_tensors["aim_head.bias"] = [
+            f"rows(0:{src_na})<-src",
+            f"rows({src_na}:{dst_na})<-{float(fine_aim_init_bias):g}",
+        ]
+        spliced_weight_keys.update({"aim_head.weight", "aim_head.bias"})
+
+    if dst_cfg["num_stance_acts"] > src_cfg["num_stance_acts"]:
+        src_ns = int(src_cfg["num_stance_acts"])
+        dst_ns = int(dst_cfg["num_stance_acts"])
+        with torch.no_grad():
+            src_w = src_sd["stance_head.weight"].to(
+                device=upgraded.stance_head.weight.device, dtype=upgraded.stance_head.weight.dtype
+            )
+            upgraded.stance_head.weight.zero_()
+            upgraded.stance_head.weight[:src_ns].copy_(src_w)
+            if upgraded.stance_head.bias is not None:
+                upgraded.stance_head.bias.fill_(float(cqb_stance_init_bias))
+                src_b = src_sd.get("stance_head.bias")
+                if src_b is not None:
+                    upgraded.stance_head.bias[:src_ns].copy_(
+                        src_b.to(device=upgraded.stance_head.bias.device, dtype=upgraded.stance_head.bias.dtype)
+                    )
+        spliced_tensors["stance_head.weight"] = [f"rows(0:{src_ns})<-src", f"rows({src_ns}:{dst_ns})<-zero"]
+        spliced_tensors["stance_head.bias"] = [
+            f"rows(0:{src_ns})<-src",
+            f"rows({src_ns}:{dst_ns})<-{float(cqb_stance_init_bias):g}",
+        ]
+        spliced_weight_keys.update({"stance_head.weight", "stance_head.bias"})
+
+    if src_cfg["use_callout_head"] and dst_cfg["use_callout_head"] and dst_cfg["num_callout_acts"] > src_cfg["num_callout_acts"]:
+        src_nc = int(src_cfg["num_callout_acts"])
+        dst_nc = int(dst_cfg["num_callout_acts"])
+        assert upgraded.callout_head is not None
+        with torch.no_grad():
+            src_w = src_sd["callout_head.weight"].to(
+                device=upgraded.callout_head.weight.device, dtype=upgraded.callout_head.weight.dtype
+            )
+            upgraded.callout_head.weight.zero_()
+            upgraded.callout_head.weight[:src_nc].copy_(src_w)
+            if upgraded.callout_head.bias is not None:
+                upgraded.callout_head.bias.fill_(float(callout_init_bias))
+                src_b = src_sd.get("callout_head.bias")
+                if src_b is not None:
+                    upgraded.callout_head.bias[:src_nc].copy_(
+                        src_b.to(device=upgraded.callout_head.bias.device, dtype=upgraded.callout_head.bias.dtype)
+                    )
+        spliced_tensors["callout_head.weight"] = [f"rows(0:{src_nc})<-src", f"rows({src_nc}:{dst_nc})<-zero"]
+        spliced_tensors["callout_head.bias"] = [
+            f"rows(0:{src_nc})<-src",
+            f"rows({src_nc}:{dst_nc})<-{float(callout_init_bias):g}",
+        ]
+        spliced_weight_keys.update({"callout_head.weight", "callout_head.bias"})
+        if upgraded.call_kind_emb is not None and "call_kind_emb.weight" in src_sd:
+            with torch.no_grad():
+                upgraded.call_kind_emb.weight.zero_()
+                upgraded.call_kind_emb.weight[:src_nc].copy_(
+                    src_sd["call_kind_emb.weight"].to(
+                        device=upgraded.call_kind_emb.weight.device,
+                        dtype=upgraded.call_kind_emb.weight.dtype,
+                    )
+                )
+            spliced_weight_keys.add("call_kind_emb.weight")
+        if upgraded.call_listener_head is not None and "call_listener_head.weight" in src_sd:
+            with torch.no_grad():
+                upgraded.call_listener_head.weight.zero_()
+                upgraded.call_listener_head.weight[:src_nc].copy_(
+                    src_sd["call_listener_head.weight"].to(
+                        device=upgraded.call_listener_head.weight.device,
+                        dtype=upgraded.call_listener_head.weight.dtype,
+                    )
+                )
+                if upgraded.call_listener_head.bias is not None:
+                    upgraded.call_listener_head.bias.zero_()
+                    src_lb = src_sd.get("call_listener_head.bias")
+                    if src_lb is not None:
+                        upgraded.call_listener_head.bias[:src_nc].copy_(
+                            src_lb.to(
+                                device=upgraded.call_listener_head.bias.device,
+                                dtype=upgraded.call_listener_head.bias.dtype,
+                            )
+                        )
+            spliced_weight_keys.update({"call_listener_head.weight", "call_listener_head.bias"})
+
+    # Copy all matching unchanged tensors strictly.
+    dst_after_splice = upgraded.state_dict()
+    for k, v in src_sd.items():
+        if k in spliced_weight_keys:
+            continue
+        if (
+            dst_cfg["strip_jepa_dyn"]
+            and not src_cfg["strip_jepa_dyn"]
+            and (k.startswith("jepa.dyn_") or k.startswith("world_core.jepa_dyn."))
+        ):
+            continue
+        if (not dst_cfg["use_spatial_wm"] or dst_cfg["strip_jepa_dyn"]) and k.startswith("spatial_wm."):
+            continue
+        if dst_cfg["strip_belief_ghost"] and not src_cfg["strip_belief_ghost"] and k.startswith("jepa.belief_ghost_head."):
+            continue
+        if k not in dst_after_splice:
+            raise RuntimeError(f"Unexpected source state_dict key during checkpoint upgrade: {k}")
+        if tuple(dst_after_splice[k].shape) != tuple(v.shape):
+            raise RuntimeError(
+                f"Shape mismatch on unspliced key {k}: src={tuple(v.shape)} vs dst={tuple(dst_after_splice[k].shape)}"
+            )
+        dst_after_splice[k] = v.to(device=dst_after_splice[k].device, dtype=dst_after_splice[k].dtype)
+
+    upgraded.load_state_dict(dst_after_splice, strict=True)
+
+    # Single-Zero Boundary initializations for newly attached modules:
+    with torch.no_grad():
+        if is_wc and not src_cfg["use_nav_obs"] and dst_cfg["use_nav_obs"]:
+            assert upgraded.stems is not None
+            nav_stem = upgraded.stems.base_stems["nav"]
+            assert isinstance(nav_stem, NavBaseStem)
+            nn.init.zeros_(nav_stem.proj.weight)
+
+        if not src_cfg["use_vq_radio"] and dst_cfg["use_vq_radio"]:
+            assert upgraded.vq_radio is not None
+            _layer_init(upgraded.vq_radio.rx_out, std=0.1, bias_const=0.0)
+            nn.init.zeros_(upgraded.vq_radio.rx_norm.weight)
+            nn.init.zeros_(upgraded.vq_radio.rx_norm.bias)
+
+        if not src_cfg["armed_relative_nav"] and dst_cfg["armed_relative_nav"]:
+            assert upgraded.armed_nav_proj is not None
+            nn.init.zeros_(upgraded.armed_nav_proj.weight)
+
+        if not src_cfg["use_callout_head"] and dst_cfg["use_callout_head"]:
+            assert upgraded.callout_head is not None
+            nn.init.zeros_(upgraded.callout_head.weight)
+            if upgraded.callout_head.bias is not None:
+                upgraded.callout_head.bias.fill_(float(callout_init_bias))
+                upgraded.callout_head.bias[0] = 0.0
+            spliced_tensors["callout_head.weight"] = ["rows(all)<-zero"]
+            spliced_tensors["callout_head.bias"] = ["row(0)<-0", f"rows(1:)<-{float(callout_init_bias):g}"]
+            if upgraded.call_kind_emb is not None:
+                nn.init.zeros_(upgraded.call_kind_emb.weight)
+                spliced_tensors["call_kind_emb.weight"] = ["rows(all)<-zero"]
+            if upgraded.call_listener_head is not None:
+                _layer_init(upgraded.call_listener_head, std=0.01)
+                spliced_tensors["call_listener_head.weight"] = ["rows(all)<-orth(0.01)"]
+
+        if not src_cfg["use_macro_radio"] and dst_cfg["use_macro_radio"]:
+            assert upgraded.macro_radio is not None
+            rx_last = upgraded.macro_radio.rx_proj[-1]
+            assert isinstance(rx_last, nn.Linear)
+            _layer_init(rx_last, std=0.1, bias_const=0.0)
+
+    upgraded.train(src_agent.training)
+    report: dict[str, Any] = {
+        "upgraded": was_upgraded,
+        "added_modules": added_modules,
+        "spliced_tensors": spliced_tensors,
+    }
+    if return_report:
+        return upgraded, report
+    return upgraded
+
+
+def upgrade_critic_checkpoint(
+    src_critic: CTDECritic,
+    *,
+    self_obs_dim: int | None = None,
+    macro_ctx_dim: int | None = None,
+    device: str | torch.device | None = None,
+    armed_relative_nav: bool | None = None,
+    value_hlgauss: bool | None = None,
+) -> CTDECritic:
+    """Function-preserving ``self_obs_dim`` / ``macro_ctx_dim`` widening for ``CTDECritic`` on ``--resume``.
+
+    ``armed_relative_nav=True`` also attaches the zero-initialised armed-nav projection (never removes it).
+    ``value_hlgauss=True`` attaches the HL-Gauss round_win head (never removes it), warm-started by
+    ``CTDECritic.init_hlgauss_head`` from the scalar round_win head: values match to ~1e-3 at step 0
+    while ``|v| <= 1`` and ``vn_std[0]`` is about 0.45 (``combat_c3e_s43``); a much wider return
+    spread truncates the warm-start Gaussian at the range edge and moves values near +-1 more.
+    """
+    if device is None:
+        first_param = next(src_critic.parameters(), None)
+        resolved_device = first_param.device if first_param is not None else torch.device("cpu")
+    else:
+        resolved_device = torch.device(device)
+
+    cfg = src_critic.config_dict()
+    src_so = int(cfg["self_obs_dim"])
+    src_mc = int(cfg.get("macro_ctx_dim", 0))
+    target_so = int(src_so if self_obs_dim is None else self_obs_dim)
+    target_mc = int(src_mc if macro_ctx_dim is None else macro_ctx_dim)
+    if target_so < src_so:
+        raise ValueError(
+            f"Cannot shrink CTDECritic self_obs_dim from {src_so} to {target_so}"
+        )
+    if target_mc < src_mc:
+        raise ValueError(
+            f"Cannot shrink CTDECritic macro_ctx_dim from {src_mc} to {target_mc}"
+        )
+    dst_cfg = dict(cfg)
+    dst_cfg["self_obs_dim"] = target_so
+    dst_cfg["macro_ctx_dim"] = target_mc
+    src_arn = bool(cfg.get("armed_relative_nav", False))
+    if armed_relative_nav is not None:
+        if src_arn and not bool(armed_relative_nav):
+            raise ValueError("Cannot remove CTDECritic armed_relative_nav in upgrade_critic_checkpoint")
+        dst_cfg["armed_relative_nav"] = bool(armed_relative_nav)
+    src_hlg = bool(cfg.get("value_hlgauss", False))
+    if value_hlgauss is not None:
+        if src_hlg and not bool(value_hlgauss):
+            raise ValueError("Cannot remove CTDECritic value_hlgauss in upgrade_critic_checkpoint")
+        dst_cfg["value_hlgauss"] = bool(value_hlgauss)
+    upgraded = CTDECritic(**dst_cfg).to(resolved_device)
+    src_sd = src_critic.state_dict()
+    dst_sd = upgraded.state_dict()
+
+    did_splice = (int(cfg["critic_version"]) >= 2 and target_so > src_so) or (target_mc > src_mc)
+    if did_splice:
+        def _critic_blocks(c: Mapping[str, Any]) -> list[tuple[str, int]]:
+            if int(c["critic_version"]) == 1:
+                blks = [
+                    ("global_state", int(c["global_state_dim"])),
+                    ("h_t", int(c["d_model"])),
+                    ("rule_card", int(c["rule_card_dim"])),
+                ]
+            else:
+                blks = [
+                    ("global_state", int(c["global_state_dim"])),
+                    ("self_obs", int(c["self_obs_dim"])),
+                    ("alive", 1),
+                    ("h_t", int(c["d_model"])),
+                    ("z_social", int(c["social_dim"])),
+                    ("rule_card", int(c["rule_card_dim"])),
+                ]
+                if int(c["critic_version"]) == 3:
+                    blks.append(("critic_map", int(c["critic_map_dim"])))
+                    if bool(c.get("armed_geo_agg", False)):
+                        blks.append(("armed_geo_agg", ARMED_GEO_AGG_DIM))
+            mc_d = int(c.get("macro_ctx_dim", 0))
+            if mc_d > 0:
+                blks.append(("macro_ctx", mc_d))
+            return blks
+
+        c_linear = upgraded.net[0]
+        assert isinstance(c_linear, nn.Linear)
+        _splice_named_input_blocks(
+            c_linear,
+            src_sd["net.0.weight"],
+            src_sd.get("net.0.bias"),
+            _critic_blocks(cfg),
+            _critic_blocks(dst_cfg),
+        )
+        dst_sd["net.0.weight"] = c_linear.weight.detach()
+        if c_linear.bias is not None:
+            dst_sd["net.0.bias"] = c_linear.bias.detach()
+
+    for k, v in src_sd.items():
+        if k in ("net.0.weight", "net.0.bias") and did_splice:
+            continue
+        dst_sd[k] = v.to(device=dst_sd[k].device, dtype=dst_sd[k].dtype)
+
+    upgraded.load_state_dict(dst_sd, strict=True)
+    if upgraded.value_hlgauss and not src_hlg:
+        upgraded.init_hlgauss_head()
+    upgraded.train(src_critic.training)
+    return upgraded
+
+
+def build_agent_from_payload(
+    payload: dict[str, Any], device: str | torch.device = "cpu"
+) -> TactiSwarmAgent:
+    """Build ``TactiSwarmAgent`` from an already-unpickled checkpoint payload.
+
+    Keeps backward-compatible config defaults; shared by ``load_agent`` and
+    ``load_checkpoint`` so each unpickles the ``.pt`` file exactly once.
+    """
+    cfg = dict(payload.get("agent_config", payload.get("config", {})))
+    # Filter only recognized constructor kwargs for forward/backward compatibility.
+    valid_keys = {
+        "self_obs_dim",
+        "num_rays",
+        "ray_feat_dim",
+        "token_dim",
+        "rule_card_dim",
+        "d_model",
+        "num_heads",
+        "attn_dim",
+        "num_attn_layers",
+        "ffn_dim",
+        "phys_dim",
+        "team_dim",
+        "opp_dim",
+        "dyn_hidden",
+        "num_ghosts",
+        "use_jepa",
+        "use_vq_radio",
+        "use_voice_film",
+        "tactic_dim",
+        "use_stance_mask",
+        "multiscale_mingru",
+        "use_nav_obs",
+        "nav_obs_dim",
+        "strip_jepa_dyn",
+        "use_macro_mingru",
+        "macro_dim",
+        "use_macro_manager",
+        "use_macro_radio",
+        "use_world_core",
+        "action_embed_dim",
+        "clock_ratio",
+        "use_visual_cross_attn",
+        "use_audio_stem",
+        "use_pixel_stem",
+        "visual_refresh_stride",
+        "audio_dim",
+        "audio_ears",
+        "use_spatial_wm",
+        "spatial_wm_grid",
+        "strip_belief_ghost",
+        "ego_move_frame",
+        "use_local_geo_skip",
+        "use_structured_rays",
+        "use_slam_obs",
+        "use_spatial_mem",
+        "use_subgoal_hierarchy",
+        "subgoal_interval",
+        "use_move_mask",
+        "num_aim_deltas",
+        "use_dir_move_head",
+        "use_unit_bearing_enc",
+        "num_stance_acts",
+        "armed_relative_nav",
+        "use_callout_head",
+        "num_callout_acts",
+        "comms_trained",
+    }
+    filtered = {k: v for k, v in cfg.items() if k in valid_keys}
+    agent = TactiSwarmAgent(**filtered).to(device)
+    state_dict = payload.get("agent_state_dict", payload.get("state_dict"))
+    agent.load_state_dict(state_dict, strict=True)
+    agent.eval()
+    return agent
+
+
+def build_critic_from_payload(
+    payload: dict[str, Any], device: str | torch.device = "cpu"
+) -> CTDECritic | None:
+    """Build the optional training-only ``CTDECritic`` from an already-unpickled payload.
+
+    Returns ``None`` when the checkpoint holds no critic weights.
+    """
+    if payload.get("critic_state_dict") is None:
+        return None
+    c_cfg = dict(payload.get("critic_config") or {})
+    valid_critic_keys = {
+        "global_state_dim",
+        "d_model",
+        "rule_card_dim",
+        "hidden_dim",
+        "num_rew_comps",
+        "critic_version",
+        "self_obs_dim",
+        "social_dim",
+        "use_value_norm",
+        "vn_beta",
+        "vn_std_floor",
+        "critic_map_dim",
+        "macro_ctx_dim",
+        "armed_geo_agg",
+        "armed_relative_nav",
+        "value_hlgauss",
+    }
+    c_filtered = {k: v for k, v in c_cfg.items() if k in valid_critic_keys}
+    c_filtered.setdefault("critic_version", 1)
+    c_filtered.setdefault("use_value_norm", False)
+    critic = CTDECritic(**c_filtered).to(device)
+    critic.load_state_dict(payload["critic_state_dict"], strict=True)
+    return critic
+
+
+def load_agent(path: str | Path, device: str | torch.device = "cpu") -> TactiSwarmAgent:
+    """Load deployed ``TactiSwarmAgent`` with backward-compatible config defaults."""
+    payload = torch.load(path, map_location=device, weights_only=False)
+    return build_agent_from_payload(payload, device=device)
+
+
+def load_checkpoint(
+    path: str | Path,
+    device: str | torch.device = "cpu",
+    load_critic: bool = False,
+) -> dict[str, Any]:
+    """Load full checkpoint payload including ``agent``, optional ``critic``, ``step``, and ``meta``.
+
+    Unpickles the ``.pt`` file exactly once (``load_agent`` is not re-invoked on the path).
+    """
+    payload = torch.load(path, map_location=device, weights_only=False)
+    agent = build_agent_from_payload(payload, device=device)
+    critic: CTDECritic | None = build_critic_from_payload(payload, device=device) if load_critic else None
+    return {
+        "agent": agent,
+        "critic": critic,
+        "train_config": payload.get("train_config", {}),
+        "step": int(payload.get("step", 0)),
+        "meta": payload.get("meta", {}),
+        "is_bc_cache": bool("bc_cache_key" in payload and "bc_summary" in payload),
+    }
+
+
+class SquadPolicyWrapper:
+    """Stateful ``src.metrics`` / PFSP-compatible squad wrapper around ``TactiSwarmAgent``.
+
+    Exposes ``.reset(n_envs, team_size)``, ``.reset_envs(done_mask)``, and
+    ``.act_batch(obs, team, team_size) -> (move, aim, act)`` so any trained checkpoint plugs
+    directly into ``src.metrics.evaluate_matchup`` and ``run_teammate_mask_ablation``.
+    """
+
+    def __init__(
+        self,
+        agent: TactiSwarmAgent,
+        device: str | torch.device = "cpu",
+        deterministic: bool = False,
+        voice_film: VoiceFiLMParams | None = None,
+        *,
+        use_amp: bool = False,
+        track_radio_codes: bool = True,
+        radio_mode: str = "normal",
+        radio_perm_seed: int = 0,
+        radio_shuffle_groups: Sequence[tuple[slice, int]] | None = None,
+        temperature: float = 1.0,
+        compile_model: bool = False,
+        ammo_cqb: bool | None = None,
+        sensor_jam_p: float = 0.0,
+        sensor_jam_seed: int = 0,
+    ) -> None:
+        if radio_mode not in ("normal", "blackout", "shuffled"):
+            raise ValueError(
+                f"radio_mode must be one of 'normal', 'blackout', 'shuffled', got {radio_mode!r}"
+            )
+        self.agent = agent.to(device).eval()
+        self.device = torch.device(device)
+        self.deterministic = deterministic
+        # CT-4 Sensor-Jammed Probe (opt-in, eval only): each tick, each agent's ray stem output is
+        # dropped with probability ``sensor_jam_p`` (post-encoder, via ``drop_base_stems``) and each
+        # visible-enemy / sound token is hidden with the same probability. 0.0 = off (default).
+        self.sensor_jam_p = float(sensor_jam_p)
+        if not math.isfinite(self.sensor_jam_p) or not (0.0 <= self.sensor_jam_p <= 1.0):
+            raise ValueError(f"sensor_jam_p must be in [0.0, 1.0], got {sensor_jam_p}")
+        if self.sensor_jam_p > 0.0 and not bool(getattr(agent, "use_world_core", False)):
+            raise ValueError(
+                "sensor_jam_p > 0 needs TactiSwarmAgent(use_world_core=True): only WorldCore stems "
+                "support post-encoder ray dropout (drop_base_stems); zeroing raw ray_obs would "
+                "encode a 0 m wall instead of a missing sensor"
+            )
+        self.sensor_jam_seed = int(sensor_jam_seed)
+        self._jam_gen: torch.Generator | None = None
+        if self.sensor_jam_p > 0.0:
+            self._jam_gen = torch.Generator(device=self.device).manual_seed(self.sensor_jam_seed * 7919 + 13)
+        self.temperature = float(temperature)
+        self.ammo_cqb: bool | None = None if ammo_cqb is None else bool(ammo_cqb)
+        self.use_amp = bool(use_amp) and self.device.type == "cuda"
+        self.compile_model = bool(compile_model) and self.device.type == "cuda" and hasattr(torch, "compile")
+        self._compiled_act_fn: Any = None
+        if self.compile_model:
+            cached_fn = getattr(self.agent, "_compiled_act_fn_cache", None)
+            if cached_fn is None:
+                cached_fn = torch.compile(self.agent.act, mode="default")
+                setattr(self.agent, "_compiled_act_fn_cache", cached_fn)
+            self._compiled_act_fn = cached_fn
+        self.amp_dtype = (
+            torch.bfloat16
+            if (self.use_amp and torch.cuda.is_bf16_supported())
+            else torch.float16
+        )
+        self.track_radio_codes = bool(track_radio_codes)
+        self.radio_mode = str(radio_mode)
+        self.radio_perm_seed = int(radio_perm_seed)
+        self._radio_shuffle_groups: tuple[tuple[slice, int], ...] | None = (
+            tuple((sl, int(g_seed)) for sl, g_seed in radio_shuffle_groups)
+            if radio_shuffle_groups is not None
+            else None
+        )
+        self._radio_perm_gen = torch.Generator(device="cpu").manual_seed(self.radio_perm_seed * 997 + 17)
+        self._radio_group_gens: list[torch.Generator] | None = (
+            [torch.Generator(device="cpu").manual_seed(int(g_seed) * 997 + 17) for _, g_seed in self._radio_shuffle_groups]
+            if self._radio_shuffle_groups is not None
+            else None
+        )
+        self.n_envs: int = 0
+        self.team_size: int = 0
+        self.state: AgentState | None = None
+        self.voice_film: VoiceFiLMParams | None = (
+            voice_film.to(self.device).detach() if voice_film is not None else None
+        )
+        self.radio_bus: RadioBusState | None = None
+        self.macro_radio_bus: MacroRadioBusState | None = None
+        self.last_radio_codes: np.ndarray | None = None
+        self.last_callouts: np.ndarray | None = None
+        self._last_subgoal_triggered: torch.Tensor | None = None
+        self._last_subgoal_switched: torch.Tensor | None = None
+        # Opt-in: keep the agent's last raw forward output (``h_t``, ``z_team``, subgoal
+        # fields, ...) so offline probes can rebuild the training critic's inputs from the
+        # exact forward pass that chose the actions. Off by default; never changes actions.
+        self.capture_last_out: bool = False
+        self.last_out: dict[str, Any] | None = None
+        self._staging_key: tuple[int, int, int, int, int, int, str] | None = None
+        self._staging: dict[str, Any] | None = None
+        self._pending_event: Any = None
+
+    def _get_cuda_staging(
+        self,
+        cap_envs: int,
+        team_size: int,
+        so_dim: int,
+        tok_dim: int,
+        rc_dim: int,
+        nav_dim: int,
+        tm_dtype: torch.dtype,
+    ) -> dict[str, Any]:
+        """Lazily allocate pinned host + GPU staging buffers (grows monotonically up to ``n_envs``)."""
+        cur_cap = max(int(cap_envs), int(self.n_envs))
+        key = (cur_cap, int(team_size), int(so_dim), int(tok_dim), int(rc_dim), int(nav_dim), str(tm_dtype))
+        if (
+            self._staging is not None
+            and self._staging_key is not None
+            and self._staging_key[0] >= cap_envs
+            and self._staging_key[1:] == key[1:]
+        ):
+            return self._staging
+
+        def _pair(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, np.ndarray, torch.Tensor]:
+            pin = torch.empty(shape, dtype=dtype, pin_memory=True)
+            gpu = torch.empty(shape, dtype=dtype, device=self.device)
+            return pin, pin.numpy(), gpu
+
+        st: dict[str, Any] = {}
+        st["pin_so"], st["pin_so_np"], st["gpu_so"] = _pair((cur_cap, team_size, so_dim), torch.float32)
+        st["pin_ro"], st["pin_ro_np"], st["gpu_ro"] = _pair(
+            (cur_cap, team_size, NUM_RAYS, RAY_FEAT_DIM), torch.float32
+        )
+        st["pin_tk"], st["pin_tk_np"], st["gpu_tk"] = _pair(
+            (cur_cap, team_size, MAX_TOKENS, tok_dim), torch.float32
+        )
+        st["pin_tm"], st["pin_tm_np"], st["gpu_tm"] = _pair((cur_cap, team_size, MAX_TOKENS), tm_dtype)
+        st["pin_rc"], st["pin_rc_np"], st["gpu_rc"] = _pair((cur_cap, rc_dim), torch.float32)
+        st["pin_rc_phys"], st["pin_rc_phys_np"], st["gpu_rc_phys"] = _pair((cur_cap, RULE_CARD_DIM), torch.float32)
+        st["pin_team"], st["pin_team_np"], st["gpu_team"] = _pair((cur_cap,), torch.long)
+        st["pin_env_idx"], st["pin_env_idx_np"], st["gpu_env_idx"] = _pair((cur_cap,), torch.long)
+        if nav_dim > 0:
+            st["pin_nav"], st["pin_nav_np"], st["gpu_nav"] = _pair((cur_cap, team_size, nav_dim), torch.float32)
+        else:
+            st["pin_nav"] = st["pin_nav_np"] = st["gpu_nav"] = None
+        pin_acts = torch.empty((cur_cap, team_size, 3), dtype=torch.uint8, pin_memory=True)
+        st["pin_acts"] = pin_acts
+        st["pin_acts_np"] = pin_acts.numpy()
+        pin_radio = torch.empty((cur_cap, team_size), dtype=torch.long, pin_memory=True)
+        st["pin_radio"] = pin_radio
+        st["pin_radio_np"] = pin_radio.numpy()
+        pin_callout = torch.empty((cur_cap, team_size), dtype=torch.uint8, pin_memory=True)
+        st["pin_callout"] = pin_callout
+        st["pin_callout_np"] = pin_callout.numpy()
+        st["event"] = torch.cuda.Event()
+        self._staging = st
+        self._staging_key = key
+        return st
+
+    def set_voice_film(self, voice_film: VoiceFiLMParams | None) -> None:
+        self.voice_film = voice_film.to(self.device).detach() if voice_film is not None else None
+
+    @torch.inference_mode()
+    def set_tactic(self, z_tactic: torch.Tensor | None) -> None:
+        if z_tactic is None:
+            self.voice_film = None
+        else:
+            vf = self.agent.precompute_voice_film(z_tactic.to(self.device))
+            self.voice_film = vf.detach() if vf is not None else None
+
+    def reset(self, n_envs: int = 1, team_size: int = 5) -> None:
+        self.n_envs = int(n_envs)
+        self.team_size = int(team_size)
+        self.state = self.agent.init_state(self.n_envs * self.team_size, device=self.device)
+        if self.agent.use_vq_radio:
+            self.radio_bus = RadioChannel.init_state(self.n_envs, self.team_size, device=self.device)
+        else:
+            self.radio_bus = None
+        if self.agent.use_macro_radio:
+            self.macro_radio_bus = MacroRadioChannel.init_state(
+                self.n_envs, self.team_size, device=self.device
+            )
+        else:
+            self.macro_radio_bus = None
+        self._radio_perm_gen = torch.Generator(device="cpu").manual_seed(self.radio_perm_seed * 997 + 17)
+        if self._jam_gen is not None:
+            self._jam_gen.manual_seed(self.sensor_jam_seed * 7919 + 13)
+        if self._radio_shuffle_groups is not None:
+            self._radio_group_gens = [
+                torch.Generator(device="cpu").manual_seed(int(g_seed) * 997 + 17)
+                for _, g_seed in self._radio_shuffle_groups
+            ]
+        self.last_radio_codes = None
+        self.last_callouts = None
+        self._last_subgoal_triggered = None
+        self._last_subgoal_switched = None
+
+    def reset_envs(self, done_mask: np.ndarray | torch.Tensor) -> None:
+        if self.state is None or self.team_size <= 0:
+            return
+        d_np = np.asarray(done_mask, dtype=bool).reshape(-1)
+        if not np.any(d_np):
+            return
+        agent_done = np.repeat(d_np, self.team_size)
+        self.state = self.state.reset_where(torch.from_numpy(agent_done).to(self.device))
+        if self.radio_bus is not None:
+            self.radio_bus = self.radio_bus.reset_where(torch.from_numpy(d_np).to(self.device))
+        if self.macro_radio_bus is not None:
+            self.macro_radio_bus = self.macro_radio_bus.reset_where(
+                torch.from_numpy(d_np).to(self.device)
+            )
+
+    @torch.inference_mode()
+    def act_batch_async(
+        self,
+        obs: Any,
+        team: int | np.ndarray,
+        team_size: int,
+        *,
+        env_indices: np.ndarray | None = None,
+        ammo_cqb: bool | None = None,
+    ) -> dict[str, Any]:
+        """Launch neural forward pass (async H2D + GPU compute + D2H on CUDA); pair with ``finish_batch_async``."""
+        if self._pending_event is not None:
+            raise RuntimeError(
+                "act_batch_async called while a previous async batch has not been finished via finish_batch_async"
+            )
+
+        n_envs = int(np.asarray(obs.self_obs).shape[0])
+        if self.state is None or self.n_envs != n_envs or self.team_size != team_size:
+            self.reset(n_envs=n_envs, team_size=team_size)
+
+        is_subset = env_indices is not None
+        if is_subset:
+            env_idx = np.asarray(env_indices, dtype=np.int64).reshape(-1)
+            k_envs = int(env_idx.size)
+            if k_envs == 0:
+                if self.track_radio_codes:
+                    self.last_radio_codes = np.empty((0, team_size), dtype=np.int64)
+                self.last_callouts = (
+                    np.empty((0, team_size), dtype=np.uint8)
+                    if bool(getattr(self.agent, "use_callout_head", False))
+                    else None
+                )
+                empty = np.empty((0, team_size), dtype=np.uint8)
+                return {"sync": True, "result": (empty, empty.copy(), empty.copy())}
+        else:
+            env_idx = None
+            k_envs = n_envs
+
+        if isinstance(team, (int, np.integer)):
+            team_scalar: int | None = int(team)
+            team_arr: np.ndarray | None = None
+        else:
+            team_raw = np.asarray(team, dtype=np.int64).reshape(-1)
+            if is_subset and env_idx is not None:
+                if team_raw.size == k_envs:
+                    team_arr = team_raw
+                elif team_raw.size == n_envs:
+                    team_arr = team_raw[env_idx]
+                else:
+                    raise ValueError(
+                        f"team array length {team_raw.size} does not match env_indices ({k_envs}) or n_envs ({n_envs})"
+                    )
+            else:
+                if team_raw.size != n_envs:
+                    raise ValueError(f"team array length {team_raw.size} does not match n_envs ({n_envs})")
+                team_arr = team_raw
+            team_scalar = None
+
+        nav_raw = getattr(obs, "nav_obs", None)
+        use_nav = bool(
+            (
+                self.agent.use_nav_obs
+                or (self.agent.use_move_mask and self.agent.ego_move_frame)
+                or getattr(self.agent, "use_dir_move_head", False)
+            )
+            and nav_raw is not None
+        )
+        aud_raw = getattr(obs, "audio_obs", None)
+        use_aud = bool(self.agent.use_audio_stem and aud_raw is not None)
+        vis_raw = getattr(obs, "vis_obs", None)
+        use_vis = bool(self.agent.use_pixel_stem and vis_raw is not None)
+        slam_raw = getattr(obs, "slam_obs", None)
+        use_slam = bool(self.agent.use_slam_obs and slam_raw is not None)
+        rbfs_raw = getattr(obs, "region_bfs", None)
+        rfeats_raw = getattr(obs, "region_static_feats", None)
+        use_sg = bool(self.agent.use_subgoal_hierarchy and rbfs_raw is not None and rfeats_raw is not None)
+        use_cuda_staging = self.device.type == "cuda"
+
+        # Detect sorted [0, ..., 0, 1, ..., 1] team layout (works for both full batch and sorted active subsets!)
+        use_split = False
+        split_n = 0
+        if team_scalar is None and team_arr is not None and k_envs > 0:
+            if int(team_arr[0]) == 0 and int(team_arr[-1]) == 1:
+                split_n = int(np.searchsorted(team_arr, 1))
+                if bool(np.all(team_arr[:split_n] == 0)) and bool(np.all(team_arr[split_n:] == 1)):
+                    use_split = True
+            elif bool(np.all(team_arr == 0)):
+                team_scalar = 0
+                team_arr = None
+            elif bool(np.all(team_arr == 1)):
+                team_scalar = 1
+                team_arr = None
+
+        staging: dict[str, Any] | None = None
+        env_idx_t: torch.Tensor | None = None
+        stream_idx_t: torch.Tensor | None = None
+        nav_t: torch.Tensor | None = None
+        aud_t: torch.Tensor | None = None
+        vis_t: torch.Tensor | None = None
+        slam_t: torch.Tensor | None = None
+        rbfs_t: torch.Tensor | None = None
+        rfeats_t: torch.Tensor | None = None
+
+        def _extract_agent_modal(raw_arr: Any) -> torch.Tensor:
+            if isinstance(raw_arr, torch.Tensor):
+                if team_scalar is not None:
+                    start = 0 if team_scalar == 0 else team_size
+                    end = start + team_size
+                    sub = raw_arr[env_idx, start:end] if (is_subset and env_idx is not None) else raw_arr[:, start:end]
+                elif use_split and not is_subset:
+                    n_act_m = 2 * team_size
+                    sub = torch.cat((raw_arr[:split_n, :team_size], raw_arr[split_n:, team_size:n_act_m]), dim=0)
+                else:
+                    assert team_arr is not None
+                    rows_m = env_idx if (is_subset and env_idx is not None) else np.arange(n_envs, dtype=np.int64)
+                    slot_off_m = (
+                        np.where(team_arr == 0, 0, team_size)[:, None]
+                        + np.arange(team_size, dtype=np.int64)[None, :]
+                    )
+                    sub = raw_arr[rows_m[:, None], slot_off_m]
+                return sub.to(device=self.device, dtype=torch.float32, non_blocking=True).reshape(
+                    k_envs * team_size, *raw_arr.shape[2:]
+                )
+            arr_np = np.asarray(raw_arr, dtype=np.float32)
+            if team_scalar is not None:
+                start = 0 if team_scalar == 0 else team_size
+                end = start + team_size
+                sub_np = arr_np[env_idx, start:end] if (is_subset and env_idx is not None) else arr_np[:, start:end]
+            elif use_split and not is_subset:
+                n_act_m = 2 * team_size
+                sub_np = np.concatenate((arr_np[:split_n, :team_size], arr_np[split_n:, team_size:n_act_m]), axis=0)
+            else:
+                assert team_arr is not None
+                rows_m = env_idx if (is_subset and env_idx is not None) else np.arange(n_envs, dtype=np.int64)
+                slot_off_m = (
+                    np.where(team_arr == 0, 0, team_size)[:, None]
+                    + np.arange(team_size, dtype=np.int64)[None, :]
+                )
+                sub_np = arr_np[rows_m[:, None], slot_off_m]
+            return torch.from_numpy(np.ascontiguousarray(sub_np)).to(self.device).reshape(
+                k_envs * team_size, *arr_np.shape[2:]
+            )
+
+        if use_aud and aud_raw is not None:
+            aud_t = _extract_agent_modal(aud_raw)
+        if use_vis and vis_raw is not None:
+            vis_t = _extract_agent_modal(vis_raw)
+        if use_slam and slam_raw is not None:
+            slam_t = _extract_agent_modal(slam_raw)
+        if use_sg and rbfs_raw is not None and rfeats_raw is not None:
+            if isinstance(rbfs_raw, torch.Tensor):
+                rbfs_sub = rbfs_raw[env_idx] if (is_subset and env_idx is not None) else rbfs_raw
+                rbfs_t = rbfs_sub.to(device=self.device, non_blocking=True)
+            else:
+                rbfs_np = np.asarray(rbfs_raw, dtype=np.uint8)
+                rbfs_sub = rbfs_np[env_idx] if (is_subset and env_idx is not None) else rbfs_np
+                rbfs_t = torch.from_numpy(np.ascontiguousarray(rbfs_sub)).to(
+                    self.device, non_blocking=use_cuda_staging
+                )
+            if isinstance(rfeats_raw, torch.Tensor):
+                rf_sub = rfeats_raw[env_idx] if (is_subset and env_idx is not None) else rfeats_raw
+                rfeats_t = rf_sub.to(device=self.device, dtype=torch.float32, non_blocking=True)
+            else:
+                rf_np = np.asarray(rfeats_raw, dtype=np.float32)
+                rf_sub = rf_np[env_idx] if (is_subset and env_idx is not None) else rf_np
+                rfeats_t = torch.from_numpy(np.ascontiguousarray(rf_sub)).to(
+                    self.device, non_blocking=use_cuda_staging
+                )
+
+        if use_cuda_staging:
+            so_arr = np.asarray(obs.self_obs, dtype=np.float32)
+            ro_arr = np.asarray(obs.ray_obs, dtype=np.float32)
+            tk_arr = np.asarray(obs.tokens, dtype=np.float32)
+            tm_arr = np.asarray(obs.token_mask)
+            rc_arr = np.asarray(obs.rule_card, dtype=np.float32)
+            nav_arr = np.asarray(nav_raw, dtype=np.float32) if use_nav else None
+            so_dim = int(so_arr.shape[-1])
+            tok_dim = int(tk_arr.shape[-1])
+            rc_dim = int(rc_arr.shape[-1])
+            nav_dim = int(nav_arr.shape[-1]) if nav_arr is not None else 0
+            tm_dtype = torch.from_numpy(tm_arr[:0]).dtype
+            staging = self._get_cuda_staging(k_envs, team_size, so_dim, tok_dim, rc_dim, nav_dim, tm_dtype)
+
+            pin_so_np = staging["pin_so_np"]
+            pin_ro_np = staging["pin_ro_np"]
+            pin_tk_np = staging["pin_tk_np"]
+            pin_tm_np = staging["pin_tm_np"]
+            pin_rc_np = staging["pin_rc_np"]
+            pin_nav_np = staging["pin_nav_np"]
+            n_act = 2 * team_size
+
+            if team_scalar is not None:
+                start = 0 if team_scalar == 0 else team_size
+                end = start + team_size
+                if is_subset and env_idx is not None:
+                    pin_so_np[:k_envs] = so_arr[env_idx, start:end]
+                    pin_ro_np[:k_envs] = ro_arr[env_idx, start:end]
+                    pin_tk_np[:k_envs] = tk_arr[env_idx, start:end]
+                    pin_tm_np[:k_envs] = tm_arr[env_idx, start:end]
+                    pin_rc_np[:k_envs] = rc_arr[env_idx]
+                    if nav_arr is not None and pin_nav_np is not None:
+                        pin_nav_np[:k_envs] = nav_arr[env_idx, start:end]
+                else:
+                    np.copyto(pin_so_np[:k_envs], so_arr[:, start:end])
+                    np.copyto(pin_ro_np[:k_envs], ro_arr[:, start:end])
+                    np.copyto(pin_tk_np[:k_envs], tk_arr[:, start:end])
+                    np.copyto(pin_tm_np[:k_envs], tm_arr[:, start:end])
+                    np.copyto(pin_rc_np[:k_envs], rc_arr)
+                    if nav_arr is not None and pin_nav_np is not None:
+                        np.copyto(pin_nav_np[:k_envs], nav_arr[:, start:end])
+            elif use_split:
+                if is_subset and env_idx is not None:
+                    b_idx = env_idx[:split_n]
+                    r_idx = env_idx[split_n:]
+                    pin_so_np[:split_n] = so_arr[b_idx, :team_size]
+                    pin_so_np[split_n:k_envs] = so_arr[r_idx, team_size:n_act]
+                    pin_ro_np[:split_n] = ro_arr[b_idx, :team_size]
+                    pin_ro_np[split_n:k_envs] = ro_arr[r_idx, team_size:n_act]
+                    pin_tk_np[:split_n] = tk_arr[b_idx, :team_size]
+                    pin_tk_np[split_n:k_envs] = tk_arr[r_idx, team_size:n_act]
+                    pin_tm_np[:split_n] = tm_arr[b_idx, :team_size]
+                    pin_tm_np[split_n:k_envs] = tm_arr[r_idx, team_size:n_act]
+                    pin_rc_np[:k_envs] = rc_arr[env_idx]
+                    if nav_arr is not None and pin_nav_np is not None:
+                        pin_nav_np[:split_n] = nav_arr[b_idx, :team_size]
+                        pin_nav_np[split_n:k_envs] = nav_arr[r_idx, team_size:n_act]
+                else:
+                    np.copyto(pin_so_np[:split_n], so_arr[:split_n, :team_size])
+                    np.copyto(pin_so_np[split_n:k_envs], so_arr[split_n:, team_size:n_act])
+                    np.copyto(pin_ro_np[:split_n], ro_arr[:split_n, :team_size])
+                    np.copyto(pin_ro_np[split_n:k_envs], ro_arr[split_n:, team_size:n_act])
+                    np.copyto(pin_tk_np[:split_n], tk_arr[:split_n, :team_size])
+                    np.copyto(pin_tk_np[split_n:k_envs], tk_arr[split_n:, team_size:n_act])
+                    np.copyto(pin_tm_np[:split_n], tm_arr[:split_n, :team_size])
+                    np.copyto(pin_tm_np[split_n:k_envs], tm_arr[split_n:, team_size:n_act])
+                    np.copyto(pin_rc_np[:k_envs], rc_arr)
+                    if nav_arr is not None and pin_nav_np is not None:
+                        np.copyto(pin_nav_np[:split_n], nav_arr[:split_n, :team_size])
+                        np.copyto(pin_nav_np[split_n:k_envs], nav_arr[split_n:, team_size:n_act])
+            else:
+                assert team_arr is not None
+                rows = env_idx if (is_subset and env_idx is not None) else np.arange(n_envs, dtype=np.int64)
+                slot_offsets = (
+                    np.where(team_arr == 0, 0, team_size)[:, None] + np.arange(team_size, dtype=np.int64)[None, :]
+                )
+                np.copyto(pin_so_np[:k_envs], so_arr[rows[:, None], slot_offsets])
+                np.copyto(pin_ro_np[:k_envs], ro_arr[rows[:, None], slot_offsets])
+                np.copyto(pin_tk_np[:k_envs], tk_arr[rows[:, None], slot_offsets])
+                np.copyto(pin_tm_np[:k_envs], tm_arr[rows[:, None], slot_offsets])
+                np.copyto(pin_rc_np[:k_envs], rc_arr[rows])
+                if nav_arr is not None and pin_nav_np is not None:
+                    np.copyto(pin_nav_np[:k_envs], nav_arr[rows[:, None], slot_offsets])
+
+            so = staging["gpu_so"][:k_envs]
+            ro = staging["gpu_ro"][:k_envs]
+            tk = staging["gpu_tk"][:k_envs]
+            tm = staging["gpu_tm"][:k_envs]
+            rc_env = staging["gpu_rc"][:k_envs]
+            so.copy_(staging["pin_so"][:k_envs], non_blocking=True)
+            ro.copy_(staging["pin_ro"][:k_envs], non_blocking=True)
+            tk.copy_(staging["pin_tk"][:k_envs], non_blocking=True)
+            tm.copy_(staging["pin_tm"][:k_envs], non_blocking=True)
+            rc_env.copy_(staging["pin_rc"][:k_envs], non_blocking=True)
+            if use_nav and staging["gpu_nav"] is not None:
+                nav_g = staging["gpu_nav"][:k_envs]
+                nav_g.copy_(staging["pin_nav"][:k_envs], non_blocking=True)
+                nav_t = nav_g.reshape(k_envs * team_size, -1)
+            if is_subset and env_idx is not None:
+                np.copyto(staging["pin_env_idx_np"][:k_envs], env_idx)
+                env_idx_t = staging["gpu_env_idx"][:k_envs]
+                env_idx_t.copy_(staging["pin_env_idx"][:k_envs], non_blocking=True)
+        else:
+            nav_np: np.ndarray | None = None
+            if team_scalar is not None:
+                start = 0 if team_scalar == 0 else team_size
+                end = start + team_size
+                if is_subset and env_idx is not None:
+                    so_np = obs.self_obs[env_idx, start:end]
+                    ro_np = obs.ray_obs[env_idx, start:end]
+                    tk_np = obs.tokens[env_idx, start:end]
+                    tm_np = obs.token_mask[env_idx, start:end]
+                    rc_np = obs.rule_card[env_idx]
+                    if use_nav and nav_raw is not None:
+                        nav_np = nav_raw[env_idx, start:end]
+                else:
+                    so_np = obs.self_obs[:, start:end]
+                    ro_np = obs.ray_obs[:, start:end]
+                    tk_np = obs.tokens[:, start:end]
+                    tm_np = obs.token_mask[:, start:end]
+                    rc_np = obs.rule_card
+                    if use_nav and nav_raw is not None:
+                        nav_np = nav_raw[:, start:end]
+            elif use_split and not is_subset:
+                n_act = 2 * team_size
+                so_np = np.concatenate((obs.self_obs[:split_n, :team_size], obs.self_obs[split_n:, team_size:n_act]), axis=0)
+                ro_np = np.concatenate((obs.ray_obs[:split_n, :team_size], obs.ray_obs[split_n:, team_size:n_act]), axis=0)
+                tk_np = np.concatenate((obs.tokens[:split_n, :team_size], obs.tokens[split_n:, team_size:n_act]), axis=0)
+                tm_np = np.concatenate((obs.token_mask[:split_n, :team_size], obs.token_mask[split_n:, team_size:n_act]), axis=0)
+                rc_np = obs.rule_card
+                if use_nav and nav_raw is not None:
+                    nav_np = np.concatenate((nav_raw[:split_n, :team_size], nav_raw[split_n:, team_size:n_act]), axis=0)
+            else:
+                assert team_arr is not None
+                rows = env_idx if (is_subset and env_idx is not None) else np.arange(n_envs, dtype=np.int64)
+                slot_offsets = np.where(team_arr == 0, 0, team_size)[:, None] + np.arange(team_size, dtype=np.int64)[None, :]
+                so_np = obs.self_obs[rows[:, None], slot_offsets]
+                ro_np = obs.ray_obs[rows[:, None], slot_offsets]
+                tk_np = obs.tokens[rows[:, None], slot_offsets]
+                tm_np = obs.token_mask[rows[:, None], slot_offsets]
+                rc_np = obs.rule_card[rows]
+                if use_nav and nav_raw is not None:
+                    nav_np = nav_raw[rows[:, None], slot_offsets]
+
+            so = torch.from_numpy(np.ascontiguousarray(so_np)).to(self.device)
+            ro = torch.from_numpy(np.ascontiguousarray(ro_np)).to(self.device)
+            tk = torch.from_numpy(np.ascontiguousarray(tk_np)).to(self.device)
+            tm = torch.from_numpy(np.ascontiguousarray(tm_np)).to(self.device)
+            if nav_np is not None:
+                nav_t = torch.from_numpy(np.ascontiguousarray(nav_np)).to(self.device).reshape(k_envs * team_size, -1)
+            rc_env = torch.from_numpy(np.ascontiguousarray(rc_np)).to(self.device)
+            if is_subset and env_idx is not None:
+                env_idx_t = torch.from_numpy(env_idx).to(self.device)
+
+        rc = rc_env.unsqueeze(1).expand(k_envs, team_size, -1).reshape(k_envs * team_size, -1)
+
+        assert self.state is not None
+        if is_subset and env_idx_t is not None:
+            stream_idx_t = (
+                env_idx_t[:, None] * team_size + torch.arange(team_size, device=self.device, dtype=torch.long)[None, :]
+            ).reshape(-1)
+            sub_state = AgentState(
+                h_phys=self.state.h_phys[stream_idx_t],
+                h_social=self.state.h_social[stream_idx_t],
+                prev_h=self.state.prev_h[stream_idx_t],
+                prev_act=self.state.prev_act[stream_idx_t],
+                has_prev=self.state.has_prev[stream_idx_t],
+                h_macro=self.state.h_macro[stream_idx_t] if self.state.h_macro is not None else None,
+                macro_option=self.state.macro_option[stream_idx_t] if self.state.macro_option is not None else None,
+                macro_timer=self.state.macro_timer[stream_idx_t] if self.state.macro_timer is not None else None,
+                macro_prev_armed=self.state.macro_prev_armed[stream_idx_t] if self.state.macro_prev_armed is not None else None,
+                macro_prev_alive=self.state.macro_prev_alive[stream_idx_t] if self.state.macro_prev_alive is not None else None,
+                latched_vis_tokens=self.state.latched_vis_tokens[stream_idx_t] if self.state.latched_vis_tokens is not None else None,
+                latched_vis_valid=self.state.latched_vis_valid[stream_idx_t] if self.state.latched_vis_valid is not None else None,
+                vis_tick=self.state.vis_tick[stream_idx_t] if self.state.vis_tick is not None else None,
+                h_spatial_mem=self.state.h_spatial_mem[stream_idx_t] if self.state.h_spatial_mem is not None else None,
+                subgoal_id=self.state.subgoal_id[stream_idx_t] if self.state.subgoal_id is not None else None,
+                subgoal_tick=self.state.subgoal_tick[stream_idx_t] if self.state.subgoal_tick is not None else None,
+                subgoal_valid=self.state.subgoal_valid[stream_idx_t] if self.state.subgoal_valid is not None else None,
+                subgoal_prev_armed=self.state.subgoal_prev_armed[stream_idx_t] if self.state.subgoal_prev_armed is not None else None,
+            )
+        else:
+            sub_state = self.state
+
+        vf_in = self.voice_film
+        if is_subset and vf_in is not None and vf_in.attn_scale.ndim >= 2:
+            if env_idx_t is not None and vf_in.attn_scale.shape[0] == n_envs:
+                vf_in = VoiceFiLMParams(
+                    attn_scale=vf_in.attn_scale[env_idx_t],
+                    attn_shift=vf_in.attn_shift[env_idx_t],
+                    social_in_scale=vf_in.social_in_scale[env_idx_t],
+                    social_in_shift=vf_in.social_in_shift[env_idx_t],
+                    social_out_scale=vf_in.social_out_scale[env_idx_t],
+                    social_out_shift=vf_in.social_out_shift[env_idx_t],
+                    actor_scale=vf_in.actor_scale[env_idx_t],
+                    actor_shift=vf_in.actor_shift[env_idx_t],
+                    z_tactic=vf_in.z_tactic[env_idx_t],
+                )
+            elif stream_idx_t is not None and vf_in.attn_scale.shape[0] == n_envs * team_size:
+                vf_in = VoiceFiLMParams(
+                    attn_scale=vf_in.attn_scale[stream_idx_t],
+                    attn_shift=vf_in.attn_shift[stream_idx_t],
+                    social_in_scale=vf_in.social_in_scale[stream_idx_t],
+                    social_in_shift=vf_in.social_in_shift[stream_idx_t],
+                    social_out_scale=vf_in.social_out_scale[stream_idx_t],
+                    social_out_shift=vf_in.social_out_shift[stream_idx_t],
+                    actor_scale=vf_in.actor_scale[stream_idx_t],
+                    actor_shift=vf_in.actor_shift[stream_idx_t],
+                    z_tactic=vf_in.z_tactic[stream_idx_t],
+                )
+
+        radio_prev_emb: torch.Tensor | None = None
+        radio_mask: torch.Tensor | None = None
+        macro_radio_prev_emb: torch.Tensor | None = None
+        macro_radio_prev_code: torch.Tensor | None = None
+        macro_radio_mask: torch.Tensor | None = None
+        rx_xy: torch.Tensor | None = None
+        rx_alive: torch.Tensor | None = None
+        rx_team: torch.Tensor | None = None
+        rc_phys: torch.Tensor | None = None
+        sub_bus: RadioBusState | None = None
+        sub_macro_bus: MacroRadioBusState | None = None
+        need_any_radio = bool(
+            (self.agent.use_vq_radio and self.agent.vq_radio is not None)
+            or (self.agent.use_macro_radio and self.agent.macro_radio is not None)
+        )
+        if need_any_radio:
+            rx_xy = so[..., :2].float() * float(MAP_W)
+            rx_alive = so[..., 8] > 0.5
+            if team_scalar is not None:
+                rx_team = torch.full((k_envs, team_size), team_scalar, dtype=torch.long, device=self.device)
+            else:
+                assert team_arr is not None
+                if staging is not None:
+                    np.copyto(staging["pin_team_np"][:k_envs], team_arr)
+                    gt = staging["gpu_team"][:k_envs]
+                    gt.copy_(staging["pin_team"][:k_envs], non_blocking=True)
+                    rx_team = gt.unsqueeze(1).expand(k_envs, team_size).contiguous()
+                else:
+                    rx_team = (
+                        torch.from_numpy(np.ascontiguousarray(team_arr))
+                        .to(self.device)
+                        .unsqueeze(1)
+                        .expand(k_envs, team_size)
+                        .contiguous()
+                    )
+            gs_raw = getattr(obs, "global_state", None)
+            if gs_raw is not None and np.asarray(gs_raw).shape[-1] >= 128:
+                gs_arr = np.asarray(gs_raw, dtype=np.float32)
+                if staging is not None:
+                    if is_subset and env_idx is not None:
+                        staging["pin_rc_phys_np"][:k_envs] = gs_arr[env_idx, 112:128]
+                    else:
+                        np.copyto(staging["pin_rc_phys_np"][:k_envs], gs_arr[:, 112:128])
+                    rc_phys = staging["gpu_rc_phys"][:k_envs]
+                    rc_phys.copy_(staging["pin_rc_phys"][:k_envs], non_blocking=True)
+                else:
+                    gs_rc = gs_arr[env_idx, 112:128] if (is_subset and env_idx is not None) else gs_arr[:, 112:128]
+                    rc_phys = torch.from_numpy(np.ascontiguousarray(gs_rc)).to(self.device)
+            else:
+                rc_phys = rc_env
+
+        if self.agent.use_vq_radio and self.agent.vq_radio is not None:
+            if self.radio_bus is None:
+                self.radio_bus = RadioChannel.init_state(n_envs, team_size, device=self.device)
+            if is_subset and env_idx_t is not None:
+                sub_bus = RadioBusState(
+                    prev_emb=self.radio_bus.prev_emb[env_idx_t],
+                    prev_id=self.radio_bus.prev_id[env_idx_t],
+                    prev_xy=self.radio_bus.prev_xy[env_idx_t],
+                    prev_alive=self.radio_bus.prev_alive[env_idx_t],
+                    prev_team=self.radio_bus.prev_team[env_idx_t],
+                    has_prev=self.radio_bus.has_prev[env_idx_t],
+                )
+            else:
+                sub_bus = self.radio_bus
+            assert rx_xy is not None and rx_alive is not None and rx_team is not None
+            radio_mask = RadioChannel.compute_mask(
+                rx_xy, rx_alive, rx_team, sub_bus, rule_card=rc_phys
+            )
+            radio_prev_emb = sub_bus.prev_emb
+            if self.radio_mode == "blackout":
+                radio_mask = torch.zeros_like(radio_mask)
+            elif self.radio_mode == "shuffled":
+                if self._radio_shuffle_groups is not None and self._radio_group_gens is not None:
+                    shuf_out = sub_bus.prev_emb.clone()
+                    if not is_subset:
+                        for (g_sl, _), g_gen in zip(self._radio_shuffle_groups, self._radio_group_gens):
+                            shuf_out[g_sl] = shuffle_alive_radio_embeddings(
+                                sub_bus.prev_emb[g_sl],
+                                sub_bus.prev_alive[g_sl],
+                                generator=g_gen,
+                            )
+                    else:
+                        assert env_idx is not None
+                        for (g_sl, _), g_gen in zip(self._radio_shuffle_groups, self._radio_group_gens):
+                            lo, hi, _ = g_sl.indices(n_envs)
+                            pos = np.flatnonzero((env_idx >= lo) & (env_idx < hi))
+                            if pos.size > 0:
+                                pos_t = torch.from_numpy(pos).to(self.device)
+                                shuf_out[pos_t] = shuffle_alive_radio_embeddings(
+                                    sub_bus.prev_emb[pos_t],
+                                    sub_bus.prev_alive[pos_t],
+                                    generator=g_gen,
+                                )
+                    radio_prev_emb = shuf_out
+                else:
+                    radio_prev_emb = shuffle_alive_radio_embeddings(
+                        sub_bus.prev_emb,
+                        sub_bus.prev_alive,
+                        generator=self._radio_perm_gen,
+                    )
+
+        skip_mr_tx = False
+        if self.agent.use_macro_radio and self.agent.macro_radio is not None:
+            if self.macro_radio_bus is None:
+                self.macro_radio_bus = MacroRadioChannel.init_state(n_envs, team_size, device=self.device)
+            if is_subset and env_idx_t is not None:
+                sub_macro_bus = MacroRadioBusState(
+                    latched_emb=self.macro_radio_bus.latched_emb[env_idx_t],
+                    latched_code=self.macro_radio_bus.latched_code[env_idx_t],
+                    latched_xy=self.macro_radio_bus.latched_xy[env_idx_t],
+                    latched_alive=self.macro_radio_bus.latched_alive[env_idx_t],
+                    latched_team=self.macro_radio_bus.latched_team[env_idx_t],
+                    timer=self.macro_radio_bus.timer[env_idx_t],
+                    has_prev=self.macro_radio_bus.has_prev[env_idx_t],
+                )
+            else:
+                sub_macro_bus = self.macro_radio_bus
+            assert rx_xy is not None and rx_alive is not None and rx_team is not None
+            macro_radio_mask = MacroRadioChannel.compute_mask(
+                rx_xy, rx_alive, rx_team, sub_macro_bus, rule_card=rc_phys
+            )
+            if self.radio_mode == "blackout":
+                macro_radio_mask = torch.zeros_like(macro_radio_mask)
+            macro_radio_prev_emb = sub_macro_bus.latched_emb
+            macro_radio_prev_code = sub_macro_bus.latched_code
+            if self.radio_mode == "shuffled":
+                # Permute (latched_emb, latched_code) jointly across alive senders for causal radio ablation.
+                # Generate permutation on CPU with private CPU generator so CUDA tensors never hit device mismatch.
+                def _shuffle_mr_slice(
+                    emb_in: torch.Tensor,
+                    code_in: torch.Tensor,
+                    alive_in: torch.Tensor,
+                    gen: torch.Generator | None,
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    out_e = emb_in.clone()
+                    out_c = code_in.clone()
+                    alive_idx = torch.nonzero(alive_in.reshape(-1), as_tuple=False).squeeze(-1)
+                    n_al = int(alive_idx.numel())
+                    if n_al > 1:
+                        perm = torch.randperm(n_al, generator=gen)
+                        if torch.equal(perm, torch.arange(n_al)):
+                            perm = torch.roll(perm, shifts=1, dims=0)
+                        src_idx = alive_idx[perm.to(alive_idx.device)]
+                        out_e.reshape(-1, out_e.shape[-1])[alive_idx] = (
+                            emb_in.reshape(-1, emb_in.shape[-1])[src_idx]
+                        )
+                        out_c.reshape(-1)[alive_idx] = code_in.reshape(-1)[src_idx]
+                    return out_e, out_c
+
+                if self._radio_shuffle_groups is not None and self._radio_group_gens is not None:
+                    mr_shuf_emb = macro_radio_prev_emb.clone()
+                    mr_shuf_code = macro_radio_prev_code.clone()
+                    if not is_subset:
+                        for (g_sl, _), g_gen in zip(self._radio_shuffle_groups, self._radio_group_gens):
+                            mr_shuf_emb[g_sl], mr_shuf_code[g_sl] = _shuffle_mr_slice(
+                                sub_macro_bus.latched_emb[g_sl],
+                                sub_macro_bus.latched_code[g_sl],
+                                sub_macro_bus.latched_alive[g_sl],
+                                g_gen,
+                            )
+                    else:
+                        assert env_idx is not None
+                        for (g_sl, _), g_gen in zip(self._radio_shuffle_groups, self._radio_group_gens):
+                            lo, hi, _ = g_sl.indices(n_envs)
+                            pos = np.flatnonzero((env_idx >= lo) & (env_idx < hi))
+                            if pos.size > 0:
+                                pos_t = torch.from_numpy(pos).to(self.device)
+                                mr_shuf_emb[pos_t], mr_shuf_code[pos_t] = _shuffle_mr_slice(
+                                    sub_macro_bus.latched_emb[pos_t],
+                                    sub_macro_bus.latched_code[pos_t],
+                                    sub_macro_bus.latched_alive[pos_t],
+                                    g_gen,
+                                )
+                    macro_radio_prev_emb = mr_shuf_emb
+                    macro_radio_prev_code = mr_shuf_code
+                else:
+                    macro_radio_prev_emb, macro_radio_prev_code = _shuffle_mr_slice(
+                        macro_radio_prev_emb,
+                        macro_radio_prev_code,
+                        sub_macro_bus.latched_alive,
+                        self._radio_perm_gen,
+                    )
+            # Only compute MacroVQRadio transmit on 1 Hz latch ticks (bit-identical on 19/20 held ticks)
+            skip_mr_tx = bool(sub_macro_bus.has_prev.all()) and not bool(
+                (sub_macro_bus.timer >= MACRO_RADIO_INTERVAL).any()
+            )
+
+        eff_ammo_cqb = self.ammo_cqb if ammo_cqb is None else bool(ammo_cqb)
+        cm_t: torch.Tensor | None = None
+        cm_raw = getattr(obs, "callout_mask", None)
+        if cm_raw is not None and bool(getattr(self.agent, "use_callout_head", False)):
+            if isinstance(cm_raw, torch.Tensor):
+                env_idx_cm = (
+                    env_idx_t.to(device=cm_raw.device)
+                    if (is_subset and env_idx_t is not None)
+                    else None
+                )
+                if team_scalar is not None:
+                    start = 0 if team_scalar == 0 else team_size
+                    end = start + team_size
+                    cm_sel = cm_raw[env_idx_cm, start:end] if env_idx_cm is not None else cm_raw[:, start:end]
+                else:
+                    assert team_arr is not None
+                    rows_t = (
+                        env_idx_cm
+                        if env_idx_cm is not None
+                        else torch.arange(n_envs, device=cm_raw.device, dtype=torch.long)
+                    )
+                    t_t = torch.as_tensor(team_arr, device=cm_raw.device, dtype=torch.long)
+                    slot_off = torch.where(t_t == 0, 0, team_size)[:, None] + torch.arange(
+                        team_size, device=cm_raw.device, dtype=torch.long
+                    )[None, :]
+                    cm_sel = cm_raw[rows_t[:, None], slot_off]
+                cm_t = cm_sel.to(device=self.device, dtype=torch.bool).reshape(k_envs * team_size, -1)
+            else:
+                cm_arr = np.asarray(cm_raw)
+                if team_scalar is not None:
+                    start = 0 if team_scalar == 0 else team_size
+                    end = start + team_size
+                    cm_np = cm_arr[env_idx, start:end] if (is_subset and env_idx is not None) else cm_arr[:, start:end]
+                else:
+                    assert team_arr is not None
+                    rows = env_idx if (is_subset and env_idx is not None) else np.arange(n_envs, dtype=np.int64)
+                    slot_off_np = (
+                        np.where(team_arr == 0, 0, team_size)[:, None] + np.arange(team_size, dtype=np.int64)[None, :]
+                    )
+                    cm_np = cm_arr[rows[:, None], slot_off_np]
+                cm_t = (
+                    torch.from_numpy(np.ascontiguousarray(cm_np != 0))
+                    .to(device=self.device, dtype=torch.bool)
+                    .reshape(k_envs * team_size, -1)
+                )
+        act_fn = self._compiled_act_fn if self._compiled_act_fn is not None else self.agent.act
+        jam_drop: dict[str, torch.Tensor] | None = None
+        eff_tok_dim = int(tk.shape[-1])
+        if self._jam_gen is not None:
+            n_rows = k_envs * team_size
+            tk_flat = tk.reshape(n_rows, MAX_TOKENS, eff_tok_dim)
+            tm_flat = tm.reshape(n_rows, MAX_TOKENS)
+            ray_keep, tm_jam = sample_structured_sensor_jam(
+                tk_flat, tm_flat, drop_prob=self.sensor_jam_p, generator=self._jam_gen
+            )
+            tm = tm_jam.to(dtype=tm_flat.dtype)
+            jam_drop = {"ray": ray_keep}
+            act_fn = self.agent.act  # keep the compiled graph free of the jam-only kwarg
+        act_extra_kw: dict[str, Any] = {}
+        if cm_t is not None:
+            act_extra_kw["callout_mask"] = cm_t
+        if self.use_amp:
+            with torch.amp.autocast("cuda", dtype=self.amp_dtype):
+                out = act_fn(
+                    so.reshape(k_envs * team_size, -1),
+                    ro.reshape(k_envs * team_size, NUM_RAYS, RAY_FEAT_DIM),
+                    tk.reshape(k_envs * team_size, MAX_TOKENS, eff_tok_dim),
+                    tm.reshape(k_envs * team_size, MAX_TOKENS),
+                    rc,
+                    state=sub_state,
+                    deterministic=self.deterministic,
+                    return_beliefs=False,
+                    voice_film=vf_in,
+                    radio_prev_emb=radio_prev_emb,
+                    radio_mask=radio_mask,
+                    nav_obs=nav_t,
+                    temperature=self.temperature,
+                    macro_radio_prev_emb=macro_radio_prev_emb,
+                    macro_radio_prev_code=macro_radio_prev_code,
+                    macro_radio_mask=macro_radio_mask,
+                    team_size=team_size,
+                    skip_macro_radio_tx=skip_mr_tx,
+                    audio_obs=aud_t,
+                    vis_obs=vis_t,
+                    drop_base_stems=jam_drop,
+                    return_log_prob=False,
+                    slam_obs=slam_t,
+                    region_bfs=rbfs_t,
+                    region_static_feats=rfeats_t,
+                    ammo_cqb=eff_ammo_cqb,
+                    **act_extra_kw,
+                )
+        else:
+            out = act_fn(
+                so.reshape(k_envs * team_size, -1),
+                ro.reshape(k_envs * team_size, NUM_RAYS, RAY_FEAT_DIM),
+                tk.reshape(k_envs * team_size, MAX_TOKENS, eff_tok_dim),
+                tm.reshape(k_envs * team_size, MAX_TOKENS),
+                rc,
+                state=sub_state,
+                deterministic=self.deterministic,
+                return_beliefs=False,
+                voice_film=vf_in,
+                radio_prev_emb=radio_prev_emb,
+                radio_mask=radio_mask,
+                nav_obs=nav_t,
+                temperature=self.temperature,
+                macro_radio_prev_emb=macro_radio_prev_emb,
+                macro_radio_prev_code=macro_radio_prev_code,
+                macro_radio_mask=macro_radio_mask,
+                team_size=team_size,
+                skip_macro_radio_tx=skip_mr_tx,
+                audio_obs=aud_t,
+                vis_obs=vis_t,
+                drop_base_stems=jam_drop,
+                return_log_prob=False,
+                slam_obs=slam_t,
+                region_bfs=rbfs_t,
+                region_static_feats=rfeats_t,
+                ammo_cqb=eff_ammo_cqb,
+                **act_extra_kw,
+            )
+
+        self._last_subgoal_triggered = out.get("subgoal_triggered")
+        self._last_subgoal_switched = out.get("subgoal_switched")
+        self.last_out = out if self.capture_last_out else None
+
+        new_st: AgentState = out["state"]
+        if is_subset and stream_idx_t is not None:
+            self.state.h_phys[stream_idx_t] = new_st.h_phys.to(self.state.h_phys.dtype)
+            self.state.h_social[stream_idx_t] = new_st.h_social.to(self.state.h_social.dtype)
+            self.state.prev_h[stream_idx_t] = new_st.prev_h.to(self.state.prev_h.dtype)
+            self.state.prev_act[stream_idx_t] = new_st.prev_act.to(self.state.prev_act.dtype)
+            self.state.has_prev[stream_idx_t] = new_st.has_prev.to(self.state.has_prev.dtype)
+            if self.state.h_macro is not None and new_st.h_macro is not None:
+                self.state.h_macro[stream_idx_t] = new_st.h_macro.to(self.state.h_macro.dtype)
+            if self.state.macro_option is not None and new_st.macro_option is not None:
+                self.state.macro_option[stream_idx_t] = new_st.macro_option.to(self.state.macro_option.dtype)
+            if self.state.macro_timer is not None and new_st.macro_timer is not None:
+                self.state.macro_timer[stream_idx_t] = new_st.macro_timer.to(self.state.macro_timer.dtype)
+            if self.state.macro_prev_armed is not None and new_st.macro_prev_armed is not None:
+                self.state.macro_prev_armed[stream_idx_t] = new_st.macro_prev_armed.to(self.state.macro_prev_armed.dtype)
+            if self.state.macro_prev_alive is not None and new_st.macro_prev_alive is not None:
+                self.state.macro_prev_alive[stream_idx_t] = new_st.macro_prev_alive.to(self.state.macro_prev_alive.dtype)
+            if self.state.latched_vis_tokens is not None and new_st.latched_vis_tokens is not None:
+                self.state.latched_vis_tokens[stream_idx_t] = new_st.latched_vis_tokens.to(
+                    self.state.latched_vis_tokens.dtype
+                )
+            if self.state.latched_vis_valid is not None and new_st.latched_vis_valid is not None:
+                self.state.latched_vis_valid[stream_idx_t] = new_st.latched_vis_valid.to(
+                    self.state.latched_vis_valid.dtype
+                )
+            if self.state.vis_tick is not None and new_st.vis_tick is not None:
+                self.state.vis_tick[stream_idx_t] = new_st.vis_tick.to(self.state.vis_tick.dtype)
+            if self.state.h_spatial_mem is not None and new_st.h_spatial_mem is not None:
+                self.state.h_spatial_mem[stream_idx_t] = new_st.h_spatial_mem.to(self.state.h_spatial_mem.dtype)
+            if self.state.subgoal_id is not None and new_st.subgoal_id is not None:
+                self.state.subgoal_id[stream_idx_t] = new_st.subgoal_id.to(self.state.subgoal_id.dtype)
+            if self.state.subgoal_tick is not None and new_st.subgoal_tick is not None:
+                self.state.subgoal_tick[stream_idx_t] = new_st.subgoal_tick.to(self.state.subgoal_tick.dtype)
+            if self.state.subgoal_valid is not None and new_st.subgoal_valid is not None:
+                self.state.subgoal_valid[stream_idx_t] = new_st.subgoal_valid.to(self.state.subgoal_valid.dtype)
+            if self.state.subgoal_prev_armed is not None and new_st.subgoal_prev_armed is not None:
+                self.state.subgoal_prev_armed[stream_idx_t] = new_st.subgoal_prev_armed.to(
+                    self.state.subgoal_prev_armed.dtype
+                )
+        else:
+            self.state = AgentState(
+                h_phys=new_st.h_phys.to(self.state.h_phys.dtype),
+                h_social=new_st.h_social.to(self.state.h_social.dtype),
+                prev_h=new_st.prev_h.to(self.state.prev_h.dtype),
+                prev_act=new_st.prev_act.to(self.state.prev_act.dtype),
+                has_prev=new_st.has_prev.to(self.state.has_prev.dtype),
+                h_macro=(
+                    new_st.h_macro.to(self.state.h_macro.dtype)
+                    if (self.state.h_macro is not None and new_st.h_macro is not None)
+                    else self.state.h_macro
+                ),
+                macro_option=(
+                    new_st.macro_option.to(self.state.macro_option.dtype)
+                    if (self.state.macro_option is not None and new_st.macro_option is not None)
+                    else self.state.macro_option
+                ),
+                macro_timer=(
+                    new_st.macro_timer.to(self.state.macro_timer.dtype)
+                    if (self.state.macro_timer is not None and new_st.macro_timer is not None)
+                    else self.state.macro_timer
+                ),
+                macro_prev_armed=(
+                    new_st.macro_prev_armed.to(self.state.macro_prev_armed.dtype)
+                    if (self.state.macro_prev_armed is not None and new_st.macro_prev_armed is not None)
+                    else self.state.macro_prev_armed
+                ),
+                macro_prev_alive=(
+                    new_st.macro_prev_alive.to(self.state.macro_prev_alive.dtype)
+                    if (self.state.macro_prev_alive is not None and new_st.macro_prev_alive is not None)
+                    else self.state.macro_prev_alive
+                ),
+                latched_vis_tokens=(
+                    new_st.latched_vis_tokens.to(self.state.latched_vis_tokens.dtype)
+                    if (self.state.latched_vis_tokens is not None and new_st.latched_vis_tokens is not None)
+                    else self.state.latched_vis_tokens
+                ),
+                latched_vis_valid=(
+                    new_st.latched_vis_valid.to(self.state.latched_vis_valid.dtype)
+                    if (self.state.latched_vis_valid is not None and new_st.latched_vis_valid is not None)
+                    else self.state.latched_vis_valid
+                ),
+                vis_tick=(
+                    new_st.vis_tick.to(self.state.vis_tick.dtype)
+                    if (self.state.vis_tick is not None and new_st.vis_tick is not None)
+                    else self.state.vis_tick
+                ),
+                h_spatial_mem=(
+                    new_st.h_spatial_mem.to(self.state.h_spatial_mem.dtype)
+                    if (self.state.h_spatial_mem is not None and new_st.h_spatial_mem is not None)
+                    else self.state.h_spatial_mem
+                ),
+                subgoal_id=(
+                    new_st.subgoal_id.to(self.state.subgoal_id.dtype)
+                    if (self.state.subgoal_id is not None and new_st.subgoal_id is not None)
+                    else self.state.subgoal_id
+                ),
+                subgoal_tick=(
+                    new_st.subgoal_tick.to(self.state.subgoal_tick.dtype)
+                    if (self.state.subgoal_tick is not None and new_st.subgoal_tick is not None)
+                    else self.state.subgoal_tick
+                ),
+                subgoal_valid=(
+                    new_st.subgoal_valid.to(self.state.subgoal_valid.dtype)
+                    if (self.state.subgoal_valid is not None and new_st.subgoal_valid is not None)
+                    else self.state.subgoal_valid
+                ),
+                subgoal_prev_armed=(
+                    new_st.subgoal_prev_armed.to(self.state.subgoal_prev_armed.dtype)
+                    if (self.state.subgoal_prev_armed is not None and new_st.subgoal_prev_armed is not None)
+                    else self.state.subgoal_prev_armed
+                ),
+            )
+
+        if (
+            self.agent.use_macro_radio
+            and self.macro_radio_bus is not None
+            and sub_macro_bus is not None
+            and rx_xy is not None
+            and rx_alive is not None
+            and rx_team is not None
+        ):
+            if "macro_radio_z_q" in out:
+                mr_tx_emb = out["macro_radio_z_q"].reshape(k_envs, team_size, -1)
+                mr_tx_code = out["macro_radio_code_ids"].reshape(k_envs, team_size)
+            else:
+                mr_tx_emb = sub_macro_bus.latched_emb
+                mr_tx_code = sub_macro_bus.latched_code
+            new_mbus = MacroRadioChannel.advance_state(
+                sub_macro_bus, mr_tx_emb, mr_tx_code, rx_xy, rx_alive, rx_team, interval=MACRO_RADIO_INTERVAL
+            )
+            if is_subset and env_idx_t is not None:
+                self.macro_radio_bus.latched_emb[env_idx_t] = new_mbus.latched_emb.to(self.macro_radio_bus.latched_emb.dtype)
+                self.macro_radio_bus.latched_code[env_idx_t] = new_mbus.latched_code.to(self.macro_radio_bus.latched_code.dtype)
+                self.macro_radio_bus.latched_xy[env_idx_t] = new_mbus.latched_xy.to(self.macro_radio_bus.latched_xy.dtype)
+                self.macro_radio_bus.latched_alive[env_idx_t] = new_mbus.latched_alive.to(self.macro_radio_bus.latched_alive.dtype)
+                self.macro_radio_bus.latched_team[env_idx_t] = new_mbus.latched_team.to(self.macro_radio_bus.latched_team.dtype)
+                self.macro_radio_bus.timer[env_idx_t] = new_mbus.timer.to(self.macro_radio_bus.timer.dtype)
+                self.macro_radio_bus.has_prev[env_idx_t] = new_mbus.has_prev.to(self.macro_radio_bus.has_prev.dtype)
+            else:
+                self.macro_radio_bus = MacroRadioBusState(
+                    latched_emb=new_mbus.latched_emb.to(self.macro_radio_bus.latched_emb.dtype),
+                    latched_code=new_mbus.latched_code.to(self.macro_radio_bus.latched_code.dtype),
+                    latched_xy=new_mbus.latched_xy.to(self.macro_radio_bus.latched_xy.dtype),
+                    latched_alive=new_mbus.latched_alive.to(self.macro_radio_bus.latched_alive.dtype),
+                    latched_team=new_mbus.latched_team.to(self.macro_radio_bus.latched_team.dtype),
+                    timer=new_mbus.timer.to(self.macro_radio_bus.timer.dtype),
+                    has_prev=new_mbus.has_prev.to(self.macro_radio_bus.has_prev.dtype),
+                )
+
+        tx_id_out: torch.Tensor | None = None
+        if (
+            self.agent.use_vq_radio
+            and self.radio_bus is not None
+            and sub_bus is not None
+            and "radio_z_q" in out
+            and rx_xy is not None
+            and rx_alive is not None
+            and rx_team is not None
+        ):
+            tx_emb = out["radio_z_q"].reshape(k_envs, team_size, -1)
+            tx_id = out["radio_code_ids"].reshape(k_envs, team_size)
+            new_bus = RadioChannel.advance_state(
+                sub_bus, tx_emb, tx_id, rx_xy, rx_alive, rx_team
+            )
+            if is_subset and env_idx_t is not None:
+                self.radio_bus.prev_emb[env_idx_t] = new_bus.prev_emb.to(self.radio_bus.prev_emb.dtype)
+                self.radio_bus.prev_id[env_idx_t] = new_bus.prev_id.to(self.radio_bus.prev_id.dtype)
+                self.radio_bus.prev_xy[env_idx_t] = new_bus.prev_xy.to(self.radio_bus.prev_xy.dtype)
+                self.radio_bus.prev_alive[env_idx_t] = new_bus.prev_alive.to(self.radio_bus.prev_alive.dtype)
+                self.radio_bus.prev_team[env_idx_t] = new_bus.prev_team.to(self.radio_bus.prev_team.dtype)
+                self.radio_bus.has_prev[env_idx_t] = new_bus.has_prev.to(self.radio_bus.has_prev.dtype)
+            else:
+                self.radio_bus = RadioBusState(
+                    prev_emb=new_bus.prev_emb.to(self.radio_bus.prev_emb.dtype),
+                    prev_id=new_bus.prev_id.to(self.radio_bus.prev_id.dtype),
+                    prev_xy=new_bus.prev_xy.to(self.radio_bus.prev_xy.dtype),
+                    prev_alive=new_bus.prev_alive.to(self.radio_bus.prev_alive.dtype),
+                    prev_team=new_bus.prev_team.to(self.radio_bus.prev_team.dtype),
+                    has_prev=new_bus.has_prev.to(self.radio_bus.has_prev.dtype),
+                )
+            if self.track_radio_codes:
+                tx_id_out = tx_id.detach()
+
+        acts_gpu = torch.stack([out["sim_move_dir"], out["aim_delta"], out["stance_act"]], dim=-1).to(
+            torch.uint8
+        ).reshape(k_envs, team_size, 3)
+        callout_gpu: torch.Tensor | None = None
+        if "callout_act" in out:
+            callout_gpu = out["callout_act"].to(torch.uint8).reshape(k_envs, team_size)
+
+        if staging is not None:
+            staging["pin_acts"][:k_envs].copy_(acts_gpu, non_blocking=True)
+            radio_view: np.ndarray | None = None
+            if tx_id_out is not None:
+                staging["pin_radio"][:k_envs].copy_(tx_id_out, non_blocking=True)
+                radio_view = staging["pin_radio_np"][:k_envs]
+            callout_view: np.ndarray | None = None
+            if callout_gpu is not None:
+                staging["pin_callout"][:k_envs].copy_(callout_gpu, non_blocking=True)
+                callout_view = staging["pin_callout_np"][:k_envs]
+            ev = staging["event"]
+            ev.record()
+            self._pending_event = ev
+            return {
+                "sync": False,
+                "event": ev,
+                "acts_view": staging["pin_acts_np"][:k_envs],
+                "radio_view": radio_view,
+                "callout_view": callout_view,
+            }
+
+        if tx_id_out is not None:
+            self.last_radio_codes = tx_id_out.cpu().numpy()
+        self.last_callouts = callout_gpu.cpu().numpy() if callout_gpu is not None else None
+        acts = acts_gpu.cpu().numpy()
+        return {"sync": True, "result": (acts[..., 0], acts[..., 1], acts[..., 2])}
+
+    def finish_batch_async(self, pending: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Complete an ``act_batch_async`` call and return ``(move, aim, act)``."""
+        if pending.get("sync", True):
+            return pending["result"]
+        ev = pending["event"]
+        ev.synchronize()
+        if self._pending_event is ev:
+            self._pending_event = None
+        radio_view = pending.get("radio_view")
+        if radio_view is not None:
+            self.last_radio_codes = radio_view.copy()
+        callout_view = pending.get("callout_view")
+        self.last_callouts = callout_view.copy() if callout_view is not None else None
+        acts = pending["acts_view"].copy()
+        return acts[..., 0], acts[..., 1], acts[..., 2]
+
+    @torch.inference_mode()
+    def act_batch(
+        self,
+        obs: Any,
+        team: int | np.ndarray,
+        team_size: int,
+        *,
+        env_indices: np.ndarray | None = None,
+        ammo_cqb: bool | None = None,
+        return_callout: bool = False,
+    ) -> Any:
+        pending = self.act_batch_async(
+            obs, team=team, team_size=team_size, env_indices=env_indices, ammo_cqb=ammo_cqb
+        )
+        m, a, s = self.finish_batch_async(pending)
+        if not return_callout:
+            return m, a, s
+        c = (
+            self.last_callouts
+            if self.last_callouts is not None
+            else np.zeros_like(m, dtype=np.uint8)
+        )
+        return m, a, s, c

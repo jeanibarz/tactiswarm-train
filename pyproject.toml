@@ -1,0 +1,20 @@
+[project]
+name = "tactiswarm-train"
+version = "0.1.0"
+description = "Headless C99/OpenMP + CUDA 3v3-12v12 tactical swarm RL trainer, bots, and Seed-23 evaluation harness"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.5.0",
+    "numpy>=2.0.0",
+    "pytest>=8.0.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: end-to-end integration tests (>10s on CPU)",
+    "gpu: tests requiring CUDA GPU execution",
+]

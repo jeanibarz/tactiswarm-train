@@ -1,0 +1,26 @@
+TactiSwarm — Public Training Mirror Quickstart
+==============================================
+Repo:        https://github.com/jeanibarz/tactiswarm-train
+Clone URL:   https://github.com/jeanibarz/tactiswarm-train.git
+Live viewer: https://www.jean-ibarz.com/tactiswarm/
+
+Trust & Security
+----------------
+- Clone strictly from: https://github.com/jeanibarz/tactiswarm-train.git
+- Never load `.pt` checkpoints from untrusted sources (`torch.load(..., weights_only=False)`).
+- Only this mirror contains training/eval code; the 2.5D viewer and broadcast stack stay private.
+
+Build & Smoke Test
+------------------
+  git clone https://github.com/jeanibarz/tactiswarm-train.git
+  cd tactiswarm-train
+  uv sync --python 3.12
+  make -C sim
+  OMP_NUM_THREADS=1 uv run pytest -q tests/test_smoke.py
+
+Train & Evaluate
+----------------
+  uv run python -m src.train --help
+  uv run python -m src.eval_v2 --help
+  uv run python -m src.train --run-name smoke_cpu --device cpu --n-envs 8 --rollout-len 32 --total-steps 20000 --eval-every 0
+  uv run python -m src.eval_v2 runs/smoke_cpu/latest.pt --seed 23 --episodes 16 --sections bots --device cpu --out runs/smoke_cpu/eval_s23.json
