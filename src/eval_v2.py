@@ -5061,34 +5061,6 @@ def eval_vs_checkpoints(
     return out
 
 
-def _camping_verdict(
-    learner_ap: dict[str, Any],
-    base_ticks: float,
-    ap_ticks: float,
-) -> str:
-    """Classify prone-camping risk for #119 posture design ('green' | 'amber' | 'red')."""
-    prone_frac = float(learner_ap.get("prone_tick_frac", 0.0))
-    cf_share = float(learner_ap.get("prone_cf_hidden_kill_share", 0.0))
-    camp_hk_r = float(learner_ap.get("camp_bout_hidden_kills_per_round", 0.0))
-    behind_cov = float(learner_ap.get("prone_behind_low_cover_tick_frac", 0.0))
-    tick_rel = (ap_ticks - base_ticks) / max(1.0, base_ticks)
-    if (
-        prone_frac > 0.15
-        or cf_share > 0.12
-        or camp_hk_r >= 0.40
-        or (behind_cov > 0.05 and tick_rel >= 0.20)
-    ):
-        return "red"
-    if (
-        prone_frac >= 0.08
-        or cf_share >= 0.05
-        or camp_hk_r >= 0.15
-        or tick_rel >= 0.15
-    ):
-        return "amber"
-    return "green"
-
-
 def eval_prone_camping_probe(
     learner: Any,
     device: torch.device,
@@ -5108,17 +5080,18 @@ def eval_prone_camping_probe(
     learner_ckpt: str | Path | None = None,
     learner_step: int | None = None,
 ) -> dict[str, Any]:
-    """Issue #269 Item 2: Prone camping probe on Outpost (map 0) & Killhouse (map 9).
+    """Issue #269 Item 2: Diagnostic prone-camping telemetry on Outpost (map 0) & Killhouse (map 9).
 
     Runs paired baseline (``auto_posture=False``) vs live-viewer instinct (``auto_posture=True``)
     rollouts on each map, measuring prone tick occupancy, behind-cover vertical-LOS occlusion,
     prone-hidden gun kills (with counterfactual cause breakdown), camping bouts, and spectator-
     aligned Red-T Attack / Blue-CT Defend balance. Optionally includes paired H2H vs checkpoints.
+
+    Diagnostic only: emits no pass/fail verdict against camping. Defensive camping is valid if it
+    wins; these counters exist to surface unintended game-mechanic exploits if mechanics need tuning.
     """
     _assert_no_human_cont_aim(rule_flags_or, context="eval_prone_camping_probe")
     per_map: dict[str, Any] = {}
-    verdict_rank = {"green": 0, "amber": 1, "red": 2}
-    worst_verdict = "green"
 
     for mid in map_ids:
         m_info = MAP_CATALOG[int(mid)] if 0 <= int(mid) < len(MAP_CATALOG) else None
@@ -5184,9 +5157,6 @@ def eval_prone_camping_probe(
 
         base_t = arms["baseline"]["mean_round_ticks"]
         ap_t = arms["auto_posture"]["mean_round_ticks"]
-        verdict = _camping_verdict(arms["auto_posture"]["learner"], base_t, ap_t)
-        if verdict_rank[verdict] > verdict_rank[worst_verdict]:
-            worst_verdict = verdict
 
         entry: dict[str, Any] = {
             "map_id": int(mid),
@@ -5196,7 +5166,6 @@ def eval_prone_camping_probe(
             "wr_delta_pp": delta_pp,
             "wr_delta_se_pp": se_pp,
             "round_ticks_delta": float(ap_t - base_t),
-            "verdict": verdict,
         }
 
         if opponent_ckpts and isinstance(learner, TactiSwarmAgent):
@@ -5231,13 +5200,6 @@ def eval_prone_camping_probe(
                     "learner": h_camp.get("learner", {}),
                     "opponent": h_camp.get("opponent", {}),
                 }
-            h2h_verdict = _camping_verdict(
-                h2h_arms["auto_posture"]["learner"],
-                h2h_arms["baseline"]["mean_round_ticks"],
-                h2h_arms["auto_posture"]["mean_round_ticks"],
-            )
-            if verdict_rank[h2h_verdict] > verdict_rank[worst_verdict]:
-                worst_verdict = h2h_verdict
             entry["h2h"] = {
                 "baseline": h2h_arms["baseline"],
                 "auto_posture": h2h_arms["auto_posture"],
@@ -5247,7 +5209,6 @@ def eval_prone_camping_probe(
                 "round_ticks_delta": (
                     h2h_arms["auto_posture"]["mean_round_ticks"] - h2h_arms["baseline"]["mean_round_ticks"]
                 ),
-                "verdict": h2h_verdict,
             }
 
         per_map[m_key] = entry
@@ -5257,7 +5218,6 @@ def eval_prone_camping_probe(
         "bots": list(bots),
         "map_ids": [int(m) for m in map_ids],
         "per_map": per_map,
-        "overall_verdict": worst_verdict,
     }
 
 
@@ -13426,8 +13386,7 @@ def format_report(rep: dict[str, Any]) -> str:
     if "camping" in rep and isinstance(rep["camping"], dict):
         cp = rep["camping"]
         lines.append(
-            f"  camping probe (N={cp.get('episodes_per_seat', 0)}/seat, "
-            f"overall={str(cp.get('overall_verdict', 'n/a')).upper()}):"
+            f"  camping probe (N={cp.get('episodes_per_seat', 0)}/seat, diagnostic):"
         )
         for _mk, mv in (cp.get("per_map") or {}).items():
             base = mv["baseline"]
@@ -13444,7 +13403,7 @@ def format_report(rep: dict[str, Any]) -> str:
                 f"phk={lr.get('prone_hidden_kills', 0)} "
                 f"(cf={lr.get('prone_cf_hidden_kills', 0)}[lc={cs.get('low_cover', 0)},dc={cs.get('distance_conceal', 0)}] "
                 f"fov={cs.get('out_of_fov', 0)} sw={cs.get('smoke_or_wall', 0)}) "
-                f"bouts/r={lr.get('prone_bouts_per_round', 0.0):.2f} [{str(mv.get('verdict', '')).upper()}]"
+                f"bouts/r={lr.get('prone_bouts_per_round', 0.0):.2f}"
             )
     if "nano" in rep:
         n = rep["nano"]
