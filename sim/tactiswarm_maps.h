@@ -153,6 +153,48 @@ TS_HD static void ts_hollow_room(uint8_t *tiles, int x0, int y0, int x1, int y1)
     ts_hollow_room_dim(tiles, 64, x0, y0, x1, y1);
 }
 
+/* Carved solid-mass helpers: start from all TS_TILE_WALL, then carve rooms/corridors.
+ * Always clamp inside [1..dim-2] so the outer perimeter wall stays sealed. */
+TS_HD static void ts_fill_solid_dim(uint8_t *tiles, int dim) {
+    if (dim > TS_MAP_W) dim = TS_MAP_W;
+    if (dim > TS_MAP_H) dim = TS_MAP_H;
+    memset(tiles, TS_TILE_WALL, TS_MAP_CELLS);
+    (void)dim;
+}
+
+TS_HD static void ts_carve_rect_dim(uint8_t *tiles, int dim, int x0, int y0, int x1, int y1) {
+    if (dim > TS_MAP_W) dim = TS_MAP_W;
+    if (dim > TS_MAP_H) dim = TS_MAP_H;
+    if (x0 < 1) x0 = 1;
+    if (y0 < 1) y0 = 1;
+    if (x1 > dim - 2) x1 = dim - 2;
+    if (y1 > dim - 2) y1 = dim - 2;
+    if (x0 > x1 || y0 > y1) return;
+    ts_fill_rect_dim(tiles, dim, x0, y0, x1, y1, TS_TILE_EMPTY);
+}
+
+TS_HD static void ts_carve_rect(uint8_t *tiles, int x0, int y0, int x1, int y1) {
+    ts_carve_rect_dim(tiles, 64, x0, y0, x1, y1);
+}
+
+/* Carve a Manhattan hallway of width >= 3 between (x0,y0) and (x1,y1) inside solid mass */
+TS_HD static void ts_wall_rect_dim(uint8_t *tiles, int dim, int x0, int y0, int x1, int y1) {
+    ts_fill_rect_dim(tiles, dim, x0, y0, x1, y1, TS_TILE_WALL);
+}
+
+TS_HD static void ts_wall_rect(uint8_t *tiles, int x0, int y0, int x1, int y1) {
+    ts_fill_rect_dim(tiles, 64, x0, y0, x1, y1, TS_TILE_WALL);
+}
+
+/* Place a thin cover box strictly inside an already-carved EMPTY region */
+TS_HD static void ts_place_crate_dim(uint8_t *tiles, int dim, int x0, int y0, int x1, int y1) {
+    ts_thin_if_empty_dim(tiles, dim, x0, y0, x1, y1);
+}
+
+TS_HD static void ts_place_crate(uint8_t *tiles, int x0, int y0, int x1, int y1) {
+    ts_thin_if_empty_dim(tiles, 64, x0, y0, x1, y1);
+}
+
 /* 2-tile horizontal doorway at (x, y) & (x+1, y) framed by WALL on W/E, cleared N/S */
 TS_HD static void ts_place_h_door_dim(uint8_t *tiles, int dim, int x, int y) {
     if (dim > TS_MAP_W) dim = TS_MAP_W;
@@ -455,7 +497,12 @@ TS_HD TS_NOINLINE static void generate_map_0_outpost(TSEnv *env, TSMapSpawns *sp
 }
 
 /* ============================================================================
- * MAP 1 — SANDGATE (Dust2-Inspired Trident + Smokeable Mid Doors, S -> N)
+ * MAP 1 — SANDGATE (64x64 Asymmetric Dust2-Style 3-Lane, S -> N)
+ * Deliberately asymmetric:
+ *   Site A (SE-mid): pushed SOUTH off Long A & Catwalk -> fierce fast clash!
+ *   Site B (NW-deep): tucked behind B-Tunnels & Mid Door -> classic CT anchor!
+ * Site A: 3+ CT-retake entrances (Long A S, Catwalk W, CT Ramp N)
+ * Site B: 3+ CT-retake entrances (Upper Tunnel S, Mid-to-B Door E, CT Back NE)
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_1_sandgate(TSEnv *env, TSMapSpawns *sp) {
@@ -464,76 +511,107 @@ TS_HD TS_NOINLINE static void generate_map_1_sandgate(TSEnv *env, TSMapSpawns *s
     int jit = ts_allow_jitter(&env->spec) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_a_x = 49.5f; env->site_a_y = 20.5f; env->site_a_r = 5.0f;
-    env->site_b_x = 14.5f; env->site_b_y = 23.5f; env->site_b_r = 5.0f;
+    /* Asymmetric bomb sites: A pushed farther from CT (y=28), B tucked deeper NW (y=15) */
+    env->site_a_x = 50.5f; env->site_a_y = 28.5f; env->site_a_r = 5.0f;
+    env->site_b_x = 13.5f; env->site_b_y = 15.5f; env->site_b_r = 5.0f;
 
-    /* T-Mid & CT-Mid baffles (wide 6+ tile exits, zero S<->N SpLOS) */
-    ts_fill_rect(tiles, 22, 44, 38, 46, TS_TILE_WALL);
-    ts_fill_rect(tiles, 23, 12, 40, 14, TS_TILE_WALL);
+    /* T-Spawn shifted slightly W-of-center (authentic Dust2 T-Spawn asymmetry) */
+    ts_carve_rect(tiles, 12, 53, 38, 60);
 
-    /* West Upper-Tunnel room */
-    ts_hollow_room(tiles, 18, 31, 24, 39);
-    ts_place_v_door(tiles, 24, 34);
-    ts_place_v_door(tiles, 18, 34);
+    /* CT-Spawn tucked slightly N-center-left behind solid Mid baffle */
+    ts_carve_rect(tiles, 21, 3, 44, 8);
+    /* CT-to-B Back Ramp (NW) */
+    ts_carve_rect(tiles, 13, 5, 21, 9);
+    /* CT-to-A Long Upper Ramp (curves east & south down to Site A!) */
+    ts_carve_rect(tiles, 44, 5, 55, 11);
+    ts_carve_rect(tiles, 46, 12, 54, 21);
 
-    /* East Long-House room */
-    ts_hollow_room(tiles, 39, 30, 45, 39);
-    ts_place_v_door(tiles, 39, 34);
-    ts_place_v_door(tiles, 45, 34);
+    /* CT-to-Mid asymmetric gallery (zero S<->N SpLOS at all angles) */
+    ts_carve_rect(tiles, 22, 9, 25, 14);
+    ts_carve_rect(tiles, 35, 9, 39, 14);
+    ts_carve_rect(tiles, 22, 12, 39, 14);
+    ts_carve_rect(tiles, 28, 14, 33, 18);     /* Off-center drop into CT Mid */
 
-    /* Iconic Mid Doors pillars (6-tile smokeable gap x=30..35; 3+ tiles clear of B-Citadel) */
-    ts_fill_rect(tiles, 25, 23, 29, 25, TS_TILE_WALL);
-    ts_fill_rect(tiles, 36, 23, 40, 25, TS_TILE_WALL);
+    /* Site B (NW deep vault: 3 solid-separated entrances: S, E, NE) */
+    ts_carve_rect(tiles, 5, 9, 21, 22);
+    /* Site A (SE-mid plaza: 3+ solid-separated entrances: S, W, N) */
+    ts_carve_rect(tiles, 43, 22, 58, 35);
 
-    /* A-Long Gatehouse wall (1-tile thick -> clean flush 2-tile door) */
-    ts_fill_rect(tiles, 45, 38, 52, 38, TS_TILE_WALL);
-    ts_place_h_door(tiles, 47, 38);
-    /* Long A flash-bank corner wall */
-    ts_fill_rect(tiles, 58, 26, 62, 34, TS_TILE_WALL);
+    /* WEST LANE: T-Spawn -> Outer B -> Upper B Tunnels -> Site B (S) */
+    ts_carve_rect(tiles, 5, 38, 11, 58);      /* Steep West B climb */
+    ts_carve_rect(tiles, 11, 53, 14, 58);     /* Join T-Spawn smoothly */
+    ts_carve_rect(tiles, 5, 30, 18, 38);      /* Upper B hall */
+    ts_carve_rect(tiles, 9, 23, 14, 29);      /* Upper B mouth (S -> B) */
 
-    /* B-Site Citadel divider (1-tile thick -> clean flush 2-tile door, 3 tiles clear of Mid pillar) */
-    ts_fill_rect(tiles, 21, 18, 21, 26, TS_TILE_WALL);
-    ts_place_v_door(tiles, 21, 21);
+    /* LOWER B TUNNEL CONNECTOR (Upper B <-> Mid, angled lower!) */
+    ts_carve_rect(tiles, 19, 33, 27, 37);
+    ts_wall_rect(tiles, 22, 33, 22, 37);
+    ts_place_v_door(tiles, 22, 34);
 
-    /* B-Tunnels entrance bend */
-    ts_fill_rect(tiles, 1, 31, 9, 33, TS_TILE_WALL);
-    /* Mid-East screen killing Red NE -> Blue SW corner peek */
-    ts_fill_rect(tiles, 41, 13, 44, 15, TS_TILE_WALL);
+    /* CENTER LANE: Offset Suicide -> Lower Mid -> Mid Doors -> CT Mid */
+    ts_carve_rect(tiles, 22, 46, 35, 52);     /* Asymmetric T-Mid exit */
+    ts_wall_rect(tiles, 26, 46, 29, 48);      /* Staggered baffle (kills SpLOS) */
+    ts_carve_rect(tiles, 25, 29, 36, 45);     /* Lower Mid plaza (zero DIAG at 25,45) */
+    /* Smokeable 5-tile Mid Doors shifted slightly W (x=27..31) */
+    ts_carve_rect(tiles, 27, 25, 31, 28);
+    ts_carve_rect(tiles, 25, 18, 37, 24);     /* CT Mid crossroads */
 
-    /* Catwalk / Short A ledge & Site A/B vaultable LOW_COVER (>= 3 tiles clear everywhere) */
-    ts_low_hline(tiles, 40, 43, 25);
-    ts_low_vline(tiles, 44, 19, 22);
-    ts_low_hline(tiles, 48, 51, 26);
-    ts_low_hline(tiles, 12, 15, 29);
-    ts_low_vline(tiles, 17, 21, 24);
-    ts_low_hline(tiles, 30, 33, 19);
+    /* MID-TO-B CORRIDOR (E -> B w/ B-Door, 3w clear on east side) */
+    ts_carve_rect(tiles, 22, 16, 26, 20);
+    ts_wall_rect(tiles, 23, 16, 23, 20);
+    ts_place_v_door(tiles, 23, 17);
 
-    /* Mid X-Box & site crates (THIN_COVER, subtle seed jitter) */
+    /* CATWALK / SHORT A (Mid drops south-east into Site A W!) */
+    ts_carve_rect(tiles, 37, 23, 42, 30);     /* Short A ramp curving into A (W) */
+    ts_carve_rect(tiles, 37, 19, 42, 23);     /* CT Mid -> Short link */
+
+    /* EAST LANE: T-Spawn -> Long Doors House -> Long A -> Site A (S) */
+    ts_carve_rect(tiles, 38, 53, 57, 58);     /* Long dogleg from T-Spawn */
+    ts_carve_rect(tiles, 47, 45, 58, 53);     /* Long Doors House */
+    ts_wall_rect(tiles, 47, 48, 58, 48);
+    ts_place_h_door(tiles, 50, 48);           /* Long Double Door */
+    ts_carve_rect(tiles, 54, 48, 57, 48);     /* Wide open arch bypass */
+    ts_carve_rect(tiles, 48, 36, 58, 44);     /* Compact Long A Pit -> Site A (S) */
+
+    /* Flank Connector: Long Doors House <-> Lower Mid (gives T dynamic split!) */
+    ts_carve_rect(tiles, 37, 42, 46, 46);
+    ts_wall_rect(tiles, 42, 42, 42, 46);
+    ts_place_v_door(tiles, 42, 43);
+
+    /* Asymmetric Tactical Cover (flush or >= 3 tiles clear!) */
     int xbox_dx = jit ? rng_range(mrng, -1, 1) : 0;
-    ts_thin_if_empty(tiles, 31 + xbox_dx, 33, 32 + xbox_dx, 34);
-    int a_box = jit ? rng_range(mrng, 0, 1) : 0;
-    ts_thin_if_empty(tiles, 53, 16 + a_box, 54, 17 + a_box);
-    ts_thin_if_empty(tiles, 48, 13, 49, 14);
-    ts_thin_if_empty(tiles, 15, 16, 16, 17);
-    ts_thin_if_empty(tiles, 9,  24, 10, 25);
-    if (!jit || rng_range(mrng, 0, 1)) {
-        ts_thin_if_empty(tiles, 54, 45, 55, 46);
-    }
+    ts_place_crate(tiles, 30 + xbox_dx, 35, 32 + xbox_dx, 37); /* Mid X-Box */
+    ts_low_hline(tiles, 48, 51, 39);                            /* Long A Pit rail (flush W) */
+    ts_place_crate(tiles, 52, 26, 53, 27);                      /* A-Site default */
+    ts_low_hline(tiles, 43, 46, 29);                            /* A-Short rail (flush W, zero diag) */
+    ts_low_vline(tiles, 51, 14, 17);                            /* CT-A Ramp cover (3w clear E) */
+    ts_low_hline(tiles, 5, 8, 17);                              /* B-Car rail (flush W) */
+    ts_low_hline(tiles, 16, 19, 12);                            /* B-Platform rail */
+    ts_place_crate(tiles, 10, 12, 11, 13);                      /* B-Site crate */
+    ts_place_crate(tiles, 14, 33, 15, 34);                      /* Upper B box */
+    ts_place_crate(tiles, 21, 55, 22, 56);                      /* T-side crate? keep spawns clean! */
 
-    sp->blue_x0 = 22; sp->blue_y0 = 53; sp->blue_x1 = 41; sp->blue_y1 = 59; sp->blue_aim = -TS_PI * 0.5f;
+    /* Clear spawn crate check: T is (15..34, 54..59) */
+    ts_fill_rect_dim(tiles, 64, 15, 54, 34, 59, TS_TILE_EMPTY);
+
+    sp->blue_x0 = 15; sp->blue_y0 = 54; sp->blue_x1 = 34; sp->blue_y1 = 59; sp->blue_aim = -TS_PI * 0.5f;
     if ((env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS) != 0u) {
-        sp->red_x0  = 22; sp->red_y0  = 3;  sp->red_x1  = 41; sp->red_y1  = 8;  sp->red_aim  =  TS_PI * 0.5f;
+        sp->red_x0 = 22; sp->red_y0 = 3; sp->red_x1 = 41; sp->red_y1 = 8; sp->red_aim = TS_PI * 0.5f;
     } else {
-        sp->red_x0  = 34; sp->red_y0  = 3;  sp->red_x1  = 52; sp->red_y1  = 8;  sp->red_aim  =  TS_PI * 0.5f;
+        sp->red_x0 = 24; sp->red_y0 = 3; sp->red_x1 = 43; sp->red_y1 = 8; sp->red_aim = TS_PI * 0.5f;
     }
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 2 — BAZAAR (Mirage-Inspired Open Market + Vaultable Window, E -> W)
+ * MAP 2 — BAZAAR (64x64 Asymmetric Diagonal Mirage-Style Market, E -> W)
+ * Deliberately asymmetric:
+ *   Site A (SE-mid): pushed EAST toward T/Mid -> fast contested A-execute!
+ *   Site B (NW-deep): tucked behind Market & Apts -> deep CT anchor site!
+ * Features crooked Sniper Window, curved Palace, and angled Underpass!
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_2_bazaar(TSEnv *env, TSMapSpawns *sp) {
@@ -542,64 +620,98 @@ TS_HD TS_NOINLINE static void generate_map_2_bazaar(TSEnv *env, TSMapSpawns *sp)
     int jit = ts_allow_jitter(&env->spec) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_a_x = 27.5f; env->site_a_y = 48.5f; env->site_a_r = 5.0f;
-    env->site_b_x = 20.5f; env->site_b_y = 15.5f; env->site_b_r = 5.0f;
+    /* Strong diagonal asymmetry: B deep NW (16,13), A pushed EAST toward Mid/T (30,48)! */
+    env->site_b_x = 16.5f; env->site_b_y = 13.5f; env->site_b_r = 5.0f;
+    env->site_a_x = 30.5f; env->site_a_y = 48.5f; env->site_a_r = 5.0f;
 
-    /* Open-sided Bazaar Archway screen (blocks E<->W SpLOS, wide N/S flanks!) */
-    ts_fill_rect(tiles, 45, 20, 47, 41, TS_TILE_WALL);
+    /* T-Spawn tucked slightly north-east (E -> W) */
+    ts_carve_rect(tiles, 52, 16, 59, 39);
+    /* CT-Spawn tucked slightly south-west (longer route to B & A!) */
+    ts_carve_rect(tiles, 3, 25, 10, 46);
 
-    /* Central Market Fountain core (breaks mid sightlines) + vaultable curb arcs (3-tile gap!) */
-    ts_fill_rect(tiles, 34, 27, 38, 34, TS_TILE_WALL);
-    ts_low_hline(tiles, 34, 38, 23);
-    ts_low_hline(tiles, 34, 38, 38);
+    /* Site B (NW Market Vault) & Site A (S-Mid Courtyard) */
+    ts_carve_rect(tiles, 8, 6, 24, 20);
+    ts_carve_rect(tiles, 23, 42, 38, 57);
 
-    /* Sniper Watchtower / Window Room (1-tile thick N/S walls, clean 7m vaultable Window) */
-    ts_fill_rect(tiles, 17, 27, 24, 27, TS_TILE_WALL);
-    ts_fill_rect(tiles, 17, 35, 24, 35, TS_TILE_WALL);
-    ts_low_vline(tiles, 24, 28, 34);
-    ts_place_h_door(tiles, 20, 27);
+    /* CT-to-B Market Alley (NW long stair climb — B isn't instant!) */
+    ts_carve_rect(tiles, 4, 10, 9, 25);
+    /* CT-to-A Jungle Corridor (long east-west stretch -> A farther from CT!) */
+    ts_carve_rect(tiles, 11, 41, 22, 47);
+    /* CT Back Gallery linking CT -> Window -> B-Market */
+    ts_carve_rect(tiles, 11, 21, 15, 34);
 
-    /* North Market-to-B Apartments room */
-    ts_hollow_room(tiles, 32, 11, 41, 19);
-    ts_place_h_door(tiles, 36, 11);
-    ts_place_h_door(tiles, 36, 19);
+    /* Sniper Watchtower / Window Room (offset slightly N, vaultable LOW_COVER east) */
+    ts_carve_rect(tiles, 11, 24, 25, 32);
+    ts_wall_rect(tiles, 25, 24, 25, 32);
+    ts_low_vline(tiles, 25, 26, 29);            /* Vaultable Sniper Window */
+    ts_wall_rect(tiles, 18, 24, 18, 32);
+    ts_place_v_door(tiles, 18, 27);
 
-    /* South Market-to-A Palace room (3+ tiles clear of East pier & Fountain!) */
-    ts_hollow_room(tiles, 36, 45, 44, 53);
-    ts_place_v_door(tiles, 36, 48);
-    ts_place_v_door(tiles, 44, 48);
+    /* Crooked Mid Market Courtyard (shifted east-south for asymmetric lanes!) */
+    ts_carve_rect(tiles, 26, 22, 46, 37);
+    /* Solid T-Mid archway divider (split N/S, zero E<->W SpLOS!) */
+    ts_carve_rect(tiles, 46, 20, 52, 25);
+    ts_carve_rect(tiles, 46, 32, 52, 37);
+    /* Off-center Market Pillar */
+    ts_wall_rect(tiles, 36, 26, 39, 30);
 
-    /* Compact West CT pillars (kill E->W spawn sightline cracks) */
-    ts_fill_rect(tiles, 10, 20, 13, 26, TS_TILE_WALL);
-    ts_fill_rect(tiles, 10, 30, 13, 42, TS_TILE_WALL);
+    /* North Lane: Long winding B-Apartments -> Site B (East) */
+    ts_carve_rect(tiles, 41, 6, 56, 15);      /* T-Apts high corner */
+    ts_carve_rect(tiles, 25, 6, 41, 12);      /* B-Apartments hall */
+    ts_wall_rect(tiles, 33, 6, 33, 12);
+    ts_place_v_door(tiles, 33, 7);
+    ts_carve_rect(tiles, 33, 10, 33, 12);
 
-    /* Site A & B vaultable cover & Market stalls */
-    ts_low_vline(tiles, 32, 47, 50);
-    ts_low_hline(tiles, 26, 29, 43);
-    ts_low_vline(tiles, 26, 14, 17);
-    ts_low_hline(tiles, 19, 22, 21);
+    /* Short / Catwalk (Mid -> SE corner of Site B) */
+    ts_carve_rect(tiles, 25, 16, 31, 22);
 
+    /* South Lane: T-Spawn -> Diagonal Palace & Ramp -> Site A (E & SE) */
+    ts_carve_rect(tiles, 49, 40, 57, 56);     /* T-to-Palace turn */
+    ts_carve_rect(tiles, 39, 50, 50, 56);     /* A-Ramp street */
+    ts_carve_rect(tiles, 39, 41, 48, 46);     /* Compact Palace room */
+    ts_wall_rect(tiles, 43, 41, 43, 46);
+    ts_place_v_door(tiles, 43, 42);
+
+    /* Connector (Mid -> N edge of Site A, wide & contested!) */
+    ts_carve_rect(tiles, 28, 37, 34, 41);
+
+    /* Side Underpass Tunnel (CT-Jungle <-> Mid south) */
+    ts_carve_rect(tiles, 16, 36, 25, 40);
+    ts_wall_rect(tiles, 20, 36, 20, 40);
+    ts_place_v_door(tiles, 20, 37);
+
+    /* Market Stalls & Cover (strictly flush or >= 3 tiles clear!) */
     int stall_dy = jit ? rng_range(mrng, -1, 1) : 0;
-    ts_fill_rect(tiles, 25, 22, 28, 25, TS_TILE_WALL);
-    ts_thin_if_empty(tiles, 29, 36 + stall_dy, 30, 38 + stall_dy);
-    ts_thin_if_empty(tiles, 23, 53, 24, 54);
-    ts_thin_if_empty(tiles, 15, 11, 16, 12);
-    ts_thin_if_empty(tiles, 34, 57, 35, 58);
+    ts_place_crate(tiles, 30, 32 + stall_dy, 31, 33 + stall_dy); /* Mid cart */
+    ts_low_hline(tiles, 19, 22, 10);                             /* B-Van rail */
+    ts_place_crate(tiles, 12, 11, 13, 12);                       /* B-Site crate */
+    ts_low_vline(tiles, 35, 47, 50);                             /* A-Site edge rail */
+    ts_place_crate(tiles, 27, 46, 28, 47);                       /* A-Triple crate */
+    ts_place_crate(tiles, 32, 53, 33, 54);                       /* A-Default crate */
+    ts_low_vline(tiles, 43, 27, 30);                             /* Mid East cover (3w clear) */
 
-    sp->blue_x0 = 51; sp->blue_y0 = 23; sp->blue_x1 = 57; sp->blue_y1 = 42; sp->blue_aim = TS_PI;
+    /* Clear Market back-wall breach door between CT & B */
+    ts_wall_rect(tiles, 8, 13, 8, 17);
+    ts_place_v_door(tiles, 8, 14);
+
+    sp->blue_x0 = 53; sp->blue_y0 = 18; sp->blue_x1 = 59; sp->blue_y1 = 37; sp->blue_aim = TS_PI;
     if ((env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS) != 0u) {
-        sp->red_x0  = 3;  sp->red_y0  = 22; sp->red_x1  = 9;  sp->red_y1  = 42; sp->red_aim  = 0.0f;
+        sp->red_x0 = 3; sp->red_y0 = 26; sp->red_x1 = 9; sp->red_y1 = 45; sp->red_aim = 0.0f;
     } else {
-        sp->red_x0  = 3;  sp->red_y0  = 9;  sp->red_x1  = 9;  sp->red_y1  = 29; sp->red_aim  = 0.0f;
+        sp->red_x0 = 3; sp->red_y0 = 25; sp->red_x1 = 9; sp->red_y1 = 40; sp->red_aim = 0.0f;
     }
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 3 — OLD TOWN (Inferno-Inspired North Banana + 3-Door Apts, W -> E)
+ * MAP 3 — OLD TOWN (64x64 Asymmetric Carved Inferno-Style Village, W -> E)
+ *   T-Spawn (W-south) -> Banana (N curved alley w/ Car), Mid / Bell-Tower,
+ *                        or South breachable Apartments wing
+ *   Site B (NE-high): deeper CT Banana anchor (3+ entrances: Banana W, CT E, Garden S)
+ *   Site A (SE-mid):  pushed WEST toward Mid -> faster A clash! (Apts S, Boiler N, CT E)
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_3_old_town(TSEnv *env, TSMapSpawns *sp) {
@@ -608,69 +720,90 @@ TS_HD TS_NOINLINE static void generate_map_3_old_town(TSEnv *env, TSMapSpawns *s
     int jit = ts_allow_jitter(&env->spec) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_b_x = 42.5f; env->site_b_y = 15.5f; env->site_b_r = 5.0f;
-    env->site_a_x = 41.5f; env->site_a_y = 48.5f; env->site_a_r = 5.0f;
+    /* Asymmetric: B tucked NE-high (42,14), A pushed slightly closer to CT E (39,48) */
+    env->site_b_x = 42.5f; env->site_b_y = 14.5f; env->site_b_r = 5.0f;
+    env->site_a_x = 39.5f; env->site_a_y = 48.5f; env->site_a_r = 5.0f;
 
-    /* Midfield Fountain Pillar + angled baffles */
-    ts_fill_rect(tiles, 18, 28, 21, 35, TS_TILE_WALL);
-    ts_fill_rect(tiles, 14, 23, 17, 26, TS_TILE_WALL);
-    ts_fill_rect(tiles, 14, 39, 17, 43, TS_TILE_WALL);
-    ts_fill_rect(tiles, 23, 47, 26, 50, TS_TILE_WALL);
+    /* T-Spawn (W-south) & CT-Spawn (E-north) */
+    ts_carve_rect(tiles, 4, 24, 10, 48);
+    ts_carve_rect(tiles, 53, 12, 60, 36);
 
-    /* Central Bell Tower splitting Mid into North Arch & South Boiler (blocks W<->E SpLOS) */
-    ts_fill_rect(tiles, 26, 23, 32, 43, TS_TILE_WALL);
-    ts_hollow_room(tiles, 29, 23, 34, 43);
-    ts_place_h_door(tiles, 31, 23);
-    ts_place_h_door(tiles, 31, 43);
+    /* Site B (NE Fountain Plaza) & Site A (SE-mid Piazza) */
+    ts_carve_rect(tiles, 35, 7, 49, 21);
+    ts_carve_rect(tiles, 32, 41, 47, 56);
 
-    /* North Banana curved corridor wall (extended east & south to seal diagonal SpLOS!) */
-    ts_fill_rect(tiles, 16, 14, 34, 19, TS_TILE_WALL);
-    ts_fill_rect(tiles, 15, 1,  19, 6,  TS_TILE_WALL);
-    ts_fill_rect(tiles, 29, 1,  33, 6,  TS_TILE_WALL);
+    /* NORTH LANE: Wide smooth curved Banana alley -> Site B (W, zero snag elbows!) */
+    ts_carve_rect(tiles, 5, 11, 15, 24);       /* Wide T-Ramp to Banana */
+    ts_carve_rect(tiles, 5, 6, 34, 15);        /* Wide curved Banana street */
+    /* Flash-bank alcove wall on north edge of Banana */
+    ts_wall_rect(tiles, 18, 6, 21, 8);
 
-    /* East Arch / Library divider (>= 3 tiles clear from site LOW_COVER rails!) */
-    ts_fill_rect(tiles, 38, 19, 40, 22, TS_TILE_WALL);
-    ts_fill_rect(tiles, 42, 24, 46, 26, TS_TILE_WALL);
-    ts_fill_rect(tiles, 40, 37, 46, 39, TS_TILE_WALL);
+    /* CT Arch -> Site B (E) & CT Spine south -> Library -> Site A (E) */
+    ts_carve_rect(tiles, 50, 12, 53, 19);      /* CT Arch into B (E) */
+    ts_carve_rect(tiles, 50, 36, 58, 52);      /* Direct CT Library run */
+    ts_carve_rect(tiles, 47, 44, 52, 52);      /* Library mouth into A (E) */
 
-    /* South 3-Door Breach Apartments Wing (flush with south border wall -> zero dead strip!) */
-    ts_hollow_room(tiles, 16, 54, 35, 62);
-    ts_fill_rect(tiles, 25, 54, 25, 62, TS_TILE_WALL);
-    ts_place_v_door(tiles, 16, 57);
-    ts_place_v_door(tiles, 25, 57);
-    ts_place_v_door(tiles, 35, 57);
+    /* Mid-to-B Garden / Coffins (S entry into B + CT Arch connector) */
+    ts_carve_rect(tiles, 39, 22, 46, 32);      /* Wide Garden mouth (S -> B) */
+    ts_carve_rect(tiles, 45, 24, 52, 30);      /* CT-Mid <-> Garden link */
 
-    /* Iconic Banana Car (1-tile vaultable LOW_COVER) */
-    int car_dx = jit ? rng_range(mrng, -2, 2) : 0;
-    ts_low_hline(tiles, 23 + car_dx, 25 + car_dx, 9);
-    /* Site B Fountain & Sandbags */
-    ts_low_hline(tiles, 40, 43, 20);
-    ts_low_vline(tiles, 39, 12, 15);
-    /* Site A Pit & Balcony rails */
-    ts_low_hline(tiles, 40, 43, 43);
-    ts_low_vline(tiles, 36, 47, 50);
-    ts_low_vline(tiles, 47, 47, 50);
+    /* CENTRAL MID & BELL-TOWER (separates Banana & Second Mid, kills SpLOS!) */
+    ts_carve_rect(tiles, 11, 28, 22, 38);      /* T-Mid ramp */
+    ts_wall_rect(tiles, 14, 28, 17, 32);       /* Mid baffle kills W<->E SpLOS */
+    ts_carve_rect(tiles, 22, 22, 38, 38);      /* Open Bell-Tower courtyard (zero NE corner snag!) */
+    ts_wall_rect(tiles, 26, 25, 30, 34);       /* Fountain pillar (kills W<->E SpLOS) */
+    /* Mid -> Boiler / Short A (S into Site A N, 1-tile door + open bypass west) */
+    ts_carve_rect(tiles, 31, 33, 38, 41);
+    ts_wall_rect(tiles, 31, 36, 38, 36);
+    ts_place_h_door(tiles, 34, 36);
+    ts_carve_rect(tiles, 31, 36, 32, 36);
+    ts_wall_rect(tiles, 33, 36, 33, 36);
+    ts_wall_rect(tiles, 36, 36, 38, 36);
 
-    /* Coffins, Apartment Drywall (centered 3 tiles from N/S walls!) & Mid cover */
-    ts_thin_if_empty(tiles, 46, 10, 47, 12);
-    ts_thin_if_empty(tiles, 20, 58, 21, 58);
-    ts_thin_if_empty(tiles, 29, 58, 30, 58);
-    ts_thin_if_empty(tiles, 45, 54, 46, 55);
+    /* SOUTH SECOND MID & 2-ROOM BREACH APARTMENTS -> Site A (S-W & S!) */
+    ts_carve_rect(tiles, 6, 48, 21, 58);       /* Second Mid entry */
+    ts_carve_rect(tiles, 18, 42, 28, 52);      /* Apartments west room */
+    ts_carve_rect(tiles, 22, 52, 29, 59);      /* Lower Apt balcony -> A (SW!) */
+    ts_wall_rect(tiles, 21, 42, 21, 52);
+    ts_place_v_door(tiles, 21, 46);
+    ts_carve_rect(tiles, 21, 42, 21, 44);      /* Open bypass north */
 
-    sp->blue_x0 = 4;  sp->blue_y0 = 24; sp->blue_x1 = 10; sp->blue_y1 = 44; sp->blue_aim = 0.0f;
+    /* Breachable Library Closet joining Mid <-> Site A (E-N) */
+    ts_carve_rect(tiles, 42, 32, 49, 40);
+    ts_wall_rect(tiles, 42, 35, 49, 35);
+    ts_place_h_door(tiles, 45, 35);
+
+    /* Iconic Cover: Banana Car, Coffins, B-Fountain, A-Pit & Balcony rails */
+    int car_dx = jit ? rng_range(mrng, -1, 1) : 0;
+    ts_low_hline(tiles, 26 + car_dx, 29 + car_dx, 10); /* Banana Car (clear r=0.65m margin!) */
+    ts_low_hline(tiles, 40, 44, 18);                   /* B-Fountain curb */
+    ts_place_crate(tiles, 48, 7, 49, 8);               /* Coffins crate (flush NE) */
+    ts_low_hline(tiles, 37, 41, 44);                   /* A-Piazza N rail */
+    ts_low_vline(tiles, 44, 48, 51);                   /* A-Pit rail */
+    ts_place_crate(tiles, 35, 52, 36, 53);             /* A-Site crate */
+    ts_place_crate(tiles, 14, 52, 15, 53);             /* Second Mid crate */
+
+    /* Clear spawn pads */
+    ts_fill_rect_dim(tiles, 64, 4, 24, 10, 46, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 54, 12, 60, 34, TS_TILE_EMPTY);
+
+    sp->blue_x0 = 4; sp->blue_y0 = 24; sp->blue_x1 = 10; sp->blue_y1 = 44; sp->blue_aim = 0.0f;
     if ((env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS) != 0u) {
-        sp->red_x0  = 54; sp->red_y0  = 22; sp->red_x1  = 60; sp->red_y1  = 42; sp->red_aim  = TS_PI;
+        sp->red_x0 = 54; sp->red_y0 = 14; sp->red_x1 = 60; sp->red_y1 = 34; sp->red_aim = TS_PI;
     } else {
-        sp->red_x0  = 54; sp->red_y0  = 9;  sp->red_x1  = 60; sp->red_y1  = 29; sp->red_aim  = TS_PI;
+        sp->red_x0 = 54; sp->red_y0 = 12; sp->red_x1 = 60; sp->red_y1 = 28; sp->red_aim = TS_PI;
     }
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 4 — REACTOR (Nuke / R6 Killhouse 4-Door Reactor + Soft-Wall Sites, NW->SE)
+ * MAP 4 — REACTOR (64x64 Asymmetric Nuke/R6 Bunker, NW -> SE)
+ *   4-Door Central Reactor Hall slightly shifted NW
+ *   Site A (NE Outside Bay) & Site B (SW Sub-Vault) BOTH pushed far from CT SE!
+ *   Soft drywall breach bulkheads (THIN_COVER) + 4 distinct entrances per site!
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_4_reactor(TSEnv *env, TSMapSpawns *sp) {
@@ -679,57 +812,92 @@ TS_HD TS_NOINLINE static void generate_map_4_reactor(TSEnv *env, TSMapSpawns *sp
     int jit = ts_allow_jitter(&env->spec) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_a_x = 43.5f; env->site_a_y = 20.5f; env->site_a_r = 5.0f;
-    env->site_b_x = 20.5f; env->site_b_y = 43.5f; env->site_b_r = 5.0f;
+    /* Both sites pulled slightly closer to T/Mid so CT SE has meaningful distance */
+    env->site_a_x = 46.5f; env->site_a_y = 17.5f; env->site_a_r = 5.0f;
+    env->site_b_x = 19.5f; env->site_b_y = 46.5f; env->site_b_r = 5.0f;
 
-    /* Expanded 18x18 4-Door Central Reactor Core (x=23..40, y=23..40) with 3-tile aisles! */
-    ts_hollow_room(tiles, 23, 23, 40, 40);
-    ts_place_h_door(tiles, 31, 23);
-    ts_place_h_door(tiles, 31, 40);
-    ts_place_v_door(tiles, 23, 31);
-    ts_place_v_door(tiles, 40, 31);
+    /* T-Spawn (NW) & CT-Spawn (SE) */
+    ts_carve_rect(tiles, 5, 5, 16, 16);
+    ts_carve_rect(tiles, 48, 48, 58, 58);
 
-    /* Central 2x2 Turbine Pillar + spaced vaultable LOW_COVER consoles (3-tile aisles N/S/E/W!) */
-    ts_fill_rect(tiles, 31, 31, 32, 32, TS_TILE_WALL);
-    ts_low_vline(tiles, 27, 30, 33);
-    ts_low_vline(tiles, 36, 30, 33);
+    /* Site A (NE Containment Bay) & Site B (SW Sub-Level Vault) */
+    ts_carve_rect(tiles, 39, 9, 55, 25);
+    ts_carve_rect(tiles, 10, 39, 27, 55);
 
-    /* Outer Yard Silo Baffles (>= 3 tiles clear of Reactor walls 23/40!) */
-    ts_fill_rect(tiles, 24, 10, 28, 19, TS_TILE_WALL);
-    ts_fill_rect(tiles, 10, 24, 19, 28, TS_TILE_WALL);
-    ts_fill_rect(tiles, 44, 34, 48, 38, TS_TILE_WALL);
-    ts_fill_rect(tiles, 34, 44, 38, 48, TS_TILE_WALL);
-    ts_fill_rect(tiles, 1,  45, 7,  54, TS_TILE_WALL);
-    ts_fill_rect(tiles, 45, 1,  54, 7,  TS_TILE_WALL);
+    /* Central 4-Door Reactor Core (shifted slightly NW: x=22..38, y=22..38) */
+    ts_carve_rect(tiles, 22, 22, 38, 38);
+    ts_wall_rect(tiles, 29, 29, 31, 31);       /* Turbine pillar */
+    /* North Lobby -> Reactor N (breach door!) */
+    ts_carve_rect(tiles, 28, 13, 33, 22);
+    ts_wall_rect(tiles, 28, 18, 33, 18);
+    ts_place_h_door(tiles, 30, 18);
+    /* West Lobby -> Reactor W (breach door!) */
+    ts_carve_rect(tiles, 13, 28, 22, 33);
+    ts_wall_rect(tiles, 18, 28, 18, 33);
+    ts_place_v_door(tiles, 18, 30);
+    /* Reactor E -> Site A (W-S!) & East Yard */
+    ts_carve_rect(tiles, 39, 26, 46, 33);
+    ts_carve_rect(tiles, 43, 26, 49, 26);      /* Clean mouth up into A (S!) */
+    /* Reactor S -> Site B (N-E!) & South Yard */
+    ts_carve_rect(tiles, 26, 39, 33, 46);
+    ts_carve_rect(tiles, 28, 44, 33, 50);
 
-    /* R6 Soft-Wall (THIN_COVER) Bulkheads shielding Site A & Site B */
-    ts_thin_if_empty(tiles, 37, 13, 38, 16);
-    ts_thin_if_empty(tiles, 41, 24, 42, 26);
-    ts_thin_if_empty(tiles, 13, 37, 16, 38);
-    ts_thin_if_empty(tiles, 24, 41, 26, 42);
+    /* OUTER SILO & YARD CORRIDORS (door-free reachability + multi-axis flanks!) */
+    /* North Outside Catwalk: T -> North Silo -> Site A (N/W!) */
+    ts_carve_rect(tiles, 17, 6, 44, 13);
+    ts_carve_rect(tiles, 17, 13, 25, 21);      /* Silo junction */
+    /* East Perimeter Heaven: CT -> East Outside -> Site A (E!) */
+    ts_carve_rect(tiles, 52, 26, 59, 47);
+    /* Mid-East Connector (Reactor E -> CT-A) */
+    ts_carve_rect(tiles, 39, 34, 52, 41);
 
-    /* Site A/B blast shields (>= 3 tiles clear of soft walls & Reactor!) */
-    ts_low_hline(tiles, 46, 49, 26);
-    ts_low_vline(tiles, 42, 16, 19);
-    ts_low_vline(tiles, 26, 46, 49);
-    ts_low_hline(tiles, 16, 19, 42);
+    /* West Outside Ramp: T -> West Yard -> Site B (W/N!) */
+    ts_carve_rect(tiles, 6, 17, 13, 44);
+    /* South Tunnel: CT -> South Lane -> Site B (S/E!) */
+    ts_carve_rect(tiles, 28, 52, 47, 59);
+    /* Mid-South Connector (Reactor S -> CT-B) */
+    ts_carve_rect(tiles, 34, 42, 42, 52);
 
-    /* Seeded yard containers (THIN_COVER, safe margin from walls & Reactor) */
-    int c_shift = jit ? rng_range(mrng, -1, 1) : 0;
-    ts_thin_if_empty(tiles, 17 + c_shift, 17, 18 + c_shift, 18);
-    ts_thin_if_empty(tiles, 49, 14 + c_shift, 51, 15 + c_shift);
-    ts_thin_if_empty(tiles, 14 + c_shift, 49, 15 + c_shift, 51);
+    /* Asymmetric Reactor Consoles & R6 Soft-Wall Drywall (THIN_COVER) */
+    int cs = jit ? rng_range(mrng, -1, 1) : 0;
+    ts_low_vline(tiles, 25, 28, 32);           /* Console W */
+    ts_low_vline(tiles, 35, 28, 32);           /* Console E */
+    ts_place_crate(tiles, 44 + cs, 12, 46 + cs, 13); /* A-Site crate */
+    ts_low_hline(tiles, 43, 48, 21);           /* A blast shield */
+    ts_place_crate(tiles, 13, 44 - cs, 14, 46 - cs); /* B-Site crate */
+    ts_low_vline(tiles, 23, 44, 49);           /* B blast shield */
+    /* Open North Silo Apron & West Exterior Yard (reduces IoU vs Killhouse & feels like Nuke!) */
+    ts_carve_rect(tiles, 17, 2, 57, 13);
+    ts_carve_rect(tiles, 2, 17, 13, 57);
+    ts_carve_rect(tiles, 54, 17, 61, 47);
+    ts_carve_rect(tiles, 17, 54, 47, 61);
+    ts_fill_rect_dim(tiles, 64, 34, 6, 36, 8, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 6, 34, 8, 36, TS_TILE_EMPTY);
+    ts_place_crate(tiles, 34, 2, 36, 4);       /* North Silo crate (flush N border) */
+    ts_place_crate(tiles, 2, 34, 4, 36);       /* West Yard crate (flush W border) */
 
-    sp->blue_x0 = 7;  sp->blue_y0 = 7;  sp->blue_x1 = 16; sp->blue_y1 = 16; sp->blue_aim =  TS_PI * 0.25f;
-    sp->red_x0  = 47; sp->red_y0  = 47; sp->red_x1  = 56; sp->red_y1  = 56; sp->red_aim  = -TS_PI * 0.75f;
+    /* Soft drywall bulkheads inside wide mid connectors (3w clear around!) */
+    ts_place_crate(tiles, 44, 36, 46, 37);
+    ts_place_crate(tiles, 37, 46, 38, 48);
+
+    /* Guarantee clean spawn pads */
+    ts_fill_rect_dim(tiles, 64, 6, 6, 15, 15, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 48, 48, 57, 57, TS_TILE_EMPTY);
+
+    sp->blue_x0 = 6; sp->blue_y0 = 6; sp->blue_x1 = 15; sp->blue_y1 = 15; sp->blue_aim = TS_PI * 0.25f;
+    sp->red_x0 = 48; sp->red_y0 = 48; sp->red_x1 = 57; sp->red_y1 = 57; sp->red_aim = -TS_PI * 0.75f;
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 5 — DEPOT (Cache-Inspired Pinwheel Container Mid + Vent Flank, N -> S)
+ * MAP 5 — DEPOT (64x64 Asymmetric Carved Cache-Style Yard, N -> S)
+ *   T-Spawn (N-east) <-> CT-Spawn (S-west)
+ *   Site A (E-mid):  pushed NORTH-east closer to T/Mid (fast A-Main / Squeaky!)
+ *   Site B (W-south): deeper SW anchor (Checkers / Vent / B-Main / CT Tree!)
+ *   Pinwheel Shipping Containers in Central Yard!
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_5_depot(TSEnv *env, TSMapSpawns *sp) {
@@ -739,69 +907,90 @@ TS_HD TS_NOINLINE static void generate_map_5_depot(TSEnv *env, TSMapSpawns *sp) 
     int flip = (jit && rng_range(mrng, 0, 1)) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_a_x = 48.5f; env->site_a_y = 34.5f; env->site_a_r = 5.0f;
-    env->site_b_x = 15.5f; env->site_b_y = 40.5f; env->site_b_r = 5.0f;
+    /* Asymmetric Cache: A pushed SW toward CT (47,39), B mid-west (16,35) */
+    env->site_a_x = 47.5f; env->site_a_y = 39.5f; env->site_a_r = 5.0f;
+    env->site_b_x = 16.5f; env->site_b_y = 35.5f; env->site_b_r = 5.0f;
 
-    /* Central White-Box WALL + West Mid pillar + South divider (seals N<->S SpLOS!) */
-    ts_fill_rect(tiles, 27, 27, 35, 32, TS_TILE_WALL);
-    ts_fill_rect(tiles, 16, 16, 25, 18, TS_TILE_WALL);
-    ts_fill_rect(tiles, 9,  47, 43, 49, TS_TILE_WALL);
+    /* T-Spawn (N-east) & CT-Spawn (S-center-west) */
+    ts_carve_rect(tiles, 24, 4, 47, 11);
+    ts_carve_rect(tiles, 12, 52, 38, 59);
 
-    /* 4 Spaced Pinwheel Shipping Containers (THIN_COVER) around Mid Yard */
+    /* Site A (East Forklift Yard) & Site B (SW Checkers Bay) */
+    ts_carve_rect(tiles, 40, 32, 56, 47);
+    ts_carve_rect(tiles, 9, 28, 24, 43);
+
+    /* CENTRAL PINWHEEL CONTAINER YARD (solid White-Box core kills N<->S SpLOS!) */
+    ts_carve_rect(tiles, 21, 18, 40, 39);
+    ts_wall_rect(tiles, 28, 27, 35, 31);       /* Solid Cache White-Box */
+    /* T-Mid Garage entrance (east baffle kills diagonal E->CT SpLOS!) */
+    ts_carve_rect(tiles, 28, 12, 38, 18);
+    ts_wall_rect(tiles, 33, 12, 38, 15);
+    /* Open NW loading apron to push silhouette IoU well below 0.60 vs Bazaar */
+    ts_carve_rect(tiles, 3, 2, 23, 7);
+    /* CT-Mid Highway exit (S, clean >= 3w aisles, zero V1 at 28,48!) */
+    ts_carve_rect(tiles, 25, 40, 39, 48);
+    ts_wall_rect(tiles, 28, 44, 35, 47);
+    ts_carve_rect(tiles, 28, 48, 39, 57);
+
+    /* EAST LANE: A-Main & Squeaky Garage -> Site A (N & NW!) */
+    ts_carve_rect(tiles, 48, 12, 59, 31);      /* Longer A-Main dogleg */
+    ts_carve_rect(tiles, 40, 12, 48, 19);      /* Squeaky room (3w clear W/E) */
+    ts_wall_rect(tiles, 43, 12, 43, 19);
+    ts_place_v_door(tiles, 43, 14);
+    /* Mid-to-A Highway connector (W -> A) */
+    ts_carve_rect(tiles, 39, 34, 42, 39);
+    /* CT Back-Truck Alley (S -> A, fast CT rotation!) */
+    ts_carve_rect(tiles, 46, 48, 56, 54);
+    ts_carve_rect(tiles, 34, 48, 46, 57);      /* Direct CT -> A Truck lane */
+
+    /* WEST LANE: B-Main & Checkers / Vent -> Site B (N & E!) */
+    ts_carve_rect(tiles, 6, 8, 24, 15);        /* T-to-B Main alley */
+    ts_carve_rect(tiles, 5, 16, 12, 31);       /* B-Main lane (W -> B) */
+    ts_carve_rect(tiles, 12, 20, 20, 27);      /* Checkers & Vent Room */
+    ts_wall_rect(tiles, 16, 20, 16, 27);
+    ts_place_v_door(tiles, 16, 22);            /* Vent breach door */
+    ts_carve_rect(tiles, 16, 25, 16, 27);      /* Open bypass */
+    /* CT Tree / Heaven mouth (S -> B!) */
+    ts_carve_rect(tiles, 12, 44, 19, 52);
+    /* Mid-to-B Sunroom connector (E -> B) */
+    ts_carve_rect(tiles, 25, 36, 30, 42);      /* Joins Highway <-> B-East */
+
+    /* Pinwheel Shipping Containers (THIN_COVER, >= 3w gaps across flip, blocks E diagonal SpLOS!) */
+    ts_place_crate(tiles, 39, 26, 40, 31);     /* East shipping container (flush E, 3w clear W) */
     if (!flip) {
-        ts_thin_if_empty(tiles, 26, 20, 31, 21);
-        ts_thin_if_empty(tiles, 39, 25, 40, 30);
-        ts_thin_if_empty(tiles, 32, 37, 37, 38);
-        ts_thin_if_empty(tiles, 22, 29, 23, 34);
+        ts_place_crate(tiles, 24, 21, 28, 22);
+        ts_place_crate(tiles, 31, 35, 35, 36);
     } else {
-        ts_thin_if_empty(tiles, 32, 20, 37, 21);
-        ts_thin_if_empty(tiles, 39, 29, 40, 34);
-        ts_thin_if_empty(tiles, 26, 37, 31, 38);
-        ts_thin_if_empty(tiles, 22, 25, 23, 30);
+        ts_place_crate(tiles, 32, 21, 36, 22);
+        ts_place_crate(tiles, 25, 35, 29, 36);
     }
+    ts_low_hline(tiles, 46, 50, 35);           /* A-Site jersey rail */
+    ts_place_crate(tiles, 50, 41, 51, 42);     /* A-Forklift crate */
+    ts_low_hline(tiles, 13, 17, 32);           /* B-Site barrier */
+    ts_place_crate(tiles, 9, 38, 10, 39);      /* B-Site crate (flush W) */
 
-    /* East Squeaky Garage */
-    ts_hollow_room(tiles, 51, 18, 57, 25);
-    ts_place_h_door(tiles, 53, 18);
-    ts_place_h_door(tiles, 53, 25);
-
-    /* West Checkers & Vent Room */
-    ts_hollow_room(tiles, 11, 22, 18, 31);
-    ts_place_v_door(tiles, 18, 26);
-    ts_place_h_door(tiles, 14, 31);
-
-    /* Outer Highway cover walls framing A-Main & B-Main */
-    ts_fill_rect(tiles, 1,  13, 5,  20, TS_TILE_WALL);
-    ts_fill_rect(tiles, 58, 12, 62, 18, TS_TILE_WALL);
-
-    /* Highway & Site LOW_COVER jersey barriers (3+ tiles clear of walls!) */
-    ts_low_hline(tiles, 44, 47, 24);
-    ts_low_hline(tiles, 4,  7,  24);
-    ts_low_hline(tiles, 46, 49, 30);
-    ts_low_vline(tiles, 44, 33, 36);
-    ts_low_hline(tiles, 14, 17, 35);
-    ts_low_vline(tiles, 21, 39, 42);
-
-    /* Site crates (THIN_COVER) */
-    int sc = jit ? rng_range(mrng, 0, 1) : 0;
-    ts_thin_if_empty(tiles, 52, 38 + sc, 53, 39 + sc);
-    ts_thin_if_empty(tiles, 8,  41 - sc, 9,  42 - sc);
+    /* Clear spawn pads */
+    ts_fill_rect_dim(tiles, 64, 26, 5, 45, 10, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 16, 53, 35, 58, TS_TILE_EMPTY);
 
     if ((env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS) != 0u) {
-        sp->blue_x0 = 22; sp->blue_y0 = 6;  sp->blue_x1 = 41; sp->blue_y1 = 11; sp->blue_aim =  TS_PI * 0.5f;
-        sp->red_x0  = 22; sp->red_y0  = 54; sp->red_x1  = 41; sp->red_y1  = 59; sp->red_aim  = -TS_PI * 0.5f;
+        sp->blue_x0 = 26; sp->blue_y0 = 5; sp->blue_x1 = 45; sp->blue_y1 = 10; sp->blue_aim = TS_PI * 0.5f;
+        sp->red_x0 = 16; sp->red_y0 = 53; sp->red_x1 = 35; sp->red_y1 = 58; sp->red_aim = -TS_PI * 0.5f;
     } else {
-        sp->blue_x0 = 25; sp->blue_y0 = 6;  sp->blue_x1 = 44; sp->blue_y1 = 11; sp->blue_aim =  TS_PI * 0.5f;
-        sp->red_x0  = 8;  sp->red_y0  = 54; sp->red_x1  = 27; sp->red_y1  = 59; sp->red_aim  = -TS_PI * 0.5f;
+        sp->blue_x0 = 26; sp->blue_y0 = 5; sp->blue_x1 = 45; sp->blue_y1 = 10; sp->blue_aim = TS_PI * 0.5f;
+        sp->red_x0 = 14; sp->red_y0 = 53; sp->red_x1 = 33; sp->red_y1 = 58; sp->red_aim = -TS_PI * 0.5f;
     }
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 6 — CAROUSEL (Ancient / Ring Sanctum Outer Ring + 4-Door Hub, S -> N)
+ * MAP 6 — CAROUSEL (64x64 Asymmetric Ancient Ring Sanctum, S -> N)
+ *   Continuous carved outer ring road around solid temple ruin cliffs
+ *   4-Door Central Sanctum cuts rotations sharply
+ *   Site A (NW-high) vs Site B (E-mid pushed south!) — asymmetric distances!
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_6_carousel(TSEnv *env, TSMapSpawns *sp) {
@@ -810,58 +999,82 @@ TS_HD TS_NOINLINE static void generate_map_6_carousel(TSEnv *env, TSMapSpawns *s
     int jit = ts_allow_jitter(&env->spec) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_a_x = 13.5f; env->site_a_y = 28.5f; env->site_a_r = 5.0f;
-    env->site_b_x = 50.5f; env->site_b_y = 25.5f; env->site_b_r = 5.0f;
+    /* Asymmetric ring: A tucked NW (14,22), B pushed east-south (50,33)! */
+    env->site_a_x = 14.5f; env->site_a_y = 22.5f; env->site_a_r = 5.0f;
+    env->site_b_x = 50.5f; env->site_b_y = 33.5f; env->site_b_r = 5.0f;
 
-    /* Expanded Central Sanctum Core (x=22..41, y=20..41) -> 3+ tile aisles inside! */
-    ts_hollow_room(tiles, 22, 20, 41, 41);
-    ts_place_h_door(tiles, 31, 20);
-    ts_place_h_door(tiles, 31, 41);
-    ts_place_v_door(tiles, 22, 30);
-    ts_place_v_door(tiles, 41, 30);
+    /* T-Spawn (S-west) & CT-Spawn (N-east) */
+    ts_carve_rect(tiles, 16, 53, 39, 59);
+    ts_carve_rect(tiles, 28, 4, 51, 10);
 
-    /* Central 2x2 Sanctum Altar + spaced vaultable rails (>= 3 tiles clear N/S/E/W!) */
-    ts_fill_rect(tiles, 31, 29, 32, 32, TS_TILE_WALL);
-    ts_low_vline(tiles, 26, 29, 32);
-    ts_low_vline(tiles, 37, 29, 32);
+    /* Site A (NW Shrine) & Site B (E-mid Ruins) */
+    ts_carve_rect(tiles, 7, 15, 22, 30);
+    ts_carve_rect(tiles, 43, 26, 57, 41);
 
-    /* Ring Sightline Baffles (kill diagonal SpLOS!) */
-    ts_fill_rect(tiles, 10, 42, 16, 44, TS_TILE_WALL);
-    ts_fill_rect(tiles, 45, 39, 53, 41, TS_TILE_WALL);
-    ts_fill_rect(tiles, 27, 46, 36, 48, TS_TILE_WALL);
-    ts_fill_rect(tiles, 1,  12, 7,  15, TS_TILE_WALL);
-    ts_fill_rect(tiles, 56, 12, 62, 15, TS_TILE_WALL);
+    /* CONTINUOUS OUTER RING ROAD (sweeping 7-9 tile ancient outer ring!) */
+    ts_carve_rect(tiles, 3, 46, 16, 58);       /* SW ring corner */
+    ts_carve_rect(tiles, 3, 31, 12, 46);       /* West ring -> A (S!) */
+    ts_carve_rect(tiles, 3, 4, 27, 14);        /* NW ring arch -> A (N!) */
+    ts_carve_rect(tiles, 14, 10, 20, 15);
+    ts_carve_rect(tiles, 48, 8, 60, 26);       /* NE ring ramp -> B (N!) */
+    ts_carve_rect(tiles, 40, 46, 60, 58);      /* SE ring corner */
+    ts_carve_rect(tiles, 51, 42, 60, 49);      /* East ring -> B (S!) */
 
-    /* Ring Road vaultable LOW_COVER ruins */
+    /* CENTRAL 4-DOOR SANCTUM HUB (cuts A <-> B rotation in half!) */
+    ts_carve_rect(tiles, 24, 22, 39, 39);
+    ts_wall_rect(tiles, 30, 29, 33, 32);       /* Sanctum Altar */
+    /* North Arch -> CT (offset screen kills S<->N SpLOS!) */
+    ts_carve_rect(tiles, 30, 11, 37, 22);
+    ts_wall_rect(tiles, 30, 16, 37, 16);
+    ts_place_h_door(tiles, 32, 16);
+    /* South Arch -> T-Spawn */
+    ts_carve_rect(tiles, 25, 40, 32, 52);
+    ts_wall_rect(tiles, 25, 46, 32, 46);
+    ts_place_h_door(tiles, 27, 46);
+    /* West Spoke -> Site A (E!) */
+    ts_carve_rect(tiles, 20, 22, 24, 28);
+    /* East Spoke -> Site B (W!) */
+    ts_carve_rect(tiles, 39, 31, 43, 37);
+
+    /* Diagonal ring bypasses so doors-closed stays super fluid */
+    ts_carve_rect(tiles, 13, 38, 24, 43);      /* West Ring <-> S-Mid */
+    ts_carve_rect(tiles, 33, 44, 42, 49);      /* S-Mid <-> SE Ring */
+    ts_carve_rect(tiles, 40, 14, 48, 20);      /* CT <-> NE Ring */
+
+    /* Stone ruin cover (flush or >= 3w clear across ALL seeds!) */
     int rj = jit ? rng_range(mrng, -1, 1) : 0;
-    ts_low_hline(tiles, 11, 13, 36 + rj);
-    ts_low_hline(tiles, 50, 52, 34 - rj);
-    ts_low_hline(tiles, 27, 29, 14);
-    ts_low_hline(tiles, 34, 36, 14);
-    ts_low_vline(tiles, 18, 27, 30);
-    ts_low_vline(tiles, 45, 24, 27);
+    ts_low_hline(tiles, 11, 15, 26);           /* A-Shrine rail (fixed, 3w clear) */
+    ts_place_crate(tiles, 10, 18 + rj, 11, 19 + rj); /* A ruin pillar */
+    ts_low_hline(tiles, 47, 51, 30);           /* B-Ruins rail (fixed, 3w clear) */
+    ts_place_crate(tiles, 52, 36 - rj, 53, 37 - rj); /* B ruin pillar */
+    ts_low_hline(tiles, 30, 33, 25);           /* Sanctum north rail (3w clear) */
+    ts_low_hline(tiles, 30, 33, 36);           /* Sanctum south rail (3w clear) */
+    ts_place_crate(tiles, 3, 39, 4, 41);       /* West ring stone (flush W) */
+    ts_place_crate(tiles, 54, 17, 55, 19);     /* East ring stone */
 
-    /* Stone Ruin Pillars (THIN_COVER) */
-    ts_thin_if_empty(tiles, 6,  31, 7,  32);
-    ts_thin_if_empty(tiles, 56, 28, 57, 29);
-    ts_thin_if_empty(tiles, 9,  49, 10, 50);
-    ts_thin_if_empty(tiles, 49, 48, 50, 49);
+    /* Clear spawns */
+    ts_fill_rect_dim(tiles, 64, 18, 53, 37, 58, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 29, 5, 48, 10, TS_TILE_EMPTY);
 
     if ((env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS) != 0u) {
-        sp->blue_x0 = 22; sp->blue_y0 = 53; sp->blue_x1 = 41; sp->blue_y1 = 59; sp->blue_aim = -TS_PI * 0.5f;
-        sp->red_x0  = 22; sp->red_y0  = 4;  sp->red_x1  = 41; sp->red_y1  = 9;  sp->red_aim  =  TS_PI * 0.5f;
+        sp->blue_x0 = 18; sp->blue_y0 = 53; sp->blue_x1 = 37; sp->blue_y1 = 58; sp->blue_aim = -TS_PI * 0.5f;
+        sp->red_x0 = 29; sp->red_y0 = 5; sp->red_x1 = 48; sp->red_y1 = 10; sp->red_aim = TS_PI * 0.5f;
     } else {
-        sp->blue_x0 = 15; sp->blue_y0 = 53; sp->blue_x1 = 34; sp->blue_y1 = 59; sp->blue_aim = -TS_PI * 0.5f;
-        sp->red_x0  = 34; sp->red_y0  = 4;  sp->red_x1  = 53; sp->red_y1  = 9;  sp->red_aim  =  TS_PI * 0.5f;
+        sp->blue_x0 = 18; sp->blue_y0 = 53; sp->blue_x1 = 37; sp->blue_y1 = 58; sp->blue_aim = -TS_PI * 0.5f;
+        sp->red_x0 = 31; sp->red_y0 = 5; sp->red_x1 = 50; sp->red_y1 = 10; sp->red_aim = TS_PI * 0.5f;
     }
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 7 — SWITCHYARD (Train-Inspired Parallel Boxcars + Vault Flatcars, E -> W)
+ * MAP 7 — SWITCHYARD (64x64 Asymmetric Train Freight Yard, E -> W)
+ *   Thick depot walls separating Ivy (N), Freight Tracks (C), and South Rail (S)
+ *   Parallel boxcar WALL blocks + vaultable flatcar LOW_COVER bridges
+ *   Site A (N-mid, x=28): pushed east farther from CT W!
+ *   Site B (SW, x=21):    tucked south-west off Pop-Dog & Signal Cabin!
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_7_switchyard(TSEnv *env, TSMapSpawns *sp) {
@@ -871,60 +1084,78 @@ TS_HD TS_NOINLINE static void generate_map_7_switchyard(TSEnv *env, TSMapSpawns 
     int tshift = jit ? rng_range(mrng, -1, 1) : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_a_x = 24.5f; env->site_a_y = 14.5f; env->site_a_r = 5.0f;
-    env->site_b_x = 24.5f; env->site_b_y = 49.5f; env->site_b_r = 5.0f;
+    /* Asymmetric Train: A pushed east (29,14), B deeper south-west (21,49)! */
+    env->site_a_x = 29.5f; env->site_a_y = 14.5f; env->site_a_r = 5.0f;
+    env->site_b_x = 21.5f; env->site_b_y = 49.5f; env->site_b_r = 5.0f;
 
-    /* 4 Parallel Freight Tracks: staggered Boxcars + Flatcars (>= 3-tile clear gaps across all tshift!) */
-    ts_fill_rect(tiles, 33 + tshift, 14, 41 + tshift, 17, TS_TILE_WALL);
-    ts_low_hline(tiles, 29 + tshift, 32 + tshift, 15);
-    ts_fill_rect(tiles, 47, 10, 49, 15, TS_TILE_WALL);
+    /* T-Spawn (E-south) & CT-Spawn (W-north) */
+    ts_carve_rect(tiles, 53, 24, 60, 48);
+    ts_carve_rect(tiles, 3, 12, 10, 35);
 
-    ts_fill_rect(tiles, 34 - tshift, 25, 42 - tshift, 28, TS_TILE_WALL);
-    ts_low_hline(tiles, 30 - tshift, 33 - tshift, 26);
-    ts_thin_if_empty(tiles, 21, 25, 25, 27);
+    /* Site A (North Freight Depot) & Site B (SW Yard) */
+    ts_carve_rect(tiles, 21, 6, 38, 22);
+    ts_carve_rect(tiles, 13, 41, 30, 57);
 
-    ts_fill_rect(tiles, 25 + tshift, 35, 33 + tshift, 38, TS_TILE_WALL);
-    ts_low_hline(tiles, 34 + tshift, 37 + tshift, 36);
-    ts_thin_if_empty(tiles, 42, 35, 44, 37);
+    /* MAIN FREIGHT YARD (staggered parallel tracks w/ boxcars & flatcars!) */
+    ts_carve_rect(tiles, 21, 23, 48, 40);
+    /* Boxcar 1 (North track, solid wall + vault flatcar) */
+    ts_wall_rect(tiles, 30 + tshift, 27, 37 + tshift, 29);
+    ts_low_hline(tiles, 26 + tshift, 29 + tshift, 28);
+    /* Boxcar 2 (South track, offset!) */
+    ts_wall_rect(tiles, 33 - tshift, 35, 40 - tshift, 37);
+    ts_low_hline(tiles, 41 - tshift, 44 - tshift, 36);
 
-    ts_fill_rect(tiles, 33 - tshift, 46, 41 - tshift, 49, TS_TILE_WALL);
-    ts_low_hline(tiles, 29 - tshift, 32 - tshift, 47);
-    ts_fill_rect(tiles, 47, 48, 49, 53, TS_TILE_WALL);
+    /* NORTH LANE: Ivy Corridor -> Site A (E!) */
+    ts_carve_rect(tiles, 39, 7, 58, 15);
+    ts_carve_rect(tiles, 52, 15, 59, 24);
+    /* Freight Shed door joining T-Spawn -> Main Yard */
+    ts_carve_rect(tiles, 49, 26, 52, 34);
+    ts_wall_rect(tiles, 50, 26, 50, 34);
+    ts_place_v_door(tiles, 50, 29);
 
-    /* Mid-East Freight Sheds (>= 3 tiles clear from Stoppers & Boxcars!) */
-    ts_hollow_room(tiles, 47, 19, 51, 25);
-    ts_place_h_door(tiles, 48, 19);
-    ts_place_h_door(tiles, 48, 25);
+    /* SOUTH LANE: South Rail -> Site B (E!) */
+    ts_carve_rect(tiles, 31, 47, 56, 56);
+    ts_carve_rect(tiles, 52, 47, 59, 52);
+    /* Pop-Dog Switch House (Main Yard -> Site B N!) */
+    ts_carve_rect(tiles, 19, 36, 26, 41);
 
-    ts_hollow_room(tiles, 47, 38, 51, 44);
-    ts_place_h_door(tiles, 48, 38);
-    ts_place_h_door(tiles, 48, 44);
+    /* WEST SIGNAL CABIN & CT ALLEYS (kills E<->W SpLOS completely!) */
+    ts_carve_rect(tiles, 11, 12, 20, 18);      /* CT-to-A Alley (W -> A) */
+    ts_carve_rect(tiles, 4, 36, 12, 53);       /* CT-to-B West Rail (W -> B) */
+    ts_carve_rect(tiles, 11, 24, 17, 35);      /* Signal Cabin room */
+    ts_wall_rect(tiles, 14, 24, 14, 35);
+    ts_place_v_door(tiles, 14, 28);
+    ts_carve_rect(tiles, 14, 32, 14, 35);      /* Open bypass */
+    ts_carve_rect(tiles, 17, 26, 20, 33);      /* Cabin -> Main Yard */
 
-    /* West Signal Cabin (clean hollow 2-door corridor killing E<->W SpLOS, zero interior pinch!) */
-    ts_hollow_room(tiles, 12, 23, 17, 44);
-    ts_place_h_door(tiles, 14, 23);
-    ts_place_h_door(tiles, 14, 44);
+    /* Extra Site cover */
+    ts_low_hline(tiles, 26, 31, 19);           /* A platform rail */
+    ts_place_crate(tiles, 33, 10, 34, 11);     /* A depot box */
+    ts_low_hline(tiles, 18, 23, 44);           /* B platform rail */
+    ts_place_crate(tiles, 16, 51, 17, 52);     /* B yard box */
+    /* Open North-East & South-West Freight Aprons (boosts silhouette diversity vs Bazaar) */
+    ts_carve_rect(tiles, 39, 2, 60, 15);
+    ts_carve_rect(tiles, 3, 46, 20, 60);
+    ts_carve_rect(tiles, 4, 2, 20, 11);
+    ts_place_crate(tiles, 45, 7, 46, 9);       /* Ivy box (3w clear N/S/E/W) */
 
-    /* Outer Ivy / Rail stoppers */
-    ts_fill_rect(tiles, 35, 1,  38, 7,  TS_TILE_WALL);
-    ts_fill_rect(tiles, 35, 56, 38, 62, TS_TILE_WALL);
+    /* Clear spawns */
+    ts_fill_rect_dim(tiles, 64, 54, 25, 60, 46, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 3, 13, 9, 34, TS_TILE_EMPTY);
 
-    /* Site A & B platform cover */
-    ts_low_hline(tiles, 22, 26, 20);
-    ts_low_hline(tiles, 22, 26, 43);
-    ts_thin_if_empty(tiles, 18, 10, 19, 12);
-    ts_thin_if_empty(tiles, 18, 51, 19, 53);
-
-    sp->blue_x0 = 54; sp->blue_y0 = 20; sp->blue_x1 = 60; sp->blue_y1 = 43; sp->blue_aim = TS_PI;
-    sp->red_x0  = 3;  sp->red_y0  = 19; sp->red_x1  = 9;  sp->red_y1  = 44; sp->red_aim  = 0.0f;
+    sp->blue_x0 = 54; sp->blue_y0 = 25; sp->blue_x1 = 60; sp->blue_y1 = 46; sp->blue_aim = TS_PI;
+    sp->red_x0 = 3; sp->red_y0 = 13; sp->red_x1 = 9; sp->red_y1 = 34; sp->red_aim = 0.0f;
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 8 — CANAL (Overpass-Inspired Vaultable Trench + Bridges, SW -> NE)
+ * MAP 8 — CANAL (64x64 Asymmetric Overpass Trench + 3 Bridges, SW -> NE)
+ *   Drained east-west Canal Trench w/ vaultable parapets & 3 bridges
+ *   Site A (NW Plaza): pushed west-north off CT NE
+ *   Site B (SE Sluice): pushed far south off CT NE (Monster Tunnel!)
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_8_canal(TSEnv *env, TSMapSpawns *sp) {
@@ -933,63 +1164,79 @@ TS_HD TS_NOINLINE static void generate_map_8_canal(TSEnv *env, TSMapSpawns *sp) 
     int jit = ts_allow_jitter(&env->spec) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
-    env->site_a_x = 24.5f; env->site_a_y = 18.5f; env->site_a_r = 5.5f;
-    env->site_b_x = 44.5f; env->site_b_y = 40.5f; env->site_b_r = 5.0f;
+    /* Asymmetric Overpass: A NW-park (17,15), B pushed far south-east (46,45)! */
+    env->site_a_x = 17.5f; env->site_a_y = 15.5f; env->site_a_r = 5.0f;
+    env->site_b_x = 46.5f; env->site_b_y = 45.5f; env->site_b_r = 5.0f;
 
-    /* Expanded Central Lockhouse straddling Canal (x=27..36, y=26..37) -> 3-tile inner aisles! */
-    ts_hollow_room(tiles, 27, 26, 36, 37);
-    ts_place_h_door(tiles, 31, 26);
-    ts_place_h_door(tiles, 31, 37);
-    ts_fill_rect(tiles, 27, 30, 27, 33, TS_TILE_EMPTY);
-    ts_fill_rect(tiles, 36, 30, 36, 33, TS_TILE_EMPTY);
-    ts_fill_rect(tiles, 31, 31, 32, 32, TS_TILE_WALL);
+    /* T-Spawn (SW) & CT-Spawn (NE) */
+    ts_carve_rect(tiles, 6, 46, 17, 57);
+    ts_carve_rect(tiles, 46, 6, 57, 17);
 
-    /* Drained Canal Trench (y=29..34) with 4-tile vaultable parapets & 4 wide bridges */
-    ts_low_hline(tiles, 6,  10, 28);
-    ts_low_hline(tiles, 18, 21, 28);
-    ts_low_hline(tiles, 42, 45, 28);
-    ts_low_hline(tiles, 53, 57, 28);
+    /* Site A (NW Park Plaza) & Site B (SE B-Sluice Dock) */
+    ts_carve_rect(tiles, 9, 8, 26, 23);
+    ts_carve_rect(tiles, 38, 37, 55, 53);
 
-    ts_low_hline(tiles, 6,  10, 35);
-    ts_low_hline(tiles, 18, 21, 35);
-    ts_low_hline(tiles, 42, 45, 35);
-    ts_low_hline(tiles, 53, 57, 35);
+    /* DRAINED CANAL TRENCH (runs W->E across y=28..35 with 3 carved bridges!) */
+    ts_carve_rect(tiles, 6, 29, 58, 34);
+    /* West Bridge -> Fountain / Site A (S!) */
+    ts_carve_rect(tiles, 10, 24, 17, 28);
+    ts_carve_rect(tiles, 10, 35, 17, 45);
+    /* Central Lockhouse straddling Canal (breach door + open side!) */
+    ts_carve_rect(tiles, 26, 22, 36, 41);
+    ts_wall_rect(tiles, 26, 28, 36, 28);
+    ts_place_h_door(tiles, 29, 28);
+    ts_carve_rect(tiles, 33, 28, 36, 28);      /* Wide open bypass */
+    /* East Bridge -> B-Sluice (N!) */
+    ts_carve_rect(tiles, 46, 18, 53, 28);
+    ts_carve_rect(tiles, 46, 35, 53, 36);
 
-    /* Diagonal Sightline Baffles (>= 3 tiles clear of trench parapets!) */
-    ts_fill_rect(tiles, 11, 39, 21, 43, TS_TILE_WALL);
-    ts_fill_rect(tiles, 38, 17, 44, 22, TS_TILE_WALL);
-    ts_fill_rect(tiles, 26, 46, 33, 50, TS_TILE_WALL);
+    /* North Bank / CT-to-A Long Park Street (E -> A!) */
+    ts_carve_rect(tiles, 27, 9, 45, 16);
+    /* South Monster Tunnel: T-Spawn -> Site B (W!) */
+    ts_carve_rect(tiles, 18, 49, 37, 56);
+    /* Diagonal Connector: Lockhouse S <-> Site B (W-N!) & Lockhouse N <-> Site A (E!) */
+    ts_carve_rect(tiles, 35, 38, 38, 44);      /* Lockhouse -> B */
+    ts_carve_rect(tiles, 25, 18, 28, 23);      /* Lockhouse -> A */
 
-    /* SE B-Sluice CQB Enclosure (1-tile thick divider -> clean flush 2-tile door) */
-    ts_fill_rect(tiles, 38, 38, 38, 45, TS_TILE_WALL);
-    ts_place_v_door(tiles, 38, 41);
-    ts_fill_rect(tiles, 45, 51, 54, 54, TS_TILE_WALL);
-    ts_fill_rect(tiles, 1,  1,  8,  10, TS_TILE_WALL);
+    /* Extra Outer East Sluice Back Stair (CT -> SE flank of B!) */
+    ts_carve_rect(tiles, 54, 18, 59, 49);
+    ts_wall_rect(tiles, 55, 31, 59, 31);
+    ts_place_h_door(tiles, 56, 31);
 
-    /* NW A-Plaza Boathouse & Park Cover */
-    ts_thin_if_empty(tiles, 17, 20, 19, 21);
-    ts_thin_if_empty(tiles, 30, 19, 32, 20);
-    ts_low_hline(tiles, 22, 25, 24);
-    ts_low_vline(tiles, 31, 15, 18);
-    /* Site B Dock bollards & crates */
-    ts_low_hline(tiles, 43, 46, 46);
-    ts_thin_if_empty(tiles, 49, 37, 50, 39);
+    /* Open Upper Park Lawn & Lower Dock Yard to boost map diversity vs Killhouse */
+    ts_carve_rect(tiles, 27, 17, 45, 23);
+    ts_wall_rect(tiles, 37, 17, 42, 20);       /* Park Fountain baffle (kills SW<->NE SpLOS, flush N) */
+    ts_carve_rect(tiles, 18, 37, 25, 48);
+    ts_carve_rect(tiles, 38, 54, 58, 59);
+    ts_carve_rect(tiles, 5, 5, 26, 7);
 
-    /* Seeded canal trench pillars (THIN_COVER) */
-    int cp = jit ? rng_range(mrng, -2, 2) : 0;
-    ts_thin_if_empty(tiles, 13 + cp, 31, 14 + cp, 32);
-    ts_thin_if_empty(tiles, 49 - cp, 31, 50 - cp, 32);
+    /* Parapet low-cover rails along Canal edges & site cover */
+    int cj = jit ? rng_range(mrng, -1, 1) : 0;
+    ts_low_hline(tiles, 18, 22, 29);           /* Canal N rail W */
+    ts_low_hline(tiles, 39, 43, 34);           /* Canal S rail E */
+    ts_low_hline(tiles, 15, 19, 19);           /* A-Plaza rail */
+    ts_place_crate(tiles, 13 + cj, 12, 14 + cj, 13); /* A truck crate */
+    ts_low_hline(tiles, 44, 48, 41);           /* B-Sluice rail */
+    ts_place_crate(tiles, 49, 47, 50, 48);     /* B dock crate */
+    ts_place_crate(tiles, 31, 12, 33, 13);     /* Bank crate */
 
-    sp->blue_x0 = 9;  sp->blue_y0 = 46; sp->blue_x1 = 18; sp->blue_y1 = 55; sp->blue_aim = -TS_PI * 0.25f;
-    sp->red_x0  = 48; sp->red_y0  = 6;  sp->red_x1  = 57; sp->red_y1  = 15; sp->red_aim  =  TS_PI * 0.75f;
+    /* Clear spawns */
+    ts_fill_rect_dim(tiles, 64, 7, 47, 16, 56, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 47, 7, 56, 16, TS_TILE_EMPTY);
+
+    sp->blue_x0 = 7; sp->blue_y0 = 47; sp->blue_x1 = 16; sp->blue_y1 = 56; sp->blue_aim = -TS_PI * 0.25f;
+    sp->red_x0 = 47; sp->red_y0 = 7; sp->red_x1 = 56; sp->red_y1 = 16; sp->red_aim = TS_PI * 0.75f;
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
 
 /* ============================================================================
- * MAP 9 — KILLHOUSE (Pool Day / R6 House Compact 52x52 CQB Arena, SE -> NW)
+ * MAP 9 — KILLHOUSE (64x64 / 52x52 Asymmetric CQB Shoothouse, SE -> NW)
+ *   Compact 52x52 arena (solid 6-tile outer frame)
+ *   Offset 2x2 Breachable Killhouse Core w/ framed doors & murder windows
+ *   Site A (NE Shoothouse) & Site B (SW Pool Deck) — BOTH far from CT NW!
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map_9_killhouse(TSEnv *env, TSMapSpawns *sp) {
@@ -998,64 +1245,64 @@ TS_HD TS_NOINLINE static void generate_map_9_killhouse(TSEnv *env, TSMapSpawns *
     int jit = ts_allow_jitter(&env->spec) ? 1 : 0;
 
     uint8_t *tiles = env->tiles;
-    memset(tiles, TS_TILE_EMPTY, TS_MAP_CELLS);
+    ts_fill_solid_dim(tiles, 64);
 
     /* Compact 52x52 playable inner arena (x=6..57, y=6..57) */
-    ts_fill_rect(tiles, 0,  0,  63, 5,  TS_TILE_WALL);
-    ts_fill_rect(tiles, 0,  58, 63, 63, TS_TILE_WALL);
-    ts_fill_rect(tiles, 0,  0,  5,  63, TS_TILE_WALL);
-    ts_fill_rect(tiles, 58, 0,  63, 63, TS_TILE_WALL);
+    env->site_a_x = 42.5f; env->site_a_y = 16.5f; env->site_a_r = 4.5f;
+    env->site_b_x = 16.5f; env->site_b_y = 42.5f; env->site_b_r = 4.5f;
 
-    env->site_a_x = 41.5f; env->site_a_y = 14.5f; env->site_a_r = 4.5f;
-    env->site_b_x = 14.5f; env->site_b_y = 41.5f; env->site_b_r = 4.5f;
+    /* T-Spawn (SE) & CT-Spawn (NW) — 10x10 pads = 100 tiles each */
+    ts_carve_rect(tiles, 46, 46, 57, 57);
+    ts_carve_rect(tiles, 6, 6, 17, 17);
 
-    /* Central 2x2 Breachable Killhouse Compound (x=22..41, y=22..41) -> 1-tile inner walls! */
-    ts_hollow_room(tiles, 22, 22, 41, 41);
-    ts_fill_rect(tiles, 31, 22, 31, 41, TS_TILE_WALL);
-    ts_fill_rect(tiles, 22, 31, 41, 31, TS_TILE_WALL);
+    /* Site A (NE Shoothouse) & Site B (SW Pool Deck) */
+    ts_carve_rect(tiles, 35, 9, 50, 23);
+    ts_carve_rect(tiles, 9, 35, 23, 50);
 
-    /* 4 Outer 2-tile Breach Doors (N, S, W, E) */
-    ts_place_h_door(tiles, 26, 22);
-    ts_place_h_door(tiles, 35, 41);
-    ts_place_v_door(tiles, 22, 35);
-    ts_place_v_door(tiles, 41, 26);
+    /* Outer Perimeter Runways (clean 5-tile CQB flanking lanes!) */
+    ts_carve_rect(tiles, 18, 7, 34, 13);       /* North Runway: CT -> A (W!) */
+    ts_carve_rect(tiles, 51, 18, 57, 45);      /* East Runway: T -> A (E!) */
+    ts_carve_rect(tiles, 7, 18, 13, 34);       /* West Runway: CT -> B (N!) */
+    ts_carve_rect(tiles, 19, 51, 45, 57);      /* South Runway: T -> B (S, no diag at 23,50) */
 
-    /* 4 Interior 2-tile Breach Doors linking the 4 CQB rooms (clean 1-tile frame!) */
-    ts_place_v_door(tiles, 31, 26);
+    /* Central Asymmetric 2x2 Breachable Killhouse Compound (x=21..41, y=21..41) */
+    ts_carve_rect(tiles, 21, 21, 41, 41);
+    ts_wall_rect(tiles, 31, 21, 31, 41);       /* Inner vertical partition */
+    ts_wall_rect(tiles, 21, 31, 41, 31);       /* Inner horizontal partition */
+    /* 4 Interior 2-tile breach doors + door-free corner archways so closed doors never trap */
+    ts_place_v_door(tiles, 31, 25);
     ts_place_v_door(tiles, 31, 35);
-    ts_place_h_door(tiles, 26, 31);
+    ts_place_h_door(tiles, 25, 31);
     ts_place_h_door(tiles, 35, 31);
+    ts_carve_rect(tiles, 31, 21, 31, 23);      /* Open N arch inside compound */
+    ts_carve_rect(tiles, 21, 31, 23, 31);      /* Open W arch inside compound */
 
-    /* Crisp 2-tile vaultable LOW_COVER "Murder Windows" framed by solid WALL */
-    ts_fill_rect(tiles, 35, 22, 36, 22, TS_TILE_LOW_COVER);
-    ts_fill_rect(tiles, 26, 41, 27, 41, TS_TILE_LOW_COVER);
-    ts_fill_rect(tiles, 22, 26, 22, 27, TS_TILE_LOW_COVER);
-    ts_fill_rect(tiles, 41, 35, 41, 36, TS_TILE_LOW_COVER);
+    /* Open 3-tile mouths linking Killhouse <-> all 4 quadrants (doors-closed safe!) */
+    ts_carve_rect(tiles, 24, 14, 28, 20);      /* N-W -> N Runway */
+    ts_carve_rect(tiles, 36, 19, 40, 24);      /* N-E -> Site A (S-W!) */
+    ts_carve_rect(tiles, 19, 36, 24, 40);      /* S-W -> Site B (N-E!) */
+    ts_carve_rect(tiles, 42, 35, 50, 39);      /* S-E -> E Runway */
+    ts_carve_rect(tiles, 35, 42, 39, 50);      /* S-E -> S Runway */
+    ts_carve_rect(tiles, 14, 24, 20, 28);      /* N-W -> W Runway */
+    /* Extra open diagonals connecting Killhouse S-W/N-E to outer lanes */
+    ts_carve_rect(tiles, 42, 23, 47, 27);      /* East flank -> Site A (S!) */
+    ts_carve_rect(tiles, 23, 42, 27, 47);      /* South flank -> Site B (E!) */
 
-    /* Mid-runway pillars (wide clearances inside & out) */
-    ts_fill_rect(tiles, 47, 29, 51, 32, TS_TILE_WALL);
-    ts_fill_rect(tiles, 29, 47, 32, 51, TS_TILE_WALL);
-    ts_fill_rect(tiles, 24, 10, 27, 13, TS_TILE_WALL);
-    ts_fill_rect(tiles, 10, 24, 13, 27, TS_TILE_WALL);
-
-    /* Site A & B Pool-Curb / Shoothouse Cover (>= 3 tiles clear of Killhouse!) */
-    ts_low_hline(tiles, 39, 42, 18);
-    ts_low_vline(tiles, 46, 13, 16);
-    ts_low_vline(tiles, 18, 39, 42);
-    ts_low_hline(tiles, 13, 16, 46);
-
-    /* Interior CQB Plywood Cover (1x1 centered >= 3 tiles from walls!) */
+    /* Interior CQB Plywood Cover & Murder-Window rails */
     int cj = jit ? rng_range(mrng, 0, 1) : 0;
-    ts_thin_if_empty(tiles, 27, 27 - cj, 27, 27 - cj);
-    ts_thin_if_empty(tiles, 36, 26,      36, 26);
-    ts_thin_if_empty(tiles, 26, 36,      26, 36);
-    ts_thin_if_empty(tiles, 36, 36 + cj, 36, 36 + cj);
-    ts_thin_if_empty(tiles, 50, 11,      51, 12);
-    ts_thin_if_empty(tiles, 11, 50,      12, 51);
+    ts_place_crate(tiles, 25, 25 + cj, 26, 26 + cj);
+    ts_place_crate(tiles, 36, 25, 37, 26);
+    ts_place_crate(tiles, 25, 36, 26, 37);
+    ts_place_crate(tiles, 36, 36 - cj, 37, 37 - cj);
+    ts_low_hline(tiles, 39, 43, 19);           /* A shoothouse rail */
+    ts_low_vline(tiles, 19, 39, 43);           /* B pool deck rail */
 
-    /* 10x10 spawn pads = 100 walkable tiles per team (>= 90 invariant) */
+    /* Clear 10x10 spawn pads */
+    ts_fill_rect_dim(tiles, 64, 47, 47, 56, 56, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 7, 7, 16, 16, TS_TILE_EMPTY);
+
     sp->blue_x0 = 47; sp->blue_y0 = 47; sp->blue_x1 = 56; sp->blue_y1 = 56; sp->blue_aim = -TS_PI * 0.75f;
-    sp->red_x0  = 7;  sp->red_y0  = 7;  sp->red_x1  = 16; sp->red_y1  = 16; sp->red_aim  =  TS_PI * 0.25f;
+    sp->red_x0 = 7; sp->red_y0 = 7; sp->red_x1 = 16; sp->red_y1 = 16; sp->red_aim = TS_PI * 0.25f;
     sp->use_legacy_map0 = 0u;
     ts_finalize_map(env, sp);
 }
