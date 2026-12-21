@@ -12379,95 +12379,105 @@ def evaluate_checkpoint(
     if raw_rf_val is None:
         raw_rf_val = ckpt_train_cfg.get("rule_flags_or", 0)
     raw_ckpt_rf_or = int(raw_rf_val or 0) & ~int(RULE_HUMAN_CONT_AIM)
-    if live_swept_nav is True:
-        rule_flags_or = int(rule_flags_or) | int(RULE_LIVE_SWEPT_NAV)
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_LIVE_SWEPT_NAV)
-    elif live_swept_nav is False:
-        rule_flags_or = int(rule_flags_or) & ~int(RULE_LIVE_SWEPT_NAV)
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_LIVE_SWEPT_NAV)
-    elif bool(ckpt_train_cfg.get("live_swept_nav", False)) or (
-        (raw_ckpt_rf_or & int(RULE_LIVE_SWEPT_NAV)) != 0
-    ):
-        rule_flags_or = int(rule_flags_or) | int(RULE_LIVE_SWEPT_NAV)
-    if smooth_nav is True:
-        rule_flags_or = int(rule_flags_or) | int(RULE_SMOOTH_NAV)
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_SMOOTH_NAV)
-    elif smooth_nav is False:
-        rule_flags_or = int(rule_flags_or) & ~int(RULE_SMOOTH_NAV)
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_SMOOTH_NAV)
-    elif bool(ckpt_train_cfg.get("smooth_nav", False)) or (
-        (raw_ckpt_rf_or & int(RULE_SMOOTH_NAV)) != 0
-    ):
-        rule_flags_or = int(rule_flags_or) | int(RULE_SMOOTH_NAV)
-    if fine_aim is True:
-        rule_flags_or = int(rule_flags_or) | int(RULE_FINE_AIM)
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_FINE_AIM)
-    elif fine_aim is False:
-        rule_flags_or = int(rule_flags_or) & ~int(RULE_FINE_AIM)
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_FINE_AIM)
-    elif (
-        int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS
-        or bool(ckpt_train_cfg.get("fine_aim", False))
-        or ((raw_ckpt_rf_or & int(RULE_FINE_AIM)) != 0)
-    ):
-        rule_flags_or = int(rule_flags_or) | int(RULE_FINE_AIM)
-    if smoke_cqb_los is True:
-        rule_flags_or = int(rule_flags_or) | int(RULE_SMOKE_CQB_LOS)
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_SMOKE_CQB_LOS)
-    elif smoke_cqb_los is False:
-        rule_flags_or = int(rule_flags_or) & ~int(RULE_SMOKE_CQB_LOS)
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_SMOKE_CQB_LOS)
-    elif bool(ckpt_train_cfg.get("smoke_cqb_los", False)) or (
-        (raw_ckpt_rf_or & int(RULE_SMOKE_CQB_LOS)) != 0
-    ):
-        rule_flags_or = int(rule_flags_or) | int(RULE_SMOKE_CQB_LOS)
-    if ammo_cqb is True:
-        rule_flags_or = int(rule_flags_or) | int(RULE_AMMO_CQB)
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_AMMO_CQB)
-    elif ammo_cqb is False:
-        rule_flags_or = int(rule_flags_or) & ~int(RULE_AMMO_CQB)
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_AMMO_CQB)
-    elif (
-        int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) > NUM_STANCE_ACTS
-        or bool(ckpt_train_cfg.get("ammo_cqb", False))
-        or ((raw_ckpt_rf_or & int(RULE_AMMO_CQB)) != 0)
-    ):
-        rule_flags_or = int(rule_flags_or) | int(RULE_AMMO_CQB)
+    raw_ckpt_rf_clear = int(ckpt_train_cfg.get("rule_flags_clear_resolved") or 0)
+    caller_rf_or = int(rule_flags_or)
+    caller_rf_clear = int(rule_flags_clear)
+    # Honor checkpoint-resolved clears except on bits explicitly forced ON by caller rule_flags_or;
+    # explicit_rf_clear tracks caller-supplied clears (and explicit False kwargs) separately so
+    # section-forced rules (aim_dual, cqb_dual, hard_cqb, strategy) are never disabled by
+    # checkpoint-derived clears while explicit caller clears still win.
+    rule_flags_or = caller_rf_or
+    explicit_rf_clear = caller_rf_clear
+    rule_flags_clear = caller_rf_clear | (raw_ckpt_rf_clear & ~caller_rf_or)
+
+    def _resolve_tristate_flag(
+        override: bool | None,
+        bit: int,
+        cfg_key: str,
+        *,
+        head_on: bool = False,
+        default_on: bool = True,
+    ) -> None:
+        nonlocal rule_flags_or, rule_flags_clear, explicit_rf_clear
+        b = int(bit)
+        if override is True:
+            rule_flags_or |= b
+            rule_flags_clear &= ~b
+            explicit_rf_clear &= ~b
+            return
+        if override is False:
+            rule_flags_or &= ~b
+            rule_flags_clear |= b
+            explicit_rf_clear |= b
+            return
+        if (rule_flags_clear & b) != 0:
+            return
+        cfg_val = ckpt_train_cfg.get(cfg_key)
+        if head_on or bool(cfg_val) or ((raw_ckpt_rf_or & b) != 0):
+            rule_flags_or |= b
+        elif default_on and cfg_val is False and (caller_rf_or & b) == 0:
+            rule_flags_clear |= b
+
+    _resolve_tristate_flag(live_swept_nav, RULE_LIVE_SWEPT_NAV, "live_swept_nav")
+    _resolve_tristate_flag(smooth_nav, RULE_SMOOTH_NAV, "smooth_nav")
+    _resolve_tristate_flag(
+        fine_aim,
+        RULE_FINE_AIM,
+        "fine_aim",
+        head_on=int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS,
+    )
+    _resolve_tristate_flag(smoke_cqb_los, RULE_SMOKE_CQB_LOS, "smoke_cqb_los")
+    _resolve_tristate_flag(
+        ammo_cqb,
+        RULE_AMMO_CQB,
+        "ammo_cqb",
+        head_on=int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) > NUM_STANCE_ACTS,
+    )
     # RFC #188: TS_RULE_DYNAMIC_MOVEMENT (bit 24) is decoupled from AMMO_CQB; auto-enable it only when the
     # checkpoint trained with it (train_config or resolved rule flags).
-    if dynamic_movement is True:
-        rule_flags_or = int(rule_flags_or) | int(RULE_DYNAMIC_MOVEMENT)
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_DYNAMIC_MOVEMENT)
-    elif dynamic_movement is False:
-        rule_flags_or = int(rule_flags_or) & ~int(RULE_DYNAMIC_MOVEMENT)
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_DYNAMIC_MOVEMENT)
-    elif bool(ckpt_train_cfg.get("dynamic_movement", False)) or (
-        (raw_ckpt_rf_or & int(RULE_DYNAMIC_MOVEMENT)) != 0
-    ):
-        rule_flags_or = int(rule_flags_or) | int(RULE_DYNAMIC_MOVEMENT)
+    _resolve_tristate_flag(
+        dynamic_movement, RULE_DYNAMIC_MOVEMENT, "dynamic_movement", default_on=False
+    )
     # Team Communication RFC v7 §6.9: auto-enable bit 26 only when comms_trained or bit 26 was saved.
-    if team_comms is True:
-        rule_flags_or = int(rule_flags_or) | int(RULE_TEAM_COMMS)
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_TEAM_COMMS)
-    elif team_comms is False:
-        rule_flags_or = int(rule_flags_or) & ~int(RULE_TEAM_COMMS)
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_TEAM_COMMS)
-    elif bool(ckpt_train_cfg.get("comms_trained", False)) or (
-        (raw_ckpt_rf_or & int(RULE_TEAM_COMMS)) != 0
+    _resolve_tristate_flag(team_comms, RULE_TEAM_COMMS, "comms_trained", default_on=False)
+
+    # Propagate explicit literal False for default-ON flags without a tri-state kwarg on
+    # evaluate_checkpoint; unlike viewer/server.py (which also clears omitted keys), omitted keys
+    # stay at Era-3 DEFAULT_RULE_FLAGS for legacy checkpoints.
+    raw_ckpt_realism = ckpt_train_cfg.get("realism_rules_resolved")
+    if raw_ckpt_realism is None:
+        raw_ckpt_realism = ckpt_train_cfg.get("realism_rules")
+    if (
+        raw_ckpt_realism is False
+        and (raw_ckpt_rf_or & int(RULE_TACTICAL_REALISM)) == 0
+        and (caller_rf_or & int(RULE_TACTICAL_REALISM)) == 0
     ):
-        rule_flags_or = int(rule_flags_or) | int(RULE_TEAM_COMMS)
+        rule_flags_clear |= int(RULE_TACTICAL_REALISM)
+    if (
+        ckpt_train_cfg.get("balanced_spawns") is False
+        and (raw_ckpt_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
+        and (caller_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
+    ):
+        rule_flags_clear |= int(RULE_BALANCED_SPAWNS)
     if legacy_defuse:
-        rule_flags_or = int(rule_flags_or) | int(RULE_LEGACY_DEFUSE)
+        rule_flags_or |= int(RULE_LEGACY_DEFUSE)
     if legacy_acoustics:
-        rule_flags_or = int(rule_flags_or) | int(RULE_LEGACY_ACOUSTICS)
+        rule_flags_or |= int(RULE_LEGACY_ACOUSTICS)
     if legacy_flash:
-        rule_flags_or = int(rule_flags_or) | int(RULE_LEGACY_FLASH)
+        rule_flags_or |= int(RULE_LEGACY_FLASH)
     if he_grenades is False:
-        rule_flags_clear = int(rule_flags_clear) | int(RULE_HE_GRENADES)
+        rule_flags_clear |= int(RULE_HE_GRENADES)
+        explicit_rf_clear |= int(RULE_HE_GRENADES)
     elif he_grenades is True:
-        rule_flags_clear = int(rule_flags_clear) & ~int(RULE_HE_GRENADES)
+        rule_flags_clear &= ~int(RULE_HE_GRENADES)
+        explicit_rf_clear &= ~int(RULE_HE_GRENADES)
+    elif (
+        ckpt_train_cfg.get("he_grenades") is False
+        and (caller_rf_or & int(RULE_HE_GRENADES)) == 0
+    ):
+        rule_flags_clear |= int(RULE_HE_GRENADES)
     if rule_flags_clear:
-        rule_flags_or = int(rule_flags_or) & ~int(rule_flags_clear)
+        rule_flags_or &= ~int(rule_flags_clear)
     resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
     he_grenades_active = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
     # No observation carries bit 24: tell the agent, so its stance masks drop EVADE when the rule is off.
@@ -12640,6 +12650,7 @@ def evaluate_checkpoint(
                     bots_full[b]["paired_wins"] = [int(x) for x in pw]
             report["vs_bots"] = bots_full
     if want_aim_dual:
+        aim_dual_forced = int(RULE_FINE_AIM)
         fine_bots_res = eval_vs_bots(
             agent,
             dev,
@@ -12648,8 +12659,8 @@ def evaluate_checkpoint(
             bots=("tactical_fine",),
             map_pool=map_pool,
             map_id=map_id,
-            rule_flags_or=int(rule_flags_or) | int(RULE_FINE_AIM),
-            rule_flags_clear=rule_flags_clear,
+            rule_flags_or=int(rule_flags_or) | aim_dual_forced,
+            rule_flags_clear=int(rule_flags_clear) & ~(aim_dual_forced & ~int(explicit_rf_clear)),
             temperature=temperature,
             collect_aim=want_aim,
             max_ticks=max_ticks,
@@ -12664,6 +12675,7 @@ def evaluate_checkpoint(
             fine_bots_res["aim"] = fine_aim_summary
         report["vs_fine_bots"] = fine_bots_res
     if want_cqb_dual:
+        cqb_dual_forced = int(RULE_AMMO_CQB) | int(RULE_SMOKE_CQB_LOS)
         cqb_bots_res = eval_vs_bots(
             agent,
             dev,
@@ -12672,8 +12684,8 @@ def evaluate_checkpoint(
             bots=("tactical_cqb",),
             map_pool=map_pool,
             map_id=map_id,
-            rule_flags_or=int(rule_flags_or) | int(RULE_AMMO_CQB) | int(RULE_SMOKE_CQB_LOS),
-            rule_flags_clear=rule_flags_clear,
+            rule_flags_or=int(rule_flags_or) | cqb_dual_forced,
+            rule_flags_clear=int(rule_flags_clear) & ~(cqb_dual_forced & ~int(explicit_rf_clear)),
             temperature=temperature,
             collect_aim=want_aim,
             max_ticks=max_ticks,
@@ -12688,6 +12700,7 @@ def evaluate_checkpoint(
             cqb_bots_res["aim"] = cqb_aim_summary
         report["vs_cqb_bots"] = cqb_bots_res
     if "hard_cqb" in sections:
+        hard_cqb_forced = int(RULE_FINE_AIM) | int(RULE_AMMO_CQB) | int(RULE_SMOKE_CQB_LOS)
         hard_cqb_res = eval_vs_bots(
             agent,
             dev,
@@ -12697,8 +12710,8 @@ def evaluate_checkpoint(
             map_pool=map_pool,
             map_id=map_id,
             save_paired_wins=save_paired_wins,
-            rule_flags_or=int(rule_flags_or) | int(RULE_FINE_AIM) | int(RULE_AMMO_CQB) | int(RULE_SMOKE_CQB_LOS),
-            rule_flags_clear=rule_flags_clear,
+            rule_flags_or=int(rule_flags_or) | hard_cqb_forced,
+            rule_flags_clear=int(rule_flags_clear) & ~(hard_cqb_forced & ~int(explicit_rf_clear)),
             temperature=temperature,
             collect_aim=want_aim,
             collect_he=he_grenades_active,
@@ -12828,6 +12841,7 @@ def evaluate_checkpoint(
         )
     if "strategy" in sections:
         s_ep = min(64, n_episodes) if strategy_episodes is None else int(strategy_episodes)
+        strategy_forced = int(RULE_BALANCED_SPAWNS)
         report["strategy"] = eval_strategy_scorecard(
             agent,
             dev,
@@ -12838,7 +12852,7 @@ def evaluate_checkpoint(
             map_pool=map_pool,
             map_id=map_id,
             rule_flags_or=rule_flags_or,
-            rule_flags_clear=rule_flags_clear,
+            rule_flags_clear=int(rule_flags_clear) & ~(strategy_forced & ~int(explicit_rf_clear)),
             temperature=temperature,
             compile_agent=compile_agent,
             max_ticks=min(750, int(max_ticks)),
