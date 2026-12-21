@@ -318,8 +318,37 @@ def _query_subgoal_compass_np(
     """Exact fp32 C99/NumPy counterpart to ``query_subgoal_compass_torch`` for eager CPU inference."""
     bsz = so_np.shape[0]
     n_envs_bfs = int(bfs_np.shape[0])
+    if bfs_np.ndim == 4:
+        h_sz = int(bfs_np.shape[-2])
+        w_sz = int(bfs_np.shape[-1])
+        bfs_shape_ok = int(bfs_np.shape[1]) == SUBGOAL_NUM_REGIONS
+    else:
+        n_cells = int(bfs_np.shape[-1])
+        dim = int(math.isqrt(n_cells))
+        h_sz = dim
+        w_sz = dim
+        bfs_shape_ok = (
+            bfs_np.ndim == 3
+            and int(bfs_np.shape[1]) == SUBGOAL_NUM_REGIONS
+            and dim * dim == n_cells
+        )
+    # ts_query_subgoal_compass_cpu indexes with fixed TS_MAP_W/TS_MAP_H strides (no h_sz/w_sz args),
+    # so only dispatch to C99 when region_bfs matches (n_envs, SUBGOAL_NUM_REGIONS, MAP_H, MAP_W).
     from src.macro import _get_c99_fast_lib
-    lib = _get_c99_fast_lib() if use_c99 else None
+    lib = (
+        _get_c99_fast_lib()
+        if (
+            use_c99
+            and bfs_shape_ok
+            and h_sz == MAP_H
+            and w_sz == MAP_W
+            and bsz > 0
+            and n_envs_bfs > 0
+            and so_np.ndim == 2
+            and so_np.shape[1] >= 9
+        )
+        else None
+    )
     if lib is not None and hasattr(lib, "ts_query_subgoal_compass_cpu"):
         import ctypes
         so_c = np.ascontiguousarray(so_np, dtype=np.float32)
@@ -342,13 +371,6 @@ def _query_subgoal_compass_np(
             d_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
         return compass, d_raw
-    if bfs_np.ndim == 4:
-        h_sz = int(bfs_np.shape[-2])
-        w_sz = int(bfs_np.shape[-1])
-    else:
-        dim = int(math.isqrt(int(bfs_np.shape[-1])))
-        h_sz = dim
-        w_sz = dim
     px = so_np[:, 0] * np.float32(OBS_POS_SCALE)
     py = so_np[:, 1] * np.float32(OBS_POS_SCALE)
     tx = np.clip(np.floor(px).astype(np.int64), 0, w_sz - 1)
