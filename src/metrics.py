@@ -15,9 +15,8 @@ from typing import Any, Callable, Mapping
 import numpy as np
 
 from sim.contract import (
-    MAP_H,
-    MAP_W,
     MAX_AGENTS,
+    OBS_POS_SCALE,
     BatchObs,
     TSEpisodeStats,
 )
@@ -587,8 +586,8 @@ def _extract_positions_and_alive(
 
     self_obs = np.asarray(obs.self_obs, dtype=np.float32)[:, :n_active, :]
     pos = np.empty((n_envs, n_active, 2), dtype=np.float32)
-    pos[..., 0] = self_obs[..., 0] * float(MAP_W)
-    pos[..., 1] = self_obs[..., 1] * float(MAP_H)
+    pos[..., 0] = self_obs[..., 0] * float(OBS_POS_SCALE)
+    pos[..., 1] = self_obs[..., 1] * float(OBS_POS_SCALE)
     alive = (self_obs[..., 8] > 0.5) | (self_obs[..., 6] > 1e-4)
     return pos, alive
 

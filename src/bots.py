@@ -1927,6 +1927,21 @@ def _enemy_blocked_by_nav_low_cover(
     ``LIVE_SWEPT_NAV | SMOOTH_NAV``) and doors (0.5, which already block vision).
     When ``nav_obs`` is unavailable there is no directional honest-view
     ``LOW_COVER`` signal (``ray_obs`` ignores ``LOW_COVER``), so return ``None``.
+
+    Accepted conservative trade-off (issue #629): each check reads one 8-sector
+    ray (up to 22.5 deg off the enemy bearing), and under ``TS_RULE_LIVE_SWEPT_NAV``
+    that ray is swept with the 0.65 m body radius (``raycast_swept_disk_tiles``),
+    whereas the simulator's melee hit test is a thin center-to-center segment
+    (``segment_clear_of_move_tiles_ex``). Hugging a parallel ``LOW_COVER`` row or
+    grazing an offset corner can therefore cancel a swing that would have landed.
+    Those false cancels produce the same ``(k-1, k, k+1)`` flag signature and
+    overlapping clearances as true diagonal blocks (and ``obs.rule_card`` is zeroed
+    under Protocol A), so no 8-sector ``nav_obs`` threshold or neighbor consensus
+    can separate them. We keep the conservative cancel rather than changing the
+    ``sim/`` observation contract or probing with a whiffed swing (which incurs
+    the 9-tick ``fire_cd``, 5 m sound cue, shield drop, and reload reset on real
+    ``LOW_COVER`` blocks); primary/sidearm fire still clears ``LOW_COVER``, and
+    stepping clear of the swept radius restores ``ACT_MELEE``.
     """
     if nav_obs is None or aim_cos is None or aim_sin is None or nav_obs.shape[-1] < 16:
         return None
