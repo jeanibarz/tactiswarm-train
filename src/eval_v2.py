@@ -8893,6 +8893,26 @@ def _disk_collides_tiles_np(
     return False
 
 
+def _norm_pos_to_grid_xy(
+    x_norm: np.ndarray | float,
+    y_norm: np.ndarray | float,
+    grid_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map ``OBS_POS_SCALE``-normalized coords onto a ``MAP_W x MAP_H`` grid of size ``grid_size``."""
+    g = int(grid_size)
+    gx = np.clip(
+        np.floor(np.asarray(x_norm, dtype=np.float64) * (float(OBS_POS_SCALE) / float(MAP_W)) * float(g)).astype(np.int64),
+        0,
+        g - 1,
+    )
+    gy = np.clip(
+        np.floor(np.asarray(y_norm, dtype=np.float64) * (float(OBS_POS_SCALE) / float(MAP_H)) * float(g)).astype(np.int64),
+        0,
+        g - 1,
+    )
+    return gx, gy
+
+
 def _compute_cell_clear_fov_mask_np(
     tiles: np.ndarray,
     solid_g: np.ndarray,
@@ -9942,8 +9962,9 @@ def _run_spatial_rollout(
 
                             # Strictly occluded NLL + O(1) LOEO counts + decayed ENEMY_MEM prior
                             if occ_idxs.size > 0:
-                                occ_ex = np.clip((en_xy_norm[occ_idxs, 0] * float(occ_grid_g)).astype(np.int64), 0, occ_grid_g - 1)
-                                occ_ey = np.clip((en_xy_norm[occ_idxs, 1] * float(occ_grid_g)).astype(np.int64), 0, occ_grid_g - 1)
+                                occ_ex, occ_ey = _norm_pos_to_grid_xy(
+                                    en_xy_norm[occ_idxs, 0], en_xy_norm[occ_idxs, 1], occ_grid_g
+                                )
                                 occ_cells = occ_ey * occ_grid_g + occ_ex
                                 q_vec = np.zeros(occ_n_cells, dtype=np.float64)
                                 np.add.at(q_vec, occ_cells, 1.0 / float(occ_cells.size))
@@ -9952,9 +9973,8 @@ def _run_spatial_rollout(
                                 p_zc = occ_p_zctx_np[e_i, a_i].astype(np.float64) if occ_p_zctx_np is not None else p_u
                                 nll_zc = float(-np.log(np.maximum(p_zc[occ_cells], 1e-12)).mean())
 
-                                ego8_x = min(7, max(0, int(math.floor(ego_x_n * 8.0))))
-                                ego8_y = min(7, max(0, int(math.floor(ego_y_n * 8.0))))
-                                ego8_c = ego8_y * 8 + ego8_x
+                                ego8_x, ego8_y = _norm_pos_to_grid_xy(ego_x_n, ego_y_n, 8)
+                                ego8_c = int(ego8_y) * 8 + int(ego8_x)
 
                                 sk = (mid, l_team)
                                 sek = (e_i, mid, l_team)
@@ -11176,8 +11196,9 @@ def eval_memory_wipe(
                                 is_vis_en = np.zeros(ts, dtype=bool)
                             occ_idxs = np.flatnonzero(en_alive & (~is_vis_en))
                             if occ_idxs.size > 0:
-                                occ_ex = np.clip((en_xy_norm[occ_idxs, 0] * float(occ_grid_g)).astype(np.int64), 0, occ_grid_g - 1)
-                                occ_ey = np.clip((en_xy_norm[occ_idxs, 1] * float(occ_grid_g)).astype(np.int64), 0, occ_grid_g - 1)
+                                occ_ex, occ_ey = _norm_pos_to_grid_xy(
+                                    en_xy_norm[occ_idxs, 0], en_xy_norm[occ_idxs, 1], occ_grid_g
+                                )
                                 occ_cells = occ_ey * occ_grid_g + occ_ex
                                 nll_val = float(-np.log(np.maximum(p_u[occ_cells], 1e-12)).mean())
                                 post_nll_full.append(nll_val)
