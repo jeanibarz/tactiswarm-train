@@ -8222,13 +8222,28 @@ def eval_memory_probe(
             _apply_rule_flags(sp, int(RULE_BALANCED_SPAWNS) | agent_rf, rule_flags_clear)
             sp.max_ticks = eff_max_ticks
             specs.append(sp)
+        b_pol = make_policy(
+            learner_or_name,
+            device,
+            seed + 301,
+            temperature=temperature,
+            deterministic=deterministic,
+            compile_agent=compile_agent,
+        )
+        red_a = make_bot("eval_stack_a", seed=seed + 401)
+        red_b = make_bot("eval_stack_b", seed=seed + 402)
         env = TactiSwarmVecEnv(
             n_envs=n_ep,
             preset_id=0,
             seed=seed + 777,
             auto_reset=False,
             specs=specs,
-            include_nav_obs=use_nav,
+            include_nav_obs=bool(
+                use_nav
+                or _bot_needs_nav_obs(b_pol)
+                or _bot_needs_nav_obs(red_a)
+                or _bot_needs_nav_obs(red_b)
+            ),
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
             include_slam_obs=use_slam,
@@ -8242,16 +8257,6 @@ def eval_memory_probe(
             _sync_probe_nav_cache(env)
             obs = env.observe()
 
-            b_pol = make_policy(
-                learner_or_name,
-                device,
-                seed + 301,
-                temperature=temperature,
-                deterministic=deterministic,
-                compile_agent=compile_agent,
-            )
-            red_a = make_bot("eval_stack_a", seed=seed + 401)
-            red_b = make_bot("eval_stack_b", seed=seed + 402)
             if hasattr(b_pol, "reset"):
                 b_pol.reset(n_envs=n_ep, team_size=ts)
             red_a.reset(n_envs=n_ep, team_size=ts)

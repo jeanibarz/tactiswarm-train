@@ -1719,7 +1719,13 @@ class SpatialWorldModelHead(nn.Module):
         self_obs: torch.Tensor | None,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Sample heading-aligned 3x3 ego crop at ``{-8, 0, +8}m`` + global channel mean."""
+        """Sample heading-aligned 3x3 ego crop at ``{-8, 0, +8}m`` + global channel mean.
+
+        Uses the ``OBS_POS_SCALE`` (64 m) frame rather than ``MAP_W`` because
+        ``SpatialGridMemory._write_ab`` / ``read_actor`` operate on 0..64 m and
+        ``sim/core_slam.inc`` sizes ``slam_obs`` by per-map ``ts_map_logical_dim``
+        (64 m on maps 0..9, including the default ``classic`` map 0).
+        """
         bsz, n_ch = grid_nchw.shape[0], grid_nchw.shape[1]
         if self_obs is None:
             ego_x_n = grid_nchw.new_full((bsz,), 0.5)
@@ -1764,15 +1770,17 @@ class SpatialWorldModelHead(nn.Module):
         cx = cell_xy[:, 0].view(view_c)
         cy = cell_xy[:, 1].view(view_c)
 
-        ego_x = so[..., 0:1]
-        ego_y = so[..., 1:2]
+        scale_x = float(OBS_POS_SCALE) / float(MAP_W)
+        scale_y = float(OBS_POS_SCALE) / float(MAP_H)
+        ego_x = so[..., 0:1] * scale_x
+        ego_y = so[..., 1:2] * scale_y
         ca = so[..., 4:5]
         sa = so[..., 5:6]
         is_red = so[..., 9:10] > 0.5  # self_obs[9] == team (0=Blue, 1=Red)
-        sa_x = ego_x + so[..., 17:18]
-        sa_y = ego_y + so[..., 18:19]
-        sb_x = ego_x + so[..., 20:21]
-        sb_y = ego_y + so[..., 21:22]
+        sa_x = ego_x + so[..., 17:18] * scale_x
+        sa_y = ego_y + so[..., 18:19] * scale_y
+        sb_x = ego_x + so[..., 20:21] * scale_x
+        sb_y = ego_y + so[..., 21:22] * scale_y
         armed_a = so[..., 23:24]
         armed_b = so[..., 24:25]
 
@@ -1908,7 +1916,8 @@ class SpatialWorldModelHead(nn.Module):
         q_ctx = self.occ_q_proj(feat)  # (..., 64)
         if self_obs is None:
             so_in = h_t.new_zeros((*h_t.shape[:-1], SELF_OBS_DIM))
-            so_in[..., 0:2] = 0.5
+            so_in[..., 0] = 0.5 * float(MAP_W) / float(OBS_POS_SCALE)
+            so_in[..., 1] = 0.5 * float(MAP_H) / float(OBS_POS_SCALE)
             so_in[..., 4] = 1.0
         else:
             so_in = self_obs
