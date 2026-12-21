@@ -1274,6 +1274,20 @@ void ts_spatial_mem_step_write_cpu(
     float *out_mem
 );
 
+void ts_spatial_mem_step_write_cpu_scaled(
+    const float *prev_mem,
+    const float *wn_out,
+    const float *gamma,
+    const float *self_obs,
+    int so_stride,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    float rho,
+    float *out_mem,
+    const float *env_dims
+);
+
 /* #269 Items 5 + 6: Lowest unoccluded height z_min at (x1, y1) seen from (x0, y0, z0) over LOW_COVER.
  * Optional out_hit_t receives distance to occluding/shadowing sandbag; out_occluded receives 1 iff
  * the 3D segment to (x1, y1, z_top) dips below LOW_COVER. */

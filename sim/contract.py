@@ -1578,6 +1578,7 @@ class BatchObs:
     region_bfs: object = None  # optional [N, 16, 64, 64] uint8 (Spatial R4)
     region_static_feats: object = None  # optional [N, 16, 6] float32 (Spatial R4)
     callout_mask: object = None  # optional [N, MAX_AGENTS, 20] uint8 (Team Comms RFC M2)
+    env_dims: object = None  # optional [N] float32 logical map dim in meters (64/96/112/128)
 
 
 def slice_batch_obs(
@@ -1602,6 +1603,7 @@ def slice_batch_obs(
         region_bfs=None if obs.region_bfs is None else obs.region_bfs[idx],
         region_static_feats=None if obs.region_static_feats is None else obs.region_static_feats[idx],
         callout_mask=None if obs.callout_mask is None else obs.callout_mask[idx],
+        env_dims=None if obs.env_dims is None else obs.env_dims[idx],
     )
 
 

@@ -37,6 +37,7 @@ from .contract import (
     NUM_RAYS,
     NUM_REW_COMPS,
     NUM_SUBGOAL_REGIONS,
+    OBS_POS_SCALE,
     POSTURE_ACT_KEEP,
     RAY_FEAT_DIM,
     REGION_STATIC_DIM,
@@ -505,6 +506,8 @@ class TactiSwarmCudaVecEnv:
 
         # Preallocated contiguous GPU-resident observation, reward & done tensors
         dev = self.device
+        self._env_dims = torch.full((self.n_envs,), OBS_POS_SCALE, dtype=torch.float32, device=dev)
+        self._sync_env_dims()
         self.self_obs = torch.zeros((self.n_envs, MAX_AGENTS, SELF_OBS_DIM), dtype=torch.float32, device=dev)
         self.ray_obs = torch.zeros((self.n_envs, MAX_AGENTS, NUM_RAYS, RAY_FEAT_DIM), dtype=torch.float32, device=dev)
         self.tokens = torch.zeros((self.n_envs, MAX_AGENTS, MAX_TOKENS, TOKEN_DIM), dtype=torch.float32, device=dev)
@@ -572,6 +575,7 @@ class TactiSwarmCudaVecEnv:
             slam_obs=self._slam_obs if self.include_slam_obs else None,
             region_bfs=None,
             region_static_feats=None,
+            env_dims=self._env_dims,
         )
 
     def _stream_ptr(self) -> ctypes.c_void_p:
@@ -831,6 +835,27 @@ class TactiSwarmCudaVecEnv:
         assert vis is not None
         return vis
 
+    def _sync_env_dims(self, mask: np.ndarray | None = None) -> None:
+        if mask is None:
+            dims_np = np.array(
+                [float(map_dims(resolve_map_id(self._specs[i]))[0]) for i in range(self.n_envs)],
+                dtype=np.float32,
+            )
+            self._env_dims.copy_(torch.from_numpy(dims_np), non_blocking=False)
+            return
+        idx = np.flatnonzero(mask)
+        if idx.size == 0:
+            return
+        dims_np = np.array(
+            [float(map_dims(resolve_map_id(self._specs[int(i)]))[0]) for i in idx],
+            dtype=np.float32,
+        )
+        idx_t = torch.from_numpy(np.ascontiguousarray(idx, dtype=np.int64)).to(
+            device=self.device, non_blocking=False
+        )
+        src_t = torch.from_numpy(dims_np).to(device=self.device, non_blocking=False)
+        self._env_dims.index_copy_(0, idx_t, src_t)
+
     def set_mutators(self, specs: TSMutatorSpec | Sequence[TSMutatorSpec]) -> None:
         """Update per-environment mutator specs (takes effect on next reset)."""
         if isinstance(specs, TSMutatorSpec):
@@ -910,6 +935,10 @@ class TactiSwarmCudaVecEnv:
         )
         _check_rc(rc, "ts_cuda_batch_reset")
 
+        if mask_arr is None:
+            self._sync_env_dims()
+        else:
+            self._sync_env_dims(mask_arr != 0)
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
         self._any_region_bfs_dirty = True
@@ -1385,6 +1414,7 @@ class TactiSwarmCudaVecEnv:
             raise RuntimeError(f"ts_cuda_set_env_state failed (rc={rc})")
         # Sync host-side self._specs[env_idx] directly from first 64 bytes of validated TSEnv (zero D2H!)
         ctypes.memmove(ctypes.byref(self._specs[env_idx]), buf.ctypes.data, ctypes.sizeof(TSMutatorSpec))
+        self._env_dims[env_idx] = float(map_dims(resolve_map_id(self._specs[env_idx]))[0])
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
         self._any_region_bfs_dirty = True

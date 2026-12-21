@@ -2565,13 +2565,17 @@ def build_region_pointer_feats_torch(
     spatial_mem: torch.Tensor | None = None,
     map_w: int = 64,
     map_h: int = 64,
-    env_dims: torch.Tensor | None = None,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
 ) -> torch.Tensor:
     """Build strictly D4-invariant ``(*lead, 16, 14)`` pointer features per 4x4 region.
 
     Concatenates 6 static geometry features ``[walk_frac, low_cover_frac, wall_frac, has_site_a,
     has_site_b, border_dist_norm]`` with 8 Honest-View dynamic features ``[geo_dist_r,
     euclid_dist_r/64, ego_fwd_r, ego_right_r, is_prev_r, is_armed_site_r, mem_ch0_r, mem_ch1_r]``.
+
+    ``env_dims`` is **env-indexed** ``(E,)`` (or scalar ``float``/``int``/0-D tensor), indexed by
+    ``env_idx`` (not per-agent ``(B,)``); non-finite or ``<= 0`` entries fall back to
+    ``float(OBS_POS_SCALE)`` (64.0).
     """
     lead = self_obs.shape[:-1]
     device = self_obs.device
@@ -2589,7 +2593,29 @@ def build_region_pointer_feats_torch(
     r_ids = torch.arange(SUBGOAL_NUM_REGIONS, device=device, dtype=torch.long)
     view_shape = (1,) * len(lead) + (SUBGOAL_NUM_REGIONS,)
     if env_dims is not None:
-        reg_sz = (env_dims.to(device=device, dtype=torch.float32)[e_long] / float(SUBGOAL_GRID)).unsqueeze(-1)
+        pos_scale = float(OBS_POS_SCALE)
+        if isinstance(env_dims, (int, float)):
+            val = float(env_dims)
+            if not math.isfinite(val) or val <= 0.0:
+                val = pos_scale
+            env_dims_sel = torch.full(lead, val, device=device, dtype=torch.float32)
+        else:
+            d_all = (
+                env_dims.to(device=device, dtype=torch.float32)
+                if isinstance(env_dims, torch.Tensor)
+                else torch.as_tensor(env_dims, device=device, dtype=torch.float32)
+            )
+            if d_all.ndim == 0:
+                env_dims_sel = d_all.expand(lead)
+            else:
+                # env_dims is env-indexed (E,); gather by env_idx before sanitizing.
+                env_dims_sel = d_all.reshape(-1)[e_long]
+            env_dims_sel = torch.where(
+                torch.isfinite(env_dims_sel) & (env_dims_sel > 0.0),
+                env_dims_sel,
+                torch.full_like(env_dims_sel, pos_scale),
+            )
+        reg_sz = (env_dims_sel / float(SUBGOAL_GRID)).unsqueeze(-1)
         cx = ((r_ids % SUBGOAL_GRID).to(torch.float32) + 0.5).view(view_shape) * reg_sz
         cy = ((r_ids // SUBGOAL_GRID).to(torch.float32) + 0.5).view(view_shape) * reg_sz
     else:
@@ -2624,13 +2650,13 @@ def build_region_pointer_feats_torch(
         is_armed_site_r = torch.zeros_like(geo_dist_r)
 
     if slam_obs is not None:
-        # Pool 16x16xC -> 4x4 blocks (each 4x4 block corresponds to one 16m x 16m region)
+        # Pool 16x16xC -> 4x4 blocks (each 4x4 block corresponds to one dim/4 x dim/4 region)
         s_blk = slam_obs.float().reshape(*lead, SUBGOAL_GRID, 4, SUBGOAL_GRID, 4, -1).mean(dim=(-4, -2))
         s_reg = s_blk.reshape(*lead, SUBGOAL_NUM_REGIONS, -1)
         mem_ch0_r = s_reg[..., 0]
         mem_ch1_r = s_reg[..., 1] if s_reg.shape[-1] > 1 else torch.zeros_like(mem_ch0_r)
     elif spatial_mem is not None:
-        # Pool 8x8xC -> 4x4 blocks (each 2x2 block corresponds to one 16m x 16m region)
+        # Pool 8x8xC -> 4x4 blocks (each 2x2 block corresponds to one dim/4 x dim/4 region)
         m_blk = spatial_mem.float().reshape(*lead, SUBGOAL_GRID, 2, SUBGOAL_GRID, 2, -1).mean(dim=(-4, -2))
         m_reg = m_blk.reshape(*lead, SUBGOAL_NUM_REGIONS, -1)
         mem_ch0_r = m_reg[..., 0]

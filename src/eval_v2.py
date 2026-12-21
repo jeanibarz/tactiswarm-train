@@ -5800,6 +5800,12 @@ def jepa_quality(
                 if (use_nav and obs.nav_obs is not None)
                 else None
             )
+            ed_raw = getattr(obs, "env_dims", None)
+            ed_ag = (
+                torch.from_numpy(np.repeat(np.asarray(ed_raw, dtype=np.float32), ts)).to(device)
+                if ed_raw is not None
+                else None
+            )
 
             radio_prev_emb = None
             radio_mask = None
@@ -5820,6 +5826,7 @@ def jepa_quality(
                 radio_prev_emb=radio_prev_emb, radio_mask=radio_mask,
                 nav_obs=nav_t,
                 team_size=ts,
+                env_dims=ed_ag,
                 **_learner_modal_obs(obs, agent, slice(0, ts), device),
             )
             state = out["state"]
@@ -6128,6 +6135,12 @@ def vq_radio_eval(
                 if (use_nav and obs.nav_obs is not None)
                 else None
             )
+            ed_raw = getattr(obs, "env_dims", None)
+            ed_ag = (
+                torch.from_numpy(np.repeat(np.asarray(ed_raw, dtype=np.float32), ts)).to(device)
+                if ed_raw is not None
+                else None
+            )
 
             rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so.view(n_envs, ts, -1)[..., 8] > 0.5
@@ -6144,6 +6157,7 @@ def vq_radio_eval(
                 radio_prev_emb=prev_emb, radio_mask=radio_mask,
                 nav_obs=nav_t,
                 team_size=ts,
+                env_dims=ed_ag,
                 **_learner_modal_obs(obs, agent, slice(0, ts), device),
             )
             state = out["state"]
@@ -6206,6 +6220,7 @@ def vq_radio_eval(
                     macro_radio_vec=out.get("macro_radio_vec"),
                     spatial_mem=out.get("spatial_mem"),
                     subgoal_compass=out.get("subgoal_compass"),
+                    env_dims=ed_ag,
                 )
                 kl_bo = _factored_policy_kl(
                     out["move_logits"], out["aim_logits"], out["stance_logits"], m_bo, a_bo, s_bo,
@@ -6235,6 +6250,7 @@ def vq_radio_eval(
                     macro_radio_vec=out.get("macro_radio_vec"),
                     spatial_mem=out.get("spatial_mem"),
                     subgoal_compass=out.get("subgoal_compass"),
+                    env_dims=ed_ag,
                 )
                 kl_sh = _factored_policy_kl(
                     out["move_logits"], out["aim_logits"], out["stance_logits"], m_sh, a_sh, s_sh,
@@ -6344,6 +6360,12 @@ def vq_radio_eval(
                 if (use_nav and b_obs.nav_obs is not None)
                 else None
             )
+            b_ed_raw = getattr(b_obs, "env_dims", None)
+            b_ed_ag = (
+                torch.from_numpy(np.repeat(np.asarray(b_ed_raw, dtype=np.float32), ts_b)).to(device)
+                if b_ed_raw is not None
+                else None
+            )
             rx_xy = so.view(n_chk_envs, ts_b, -1)[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so.view(n_chk_envs, ts_b, -1)[..., 8] > 0.5
             rmask = RadioChannel.compute_mask(rx_xy, rx_alive, b_team, b_bus, rule_card=rc_phys)
@@ -6354,6 +6376,7 @@ def vq_radio_eval(
                 radio_prev_emb=b_bus.prev_emb, radio_mask=rmask,
                 nav_obs=b_nav_t,
                 team_size=ts_b,
+                env_dims=b_ed_ag,
                 **_learner_modal_obs(b_obs, agent, slice(0, ts_b), device),
             )
             b_state = out["state"]
@@ -6425,6 +6448,12 @@ def vq_radio_eval(
                 if (use_nav and p_obs.nav_obs is not None)
                 else None
             )
+            p_ed_raw = getattr(p_obs, "env_dims", None)
+            p_ed_ag = (
+                torch.from_numpy(np.repeat(np.asarray(p_ed_raw, dtype=np.float32), ts_p)).to(device)
+                if p_ed_raw is not None
+                else None
+            )
             rx_xy = so.view(n_chk_envs, ts_p, -1)[..., :2] * float(OBS_POS_SCALE)
             rx_alive = so.view(n_chk_envs, ts_p, -1)[..., 8] > 0.5
             rmask = RadioChannel.compute_mask(rx_xy, rx_alive, p_team, p_bus, rule_card=rc_phys, radio_range=5.0)
@@ -6437,6 +6466,7 @@ def vq_radio_eval(
                 radio_prev_emb=p_bus.prev_emb, radio_mask=rmask,
                 nav_obs=p_nav_t,
                 team_size=ts_p,
+                env_dims=p_ed_ag,
                 **_learner_modal_obs(p_obs, agent, slice(0, ts_p), device),
             )
             p_state = out["state"]
@@ -6869,6 +6899,7 @@ def voice_film_eval(
             alive_list: list[torch.Tensor] = []
             r_prev_list: list[torch.Tensor] = []
             r_mask_list: list[torch.Tensor] = []
+            ed_list: list[torch.Tensor] = []
             # CT-4 stems: the replay below re-encodes these exactly as the rollout's act() saw them.
             aud_list: list[torch.Tensor] = []
             vtok_list: list[torch.Tensor] = []
@@ -6888,6 +6919,12 @@ def voice_film_eval(
                 nav_t = (
                     torch.from_numpy(obs.nav_obs[:, :ts].reshape(-1, obs.nav_obs.shape[-1]).copy()).to(device)
                     if (use_nav and obs.nav_obs is not None)
+                    else None
+                )
+                ed_raw = getattr(obs, "env_dims", None)
+                ed_ag = (
+                    torch.from_numpy(np.repeat(np.asarray(ed_raw, dtype=np.float32), ts)).to(device)
+                    if ed_raw is not None
                     else None
                 )
 
@@ -6913,6 +6950,8 @@ def voice_film_eval(
                 rc_list.append(rc)
                 if nav_t is not None:
                     nav_list.append(nav_t)
+                if ed_ag is not None:
+                    ed_list.append(ed_ag)
                 prev_act_list.append(state.prev_act.clone())
                 done_prev_list.append(prev_done.clone())
                 alive_list.append(so[:, 8] > 0.5)
@@ -6925,6 +6964,7 @@ def voice_film_eval(
                     radio_prev_emb=radio_prev_emb, radio_mask=radio_mask,
                     nav_obs=nav_t,
                     team_size=ts,
+                    env_dims=ed_ag,
                     **mm,
                 )
                 state = out["state"]
@@ -6984,6 +7024,7 @@ def voice_film_eval(
             if nav_list
             else None
         )
+        ed_flat = torch.stack(ed_list, dim=0).reshape(-1) if len(ed_list) == t_len else None
         r_prev_seq = torch.stack(r_prev_list, dim=0) if r_prev_list else None
         r_mask_seq = torch.stack(r_mask_list, dim=0) if r_mask_list else None
         aud_flat = torch.cat(aud_list, dim=0) if aud_list else None
@@ -7609,12 +7650,19 @@ def critic_eval(
                     )
                     radio_prev_emb = radio_bus.prev_emb
 
+                ed_raw_c = getattr(obs, "env_dims", None)
+                ed_ag_c = (
+                    torch.from_numpy(np.ascontiguousarray(np.repeat(np.asarray(ed_raw_c, dtype=np.float32), ts))).to(device)
+                    if ed_raw_c is not None
+                    else None
+                )
                 out = agent.act(
                     so, ro, tk, tm, rc,
                     state=state, deterministic=False, return_beliefs=False,
                     radio_prev_emb=radio_prev_emb, radio_mask=radio_mask,
                     nav_obs=nav_t,
                     team_size=ts,
+                    env_dims=ed_ag_c,
                     **_learner_modal_obs(obs, agent, sl, device),
                 )
                 state = out["state"]
@@ -9355,7 +9403,16 @@ def _run_spatial_rollout(
         occ_cell_xy = np.stack([occ_gx_g.reshape(-1), occ_gy_g.reshape(-1)], axis=-1)  # (C, 2)
         solid_g_all: np.ndarray | None = None
         cell_sf_t: torch.Tensor | None = None
+        env_dims_env_np: np.ndarray | None = None
         env_dims_swm_t: torch.Tensor | None = None
+        if track_occ or use_slam or use_smem:
+            env_dims_env_np = np.asarray(
+                [float(map_dims(resolve_map_id(sp))[0]) for sp in env._specs],
+                dtype=np.float32,
+            )
+            env_dims_swm_t = torch.from_numpy(np.repeat(env_dims_env_np, ts)).to(
+                device=device, dtype=torch.float32
+            )
         if track_occ and static_tiles_all is not None:
             ct_g = MAP_W // occ_grid_g
             ps_all = (static_tiles_all == TILE_WALL) | (static_tiles_all == TILE_THIN_COVER)
@@ -9370,12 +9427,6 @@ def _run_spatial_rollout(
                 torch.from_numpy(static_tiles_all).to(device=device),
                 grid_size=occ_grid_g,
             )  # (n_total, C, 14)
-            env_dims_swm_t = torch.from_numpy(
-                np.repeat(
-                    np.asarray([float(map_dims(resolve_map_id(sp))[0]) for sp in specs], dtype=np.float32),
-                    ts,
-                )
-            ).to(device=device, dtype=torch.float32)
         else:
             solid_g_t = None
 
@@ -9534,7 +9585,12 @@ def _run_spatial_rollout(
                 move[:, ts:n_act], aim[:, ts:n_act], act[:, ts:n_act] = rm, ra, rs_
             elif is_neural:
                 assert learner_pol is not None and opp_red is not None and opp_blue is not None
-                pending = learner_pol.act_batch_async(obs, team=learner_team_arr, team_size=ts)
+                pending = learner_pol.act_batch_async(
+                    obs,
+                    team=learner_team_arr,
+                    team_size=ts,
+                    **({"env_dims": env_dims_env_np} if env_dims_env_np is not None else {}),
+                )
                 if not bool(done[blue_sl].all()):
                     rm, ra, rs_ = opp_red.act_batch(_slice_batch_obs(obs, blue_sl), team=1, team_size=ts)
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
@@ -9726,6 +9782,7 @@ def _run_spatial_rollout(
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
                             env_dims=env_dims_swm_t,
+                            mem_dims=env_dims_swm_t,
                         )
                         occ_z_lg, _ = learner_or_name.spatial_wm.predict_occupancy_logits(
                             torch.zeros_like(st_h),
@@ -9752,6 +9809,7 @@ def _run_spatial_rollout(
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
                             env_dims=env_dims_swm_t,
+                            mem_dims=env_dims_swm_t,
                         )
                         occ_p_unm_np = occ_p_unm_t.cpu().numpy().reshape(n_total, ts, occ_n_cells)
                         occ_p_msk_np = occ_p_msk_t.cpu().numpy().reshape(n_total, ts, occ_n_cells)
@@ -10913,7 +10971,16 @@ def eval_memory_wipe(
             occ_n_cells = occ_grid_g * occ_grid_g
             solid_g_all: np.ndarray | None = None
             cell_sf_t: torch.Tensor | None = None
+            env_dims_env_np: np.ndarray | None = None
             env_dims_swm_t: torch.Tensor | None = None
+            if has_swm or use_slam or use_smem:
+                env_dims_env_np = np.asarray(
+                    [float(map_dims(resolve_map_id(sp))[0]) for sp in env._specs],
+                    dtype=np.float32,
+                )
+                env_dims_swm_t = torch.from_numpy(np.repeat(env_dims_env_np, ts)).to(
+                    device=device, dtype=torch.float32
+                )
             if has_swm:
                 static_tiles_all = env.ensure_static_nav_cache()[0].copy()
                 ct_g = MAP_W // occ_grid_g
@@ -10928,12 +10995,6 @@ def eval_memory_wipe(
                     torch.from_numpy(static_tiles_all).to(device=device),
                     grid_size=occ_grid_g,
                 )
-                env_dims_swm_t = torch.from_numpy(
-                    np.repeat(
-                        np.asarray([float(map_dims(resolve_map_id(sp))[0]) for sp in specs], dtype=np.float32),
-                        ts,
-                    )
-                ).to(device=device, dtype=torch.float32)
 
             def _extract_l(arr: np.ndarray) -> np.ndarray:
                 return np.concatenate((arr[blue_sl, :ts], arr[red_sl, ts:n_act]), axis=0)
@@ -11006,7 +11067,12 @@ def eval_memory_wipe(
                     else None
                 )
 
-                pending = learner_pol.act_batch_async(obs, team=learner_team_arr, team_size=ts)
+                pending = learner_pol.act_batch_async(
+                    obs,
+                    team=learner_team_arr,
+                    team_size=ts,
+                    **({"env_dims": env_dims_env_np} if env_dims_env_np is not None else {}),
+                )
                 if not bool(done[blue_sl].all()):
                     rm, ra, rs_ = opp_red.act_batch(_slice_batch_obs(obs, blue_sl), team=1, team_size=ts)
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
@@ -11084,6 +11150,7 @@ def eval_memory_wipe(
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
                             env_dims=env_dims_swm_t,
+                            mem_dims=env_dims_swm_t,
                         )
                         occ_p_np = F.softmax(occ_lg.float(), dim=-1).cpu().numpy().reshape(n_total, ts, occ_n_cells)
                         vis_lg = agent.spatial_wm.predict_visibility_logits(
@@ -11093,6 +11160,7 @@ def eval_memory_wipe(
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
                             env_dims=env_dims_swm_t,
+                            mem_dims=env_dims_swm_t,
                         )
                         vis_p_np = torch.sigmoid(vis_lg[..., 0].float()).cpu().numpy().reshape(n_total, ts)
 
@@ -11107,6 +11175,7 @@ def eval_memory_wipe(
                                 slam_obs=z_slam,
                                 spatial_mem=z_smem,
                                 env_dims=env_dims_swm_t,
+                                mem_dims=env_dims_swm_t,
                             )
                             occ_pz_np: np.ndarray | None = (
                                 F.softmax(occ_lg_z.float(), dim=-1).cpu().numpy().reshape(n_total, ts, occ_n_cells)
@@ -11118,6 +11187,7 @@ def eval_memory_wipe(
                                 slam_obs=z_slam,
                                 spatial_mem=z_smem,
                                 env_dims=env_dims_swm_t,
+                                mem_dims=env_dims_swm_t,
                             )
                             vis_pz_np: np.ndarray | None = (
                                 torch.sigmoid(vis_lg_z[..., 0].float()).cpu().numpy().reshape(n_total, ts)
@@ -12068,6 +12138,7 @@ def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mo
         region_bfs=obs.region_bfs,
         region_static_feats=obs.region_static_feats,
         callout_mask=obs.callout_mask,
+        env_dims=obs.env_dims,
     )
 
 

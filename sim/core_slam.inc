@@ -1042,7 +1042,7 @@ void ts_query_subgoal_compass_cpu(
     }
 }
 
-void ts_spatial_mem_step_write_cpu(
+void ts_spatial_mem_step_write_cpu_scaled(
     const float *prev_mem,
     const float *wn_out,
     const float *gamma,
@@ -1052,7 +1052,8 @@ void ts_spatial_mem_step_write_cpu(
     int grid_size,
     int mem_dim,
     float rho,
-    float *out_mem
+    float *out_mem,
+    const float *env_dims
 ) {
     if (!prev_mem || !wn_out || !gamma || !self_obs || !out_mem
         || bsz <= 0 || grid_size <= 0 || mem_dim <= 0 || so_stride < 9) {
@@ -1060,6 +1061,7 @@ void ts_spatial_mem_step_write_cpu(
     }
     const int n_cells = grid_size * grid_size;
     const size_t stride_b = (size_t)n_cells * (size_t)mem_dim;
+    const float scale_pg = 64.0f * (float)grid_size;
     for (int b = 0; b < bsz; ++b) {
         const float *so = &self_obs[(size_t)b * (size_t)so_stride];
         float *dst = &out_mem[(size_t)b * stride_b];
@@ -1075,8 +1077,17 @@ void ts_spatial_mem_step_write_cpu(
                 dc[d] = sc[d] * gamma[d];
             }
         }
-        int ex = (int)floorf(so[0] * (float)grid_size);
-        int ey = (int)floorf(so[1] * (float)grid_size);
+        int ex;
+        int ey;
+        if (env_dims != NULL) {
+            const float raw_dim = env_dims[b];
+            const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
+            ex = (int)floorf((so[0] * scale_pg) / dim_b);
+            ey = (int)floorf((so[1] * scale_pg) / dim_b);
+        } else {
+            ex = (int)floorf(so[0] * (float)grid_size);
+            ey = (int)floorf(so[1] * (float)grid_size);
+        }
         if (ex < 0) ex = 0; else if (ex >= grid_size) ex = grid_size - 1;
         if (ey < 0) ey = 0; else if (ey >= grid_size) ey = grid_size - 1;
         const int cell = ey * grid_size + ex;
@@ -1095,6 +1106,33 @@ void ts_spatial_mem_step_write_cpu(
             dc[d] = (1.0f - gt) * sc[d] + gt * vt;
         }
     }
+}
+
+void ts_spatial_mem_step_write_cpu(
+    const float *prev_mem,
+    const float *wn_out,
+    const float *gamma,
+    const float *self_obs,
+    int so_stride,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    float rho,
+    float *out_mem
+) {
+    ts_spatial_mem_step_write_cpu_scaled(
+        prev_mem,
+        wn_out,
+        gamma,
+        self_obs,
+        so_stride,
+        bsz,
+        grid_size,
+        mem_dim,
+        rho,
+        out_mem,
+        NULL
+    );
 }
 
 #endif /* !TS_CUDA_CORE_ONLY */

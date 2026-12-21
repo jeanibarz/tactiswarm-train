@@ -111,10 +111,12 @@ from src.macro import (
     SlamActorEncoder,
     SpatialGridMemory,
     SubgoalManager,
+    _normalize_env_dims_np,
     _normalize_env_dims_torch,
     build_region_pointer_feats_torch,
     compute_macro_triggers,
     compute_subgoal_triggers,
+    infer_region_dims_torch,
     query_all_region_dists_torch,
     query_subgoal_compass_torch,
 )
@@ -220,67 +222,6 @@ _FLANK_X_IDX = np.array([0, 1, 2, 3, 0, 0, 1, 1], dtype=np.int64)
 _FLANK_Y_IDX = np.array([0, 1, 2, 3, 2, 3, 2, 3], dtype=np.int64)
 _SG_R_CX = ((np.arange(SUBGOAL_NUM_REGIONS, dtype=np.float32) % 4) + np.float32(0.5)) * np.float32(16.0)
 _SG_R_CY = ((np.arange(SUBGOAL_NUM_REGIONS, dtype=np.float32) // 4) + np.float32(0.5)) * np.float32(16.0)
-_SLAM_OFFS_1D = np.array([-24.0, -12.0, -4.0, 0.0, 4.0, 12.0, 24.0], dtype=np.float32)
-_SLAM_FWD_FLAT, _SLAM_LAT_FLAT = (a.reshape(-1) for a in np.meshgrid(_SLAM_OFFS_1D, _SLAM_OFFS_1D, indexing="ij"))
-_SMEM_OFFS_1D = np.array([-20.0, -8.0, 0.0, 8.0, 20.0], dtype=np.float32)
-_SMEM_FWD_FLAT, _SMEM_LAT_FLAT = (a.reshape(-1) for a in np.meshgrid(_SMEM_OFFS_1D, _SMEM_OFFS_1D, indexing="ij"))
-
-
-def _bilinear_stencil_sample_np(
-    grid_nhwc: np.ndarray,
-    so_np: np.ndarray,
-    fwd_flat: np.ndarray,
-    lat_flat: np.ndarray,
-) -> np.ndarray:
-    """Exact fp32 NumPy counterpart to heading-aligned ``F.grid_sample(..., align_corners=False)``.
-
-    Returns ``(B, C * S)`` flattened in channel-major order matching PyTorch ``grid_sample``.
-    """
-    bsz, h_sz, w_sz, c_sz = grid_nhwc.shape
-    ego_x_n = so_np[:, 0:1]
-    ego_y_n = so_np[:, 1:2]
-    ca_raw = so_np[:, 4:5]
-    sa_raw = so_np[:, 5:6]
-    h_norm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
-    ca = ca_raw / h_norm
-    sa = sa_raw / h_norm
-
-    inv64 = np.float32(1.0 / 64.0)
-    wx_n = ego_x_n + (fwd_flat[None, :] * ca - lat_flat[None, :] * sa) * inv64
-    wy_n = ego_y_n + (fwd_flat[None, :] * sa + lat_flat[None, :] * ca) * inv64
-
-    ix = wx_n * np.float32(w_sz) - np.float32(0.5)
-    iy = wy_n * np.float32(h_sz) - np.float32(0.5)
-    ix0 = np.floor(ix).astype(np.int64)
-    iy0 = np.floor(iy).astype(np.int64)
-    ix1 = ix0 + 1
-    iy1 = iy0 + 1
-
-    wx1 = (ix - ix0.astype(np.float32)).astype(np.float32)
-    wx0 = np.float32(1.0) - wx1
-    wy1 = (iy - iy0.astype(np.float32)).astype(np.float32)
-    wy0 = np.float32(1.0) - wy1
-
-    vx0 = (ix0 >= 0) & (ix0 < w_sz)
-    vx1 = (ix1 >= 0) & (ix1 < w_sz)
-    vy0 = (iy0 >= 0) & (iy0 < h_sz)
-    vy1 = (iy1 >= 0) & (iy1 < h_sz)
-
-    cx0 = np.clip(ix0, 0, w_sz - 1)
-    cx1 = np.clip(ix1, 0, w_sz - 1)
-    cy0 = np.clip(iy0, 0, h_sz - 1) * w_sz
-    cy1 = np.clip(iy1, 0, h_sz - 1) * w_sz
-
-    b_off = (np.arange(bsz, dtype=np.int64) * (h_sz * w_sz))[:, None]
-    flat = grid_nhwc.reshape(bsz * h_sz * w_sz, c_sz)
-
-    val = (
-        flat[b_off + cy0 + cx0] * (wy0 * wx0 * (vy0 & vx0))[..., None]
-        + flat[b_off + cy0 + cx1] * (wy0 * wx1 * (vy0 & vx1))[..., None]
-        + flat[b_off + cy1 + cx0] * (wy1 * wx0 * (vy1 & vx0))[..., None]
-        + flat[b_off + cy1 + cx1] * (wy1 * wx1 * (vy1 & vx1))[..., None]
-    )  # (B, S, C)
-    return np.ascontiguousarray(val.transpose(0, 2, 1)).reshape(bsz, c_sz * fwd_flat.shape[0])
 
 
 def _infer_region_dims_np(bfs4: np.ndarray) -> np.ndarray:
@@ -3759,8 +3700,13 @@ class TactiSwarmAgent(nn.Module):
         *,
         restore_h_mem: torch.Tensor | None = None,
         clock_ratio: float | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Exact fp32 O(log T) parallel scan unroll for Phase R4b ``SpatialGridMemory``."""
+        """Exact fp32 O(log T) parallel scan unroll for Phase R4b ``SpatialGridMemory``.
+
+        ``env_dims`` is optional **per-agent** ``(T, B)`` / ``(B,)`` / scalar logical map dim in
+        meters (never env-indexed ``(E,)``); defaults to ``OBS_POS_SCALE`` (64.0).
+        """
         if not self.use_spatial_mem or self.spatial_mem is None:
             return None, None
         rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
@@ -3780,6 +3726,7 @@ class TactiSwarmAgent(nn.Module):
             init_h_mem,
             restore_h_mem=restore_h_mem,
             clock_ratio=rho,
+            env_dims=env_dims,
         )
 
     def step_macro_context(
@@ -3977,6 +3924,7 @@ class TactiSwarmAgent(nn.Module):
         callout_mask: torch.Tensor | None = None,
         raw_callout_logits: bool = False,
         return_callout: bool = False,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         # When JEPA is enabled, detach z_phys into the actor so PPO never leaks policy bias
@@ -4016,12 +3964,12 @@ class TactiSwarmAgent(nn.Module):
                 nav_in = nav_in.to(dtype=feat.dtype)
             feat = feat + self.local_geo_skip(nav_in)
         if self.use_slam_obs and self.slam_encoder is not None and slam_obs is not None and self_obs is not None:
-            slam_res = self.slam_encoder(slam_obs, self_obs)
+            slam_res = self.slam_encoder(slam_obs, self_obs, env_dims=env_dims)
             if slam_res.dtype != feat.dtype:
                 slam_res = slam_res.to(dtype=feat.dtype)
             feat = feat + slam_res
         if self.use_spatial_mem and self.spatial_mem is not None and spatial_mem is not None and self_obs is not None:
-            mem_res = self.spatial_mem.read_actor(spatial_mem, self_obs)
+            mem_res = self.spatial_mem.read_actor(spatial_mem, self_obs, env_dims=env_dims)
             if mem_res.dtype != feat.dtype:
                 mem_res = mem_res.to(dtype=feat.dtype)
             feat = feat + mem_res
@@ -4202,8 +4150,15 @@ class TactiSwarmAgent(nn.Module):
         ammo_cqb: bool | None = None,
         callout_mask: torch.Tensor | None = None,
         raw_callout_logits: bool = False,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> dict[str, Any]:
-        """Single-tick forward pass for a batch of ``B`` agents (e.g., B=3, 5, 8, 12 or N*A)."""
+        """Single-tick forward pass for a batch of ``B`` agents (e.g., B=3, 5, 8, 12 or N*A).
+
+        ``env_dims`` is optional **per-agent** ``(B,)`` (or scalar) logical map dim in meters
+        (never env-indexed ``(E,)``); ``None`` stays bit-identical to ``OBS_POS_SCALE`` (64.0).
+        When ``region_bfs`` is provided, the subgoal hierarchy derives per-env ``(E,)`` dims from
+        ``region_bfs`` so CPU and PyTorch subgoal paths remain consistent.
+        """
         bsz = self_obs.shape[0]
         st = state if state is not None else hidden
         if st is None or not isinstance(st, AgentState) or st.h_phys.shape[0] != bsz:
@@ -4320,6 +4275,7 @@ class TactiSwarmAgent(nn.Module):
             )
             if (
                 self_obs.device.type == "cpu"
+                and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
                 and not torch.is_grad_enabled()
                 and not torch.compiler.is_compiling()
             ):
@@ -4333,9 +4289,40 @@ class TactiSwarmAgent(nn.Module):
                 gamma_np = (1.0 / (1.0 + np.exp(-np.clip(d_logit_np, -80.0, 80.0)))).astype(np.float32)
                 if rho_sm != 1.0:
                     gamma_np = np.power(gamma_np, np.float32(rho_sm)).astype(np.float32)
+                dims_np = _normalize_env_dims_np(env_dims, (bsz,))
                 from src.macro import _get_c99_fast_lib
                 _c99_lib = _get_c99_fast_lib()
-                if _c99_lib is not None and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu"):
+                if (
+                    dims_np is not None
+                    and _c99_lib is not None
+                    and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu_scaled")
+                ):
+                    import ctypes
+                    prev_c = np.ascontiguousarray(prev_np, dtype=np.float32)
+                    wn_c = np.ascontiguousarray(wn_out, dtype=np.float32)
+                    g_c = np.ascontiguousarray(gamma_np, dtype=np.float32)
+                    so_c = np.ascontiguousarray(so_np, dtype=np.float32)
+                    dims_c = np.ascontiguousarray(dims_np, dtype=np.float32)
+                    out_sm = np.empty_like(prev_c)
+                    _c99_lib.ts_spatial_mem_step_write_cpu_scaled(
+                        prev_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        wn_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        int(so_c.shape[1]),
+                        int(bsz),
+                        int(g_sz),
+                        int(d_md),
+                        float(rho_sm),
+                        out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        dims_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    )
+                    next_h_spatial_mem = torch.from_numpy(out_sm)
+                elif (
+                    dims_np is None
+                    and _c99_lib is not None
+                    and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu")
+                ):
                     import ctypes
                     prev_c = np.ascontiguousarray(prev_np, dtype=np.float32)
                     wn_c = np.ascontiguousarray(wn_out, dtype=np.float32)
@@ -4363,8 +4350,13 @@ class TactiSwarmAgent(nn.Module):
                         g_t = (-np.expm1(np.float32(rho_sm) * np.log1p(-np.clip(g_t, 0.0, 1.0 - 1e-7)))).astype(np.float32)
                     v_t = np.tanh(v_raw).astype(np.float32)
 
-                    ex = np.clip(np.floor(so_np[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
-                    ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                    if dims_np is not None:
+                        scale_pg = np.float32(OBS_POS_SCALE * g_sz)
+                        ex = np.clip(np.floor((so_np[:, 0] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                        ey = np.clip(np.floor((so_np[:, 1] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                    else:
+                        ex = np.clip(np.floor(so_np[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                        ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
                     c_t = ey * g_sz + ex
                     alive_np = so_np[:, 8] > np.float32(0.5)
 
@@ -4375,7 +4367,9 @@ class TactiSwarmAgent(nn.Module):
                         out_sm[~alive_np] = np.float32(0.0)
                     next_h_spatial_mem = torch.from_numpy(out_sm)
             else:
-                next_h_spatial_mem = self.spatial_mem.step_write(h_t, self_obs, prev_sm, clock_ratio=rho_sm)
+                next_h_spatial_mem = self.spatial_mem.step_write(
+                    h_t, self_obs, prev_sm, clock_ratio=rho_sm, env_dims=env_dims
+                )
             next_state.h_spatial_mem = next_h_spatial_mem
 
         # Slice 4.3b: 1 Hz 4-bit Macro VQ-Radio receive & transmit
@@ -4741,7 +4735,6 @@ class TactiSwarmAgent(nn.Module):
                 region_dists, region_valid = query_all_region_dists_torch(
                     pos_xy, alive_b, region_bfs, env_idx
                 )
-                from src.macro import infer_region_dims_torch
                 _env_dims_t = infer_region_dims_torch(region_bfs)
                 region_feats = build_region_pointer_feats_torch(
                     self_obs,
@@ -4823,6 +4816,7 @@ class TactiSwarmAgent(nn.Module):
                 callout_mask=callout_mask,
                 raw_callout_logits=raw_callout_logits,
                 return_callout=True,
+                env_dims=env_dims,
             )
         else:
             move_logits, aim_logits, stance_logits = self.actor_logits(
@@ -4850,6 +4844,7 @@ class TactiSwarmAgent(nn.Module):
                     else None
                 ),
                 ammo_cqb=ammo_cqb,
+                env_dims=env_dims,
             )
 
         out: dict[str, Any] = {
@@ -4961,6 +4956,7 @@ class TactiSwarmAgent(nn.Module):
         return_subgoal_extras: bool | None = None,
         ammo_cqb: bool | None = None,
         callout_mask: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> dict[str, Any]:
         """Fast inference step returning sampled/greedy factored actions, log_prob, and updated state."""
         if self.use_stance_mask:
@@ -5026,6 +5022,7 @@ class TactiSwarmAgent(nn.Module):
             ammo_cqb=ammo_cqb,
             callout_mask=callout_mask,
             raw_callout_logits=(temperature != 1.0),
+            env_dims=env_dims,
         )
         m_raw = out["move_logits"]
         a_raw = out["aim_logits"]
@@ -7559,6 +7556,7 @@ class SquadPolicyWrapper:
         *,
         env_indices: np.ndarray | None = None,
         ammo_cqb: bool | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> dict[str, Any]:
         """Launch neural forward pass (async H2D + GPU compute + D2H on CUDA); pair with ``finish_batch_async``."""
         if self._pending_event is not None:
@@ -8179,6 +8177,79 @@ class SquadPolicyWrapper:
         act_extra_kw: dict[str, Any] = {}
         if cm_t is not None:
             act_extra_kw["callout_mask"] = cm_t
+        need_ed = bool(getattr(self.agent, "use_slam_obs", False) or getattr(self.agent, "use_spatial_mem", False))
+        ed_raw = (env_dims if env_dims is not None else getattr(obs, "env_dims", None)) if need_ed else None
+        if ed_raw is not None:
+            if isinstance(ed_raw, (int, float, np.floating, np.integer)):
+                val = float(ed_raw)
+                if not math.isfinite(val) or val <= 0.0:
+                    val = float(OBS_POS_SCALE)
+                ed_t = torch.full((k_envs * team_size,), val, device=self.device, dtype=torch.float32)
+            elif isinstance(ed_raw, torch.Tensor):
+                if ed_raw.ndim == 0:
+                    ed_env = ed_raw.to(device=self.device, dtype=torch.float32, non_blocking=use_cuda_staging).expand(
+                        k_envs
+                    )
+                else:
+                    ed_flat = ed_raw.reshape(-1)
+                    if is_subset and env_idx is not None:
+                        if int(ed_flat.shape[0]) == n_envs:
+                            idx_ed = (
+                                torch.from_numpy(env_idx)
+                                if ed_flat.device.type == "cpu"
+                                else (
+                                    env_idx_t.to(device=ed_flat.device)
+                                    if env_idx_t is not None
+                                    else torch.from_numpy(env_idx).to(device=ed_flat.device)
+                                )
+                            )
+                            ed_sel = ed_flat[idx_ed]
+                        elif int(ed_flat.shape[0]) == k_envs:
+                            ed_sel = ed_flat
+                        else:
+                            raise ValueError(
+                                f"env_dims length {int(ed_flat.shape[0])} does not match env_indices ({k_envs}) or n_envs ({n_envs})"
+                            )
+                    else:
+                        if int(ed_flat.shape[0]) != n_envs:
+                            raise ValueError(
+                                f"env_dims length {int(ed_flat.shape[0])} does not match n_envs ({n_envs})"
+                            )
+                        ed_sel = ed_flat
+                    ed_env = ed_sel.to(device=self.device, dtype=torch.float32, non_blocking=use_cuda_staging)
+                ed_env = torch.where(
+                    torch.isfinite(ed_env) & (ed_env > 0.0),
+                    ed_env,
+                    torch.full_like(ed_env, float(OBS_POS_SCALE)),
+                )
+                ed_t = ed_env.unsqueeze(1).expand(k_envs, team_size).reshape(k_envs * team_size)
+            else:
+                ed_arr = np.asarray(ed_raw, dtype=np.float32)
+                if ed_arr.ndim == 0:
+                    ed_sub = np.full((k_envs,), float(ed_arr.item()), dtype=np.float32)
+                else:
+                    ed_flat_np = ed_arr.reshape(-1)
+                    if is_subset and env_idx is not None:
+                        if ed_flat_np.size == k_envs:
+                            ed_sub = ed_flat_np
+                        elif ed_flat_np.size == n_envs:
+                            ed_sub = ed_flat_np[env_idx]
+                        else:
+                            raise ValueError(
+                                f"env_dims length {ed_flat_np.size} does not match env_indices ({k_envs}) or n_envs ({n_envs})"
+                            )
+                    else:
+                        if ed_flat_np.size != n_envs:
+                            raise ValueError(
+                                f"env_dims length {ed_flat_np.size} does not match n_envs ({n_envs})"
+                            )
+                        ed_sub = ed_flat_np
+                bad_ed = ~(np.isfinite(ed_sub) & (ed_sub > np.float32(0.0)))
+                if bool(bad_ed.any()):
+                    ed_sub = np.where(bad_ed, np.float32(OBS_POS_SCALE), ed_sub).astype(np.float32)
+                ed_ag = np.ascontiguousarray(np.repeat(ed_sub, team_size), dtype=np.float32)
+                ed_t = torch.from_numpy(ed_ag).to(self.device, non_blocking=use_cuda_staging)
+            act_extra_kw["env_dims"] = ed_t
         if self.use_amp:
             with torch.amp.autocast("cuda", dtype=self.amp_dtype):
                 out = act_fn(

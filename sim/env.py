@@ -846,6 +846,21 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.ts_spatial_mem_step_write_cpu.restype = None
 
+    lib.ts_spatial_mem_step_write_cpu_scaled.argtypes = [
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.ts_spatial_mem_step_write_cpu_scaled.restype = None
+
     c_spec = lib.ts_sizeof_mutator_spec()
     py_spec = ctypes.sizeof(TSMutatorSpec)
     if c_spec != py_spec or c_spec != 64:
@@ -1021,6 +1036,8 @@ class TactiSwarmVecEnv:
             )
             self.set_mutators(default_spec)
         self._vis_team_size[:] = [int(sp.team_size) for sp in self._specs]
+        self._env_dims = np.full((self.n_envs,), OBS_POS_SCALE, dtype=np.float32)
+        self._sync_env_dims()
 
         # Contiguous C-order observation & reward buffers
         self.self_obs = np.zeros((self.n_envs, MAX_AGENTS, SELF_OBS_DIM), dtype=np.float32)
@@ -1086,6 +1103,7 @@ class TactiSwarmVecEnv:
             slam_obs=self._slam_obs if self.include_slam_obs else None,
             region_bfs=None,
             region_static_feats=None,
+            env_dims=self._env_dims,
         )
 
     def enable_multimodal_obs(
@@ -1276,6 +1294,15 @@ class TactiSwarmVecEnv:
             raise IndexError(f"env_idx {env_idx} out of range [0, {self.n_envs})")
         return ctypes.c_void_p(base + env_idx * _TS_ENV_STRIDE)
 
+    def _sync_env_dims(self, mask: np.ndarray | None = None) -> None:
+        if mask is None:
+            for i in range(self.n_envs):
+                self._env_dims[i] = float(map_dims(resolve_map_id(self._specs[i]))[0])
+            return
+        for i in np.flatnonzero(mask):
+            idx = int(i)
+            self._env_dims[idx] = float(map_dims(resolve_map_id(self._specs[idx]))[0])
+
     def set_mutators(self, specs: TSMutatorSpec | Sequence[TSMutatorSpec]) -> None:
         """Update per-environment mutator specs (takes effect on next reset)."""
         if isinstance(specs, TSMutatorSpec):
@@ -1361,6 +1388,7 @@ class TactiSwarmVecEnv:
             [int(sp.team_size) for sp in self._specs], dtype=np.int64
         )[reset_rows]
         if mask_arr is None:
+            self._sync_env_dims()
             self._site_bfs_dirty.fill(1)
             self._static_tiles_dirty.fill(1)
             self._region_bfs_dirty.fill(1)
@@ -1382,6 +1410,7 @@ class TactiSwarmVecEnv:
             return self._observe_all(self._staggered_vis_mask())
 
         m_nz = mask_arr != 0
+        self._sync_env_dims(m_nz)
         self._site_bfs_dirty[m_nz] = 1
         self._static_tiles_dirty[m_nz] = 1
         self._region_bfs_dirty[m_nz] = 1
@@ -1798,6 +1827,7 @@ class TactiSwarmVecEnv:
         if spec_rc != 0:
             raise RuntimeError(f"ts_get_env_spec failed (rc={spec_rc})")
         # A restored state starts a new pixel-stagger phase, as the retake callers reset the agent state.
+        self._env_dims[env_idx] = float(map_dims(resolve_map_id(self._specs[env_idx]))[0])
         self._vis_team_size[env_idx] = int(self._specs[env_idx].team_size)
         self._vis_tick[env_idx] = 0
         self._site_bfs_dirty[env_idx] = 1

@@ -3386,6 +3386,11 @@ def run_fine_aim_alignment(
                 if use_slam
                 else None
             )
+            c_env_dims = (
+                torch.empty((cur_t, n_streams_align), device=device, dtype=torch.float32)
+                if (use_slam or use_smem)
+                else None
+            )
             c_smem = (
                 torch.empty(
                     (cur_t, n_streams_align, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM),
@@ -3473,6 +3478,18 @@ def run_fine_aim_alignment(
                         if (use_sg and obs.region_static_feats is not None)
                         else None
                     )
+                    if c_env_dims is not None:
+                        if getattr(obs, "env_dims", None) is not None:
+                            ed_e = _to_dev_env(obs.env_dims, torch.float32)
+                        else:
+                            ed_e = torch.tensor(
+                                [float(map_dims(resolve_map_id(s))[0]) for s in env._specs],
+                                device=device,
+                                dtype=torch.float32,
+                            )
+                        ed_t: torch.Tensor | None = ed_e.unsqueeze(1).expand(n_e, ts).reshape(n_streams_align)
+                    else:
+                        ed_t = None
 
                     if c_prev_act is not None:
                         c_prev_act[t] = (
@@ -3496,6 +3513,7 @@ def run_fine_aim_alignment(
                         region_static_feats=rfeats_t,
                         team_size=ts,
                         return_log_prob=False,
+                        env_dims=ed_t,
                     )
                     rollout_state = out["state"]
 
@@ -3523,6 +3541,8 @@ def run_fine_aim_alignment(
                             c_vmask[t] = False
                     if c_slam is not None:
                         c_slam[t] = slam_t if slam_t is not None else 0.0
+                    if c_env_dims is not None and ed_t is not None:
+                        c_env_dims[t] = ed_t
                     if c_smem is not None:
                         sm_out = out.get("spatial_mem")
                         c_smem[t] = sm_out.float() if sm_out is not None else 0.0
@@ -3582,6 +3602,7 @@ def run_fine_aim_alignment(
             f_vtok = c_vtok.reshape(tb, VIS_NUM_TOKENS, agent.d_model) if c_vtok is not None else None
             f_vmask = c_vmask.reshape(tb, VIS_NUM_TOKENS) if c_vmask is not None else None
             f_slam = c_slam.reshape(tb, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS) if c_slam is not None else None
+            f_env_dims = c_env_dims.reshape(tb) if c_env_dims is not None else None
             f_smem = c_smem.reshape(tb, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM) if c_smem is not None else None
             f_sgc = c_sgc.reshape(tb, SUBGOAL_COMPASS_DIM) if c_sgc is not None else None
             f_z_phys = c_z_phys.reshape(tb, agent.phys_dim)
@@ -3616,6 +3637,7 @@ def run_fine_aim_alignment(
                     vtok_mb = f_vtok.index_select(0, idx) if f_vtok is not None else None
                     vmask_mb = f_vmask.index_select(0, idx) if f_vmask is not None else None
                     slam_mb = f_slam.index_select(0, idx) if f_slam is not None else None
+                    env_dims_mb = f_env_dims.index_select(0, idx) if f_env_dims is not None else None
                     smem_mb = f_smem.index_select(0, idx) if f_smem is not None else None
                     sgc_mb = f_sgc.index_select(0, idx) if f_sgc is not None else None
                     zp_mb = f_z_phys.index_select(0, idx)
@@ -3659,6 +3681,7 @@ def run_fine_aim_alignment(
                         spatial_mem=smem_mb,
                         subgoal_compass=sgc_mb,
                         prev_act=pa_mb,
+                        env_dims=env_dims_mb,
                     )
 
                     vis_mask = (tm_mb > 0) & (tk_mb[..., 1] > 0.5)
@@ -4553,6 +4576,7 @@ class _CompiledEvalRunner:
         )
         self.use_slam_obs = bool(getattr(agent, "use_slam_obs", False))
         self.use_spatial_mem = bool(getattr(agent, "use_spatial_mem", False))
+        self.need_env_dims = bool(self.use_slam_obs or self.use_spatial_mem)
         self.use_subgoal_hierarchy = bool(getattr(agent, "use_subgoal_hierarchy", False))
         self.need_rc_phys = bool(self.use_vq_radio or self.use_macro_radio)
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
@@ -4617,6 +4641,19 @@ class _CompiledEvalRunner:
             self.pin_slam = None
             self.pin_slam_np = None
             self.gpu_slam = None
+        if self.need_env_dims:
+            self.pin_env_dims: torch.Tensor | None = torch.full(
+                (n_envs,), float(OBS_POS_SCALE), dtype=torch.float32, pin_memory=True
+            )
+            self.pin_env_dims_np: np.ndarray | None = self.pin_env_dims.numpy()
+            self.gpu_env_dims: torch.Tensor | None = torch.full(
+                (n_envs,), float(OBS_POS_SCALE), dtype=torch.float32, device=device
+            )
+        else:
+            self.pin_env_dims = None
+            self.pin_env_dims_np = None
+            self.gpu_env_dims = None
+        self._env_dims_dirty = True
         if self.use_subgoal_hierarchy:
             self.pin_rbfs: torch.Tensor | None = torch.empty(
                 (n_envs, NUM_SUBGOAL_REGIONS, MAP_H, MAP_W), dtype=torch.uint8, pin_memory=True
@@ -4666,6 +4703,7 @@ class _CompiledEvalRunner:
         use_macro_radio_static = self.use_macro_radio
         use_slam_obs_static = self.use_slam_obs
         use_spatial_mem_static = self.use_spatial_mem
+        need_env_dims_static = self.need_env_dims
         use_subgoal_static = self.use_subgoal_hierarchy
 
         def _step_unified(
@@ -4707,6 +4745,7 @@ class _CompiledEvalRunner:
             subgoal_tick: torch.Tensor | None,
             subgoal_valid: torch.Tensor | None,
             subgoal_prev_armed: torch.Tensor | None,
+            env_dims_env_t: torch.Tensor | None,
         ) -> tuple[torch.Tensor, ...]:
             rc_t = rc_env_t.unsqueeze(1).expand(n_envs, ts, RULE_CARD_DIM).reshape(n_streams, RULE_CARD_DIM)
             st = AgentState(
@@ -4776,6 +4815,11 @@ class _CompiledEvalRunner:
                 if (use_slam_obs_static and slam_u8_t is not None)
                 else None
             )
+            env_dims_s = (
+                env_dims_env_t.unsqueeze(1).expand(n_envs, ts).reshape(n_streams)
+                if (need_env_dims_static and env_dims_env_t is not None)
+                else None
+            )
             with amp_ctx:
                 out = agent.act(
                     so_t,
@@ -4797,6 +4841,7 @@ class _CompiledEvalRunner:
                     region_bfs=rbfs_t if use_subgoal_static else None,
                     region_static_feats=rfeats_t if use_subgoal_static else None,
                     return_subgoal_extras=False,
+                    env_dims=env_dims_s,
                 )
                 adv_bus = (
                     RadioChannel.advance_state(
@@ -4889,6 +4934,7 @@ class _CompiledEvalRunner:
     def reset(self) -> None:
         self.parity = 0
         self._rbfs_dirty = True
+        self._env_dims_dirty = True
         for st in self.state_bufs:
             for f in dataclass_fields(st):
                 v = getattr(st, f.name)
@@ -4916,6 +4962,7 @@ class _CompiledEvalRunner:
         if not np.any(reset_mask):
             return
         self._rbfs_dirty = True
+        self._env_dims_dirty = True
         st = self.state_bufs[self.parity]
         done_streams = torch.from_numpy(np.repeat(reset_mask, self.team_size)).to(self.device)
         _copy_agent_state_(st, st.reset_where(done_streams))
@@ -4982,6 +5029,17 @@ class _CompiledEvalRunner:
             self.gpu_rbfs.copy_(self.pin_rbfs, non_blocking=True)
             self.gpu_rfeats.copy_(self.pin_rfeats, non_blocking=True)
             self._rbfs_dirty = False
+        if (
+            self.need_env_dims
+            and self._env_dims_dirty
+            and self.pin_env_dims_np is not None
+            and self.pin_env_dims is not None
+            and self.gpu_env_dims is not None
+            and obs.env_dims is not None
+        ):
+            np.copyto(self.pin_env_dims_np, np.asarray(obs.env_dims, dtype=np.float32))
+            self.gpu_env_dims.copy_(self.pin_env_dims, non_blocking=True)
+            self._env_dims_dirty = False
         self.gpu_self.copy_(self.pin_self, non_blocking=True)
         self.gpu_ray.copy_(self.pin_ray, non_blocking=True)
         self.gpu_tok.copy_(self.pin_tok, non_blocking=True)
@@ -5039,6 +5097,7 @@ class _CompiledEvalRunner:
             cur_st.subgoal_tick,
             cur_st.subgoal_valid,
             cur_st.subgoal_prev_armed,
+            self.gpu_env_dims,
         )
         idx = 0
         acts_t = step_out[idx]; idx += 1
@@ -10174,25 +10233,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pin_static_tiles_np: np.ndarray | None = (
             pin_static_tiles.numpy() if pin_static_tiles is not None else None
         )
+        need_env_dims_rollout = bool(
+            use_spatial_wm_active or use_slam_obs_active or use_spatial_mem_active
+        )
         buf_swm_env_dims_env: torch.Tensor | None = (
             torch.full((t_len, n_envs), float(OBS_POS_SCALE), dtype=torch.float32, device=device)
-            if use_spatial_wm_active
+            if need_env_dims_rollout
             else None
         )
         cur_swm_env_dims_env: torch.Tensor | None = (
             torch.full((n_envs,), float(OBS_POS_SCALE), dtype=torch.float32, device=device)
-            if use_spatial_wm_active
+            if need_env_dims_rollout
             else None
         )
         pin_swm_env_dims: torch.Tensor | None = (
             torch.full((n_envs,), float(OBS_POS_SCALE), dtype=torch.float32, pin_memory=(device.type == "cuda"))
-            if use_spatial_wm_active
+            if need_env_dims_rollout
             else None
         )
         pin_swm_env_dims_np: np.ndarray | None = (
             pin_swm_env_dims.numpy() if pin_swm_env_dims is not None else None
         )
         static_tiles_dirty_rollout = True
+        env_dims_dirty_rollout = True
         last_cmap_env_t: torch.Tensor | None = (
             torch.zeros((n_envs, CRITIC_MAP_DIM), dtype=torch.float32, device=device)
             if use_critic_map_active
@@ -11012,6 +11075,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 subgoal_tick: torch.Tensor | None,
                 subgoal_valid: torch.Tensor | None,
                 subgoal_prev_armed: torch.Tensor | None,
+                oenv_dims_t: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 rc_t = rc_env_t.unsqueeze(1).expand(n_opp_envs, team_size, RULE_CARD_DIM).reshape(
                     n_opp_streams, RULE_CARD_DIM
@@ -11090,6 +11154,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     if (use_slot_slam and oslam_u8_t is not None)
                     else None
                 )
+                oenv_dims_s = (
+                    oenv_dims_t.unsqueeze(1).expand(n_opp_envs, team_size).reshape(n_opp_streams)
+                    if ((use_slot_slam or use_slot_smem) and oenv_dims_t is not None)
+                    else None
+                )
                 with amp_ctx:
                     o_out = slot_model.act(
                         oso_t,
@@ -11111,6 +11180,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         region_bfs=orbfs_t if use_slot_sg else None,
                         region_static_feats=orfeats_t if use_slot_sg else None,
                         return_subgoal_extras=False,
+                        env_dims=oenv_dims_s,
                     )
                     adv_bus = (
                         RadioChannel.advance_state(
@@ -11436,6 +11506,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             subgoal_tick: torch.Tensor | None,
             subgoal_valid: torch.Tensor | None,
             subgoal_prev_armed: torch.Tensor | None,
+            env_dims_env_t: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_sq = rc_env_t.index_select(0, squad_to_env_t) if has_dual_envs else rc_env_t
             gs_sq = gs_env_t.index_select(0, squad_to_env_t) if has_dual_envs else gs_env_t
@@ -11528,6 +11599,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if (use_slam_obs_active and slam_u8_t is not None)
                 else None
             )
+            env_dims_s_t = (
+                env_dims_env_t.index_select(0, stream_to_env_t)
+                if ((use_slam_obs_active or use_spatial_mem_active) and env_dims_env_t is not None)
+                else None
+            )
 
             with amp_ctx:
                 out = agent.act(
@@ -11550,6 +11626,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     region_bfs=rbfs_t if use_subgoal_hierarchy_active else None,
                     region_static_feats=rfeats_t if use_subgoal_hierarchy_active else None,
                     stream_env_idx=stream_to_env_t if use_subgoal_hierarchy_active else None,
+                    env_dims=env_dims_s_t,
                 )
                 adv_bus = (
                     RadioChannel.advance_state(
@@ -11999,6 +12076,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             mb_done_prev,
                             mb_init,
                             restore_h_mem=mb_rst_h_spatial_mem if retake_preserve_state_active else None,
+                            env_dims=mb_swm_env_dims,
                         )
 
                     mb_slam_f: torch.Tensor | None = (
@@ -12081,6 +12159,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             prev_act=mb_prev_act,
                             callout_mask=mb_callout_mask,
                             return_callout=True,
+                            env_dims=mb_swm_env_dims,
                         )
                     else:
                         m_logits, a_logits, s_logits = agent.actor_logits(
@@ -12100,6 +12179,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             spatial_mem=spatial_mem_seq,
                             subgoal_compass=mb_subgoal_compass if use_subgoal_hierarchy_active else None,
                             prev_act=mb_prev_act,
+                            env_dims=mb_swm_env_dims,
                         )
 
                     # Factored fp32 log-prob + per-head entropies (single log_softmax per head).
@@ -12393,6 +12473,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 spatial_mem_seq=spatial_mem_seq,
                                 mem_grad_scale=swm_mem_grad_scale_f,
                                 env_dims=mb_swm_env_dims,
+                                mem_dims=mb_swm_env_dims,
                             )
                             jepa_total = jepa_total + swm_out["total"].float()
                             swm_occ_l = swm_out["occ"].float()
@@ -12755,6 +12836,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 init_h_spatial_mem: torch.Tensor | None = None,
                 c_rst_h_spatial_mem: torch.Tensor | None = None,
                 c_subgoal_compass: torch.Tensor | None = None,
+                c_env_dims_sq: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 c_b_i = c_self.shape[1]
                 c_q_i = c_rc_sq.shape[1]
@@ -12810,6 +12892,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             c_init_st,
                             restore_h_macro=c_rst_h_macro if retake_preserve_state_active else None,
                         )
+                    c_env_dims_f = (
+                        c_env_dims_sq.unsqueeze(2)
+                        .expand(t_len, c_q_i, team_size)
+                        .reshape(t_len, c_b_i)
+                        if ((ema_has_slam_static or ema_has_spatial_mem_static) and c_env_dims_sq is not None)
+                        else None
+                    )
                     ema_sm: torch.Tensor | None = None
                     if ema_has_spatial_mem_static:
                         ema_sm, _ = ema_agent.unroll_spatial_mem(
@@ -12818,6 +12907,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             c_done_prev,
                             c_init_st,
                             restore_h_mem=c_rst_h_spatial_mem if retake_preserve_state_active else None,
+                            env_dims=c_env_dims_f,
                         )
                     ema_slam_f: torch.Tensor | None = (
                         c_slam_u8.to(torch.float32) * (1.0 / 255.0)
@@ -12853,6 +12943,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         spatial_mem=ema_sm,
                         subgoal_compass=c_subgoal_compass if ema_has_subgoal_static else None,
                         prev_act=c_prev_act,
+                        env_dims=c_env_dims_f,
                     )
                 return em_l.float(), ea_l.float(), es_l.float()
 
@@ -14542,18 +14633,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         da_u8_g, db_u8_g, _ = env.query_site_bfs()
                         _slice_learner_geo_ab_gpu(da_u8_g, db_u8_g, buf_geo_ab[t])
                     if (
-                        use_spatial_wm_active
-                        and run_jepa_this_update
-                        and buf_static_tiles_env is not None
-                        and cur_static_tiles_env is not None
+                        need_env_dims_rollout
+                        and buf_swm_env_dims_env is not None
+                        and cur_swm_env_dims_env is not None
                     ):
-                        if static_tiles_dirty_rollout:
-                            env.copy_static_tiles_to(cur_static_tiles_env)
-                            if (
-                                pin_swm_env_dims_np is not None
-                                and cur_swm_env_dims_env is not None
-                                and pin_swm_env_dims is not None
-                            ):
+                        if env_dims_dirty_rollout:
+                            if pin_swm_env_dims_np is not None and pin_swm_env_dims is not None:
                                 np.copyto(
                                     pin_swm_env_dims_np,
                                     np.asarray(
@@ -14562,10 +14647,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     ),
                                 )
                                 cur_swm_env_dims_env.copy_(pin_swm_env_dims, non_blocking=False)
+                            env_dims_dirty_rollout = False
+                        buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
+                    if (
+                        use_spatial_wm_active
+                        and run_jepa_this_update
+                        and buf_static_tiles_env is not None
+                        and cur_static_tiles_env is not None
+                    ):
+                        if static_tiles_dirty_rollout:
+                            env.copy_static_tiles_to(cur_static_tiles_env)
                             static_tiles_dirty_rollout = False
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
-                        if buf_swm_env_dims_env is not None and cur_swm_env_dims_env is not None:
-                            buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     if has_single_envs:
                         cuda_scr_jobs = _launch_scripted_d2h_gpu(obs)
                     _slice_learner_obs_gpu(
@@ -14618,6 +14711,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         _slice_learner_geo_ab_into_pinned(da_u8_np, db_u8_np)
                         buf_geo_ab[t].copy_(pin_geo_ab, non_blocking=True)
                     if (
+                        need_env_dims_rollout
+                        and buf_swm_env_dims_env is not None
+                        and cur_swm_env_dims_env is not None
+                    ):
+                        if env_dims_dirty_rollout:
+                            if pin_swm_env_dims_np is not None and pin_swm_env_dims is not None:
+                                np.copyto(
+                                    pin_swm_env_dims_np,
+                                    np.asarray(
+                                        [float(map_dims(resolve_map_id(s))[0]) for s in env._specs],
+                                        dtype=np.float32,
+                                    ),
+                                )
+                                cur_swm_env_dims_env.copy_(pin_swm_env_dims, non_blocking=False)
+                            env_dims_dirty_rollout = False
+                        buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
+                    if (
                         use_spatial_wm_active
                         and run_jepa_this_update
                         and buf_static_tiles_env is not None
@@ -14629,23 +14739,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             st_np, _ = env.ensure_static_nav_cache()
                             np.copyto(pin_static_tiles_np, st_np)
                             cur_static_tiles_env.copy_(pin_static_tiles, non_blocking=True)
-                            if (
-                                pin_swm_env_dims_np is not None
-                                and cur_swm_env_dims_env is not None
-                                and pin_swm_env_dims is not None
-                            ):
-                                np.copyto(
-                                    pin_swm_env_dims_np,
-                                    np.asarray(
-                                        [float(map_dims(resolve_map_id(s))[0]) for s in env._specs],
-                                        dtype=np.float32,
-                                    ),
-                                )
-                                cur_swm_env_dims_env.copy_(pin_swm_env_dims, non_blocking=False)
                             static_tiles_dirty_rollout = False
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
-                        if buf_swm_env_dims_env is not None and cur_swm_env_dims_env is not None:
-                            buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     _slice_learner_obs_into_pinned(obs)
                     if need_sem_u and buf_self_cpu is not None:
                         np.copyto(buf_self_cpu[t], pin_self_np)
@@ -14834,6 +14929,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             learner_state.subgoal_tick,
                             learner_state.subgoal_valid,
                             learner_state.subgoal_prev_armed,
+                            cur_swm_env_dims_env,
                         )
                         s_i = 0
                         move_t = step_out[s_i]; s_i += 1
@@ -15060,6 +15156,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 region_static_feats=gpu_region_static_feats if use_subgoal_hierarchy_active else None,
                                 stream_env_idx=stream_to_env_t if use_subgoal_hierarchy_active else None,
                                 callout_mask=buf_callout_mask[t] if (use_callout_head_active and buf_callout_mask is not None) else None,
+                                env_dims=(
+                                    cur_swm_env_dims_env.index_select(0, stream_to_env_t)
+                                    if ((use_slam_obs_active or use_spatial_mem_active) and cur_swm_env_dims_env is not None)
+                                    else None
+                                ),
                             )
                             if (
                                 use_macro_radio_active
@@ -15419,6 +15520,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             if (use_subgoal_hierarchy_active and gpu_region_static_feats is not None)
                             else None
                         )
+                        opp_env_dims_t = (
+                            cur_swm_env_dims_env[opp_env_sl]
+                            if cur_swm_env_dims_env is not None
+                            else (
+                                obs.env_dims[opp_env_sl]
+                                if (use_cuda_sim and isinstance(obs.env_dims, torch.Tensor))
+                                else None
+                            )
+                        )
                         for slot_id, slot_mask in active_slot_masks:
                             np.copyto(pin_opp_mask_np_by_slot[slot_id], slot_mask)
                             gpu_opp_mask_by_slot[slot_id].copy_(pin_opp_mask_by_slot[slot_id], non_blocking=True)
@@ -15481,6 +15591,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_state.subgoal_tick,
                                     opp_state.subgoal_valid,
                                     opp_state.subgoal_prev_armed,
+                                    opp_env_dims_t,
                                 )
                                 oi = 0
                                 o_acts_t = o_step_out[oi]; oi += 1
@@ -15731,6 +15842,30 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             )
                             else None
                         )
+                        if getattr(slot_model, "use_slam_obs", False) or getattr(
+                            slot_model, "use_spatial_mem", False
+                        ):
+                            if cur_swm_env_dims_env is not None:
+                                oenv_dims_sub_t: torch.Tensor | None = cur_swm_env_dims_env.index_select(
+                                    0, slot_glob_idx_t
+                                ).repeat_interleave(team_size, dim=0)
+                            elif getattr(obs, "env_dims", None) is not None:
+                                if isinstance(obs.env_dims, torch.Tensor):
+                                    oenv_dims_sub_t = obs.env_dims.index_select(
+                                        0, slot_glob_idx_t
+                                    ).repeat_interleave(team_size, dim=0)
+                                else:
+                                    oenv_dims_sub_t = (
+                                        torch.from_numpy(
+                                            np.ascontiguousarray(obs.env_dims[slot_envs_global], dtype=np.float32)
+                                        )
+                                        .to(device=device, non_blocking=True)
+                                        .repeat_interleave(team_size, dim=0)
+                                    )
+                            else:
+                                oenv_dims_sub_t = None
+                        else:
+                            oenv_dims_sub_t = None
                         with torch.no_grad():
                             opp_r_prev: torch.Tensor | None = None
                             opp_r_mask: torch.Tensor | None = None
@@ -15833,6 +15968,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     region_bfs=orbfs_sub_t,
                                     region_static_feats=orfeats_sub_t,
                                     return_subgoal_extras=False,
+                                    env_dims=oenv_dims_sub_t,
                                 )
                             new_sub_state = o_out["state"]
                             _index_copy_agent_state_(opp_state, slot_streams_t, new_sub_state)
@@ -16704,11 +16840,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     if np.any(normal_reset_u8):
                         next_obs = env.reset(reset_mask=normal_reset_u8)
                         static_tiles_dirty_rollout = True
+                        env_dims_dirty_rollout = True
                         region_bfs_dirty_rollout = True
                     restored_hs: list[tuple[int, dict[str, np.ndarray]]] = []
                     if restore_idxs:
                         assert retake_bank is not None
                         static_tiles_dirty_rollout = True
+                        env_dims_dirty_rollout = True
                         region_bfs_dirty_rollout = True
                         for idx_i in restore_idxs:
                             allow_cl = bool(env_is_single_red_np[idx_i] and (not env_is_dual_np[idx_i]))
@@ -17198,6 +17336,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             if has_dual_envs
                             else buf_rc_env[:, q_lo:q_hi]
                         )
+                        c_env_dims_sq = (
+                            (
+                                buf_swm_env_dims_env[:, squad_to_env_t[q_lo:q_hi]]
+                                if has_dual_envs
+                                else buf_swm_env_dims_env[:, q_lo:q_hi]
+                            )
+                            if buf_swm_env_dims_env is not None
+                            else None
+                        )
                         em_l, ea_l, es_l = ema_chunk_fn(
                             buf_self[:t_len, s_lo:s_hi],
                             buf_ray[:, s_lo:s_hi],
@@ -17232,6 +17379,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             else None,
                             buf_rst_h_spatial_mem[:, s_lo:s_hi] if buf_rst_h_spatial_mem is not None else None,
                             buf_subgoal_compass[:, s_lo:s_hi] if buf_subgoal_compass is not None else None,
+                            c_env_dims_sq,
                         )
                         buf_ema_m[:, s_lo:s_hi].copy_(em_l)
                         buf_ema_a[:, s_lo:s_hi].copy_(ea_l)
@@ -17737,6 +17885,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_aux_alive = None
                         mb_aux_valid = None
                         mb_aux_rst_hm = None
+                    mb_swm_env_dims = (
+                        buf_swm_env_dims_env[:, mb_env_idx_t]
+                        if buf_swm_env_dims_env is not None
+                        else None
+                    )
                     if buf_swm_tgts is not None:
                         mb_swm_occ_idx = buf_swm_tgts["occ_cell_idx"][:, mb_idx_t]
                         mb_swm_occ_mask = buf_swm_tgts["occ_enemy_mask"][:, mb_idx_t]
@@ -17747,11 +17900,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_swm_see_k = buf_swm_tgts["see_enemy_k"][:, mb_idx_t]
                         mb_swm_see_val = buf_swm_tgts["see_valid_k"][:, mb_idx_t]
                         mb_swm_cell_sf = buf_swm_tgts["cell_static_env"][:, mb_env_idx_t]
-                        mb_swm_env_dims = (
-                            buf_swm_env_dims_env[:, mb_env_idx_t]
-                            if buf_swm_env_dims_env is not None
-                            else None
-                        )
                     else:
                         mb_swm_occ_idx = None
                         mb_swm_occ_mask = None
@@ -17762,7 +17910,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_swm_see_k = None
                         mb_swm_see_val = None
                         mb_swm_cell_sf = None
-                        mb_swm_env_dims = None
                     phase_timer.mark("ppo_fwd")
                     active_ppo_fn = ppo_fwd_loss_fn if run_jepa_this_update else ppo_fwd_loss_nojepa_fn
 
