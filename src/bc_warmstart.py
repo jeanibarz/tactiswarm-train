@@ -528,6 +528,7 @@ def build_bc_cache_schema(
         "use_local_geo_skip": bool(getattr(agent, "use_local_geo_skip", False)),
         "use_dir_move_head": bool(getattr(agent, "use_dir_move_head", False)),
         "use_structured_rays": bool(getattr(agent, "use_structured_rays", False)),
+        "use_callout_head": bool(getattr(agent, "use_callout_head", False)),
         "radio_anchor_hash": resolved_radio_hash,
         "preset_id": int(preset_id),
         "mutator_mix": bool(mutator_mix),
@@ -2194,10 +2195,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Enable/disable TS_RULE_HE_GRENADES (bit 23, default: ON matching ts_default_mutator; pass --no-he-grenades to strip bit 23).",
     )
     p.add_argument(
+        "--use-callout-head",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Attach optional 20-way Team Communication RFC v7 M2 callout action head (auto-enabled when --team-comms is on).",
+    )
+    p.add_argument(
         "--team-comms",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable/disable TS_RULE_TEAM_COMMS (bit 26, default: ON matching ts_default_mutator; pass --no-team-comms to strip bit 26).",
+        help="Enable/disable TS_RULE_TEAM_COMMS (bit 26, default: ON matching ts_default_mutator; pass --no-team-comms to strip bit 26): auto-enables --use-callout-head and marks checkpoint comms_trained=True.",
     )
     p.add_argument(
         "--bc-cache-dir",
@@ -2246,6 +2253,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         getattr(args, "num_stance_acts", None), ammo_cqb=ammo_cqb_arg, dynamic_movement=dynamic_movement_arg
     )
     teacher_ammo_cqb_eff = bool(ammo_cqb_arg and num_stance_acts_arg >= NUM_STANCE_ACTS_CQB)
+    team_comms_arg = bool(getattr(args, "team_comms", True))
+    use_callout_head_arg = bool(getattr(args, "use_callout_head", False)) or team_comms_arg
 
     agent = TactiSwarmAgent(
         use_jepa=bool(args.use_jepa),
@@ -2258,6 +2267,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         use_structured_rays=bool(args.use_structured_rays),
         num_aim_deltas=NUM_AIM_DELTAS_FINE if bool(args.fine_aim) else NUM_AIM_DELTAS,
         num_stance_acts=num_stance_acts_arg,
+        use_callout_head=use_callout_head_arg,
+        comms_trained=team_comms_arg,
     ).to(dev)
 
     use_vq_radio_active = bool(agent.use_vq_radio and agent.vq_radio is not None)
@@ -2281,7 +2292,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         ).hexdigest()[:16]
 
     he_grenades_arg = bool(getattr(args, "he_grenades", True))
-    team_comms_arg = bool(getattr(args, "team_comms", True))
     rule_flags_or = (
         int(args.rule_flags_or)
         | (int(RULE_BALANCED_SPAWNS) if args.balanced_spawns else 0)
@@ -2444,6 +2454,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         save_cfg["num_stance_acts_resolved"] = int(num_stance_acts_arg)
         save_cfg["he_grenades"] = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
         save_cfg["team_comms"] = bool(resolved_rule_flags & int(RULE_TEAM_COMMS))
+        save_cfg["use_callout_head_resolved"] = bool(
+            getattr(agent, "use_callout_head", False)
+            and getattr(agent, "callout_head", None) is not None
+        )
         save_cfg["comms_trained"] = bool(
             getattr(agent, "use_callout_head", False)
             and (resolved_rule_flags & int(RULE_TEAM_COMMS))

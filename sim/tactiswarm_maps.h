@@ -242,8 +242,11 @@ TS_HD static inline int ts_allow_jitter(const TSMutatorSpec *spec) {
 
 /* Finalize any map of logical square dimension `dim` (<= TS_MAP_W, TS_MAP_H):
  * clear site cores, paint spawn/site pads, seal [0..dim-1] border, fill padding
- * (x >= dim || y >= dim) with TS_TILE_WALL, and initialize per-cell door HP. */
-TS_HD static void ts_finalize_map_dim(TSEnv *env, const TSMapSpawns *sp, int dim) {
+ * (x >= dim || y >= dim) with TS_TILE_WALL, and initialize per-cell door HP.
+ * TS_NOINLINE keeps CUDA cicc from specializing constant `dim` into 112x112
+ * maps and unrolling ~1,800 padding st.global.u8 stores per map (which blew
+ * ptxas compile time to ~85 min across the 3 callers of generate_map). */
+TS_HD TS_NOINLINE static void ts_finalize_map_dim(TSEnv *env, const TSMapSpawns *sp, int dim) {
     if (dim < 8) dim = 8;
     if (dim > TS_MAP_W) dim = TS_MAP_W;
     if (dim > TS_MAP_H) dim = TS_MAP_H;
