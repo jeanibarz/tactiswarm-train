@@ -202,7 +202,7 @@ TS_HD TS_NOINLINE static void generate_map_11_corporate(TSEnv *env, TSMapSpawns 
 
     /* CENTRAL HALLWAY SPINE (exact cs_office double cross-grid!) */
     ts_carve_rect_dim(tiles, dim, 25, 48, 49, 58);      /* West-Mid Hall */
-    ts_carve_rect_dim(tiles, dim, 48, 35, 57, 74);      /* West Vertical Spine */
+    ts_carve_rect_dim(tiles, dim, 46, 35, 57, 74);      /* West Vertical Spine (3-tile overlap x=46..48 at y=34..35) */
     ts_carve_rect_dim(tiles, dim, 64, 37, 73, 47);      /* Blue-Arrow Mid -> Site B (S!) */
     ts_carve_rect_dim(tiles, dim, 49, 44, 78, 52);      /* Central Cubicle Corridor */
     ts_carve_rect_dim(tiles, dim, 58, 53, 70, 74);      /* Open Cubicle Bay */

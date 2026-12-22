@@ -554,7 +554,7 @@ TS_HD TS_NOINLINE static void generate_map_1_sandgate(TSEnv *env, TSMapSpawns *s
     /* CENTER LANE: Offset Suicide -> Lower Mid -> Mid Doors -> CT Mid */
     ts_carve_rect(tiles, 22, 46, 35, 52);     /* Asymmetric T-Mid exit */
     ts_wall_rect(tiles, 26, 46, 29, 48);      /* Staggered baffle (kills SpLOS) */
-    ts_carve_rect(tiles, 25, 29, 36, 45);     /* Lower Mid plaza (zero DIAG at 25,45) */
+    ts_carve_rect(tiles, 23, 29, 36, 45);     /* Lower Mid plaza (3-tile overlap x=23..25 at y=45..46) */
     /* Smokeable 5-tile Mid Doors shifted slightly W (x=27..31) */
     ts_carve_rect(tiles, 27, 25, 31, 28);
     ts_carve_rect(tiles, 25, 18, 37, 24);     /* CT Mid crossroads */
@@ -927,10 +927,10 @@ TS_HD TS_NOINLINE static void generate_map_5_depot(TSEnv *env, TSMapSpawns *sp) 
     ts_wall_rect(tiles, 33, 12, 38, 15);
     /* Open NW loading apron to push silhouette IoU well below 0.60 vs Bazaar */
     ts_carve_rect(tiles, 3, 2, 23, 7);
-    /* CT-Mid Highway exit (S, clean >= 3w aisles, zero V1 at 28,48!) */
+    /* CT-Mid Highway exit (S, clean >= 3w aisles, flush west edge at x=25) */
     ts_carve_rect(tiles, 25, 40, 39, 48);
     ts_wall_rect(tiles, 28, 44, 35, 47);
-    ts_carve_rect(tiles, 28, 48, 39, 57);
+    ts_carve_rect(tiles, 25, 48, 39, 57);
 
     /* EAST LANE: A-Main & Squeaky Garage -> Site A (N & NW!) */
     ts_carve_rect(tiles, 48, 12, 59, 31);      /* Longer A-Main dogleg */
