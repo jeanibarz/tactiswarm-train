@@ -8815,7 +8815,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_multimodal_active = use_audio_stem_active or use_pixel_stem_active
         use_spatial_wm_active = bool(getattr(agent, "use_spatial_wm", False) and getattr(agent, "spatial_wm", None) is not None)
         spatial_wm_grid_active = int(getattr(agent, "spatial_wm_grid", spatial_wm_grid_arg))
-        use_compile_blocked = bool(use_multimodal_active or use_callout_head_active)
+        # use_callout_head_active is wired through _rollout_step_unified and _ppo_fwd_loss_impl
+        # with pure tensor ops; keep only multimodal stems blocked until CT-4 compile audit.
+        use_compile_blocked = bool(use_multimodal_active)
         if use_callout_head_active:
             env.enable_callout_mask(True)
         if use_multimodal_active:
@@ -11507,6 +11509,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             subgoal_valid: torch.Tensor | None,
             subgoal_prev_armed: torch.Tensor | None,
             env_dims_env_t: torch.Tensor | None = None,
+            callout_mask_t: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_sq = rc_env_t.index_select(0, squad_to_env_t) if has_dual_envs else rc_env_t
             gs_sq = gs_env_t.index_select(0, squad_to_env_t) if has_dual_envs else gs_env_t
@@ -11626,6 +11629,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     region_bfs=rbfs_t if use_subgoal_hierarchy_active else None,
                     region_static_feats=rfeats_t if use_subgoal_hierarchy_active else None,
                     stream_env_idx=stream_to_env_t if use_subgoal_hierarchy_active else None,
+                    callout_mask=callout_mask_t if use_callout_head_active else None,
                     env_dims=env_dims_s_t,
                 )
                 adv_bus = (
@@ -11795,6 +11799,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         out["subgoal_feat"].float(),
                     ]
                 )
+            if use_callout_head_active:
+                c_act_t = out.get("callout_act")
+                res.append(torch.zeros_like(stance) if c_act_t is None else c_act_t.long())
             return tuple(res)
 
         if use_compile and not use_compile_blocked:
@@ -14930,6 +14937,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             learner_state.subgoal_valid,
                             learner_state.subgoal_prev_armed,
                             cur_swm_env_dims_env,
+                            buf_callout_mask[t] if (use_callout_head_active and buf_callout_mask is not None) else None,
                         )
                         s_i = 0
                         move_t = step_out[s_i]; s_i += 1
@@ -15041,6 +15049,37 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         buf_move[t].copy_(move_t)
                         buf_aim[t].copy_(aim_t)
                         buf_stance[t].copy_(stance_t)
+                        if use_callout_head_active and buf_callout is not None:
+                            callout_t = step_out[s_i]; s_i += 1
+                            buf_callout[t].copy_(callout_t)
+                            if use_cuda_sim and callout_full_gpu is not None:
+                                callout_full_gpu.zero_()
+                                callout_full_gpu[stream_to_env_t, stream_agent_slot_t] = callout_t.to(torch.uint8)
+                            elif callout_full is not None:
+                                callout_full.fill(0)
+                                callout_full[stream_to_env_np, stream_agent_slot_np] = (
+                                    callout_t.detach().cpu().numpy().astype(np.uint8)
+                                )
+                            if (
+                                use_callout_bc_static
+                                and buf_callout_bc_tgt is not None
+                                and callout_bc_teacher is not None
+                                and callout_bc_coef_cur > 0.0
+                                and buf_callout_mask is not None
+                            ):
+                                cb_so = buf_self[t].detach().cpu().numpy() if use_cuda_sim else pin_self_np
+                                cb_tk = buf_tok[t].detach().cpu().numpy() if use_cuda_sim else pin_tok_np
+                                cb_tm = buf_tmask[t].detach().cpu().numpy() if use_cuda_sim else pin_tmask_np
+                                cb_cm = buf_callout_mask[t].detach().cpu().numpy()
+                                cb_st = stance_t.detach().cpu().numpy()
+                                cb_tgt = callout_bc_teacher.compute_targets(cb_so, cb_tk, cb_tm, cb_cm, cb_st)
+                                buf_callout_bc_tgt[t].copy_(torch.from_numpy(cb_tgt).to(device=device, dtype=torch.int64))
+                            elif use_callout_bc_static and buf_callout_bc_tgt is not None:
+                                buf_callout_bc_tgt[t].zero_()
+                        elif use_cuda_sim and callout_full_gpu is not None:
+                            callout_full_gpu.zero_()
+                        elif callout_full is not None:
+                            callout_full.fill(0)
                         buf_logp[t].copy_(logp_t)
                         buf_val[t].copy_(val_t)
                         val_t_for_smdp = buf_val[t]
