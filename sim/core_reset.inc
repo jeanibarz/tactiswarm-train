@@ -9,7 +9,7 @@ TS_HD static void sanitize_spec(TSMutatorSpec *s) {
     if (s->hp_mult <= 0.05f) s->hp_mult = 1.0f;
     if (s->flank_dmg_mult < 1.0f) s->flank_dmg_mult = 1.0f;
     if (s->fov_deg <= 5.0f) s->fov_deg = 100.0f;
-    if (s->vision_range <= 1.0f) s->vision_range = 26.0f;
+    if (s->vision_range <= 1.0f) s->vision_range = TS_DEFAULT_VISION_RANGE;
     if (s->sound_range_mult < 0.0f) s->sound_range_mult = 1.0f;
     if (s->radio_range <= 0.0f) s->radio_range = 14.0f;
     if (s->max_ticks == 0) s->max_ticks = TS_DEFAULT_MAX_TICKS;

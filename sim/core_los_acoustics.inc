@@ -908,19 +908,6 @@ TS_HD static inline int ts_is_prone_concealed(const TSAgent *target) {
     return 1;
 }
 
-/* Effective spotting range from viewer to target: shortens to 0.45x against a stationary,
- * non-firing enemy prone silhouette; friendly IFF and upright/moving/firing targets keep eff_vr. */
-TS_HD static inline float ts_target_spot_range(
-    const TSAgent *viewer,
-    const TSAgent *target,
-    float eff_vr
-) {
-    if (viewer->team != target->team && ts_is_prone_concealed(target)) {
-        return eff_vr * TS_PRONE_CONCEAL_RANGE_MULT;
-    }
-    return eff_vr;
-}
-
 TS_HD static inline int point_inside_smoke(const TSEnv *env, float x, float y) {
     for (int s = 0; s < TS_MAX_SMOKES; ++s) {
         const TSSmoke *sm = &env->smokes[s];
@@ -930,6 +917,28 @@ TS_HD static inline int point_inside_smoke(const TSEnv *env, float x, float y) {
         if (dx * dx + dy * dy <= sm->radius * sm->radius) return 1;
     }
     return 0;
+}
+
+/* Effective spotting range from viewer to target: shortens to 0.45x against a stationary,
+ * non-firing enemy prone silhouette when bounded by a finite base vision range (< TS_DEFAULT_VISION_RANGE),
+ * flash blindness, or inside-smoke fog; unblinded clear-air map-wide vision (including slew blur),
+ * friendly IFF, and upright/moving/firing targets keep eff_vr with zero discontinuity. */
+TS_HD static inline float ts_target_spot_range(
+    const TSEnv *env,
+    const TSAgent *viewer,
+    const TSAgent *target,
+    float eff_vr
+) {
+    if (env->spec.vision_range >= TS_DEFAULT_VISION_RANGE &&
+        viewer->blind_ticks == 0u &&
+        !((env->spec.rule_flags & TS_RULE_TACTICAL_REALISM) != 0u &&
+          point_inside_smoke(env, viewer->x, viewer->y))) {
+        return eff_vr;
+    }
+    if (viewer->team != target->team && ts_is_prone_concealed(target)) {
+        return eff_vr * TS_PRONE_CONCEAL_RANGE_MULT;
+    }
+    return eff_vr;
 }
 
 /* Quadratic blind vision recovery over the final 12 ticks (0.60 s) when realistic flash is active. */
@@ -1125,7 +1134,7 @@ TS_HD static inline int can_see_agent_fast(
     float dx = bx - ax;
     float dy = by - ay;
     float d2 = dx * dx + dy * dy;
-    float vr = ts_target_spot_range(a, b, compute_eff_vision_range(env, a));
+    float vr = ts_target_spot_range(env, a, b, compute_eff_vision_range(env, a));
     if (d2 > vr * vr) return 0;
     if (d2 < 1e-6f) return 1;
 

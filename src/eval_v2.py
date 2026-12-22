@@ -85,6 +85,7 @@ from sim.contract import (
     BENCHMARK_PRESET_IDS,
     CURRENT_PHYSICS_ERA,
     DEFAULT_RULE_FLAGS,
+    DEFAULT_VISION_RANGE,
     LEGACY_PHYSICS_MASK,
     MUTATOR_PRESETS,
     NUM_AIM_DELTAS,
@@ -809,7 +810,7 @@ def _segment_crosses_low_cover(
         sdy = (my + 1.0 - y0) * ddy
     max_target_d2 = 1.45 * 1.45
     min_shooter_d2 = 1.50 * 1.50
-    for _ in range(140):
+    for _ in range(280):
         if sdx < sdy:
             t = sdx
             sdx += ddx
@@ -1039,7 +1040,7 @@ def _low_cover_occludes_dir(
         side_y = (map_y + 1.0 - y0) * delta_y
 
     t_in = 0.0
-    for _ in range(140):
+    for _ in range(280):
         t_out = min(side_x if side_x < side_y else side_y, dist)
         if 0 <= map_x < w and 0 <= map_y < h and int(tiles[map_y, map_x]) == TILE_LOW_COVER:
             z_in = z0 + dz_per_m * t_in
@@ -1120,7 +1121,7 @@ def _low_cover_min_z_dir(
     upright = z0 >= _LOW_COVER_HEIGHT_M
     best_z = 0.0
     t_in = 0.0
-    for _ in range(140):
+    for _ in range(280):
         t_out = min(side_x if side_x < side_y else side_y, dist)
         if 0 <= map_x < w and 0 <= map_y < h and int(tiles[map_y, map_x]) == TILE_LOW_COVER:
             if reverse:
@@ -1279,7 +1280,11 @@ def _enemy_has_los_to_ego(
       lifting ego to 1.05 m while ``prone_revealed`` (bit 5);
     - ``SMOKE_CQB_LOS`` (> 2.20 m chord) vs legacy binary smoke occlusion.
     """
-    spot_vr = base_vr * _PRONE_CONCEAL_RANGE_MULT if _is_prone_concealed_posture(ego_posture) else base_vr
+    spot_vr = (
+        base_vr * _PRONE_CONCEAL_RANGE_MULT
+        if base_vr < DEFAULT_VISION_RANGE and _is_prone_concealed_posture(ego_posture)
+        else base_vr
+    )
     d_en = math.hypot(ego_eye_x - en_eye_x, ego_eye_y - en_eye_y)
     if d_en > spot_vr:
         return False
@@ -1804,11 +1809,12 @@ class _AimTracker:
                     )
                     ax_eye, ay_eye = _lean_eye_xy(ax, ay, ca, sa, p_i)
                     z_obs = _sight_z_from_posture(p_i, vaulting=(int(ag_i.vault_ticks) > 0))
+                    obs_in_smoke = any((ax - sx) ** 2 + (ay - sy) ** 2 <= sr * sr for sx, sy, sr in act_smokes)
                     eff_vr = base_vr
                     if (rf & RULE_TACTICAL_REALISM) != 0:
                         excess = max(0.0, min(1.0, (float(ag_i.turn_bloom) - 0.45) / 1.20))
                         eff_vr *= 1.0 - 0.65 * excess
-                        if any((ax - sx) ** 2 + (ay - sy) ** 2 <= sr * sr for sx, sy, sr in act_smokes):
+                        if obs_in_smoke:
                             smk_cap = _SMOKE_CQB_VIS_RANGE if (rf & int(RULE_SMOKE_CQB_LOS)) != 0 else 2.50
                             if eff_vr > smk_cap:
                                 eff_vr = smk_cap
@@ -1839,7 +1845,10 @@ class _AimTracker:
                             self.pre_x[e_i, j], self.pre_y[e_i, j], math.cos(aim_j), math.sin(aim_j), p_j
                         )
                         spot_vr = (
-                            eff_vr * _PRONE_CONCEAL_RANGE_MULT if _is_prone_concealed_posture(p_j) else eff_vr
+                            eff_vr * _PRONE_CONCEAL_RANGE_MULT
+                            if (base_vr < DEFAULT_VISION_RANGE or ((rf & RULE_TACTICAL_REALISM) != 0 and obs_in_smoke))
+                            and _is_prone_concealed_posture(p_j)
+                            else eff_vr
                         )
                         dx = ex_eye - ax_eye
                         dy = ey_eye - ay_eye
@@ -2242,7 +2251,16 @@ def _classify_prone_hidden_kill(
             return "smoke_or_wall"
         return "low_cover"
 
-    if _is_prone_concealed_posture(k_posture) and dist > eff_vr * _PRONE_CONCEAL_RANGE_MULT:
+    v_in_smoke = bool(smoke_xyr) and any((vx - sx) ** 2 + (vy - sy) ** 2 <= sr * sr for sx, sy, sr in smoke_xyr)
+    if (
+        (
+            base_vr < DEFAULT_VISION_RANGE
+            or int(v_blind_ticks) > 0
+            or ((int(rule_flags) & int(RULE_TACTICAL_REALISM)) != 0 and v_in_smoke)
+        )
+        and _is_prone_concealed_posture(k_posture)
+        and dist > eff_vr * _PRONE_CONCEAL_RANGE_MULT
+    ):
         return "distance_conceal"
 
     return None
@@ -3312,7 +3330,7 @@ def _update_realism_step_vectorized(
         sa = np.where(use_pa, post_so[e_arr, a_arr, 5], pre_so[e_arr, a_arr, 5]).astype(np.float64)
         ox = sx + ca * 0.35
         oy = sy + sa * 0.35
-        max_t = np.where(pre_so[e_arr, a_arr, 43] > 0.5, 20.0, 30.0)
+        max_t = np.full(m_shots, 400.0, dtype=np.float64)
         team_sign = np.where(a_arr < ts, 1.0, -1.0)
 
         ag_x = shots_ag[:, :, 0].astype(np.float64) * float(OBS_POS_SCALE)

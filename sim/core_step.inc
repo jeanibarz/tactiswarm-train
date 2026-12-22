@@ -2055,7 +2055,7 @@ TS_HD static void step_env(
                         const TSAgent *e = &env->agents[j];
                         if (!e->alive || e->team == a->team) continue;
                         float edx = e->x - a->x, edy = e->y - a->y;
-                        float spot_vr = ts_target_spot_range(e, a, env->spec.vision_range);
+                        float spot_vr = ts_target_spot_range(env, e, a, env->spec.vision_range);
                         if (edx * edx + edy * edy > spot_vr * spot_vr) continue;
                         if (has_los_z(env, e->x, e->y, ts_agent_sight_z(e), a->x, a->y, ts_agent_sight_z(a), NULL, NULL)) exposed = 1u;
                     }

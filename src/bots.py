@@ -42,6 +42,7 @@ from sim.contract import (
     CALLOUT_SILENT,
     CALLOUT_UTIL_OUT,
     CALLOUT_YES,
+    DEFAULT_VISION_RANGE,
     EGO_DIR_COS,
     EGO_DIR_SIN,
     MAP_H,
@@ -323,7 +324,14 @@ _FM05 = np.float32(-0.5)
 _FM1 = np.float32(-1.0)
 _HE_SOUND_ATTR14_MIN = np.float32(5.25)        # TS_SOUND_HE_WARN (5.5) & TS_SOUND_HE_BLAST (6.0)
 _HE_WARN_ATTR14_MAX = np.float32(5.75)         # TS_SOUND_HE_WARN (5.5) upper bound
-_HE_MIN_WALL_CLEAR_NORM = np.float32(float(HE_MIN_WALL_CLEAR_M) / 26.0)
+_RAY_SCALE_FROM_26 = float(26.0 / float(DEFAULT_VISION_RANGE))
+_HE_MIN_WALL_CLEAR_NORM = np.float32(float(HE_MIN_WALL_CLEAR_M) / float(DEFAULT_VISION_RANGE))
+_DOOR_AHEAD_NORM = np.float32(0.16 * _RAY_SCALE_FROM_26)
+_SHORT_OBS_NORM = np.float32(0.12 * _RAY_SCALE_FROM_26)
+_WALL_IN_FACE_NORM = np.float32(0.11 * _RAY_SCALE_FROM_26)
+_RAY_CLEAR_DIFF_THRESH = np.float32(0.03 * _RAY_SCALE_FROM_26)
+_AVOID_DIST_DEFAULT = float(0.24 * _RAY_SCALE_FROM_26)
+_AVOID_DIST_NAV = float(0.09 * _RAY_SCALE_FROM_26)
 _HE_SCOUT_RAY_SCALE = np.float32(23.0 / np.deg2rad(120.0))
 _F001 = np.float32(0.01)
 _F002 = np.float32(0.02)
@@ -2175,11 +2183,11 @@ def _breacher_door_breach_mask(
     # in tactiswarm_core.c, DOOR rays stop short (d < 0.16) with hit_type 0.0 (or 0.3..0.5),
     # whereas open space has d == 1.0 and solid WALL has hit_type == 0.2.
     door_ahead = (
-        (center_d < _F016)
+        (center_d < _DOOR_AHEAD_NORM)
         & ((center_ht < _F005) | ((center_ht > _F025) & (center_ht < _F055)))
     ).any(axis=-1)
     if extra_stalled.any():
-        short_obstacle = extra_stalled & ((center_ht < _F055) & (center_d < _F012)).any(axis=-1)
+        short_obstacle = extra_stalled & ((center_ht < _F055) & (center_d < _SHORT_OBS_NORM)).any(axis=-1)
         want_breach = cand & (door_ahead | short_obstacle)
     else:
         want_breach = cand & door_ahead
@@ -2557,7 +2565,7 @@ def _smoker_suppressive_burst_mask(
     # Do not shoot point-blank into an adjacent solid wall/cover (< ~2.8m straight ahead)
     center_d = ray_obs[..., _HALF_RAYS - 2 : _HALF_RAYS + 2, 0]
     center_ht = ray_obs[..., _HALF_RAYS - 2 : _HALF_RAYS + 2, 1]
-    wall_in_face = ((center_ht < _F055) & (center_d < _F011)).any(axis=-1)
+    wall_in_face = ((center_ht < _F055) & (center_d < _WALL_IN_FACE_NORM)).any(axis=-1)
     ally_blocking_mem = tok_idx.ally_in_line_of_fire(recent_mem, enemy_mem.dist)
     return recent_mem & (~wall_in_face) & (~ally_blocking_mem) & (np.abs(post_aim_err) <= _DEG_10)
 
@@ -2574,7 +2582,7 @@ def _reactive_wall_avoidance(
     slide_bias: np.ndarray | None = None,
     extra_stalled: np.ndarray | None = None,
     nav_obs: np.ndarray | None = None,
-    avoid_dist: float = 0.24,
+    avoid_dist: float = _AVOID_DIST_DEFAULT,
     repulse_gain: float = 2.8,
     slide_gain: float = 1.45,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -2626,7 +2634,7 @@ def _reactive_wall_avoidance(
         # When 360-deg swept-disk nav_obs + C99 geodesic BFS are active, tighten the
         # forward 24-ray repulsion radius (2.16m vs 5.76m) so tight indoor corridors
         # do not ping-pong against the geodesic path.
-        avoid_dist = min(avoid_dist, 0.09)
+        avoid_dist = min(avoid_dist, _AVOID_DIST_NAV)
         repulse_gain = repulse_gain * 0.32
         slide_gain = slide_gain * 0.50
     if has_not_passable:
@@ -2667,7 +2675,7 @@ def _reactive_wall_avoidance(
     if (has_front or (has_extra and nav_obs is None)):
         if slide_bias is not None:
             turn_sign = np.where(
-                np.abs(clear_diff) > _F003,
+                np.abs(clear_diff) > _RAY_CLEAR_DIFF_THRESH,
                 np.where(clear_diff >= _F0, _F1, _FM1),
                 slide_bias,
             )

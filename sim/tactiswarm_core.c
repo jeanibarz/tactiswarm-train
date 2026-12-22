@@ -811,28 +811,28 @@ typedef struct {
 } TSWeaponSpec;
 
 TS_STATIC_CONST TSWeaponSpec WEAPONS[5] = {
-    /* 0 = Shotgun (Breacher): 5 pellets x 13 -> 5 dmg (10..18m), max 20m, cd 10, mag 8, reload 36 */
+    /* 0 = Shotgun (Breacher): 5 pellets x 13 -> 5 dmg (10..18m), max 400m (map-wide), cd 10, mag 8, reload 36 */
     {
         5u, 10u, 8u, 36u,
-        13.0f, 5.0f, 10.0f, 18.0f, 20.0f,
+        13.0f, 5.0f, 10.0f, 18.0f, 400.0f,
         6.5f * TS_DEG2RAD, 5.5f * TS_DEG2RAD, 2.5f * TS_DEG2RAD, 0.78f
     },
-    /* 1 = Carbine (Smoker/Support): 1 round x 22 -> 15 dmg (10..26m), max 30m, cd 3, mag 24, reload 40 */
+    /* 1 = Carbine (Smoker/Support): 1 round x 22 -> 15 dmg (10..26m), max 400m (map-wide), cd 3, mag 24, reload 40 */
     {
         1u, 3u, 24u, 40u,
-        22.0f, 15.0f, 10.0f, 26.0f, 30.0f,
+        22.0f, 15.0f, 10.0f, 26.0f, 400.0f,
         1.8f * TS_DEG2RAD, 14.0f * TS_DEG2RAD, 1.8f * TS_DEG2RAD, 0.78f
     },
-    /* 2 = DMR (Scout/Marksman): 1 round x 46 flat to 30m (92 on 2x flank!), cd 9, mag 8, reload 34 */
+    /* 2 = DMR (Scout/Marksman): 1 round x 46 flat (92 on 2x flank!), max 400m (map-wide), cd 9, mag 8, reload 34 */
     {
         1u, 9u, 8u, 34u,
-        46.0f, 46.0f, 0.0f, 30.0f, 30.0f,
+        46.0f, 46.0f, 0.0f, 30.0f, 400.0f,
         0.8f * TS_DEG2RAD, 20.0f * TS_DEG2RAD, 5.5f * TS_DEG2RAD, 0.80f
     },
-    /* 3 = Pistol (Sidearm): 1 round x 17 -> 10 dmg (8..20m), max 24m, cd 5, mag 12, reload 24 */
+    /* 3 = Pistol (Sidearm): 1 round x 17 -> 10 dmg (8..20m), max 400m (map-wide), cd 5, mag 12, reload 24 */
     {
         1u, 5u, 12u, 24u,
-        17.0f, 10.0f, 8.0f, 20.0f, 24.0f,
+        17.0f, 10.0f, 8.0f, 20.0f, 400.0f,
         2.2f * TS_DEG2RAD, 10.0f * TS_DEG2RAD, 2.8f * TS_DEG2RAD, 0.78f
     },
     /* 4 = Knife (Quick-Knife CQB): 0 pellets, cd 9, mag 1, reload 0, 45 dmg, 2.15m reach */

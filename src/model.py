@@ -39,6 +39,7 @@ from sim.contract import (
     AUDIO_DIM,
     AUDIO_EARS,
     CRITIC_MAP_DIM,
+    DEFAULT_VISION_RANGE,
     EGO_DIR_COS,
     EGO_DIR_SIN,
     GLOBAL_STATE_DIM,
@@ -1061,7 +1062,7 @@ class MiniJEPAHead(nn.Module):
 SPATIAL_WM_EGO_HORIZONS: tuple[int, ...] = (1, 2, 4)
 SPATIAL_WM_VIS_HORIZONS: tuple[int, ...] = (1, 4, 8)
 SPATIAL_WM_AGENT_RADIUS: float = 0.65
-SPATIAL_WM_VISION_RANGE: float = 26.0
+SPATIAL_WM_VISION_RANGE: float = float(DEFAULT_VISION_RANGE)
 
 
 SPATIAL_WM_STATIC_FEAT_DIM: int = 14
@@ -1873,7 +1874,7 @@ def extract_spatial_wm_targets(
         ``include_expanded_cell_sf=True`` for callers that require the expanded layout.
       - ``afford_blocked_8dir`` ``(T, B, 8)`` float32: exact ``r=0.65m`` swept-disk collision at
         ``0.25m`` along ``aim + k*45 deg`` against ``static_tiles`` (Honest-View static geometry).
-      - ``in_enemy_los`` ``(T, B)`` float32: symmetric unobstructed LOS within ``26.0m`` to any
+      - ``in_enemy_los`` ``(T, B)`` float32: symmetric unobstructed LOS within ``200.0m`` to any
         alive enemy (static tiles + active ``TOK_SMOKE``).
       - ``see_enemy_k`` ``(T, B, 3)`` & ``see_valid_k`` ``(T, B, 3)`` float32 for ``k in (1, 4, 8)``.
     """
@@ -1958,8 +1959,8 @@ def extract_spatial_wm_targets(
     nb_dy = nb_dy.reshape(9)
     nb_dx = nb_dx.reshape(9)
 
-    # 40-step uniform LOS samples (max step 26/40 = 0.65m < 1.0m tile width)
-    los_s = (torch.arange(40, device=device, dtype=torch.float32) + 0.5) / 40.0  # (40,)
+    # 280-step uniform LOS samples (max step 200/280 = 0.71m < 1.0m tile width)
+    los_s = (torch.arange(280, device=device, dtype=torch.float32) + 0.5) / 280.0  # (280,)
 
     chunk = max(1, int(time_chunk))
     for t0 in range(0, t_len, chunk):
@@ -2030,7 +2031,7 @@ def extract_spatial_wm_targets(
         hit_tile = (tile_blk & (d2_tile < (r * r))).any(dim=-1)
         afford_blocked_8dir[t0:t1] = (oob | hit_tile).float()
 
-        # --- 3c. Symmetric unobstructed enemy LOS within 26.0m (static tiles + active TOK_SMOKE) ---
+        # --- 3c. Symmetric unobstructed enemy LOS within 200.0m (static tiles + active TOK_SMOKE) ---
         ex_c = enemy_xy_n[t0:t1, :, :, 0] * float(OBS_POS_SCALE)  # (tc, B, ts)
         ey_c = enemy_xy_n[t0:t1, :, :, 1] * float(OBS_POS_SCALE)
         eal_c = enemy_alive[t0:t1]  # (tc, B, ts)
@@ -2039,8 +2040,8 @@ def extract_spatial_wm_targets(
         ed2 = edx * edx + edy * edy
         in_range = eal_c & (ed2 <= (SPATIAL_WM_VISION_RANGE * SPATIAL_WM_VISION_RANGE))
 
-        sx_pts = ego_x.unsqueeze(-1).unsqueeze(-1) + edx.unsqueeze(-1) * los_s.view(1, 1, 1, 40)
-        sy_pts = ego_y.unsqueeze(-1).unsqueeze(-1) + edy.unsqueeze(-1) * los_s.view(1, 1, 1, 40)
+        sx_pts = ego_x.unsqueeze(-1).unsqueeze(-1) + edx.unsqueeze(-1) * los_s.view(1, 1, 1, 280)
+        sy_pts = ego_y.unsqueeze(-1).unsqueeze(-1) + edy.unsqueeze(-1) * los_s.view(1, 1, 1, 280)
         stx = sx_pts.floor().long().clamp(0, w_map - 1)
         sty = sy_pts.floor().long().clamp(0, h_map - 1)
         t_idx_40 = torch.arange(t0, t1, device=device, dtype=torch.long).view(tc, 1, 1, 1)

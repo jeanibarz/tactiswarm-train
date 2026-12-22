@@ -174,7 +174,7 @@ TS_HD static void ts_vis_prepare_agent(
         float dx = ox - eye_x;
         float dy = oy - eye_y;
         float d2 = dx * dx + dy * dy;
-        const float spot_vr = ts_target_spot_range(a, o, eff_vr);
+        const float spot_vr = ts_target_spot_range(env, a, o, eff_vr);
         if (d2 > spot_vr * spot_vr) continue;
         float fwd = dx * ca + dy * sa;
         float right = -dx * sa + dy * ca;

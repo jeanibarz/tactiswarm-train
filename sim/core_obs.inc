@@ -412,7 +412,7 @@ static void observe_env(
             int j = alive_ids[aj];
             if (j == i) continue;
             const TSAgent *other = &env->agents[j];
-            const float spot_vr = ts_target_spot_range(a, other, eff_vr);
+            const float spot_vr = ts_target_spot_range(env, a, other, eff_vr);
             const float lim_j = (spot_vr < eff_vr) ? spot_vr : (eff_vr + TS_AGENT_RADIUS);
             float dx = a_eye_x[j] - eye_x;
             float dy = a_eye_y[j] - eye_y;
@@ -612,7 +612,7 @@ static void observe_env(
                     float dx = a_eye_x[j] - eye_x;
                     float dy = a_eye_y[j] - eye_y;
                     float d2 = dx * dx + dy * dy;
-                    const float spot_vr = ts_target_spot_range(a, en, eff_vr);
+                    const float spot_vr = ts_target_spot_range(env, a, en, eff_vr);
                     if (d2 <= spot_vr * spot_vr) {
                         if (d2 < 1e-6f) {
                             visible = 1;
@@ -791,7 +791,7 @@ static void observe_env(
                     float dx = a_eye_x[j] - eye_x;
                     float dy = a_eye_y[j] - eye_y;
                     float d2 = dx * dx + dy * dy;
-                    const float spot_vr = ts_target_spot_range(a, en, eff_vr);
+                    const float spot_vr = ts_target_spot_range(env, a, en, eff_vr);
                     if (d2 <= spot_vr * spot_vr) {
                         if (d2 < 1e-6f) {
                             visible = 1;

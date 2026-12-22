@@ -349,6 +349,8 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
 #define TS_REW_UTILITY      4   /* Diagnostic: smoke LOS denial / ping assist (default weight 0 or tiny) */
 #define TS_REW_COMBAT       5   /* Diagnostic: damage / flank / kill (default weight 0.0 -> Syte-proof!) */
 
+#define TS_DEFAULT_VISION_RANGE    200.0f /* Strictly > 128x128 diagonal (181.02 m): map-wide LOS */
+
 /* 64-byte L1-cache-line-aligned zero-recompile MutatorSpec */
 typedef struct __attribute__((aligned(64))) {
     /* Physics & Core Scalars (28 B) */
@@ -356,7 +358,7 @@ typedef struct __attribute__((aligned(64))) {
     float hp_mult;              /* Default 1.0f */
     float flank_dmg_mult;       /* Default 2.0f (outside target front 120 deg cone) */
     float fov_deg;              /* Default 100.0f (60.0f under Total Blackout) */
-    float vision_range;         /* Default 26.0f meters */
+    float vision_range;         /* Default 200.0f meters (map-wide) */
     float sound_range_mult;     /* Default 1.0f */
     float radio_range;          /* Default 14.0f (active when PROXIMITY_RADIO set) */
 

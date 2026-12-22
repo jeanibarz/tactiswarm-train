@@ -12,6 +12,7 @@ MAP_W = 128
 MAP_H = 128
 MAP_CELLS = MAP_W * MAP_H
 OBS_POS_SCALE = 64.0
+DEFAULT_VISION_RANGE = 200.0
 NUM_SMALL_MAPS = 10
 NUM_LARGE_MAPS = 10
 NUM_MAPS = 20
@@ -340,7 +341,8 @@ LEGACY_PHYSICS_MASK = RULE_LEGACY_DEFUSE | RULE_LEGACY_ACOUSTICS | RULE_LEGACY_F
 #   2 = default-ON realism stack (#467 acoustics, #474 flash, #478 aim punch, #479 door wallbang)
 #   3 = finalized door/HE/flash realism stack (#485) + Era-3 default rule set
 #   4 = Era-3 + default-ON TS_RULE_TEAM_COMMS (RFC v7 Slice 8b, #319)
-CURRENT_PHYSICS_ERA = 4
+#   5 = Era-4 + map-wide vision (200.0 m) & firearm range (400.0 m), no prone distance cap at default range
+CURRENT_PHYSICS_ERA = 5
 # Default rule_flags set by C99 ts_default_mutator (matches Era-4 flagship checkpoints;
 # explicit rule_flags=RULE_NONE restores legacy behavior).
 DEFAULT_RULE_FLAGS = (

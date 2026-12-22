@@ -87,7 +87,7 @@ void ts_default_mutator(TSMutatorSpec *spec, uint32_t map_seed) {
     spec->hp_mult = 1.0f;
     spec->flank_dmg_mult = 2.0f;
     spec->fov_deg = 100.0f;
-    spec->vision_range = 26.0f;
+    spec->vision_range = TS_DEFAULT_VISION_RANGE;
     spec->sound_range_mult = 1.0f;
     spec->radio_range = 14.0f;
     spec->rule_flags = TS_DEFAULT_RULE_FLAGS;
