@@ -25,7 +25,23 @@ extern "C" {
 #define TS_MAP_CELLS        (TS_MAP_W * TS_MAP_H)   /* 16384 bytes */
 #define TS_NUM_SMALL_MAPS   10                      /* Map 0 (Outpost) + 9 small tactical maps (64x64) */
 #define TS_NUM_LARGE_MAPS   10                      /* Maps 10..19 large tactical maps (96..128) */
-#define TS_NUM_MAPS         20                      /* Total maps registered (0..9 small + 10..19 large) */
+#define TS_NUM_MAPS         20                      /* Built-in maps (0..9 small + 10..19 large); pool bound */
+
+/* maps-editor: custom maps get ids TS_NUM_MAPS.. (explicit map_id only, never in the
+ * seed-picked pools). The generated headers are absent in a clean checkout: 0 maps.
+ * Define TS_NO_CUSTOM_MAPS to build the engine without them. */
+#if !defined(TS_NO_CUSTOM_MAPS) && defined(__has_include)
+#if __has_include("tactiswarm_maps_custom_meta.h")
+#include "tactiswarm_maps_custom_meta.h"
+#endif
+#endif
+#ifndef TS_NUM_CUSTOM_MAPS
+#define TS_NUM_CUSTOM_MAPS  0
+#endif
+#ifndef TS_CUSTOM_MAP_DIM_CASES
+#define TS_CUSTOM_MAP_DIM_CASES
+#endif
+#define TS_NUM_TOTAL_MAPS   (TS_NUM_MAPS + TS_NUM_CUSTOM_MAPS) /* Valid explicit map_id bound */
 
 #ifdef __CUDACC__
 #define TS_MAP_DIM_HD __host__ __device__
@@ -34,6 +50,7 @@ extern "C" {
 #endif
 TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
     switch (map_id) {
+        TS_CUSTOM_MAP_DIM_CASES
         case 10u: return 128; /* Bella Italia */
         case 11u: return 112; /* Corporate */
         case 12u: return 128; /* Mirage Grand */

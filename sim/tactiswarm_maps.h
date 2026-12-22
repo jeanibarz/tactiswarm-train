@@ -1309,12 +1309,23 @@ TS_HD TS_NOINLINE static void generate_map_9_killhouse(TSEnv *env, TSMapSpawns *
 
 #include "tactiswarm_maps_large.h"
 
+/* maps-editor: custom maps and built-in overrides (generated, optional). */
+#if !defined(TS_NO_CUSTOM_MAPS) && defined(__has_include)
+#if __has_include("tactiswarm_maps_custom.h")
+#include "tactiswarm_maps_custom.h"
+#define TS_HAVE_CUSTOM_MAP_GENERATORS 1
+#endif
+#endif
+
 /* ============================================================================
  * Map Dispatcher & Multi-Orientation Spawn Placement
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map(TSEnv *env, TSMapSpawns *sp) {
     uint8_t mid = ts_resolve_map_id_impl(&env->spec);
+#ifdef TS_HAVE_CUSTOM_MAP_GENERATORS
+    if (ts_generate_custom_map(env, sp, mid)) return;
+#endif
     switch (mid) {
         case 1u:  generate_map_1_sandgate(env, sp);       break;
         case 2u:  generate_map_2_bazaar(env, sp);         break;

@@ -142,7 +142,7 @@ from sim.contract import (
     MAP_CATALOG,
     MAP_POOLS,
     MAP_SELECT_EXPLICIT,
-    NUM_MAPS,
+    NUM_TOTAL_MAPS,
     REGION_STATIC_DIM,
     AUTO_POSTURE_CROUCH_HOLD_TICKS as _AP_CROUCH_HOLD_TICKS,
     AUTO_POSTURE_PRONE_HOLD_TICKS as _AP_PRONE_HOLD_TICKS,
@@ -3403,8 +3403,8 @@ def free_defuse_opportunity_mask(global_state: np.ndarray) -> np.ndarray:
 def _resolve_eval_map_pool(map_pool: str = "classic", map_id: int | None = None) -> tuple[int, ...]:
     if map_id is not None:
         mid = int(map_id)
-        if not (0 <= mid < NUM_MAPS):
-            raise ValueError(f"map_id must be in [0, {NUM_MAPS - 1}], got {mid}")
+        if not (0 <= mid < NUM_TOTAL_MAPS):
+            raise ValueError(f"map_id must be in [0, {NUM_TOTAL_MAPS - 1}], got {mid}")
         return (mid,)
     key = str(map_pool or "classic").strip().lower()
     if key not in MAP_POOLS:
@@ -5094,7 +5094,7 @@ def eval_prone_camping_probe(
     per_map: dict[str, Any] = {}
 
     for mid in map_ids:
-        m_info = MAP_CATALOG[int(mid)] if 0 <= int(mid) < len(MAP_CATALOG) else None
+        m_info = MAP_CATALOG.get(int(mid))
         m_name = str(m_info["name"]) if isinstance(m_info, dict) and "name" in m_info else f"map_{int(mid)}"
         m_key = f"map_{int(mid)}_{m_name.lower().replace(' ', '_')}"
 

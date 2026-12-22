@@ -75,7 +75,6 @@ from sim.contract import (
     NAV_OBS_DIM,
     NUM_AIM_DELTAS,
     NUM_AIM_DELTAS_FINE,
-    NUM_MAPS,
     NUM_MOVE_DIRS,
     NUM_RAYS,
     NUM_CALLOUT_ACTS,
@@ -84,6 +83,7 @@ from sim.contract import (
     NUM_STANCE_ACTS_CQB,
     NUM_STANCE_ACTS_DYN,
     NUM_SUBGOAL_REGIONS,
+    NUM_TOTAL_MAPS,
     OBS_POS_SCALE,
     POSTURE_ACT_CROUCH,
     POSTURE_ACT_PRONE,
@@ -3788,8 +3788,8 @@ _run_fine_aim_alignment = run_fine_aim_alignment
 def _resolve_map_pool(map_pool: str = "classic", map_id: int | None = None) -> tuple[int, ...]:
     if map_id is not None:
         mid = int(map_id)
-        if not (0 <= mid < NUM_MAPS):
-            raise ValueError(f"map_id must be in [0, {NUM_MAPS - 1}], got {mid}")
+        if not (0 <= mid < NUM_TOTAL_MAPS):
+            raise ValueError(f"map_id must be in [0, {NUM_TOTAL_MAPS - 1}], got {mid}")
         return (mid,)
     key = str(map_pool or "classic").strip().lower()
     if key not in MAP_POOLS:

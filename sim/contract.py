@@ -1139,6 +1139,22 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
     },
 }
 
+# maps-editor: custom maps and built-in overrides. sim/custom_maps.py is generated and
+# absent in a clean checkout (0 custom maps). Custom ids start at NUM_MAPS and are only
+# reachable by explicit map_id or the "custom" pool: "small"/"all" stay on built-in maps.
+BUILTIN_MAP_CATALOG: dict[int, dict[str, object]] = dict(MAP_CATALOG)
+try:
+    from sim.custom_maps import BUILTIN_MAP_OVERRIDES, CUSTOM_MAP_CATALOG
+except ModuleNotFoundError as exc:  # clean checkout, or sim/ imported outside the package
+    if exc.name not in ("sim.custom_maps", "sim"):
+        raise
+    BUILTIN_MAP_OVERRIDES: dict[int, dict[str, object]] = {}
+    CUSTOM_MAP_CATALOG: dict[int, dict[str, object]] = {}
+MAP_CATALOG.update(BUILTIN_MAP_OVERRIDES)
+MAP_CATALOG.update(CUSTOM_MAP_CATALOG)
+NUM_CUSTOM_MAPS = len(CUSTOM_MAP_CATALOG)
+NUM_TOTAL_MAPS = NUM_MAPS + NUM_CUSTOM_MAPS
+
 
 def map_dims(map_id: int) -> tuple[int, int]:
     """Return active logical (width, height) dimensions for ``map_id`` (default 64x64)."""
@@ -1158,6 +1174,8 @@ MAP_POOLS: dict[str, tuple[int, ...]] = {
     "large_train": (10, 11, 12, 13, 14, 15, 16),
     "large_heldout": (17, 18, 19),
 }
+if NUM_CUSTOM_MAPS:
+    MAP_POOLS["custom"] = tuple(range(NUM_MAPS, NUM_TOTAL_MAPS))
 
 
 # PoE-style Map-Modifier Presets (id -> name, description, protocol)

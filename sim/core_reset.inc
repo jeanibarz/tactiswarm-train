@@ -32,7 +32,7 @@ TS_HD static void sanitize_spec(TSMutatorSpec *s) {
     if (s->friction <= 0.05f) s->friction = 1.0f;
     if (s->map_flags == TS_MAPF_LEGACY_1F) s->map_flags = 0u;
     if (s->map_select > TS_MAPSEL_POOL_ALL) s->map_select = TS_MAPSEL_EXPLICIT;
-    if (s->map_id >= TS_NUM_MAPS) s->map_id = 0u;
+    if (s->map_id >= TS_NUM_TOTAL_MAPS) s->map_id = 0u;
     if (s->smoke_radius <= 0.5f) s->smoke_radius = 4.5f;
     if (s->spread_mult_q4 == 0u) s->spread_mult_q4 = 16u;
     if (s->suppress_mult_q4 == 0u) s->suppress_mult_q4 = 16u;

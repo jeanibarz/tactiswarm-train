@@ -36,6 +36,7 @@ from .contract import (
     NAV_OBS_DIM,
     NUM_AIM_DELTAS,
     NUM_CALLOUT_ACTS,
+    NUM_CUSTOM_MAPS,
     NUM_MOVE_DIRS,
     NUM_POSTURE_ACTS,
     NUM_RAYS,
@@ -474,6 +475,18 @@ def load_lib() -> ctypes.CDLL:
     if hasattr(lib, "ts_num_large_maps"):
         lib.ts_num_large_maps.argtypes = []
         lib.ts_num_large_maps.restype = ctypes.c_int
+
+    if hasattr(lib, "ts_num_custom_maps"):
+        lib.ts_num_custom_maps.argtypes = []
+        lib.ts_num_custom_maps.restype = ctypes.c_int
+        c_custom_maps = int(lib.ts_num_custom_maps())
+    else:
+        c_custom_maps = 0
+    if NUM_CUSTOM_MAPS and c_custom_maps != NUM_CUSTOM_MAPS:
+        raise RuntimeError(
+            f"Custom map count mismatch for {_LIB_PATH}: C={c_custom_maps}, "
+            f"Python={NUM_CUSTOM_MAPS}. Rebuild with `make -C {_LIB_PATH.parent}`."
+        )
 
     if hasattr(lib, "ts_map_dim"):
         lib.ts_map_dim.argtypes = [ctypes.c_uint8]

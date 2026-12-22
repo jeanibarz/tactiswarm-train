@@ -177,7 +177,7 @@ TS_HD static inline uint8_t ts_resolve_map_id_impl(const TSMutatorSpec *spec) {
         }
         case TS_MAPSEL_EXPLICIT:
         default:
-            return (spec->map_id < TS_NUM_MAPS) ? spec->map_id : 0u;
+            return (spec->map_id < TS_NUM_TOTAL_MAPS) ? spec->map_id : 0u;
     }
 }
 
@@ -197,6 +197,10 @@ int ts_num_small_maps(void) {
 
 int ts_num_large_maps(void) {
     return TS_NUM_LARGE_MAPS;
+}
+
+int ts_num_custom_maps(void) {
+    return TS_NUM_CUSTOM_MAPS;
 }
 
 int ts_map_dim(uint8_t map_id) {

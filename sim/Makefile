@@ -3,7 +3,8 @@ CFLAGS  := -O3 -march=native -fopenmp -ffp-contract=off -fno-fast-math -Wall -We
 LDFLAGS := -lm
 TARGET  := libtactiswarm.so
 SRC     := tactiswarm_core.c tactiswarm_bots.c
-HDR     := tactiswarm_core.h tactiswarm_maps.h tactiswarm_maps_large.h tactiswarm_comms.h
+HDR     := tactiswarm_core.h tactiswarm_maps.h tactiswarm_maps_large.h tactiswarm_comms.h \
+           $(wildcard tactiswarm_maps_custom*.h)
 INC     := $(sort $(wildcard *.inc))
 
 NVCC        := $(shell which nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)
