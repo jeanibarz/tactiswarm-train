@@ -904,7 +904,7 @@ def run_bc_warmstart(
         # Dedicated fixed contiguous bot slices (never shared across teams or resized).
         eff_t_blue = teacher_mix if teacher_mix is not None else teacher_mix_blue
         eff_t_red = teacher_mix if teacher_mix is not None else teacher_mix_red
-        opp_ammo_cqb = bool(int(rule_flags_or) & int(RULE_AMMO_CQB))
+        opp_ammo_cqb = bool(resolved_rule_flags & int(RULE_AMMO_CQB))
         teacher_blue_slices = _partition_bot_slices(
             0,
             n_blue_envs,
