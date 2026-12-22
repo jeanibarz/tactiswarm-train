@@ -18168,9 +18168,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             jepa_str = f"{record['jepa_loss']:.4f}" if record["jepa_loss"] is not None else "skip"
             sigreg_str = f"{record['sigreg_loss']:.4f}" if record["sigreg_loss"] is not None else "skip"
             tag = "[EVAL]" if eval_res is not None else "[UPD] "
-            sg_log_str = ""
+            macro_log_str = ""
             if smdp_active and smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0:
-                sg_log_str = f" mEnt={smdp_stats['macro_ent']:.2f}"
+                macro_log_str = f" mEnt={smdp_stats['macro_ent']:.2f}"
             print(
                 f"{tag} upd={update:4d}/{total_updates} step={global_step:9,d} "
                 f"SPS={sps:7,.0f} t={elapsed:5.1f}s | "
@@ -18180,7 +18180,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"ent={record['entropy']:.2f} kl={record['approx_kl']:.4f} evW={ev_rw_str} "
                 f"cw={combat_w:.2f} mg={magnet_w:.3f} "
                 f"trWR B/R={record['train_wr_blue']}/{record['train_wr_red']} "
-                f"fb/r={record['learner_friendly_blinds_per_round']}{sg_log_str}"
+                f"fb/r={record['learner_friendly_blinds_per_round']}{macro_log_str}"
             )
 
             phase_timer.mark("checkpoint_io")
