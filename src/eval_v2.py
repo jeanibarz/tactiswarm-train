@@ -3452,6 +3452,7 @@ def play_matchup(
             sp.max_ticks = int(max_ticks)
         specs.append(sp)
     any_he_active = any((int(sp.rule_flags) & int(RULE_HE_GRENADES)) != 0 for sp in specs)
+    any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
     use_nav = bool(
         _needs_nav_obs(getattr(blue, "agent", None))
         or _needs_nav_obs(getattr(red, "agent", None))
@@ -3473,6 +3474,7 @@ def play_matchup(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
+        include_callout_mask=any_comms_active,
         # One reset, then both policies act on every env every tick, so their ``vis_tick`` is the env's.
         vis_refresh_stride=_shared_vis_refresh_stride([blue, red]),
     )
@@ -3520,6 +3522,9 @@ def play_matchup(
         move = np.zeros((n_episodes, MAX_AGENTS), dtype=np.uint8)
         aim = np.full((n_episodes, MAX_AGENTS), AIM_IDX_ZERO, dtype=np.uint8)
         act = np.zeros((n_episodes, MAX_AGENTS), dtype=np.uint8)
+        call_all: np.ndarray | None = (
+            np.zeros((n_episodes, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+        )
         blue_r = RealismStats(episodes=n_episodes) if collect_realism else None
         red_r = RealismStats(episodes=n_episodes) if collect_realism else None
         blue_a = AimStats(episodes=n_episodes) if collect_aim else None
@@ -3651,7 +3656,14 @@ def play_matchup(
             if camping_tracker is not None and pre_posture is not None:
                 camping_tracker.before_step(live_e, pre_posture, tiles_cache)
             free_defuse_opp_e |= live_e & free_defuse_opportunity_mask(obs.global_state)
-            obs, _, d = env.step(move, aim, act, auto_reset=False)
+            if call_all is not None:
+                bc = getattr(blue, "last_callouts", None)
+                rc = getattr(red, "last_callouts", None)
+                call_all[:, :ts] = bc if bc is not None else 0
+                call_all[:, ts:n_act] = rc if rc is not None else 0
+                obs, _, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+            else:
+                obs, _, d = env.step(move, aim, act, auto_reset=False)
             post_x_sn = obs.self_obs[:, :n_act, 0].astype(np.float64) * float(OBS_POS_SCALE)
             post_y_sn = obs.self_obs[:, :n_act, 1].astype(np.float64) * float(OBS_POS_SCALE)
             post_alive_sn = (obs.self_obs[:, :n_act, 8] > 0.5) & live_e[:, None]
@@ -3858,6 +3870,7 @@ def play_batched_matchups(
         else:
             bots_inst.append((make_bot(str(opp), seed=b_seed), sl, opp_team))
     any_he_active = any((int(sp.rule_flags) & int(RULE_HE_GRENADES)) != 0 for sp in specs)
+    any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
 
     all_agents = [learner, *(ag for ag, _, _ in opp_groups.values())]
     use_nav = (
@@ -3876,6 +3889,7 @@ def play_batched_matchups(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
+        include_callout_mask=any_comms_active,
         # One round per env and no reset: each policy acts on all its live envs every tick (the
         # active-env compaction and the all-done opponent skip drop only finished rounds).
         vis_refresh_stride=_shared_vis_refresh_stride(all_agents),
@@ -3969,6 +3983,9 @@ def play_batched_matchups(
         move = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
         aim = np.full((n_total, MAX_AGENTS), AIM_IDX_ZERO, dtype=np.uint8)
         act = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
+        call_all: np.ndarray | None = (
+            np.zeros((n_total, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+        )
         blue_rs = [RealismStats(episodes=n_ep) for _ in range(k_buckets)] if collect_realism else []
         red_rs = [RealismStats(episodes=n_ep) for _ in range(k_buckets)] if collect_realism else []
         blue_as: list[AimStats | None] = (
@@ -4059,17 +4076,26 @@ def play_batched_matchups(
                 env_indices=active_idx,
             )
 
+            if call_all is not None:
+                call_all.fill(0)
+
             # Run CPU scripted bots concurrently while GPU computes the learner forward pass!
             for bot_obj, sl, opp_team in bots_inst:
                 if bool(done[sl].all()):
                     continue
                 bm, ba, bs_ = bot_obj.act_batch(_slice_batch_obs(obs, sl), team=opp_team, team_size=ts)
+                bc = getattr(bot_obj, "last_callouts", None) if call_all is not None else None
                 if opp_team == 0:
                     move[sl, :ts], aim[sl, :ts], act[sl, :ts] = bm, ba, bs_
+                    if call_all is not None and bc is not None:
+                        call_all[sl, :ts] = bc
                 else:
                     move[sl, ts:n_act], aim[sl, ts:n_act], act[sl, ts:n_act] = bm, ba, bs_
+                    if call_all is not None and bc is not None:
+                        call_all[sl, ts:n_act] = bc
 
             lm, la, ls = learner_pol.finish_batch_async(pending_learner)
+            lc = getattr(learner_pol, "last_callouts", None) if call_all is not None else None
             if active_idx is not None:
                 act_blue = learner_team_arr[active_idx] == 0
                 if bool(act_blue.any()):
@@ -4077,21 +4103,29 @@ def play_batched_matchups(
                     move[b_rows, :ts] = lm[act_blue]
                     aim[b_rows, :ts] = la[act_blue]
                     act[b_rows, :ts] = ls[act_blue]
+                    if call_all is not None and lc is not None:
+                        call_all[b_rows, :ts] = lc[act_blue]
                 act_red = ~act_blue
                 if bool(act_red.any()):
                     r_rows = active_idx[act_red]
                     move[r_rows, ts:n_act] = lm[act_red]
                     aim[r_rows, ts:n_act] = la[act_red]
                     act[r_rows, ts:n_act] = ls[act_red]
+                    if call_all is not None and lc is not None:
+                        call_all[r_rows, ts:n_act] = lc[act_red]
             else:
                 if bool(blue_bucket_envs.any()):
                     move[blue_bucket_envs, :ts] = lm[blue_bucket_envs]
                     aim[blue_bucket_envs, :ts] = la[blue_bucket_envs]
                     act[blue_bucket_envs, :ts] = ls[blue_bucket_envs]
+                    if call_all is not None and lc is not None:
+                        call_all[blue_bucket_envs, :ts] = lc[blue_bucket_envs]
                 if bool(red_bucket_envs.any()):
                     move[red_bucket_envs, ts:n_act] = lm[red_bucket_envs]
                     aim[red_bucket_envs, ts:n_act] = la[red_bucket_envs]
                     act[red_bucket_envs, ts:n_act] = ls[red_bucket_envs]
+                    if call_all is not None and lc is not None:
+                        call_all[red_bucket_envs, ts:n_act] = lc[red_bucket_envs]
 
             for opp_pol, opp_env_idx, opp_team_arr, n_t0 in neural_opps:
                 if bool(done[opp_env_idx].all()):
@@ -4103,16 +4137,21 @@ def play_batched_matchups(
                     env_indices=opp_env_idx,
                 )
                 om, oa, os_ = opp_pol.finish_batch_async(pending_opp)
+                oc = getattr(opp_pol, "last_callouts", None) if call_all is not None else None
                 if n_t0 > 0:
                     idx0 = opp_env_idx[:n_t0]
                     move[idx0, :ts] = om[:n_t0]
                     aim[idx0, :ts] = oa[:n_t0]
                     act[idx0, :ts] = os_[:n_t0]
+                    if call_all is not None and oc is not None:
+                        call_all[idx0, :ts] = oc[:n_t0]
                 if n_t0 < opp_env_idx.size:
                     idx1 = opp_env_idx[n_t0:]
                     move[idx1, ts:n_act] = om[n_t0:]
                     aim[idx1, ts:n_act] = oa[n_t0:]
                     act[idx1, ts:n_act] = os_[n_t0:]
+                    if call_all is not None and oc is not None:
+                        call_all[idx1, ts:n_act] = oc[n_t0:]
 
             live_e = ~done
             alive_b = (obs.self_obs[:, :ts, 8] > 0.5) & live_e[:, None]
@@ -4204,7 +4243,10 @@ def play_batched_matchups(
             if camping_tracker is not None and pre_posture is not None:
                 camping_tracker.before_step(live_e, pre_posture, tiles_cache)
             free_defuse_opp_e |= live_e & free_defuse_opportunity_mask(obs.global_state)
-            obs, _, d = env.step(move, aim, act, auto_reset=False)
+            if call_all is not None:
+                obs, _, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+            else:
+                obs, _, d = env.step(move, aim, act, auto_reset=False)
             post_so_l = obs.self_obs[env_ar_all, learner_slot_idx]
             post_x_l = post_so_l[..., 0].astype(np.float64) * float(OBS_POS_SCALE)
             post_y_l = post_so_l[..., 1].astype(np.float64) * float(OBS_POS_SCALE)
