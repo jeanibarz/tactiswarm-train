@@ -21,16 +21,21 @@ from __future__ import annotations
 
 import os
 
+# Persist TorchInductor FX graphs at module import time (matching src/eval_v2.py) so
+# pytest / Python callers importing src.train share ~/.cache/tactiswarm/inductor
+# instead of cold-compiling into /tmp. Keep OMP_* inside __main__ so latency tests
+# never inherit OMP_WAIT_POLICY=PASSIVE.
+os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+os.environ.setdefault(
+    "TORCHINDUCTOR_CACHE_DIR",
+    os.path.join(os.path.expanduser("~"), ".cache", "tactiswarm", "inductor"),
+)
+
 if __name__ == "__main__":
     os.environ.setdefault("OMP_NUM_THREADS", "8")
     os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
-    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
-    os.environ.setdefault(
-        "TORCHINDUCTOR_CACHE_DIR",
-        os.path.join(os.path.expanduser("~"), ".cache", "tactiswarm", "inductor"),
-    )
     # Avoid reserved-vs-allocated CUDA fragmentation on long training jobs (must be set
     # before the CUDA allocator initializes; setdefault keeps any explicit user value).
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
