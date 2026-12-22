@@ -642,10 +642,11 @@ TS_HD TS_NOINLINE static void generate_map_2_bazaar(TSEnv *env, TSMapSpawns *sp)
     /* CT Back Gallery linking CT -> Window -> B-Market */
     ts_carve_rect(tiles, 11, 21, 15, 34);
 
-    /* Sniper Watchtower Room (offset slightly N; east wall keeps x=25 solid — no-op window tracked in follow-up) */
+    /* Sniper Watchtower Room (offset slightly N; 4m vaultable east window into Mid) */
     ts_carve_rect(tiles, 11, 24, 25, 32);
     ts_wall_rect(tiles, 25, 24, 25, 32);
-    ts_low_vline(tiles, 25, 26, 29);            /* No-op: x=25 is WALL (ts_place_low_if_empty_dim skips non-EMPTY) */
+    ts_carve_rect(tiles, 25, 26, 25, 29);
+    ts_low_vline(tiles, 25, 26, 29);            /* 4m vaultable Watchtower Window */
     ts_wall_rect(tiles, 18, 24, 18, 32);
     ts_place_v_door(tiles, 18, 27);
 
@@ -858,6 +859,14 @@ TS_HD TS_NOINLINE static void generate_map_4_reactor(TSEnv *env, TSMapSpawns *sp
     /* Mid-South Connector (Reactor S -> CT-B) */
     ts_carve_rect(tiles, 34, 42, 42, 52);
 
+    /* Open North Silo Apron & West Exterior Yard (reduces IoU vs Killhouse & feels like Nuke!) */
+    ts_carve_rect(tiles, 17, 2, 57, 13);
+    ts_carve_rect(tiles, 2, 17, 13, 57);
+    ts_carve_rect(tiles, 54, 17, 61, 47);
+    ts_carve_rect(tiles, 17, 54, 47, 61);
+    ts_fill_rect_dim(tiles, 64, 34, 6, 36, 8, TS_TILE_EMPTY);
+    ts_fill_rect_dim(tiles, 64, 6, 34, 8, 36, TS_TILE_EMPTY);
+
     /* Asymmetric Reactor Consoles & R6 Soft-Wall Drywall (THIN_COVER) */
     int cs = jit ? rng_range(mrng, -1, 1) : 0;
     ts_low_vline(tiles, 25, 28, 32);           /* Console W */
@@ -866,13 +875,6 @@ TS_HD TS_NOINLINE static void generate_map_4_reactor(TSEnv *env, TSMapSpawns *sp
     ts_low_hline(tiles, 43, 48, 21);           /* A blast shield */
     ts_place_crate(tiles, 13, 44 - cs, 14, 46 - cs); /* B-Site crate */
     ts_low_vline(tiles, 23, 44, 49);           /* B blast shield */
-    /* Open North Silo Apron & West Exterior Yard (reduces IoU vs Killhouse & feels like Nuke!) */
-    ts_carve_rect(tiles, 17, 2, 57, 13);
-    ts_carve_rect(tiles, 2, 17, 13, 57);
-    ts_carve_rect(tiles, 54, 17, 61, 47);
-    ts_carve_rect(tiles, 17, 54, 47, 61);
-    ts_fill_rect_dim(tiles, 64, 34, 6, 36, 8, TS_TILE_EMPTY);
-    ts_fill_rect_dim(tiles, 64, 6, 34, 8, 36, TS_TILE_EMPTY);
     ts_place_crate(tiles, 34, 2, 36, 4);       /* North Silo crate (flush N border) */
     ts_place_crate(tiles, 2, 34, 4, 36);       /* West Yard crate (flush W border) */
 
@@ -1128,15 +1130,16 @@ TS_HD TS_NOINLINE static void generate_map_7_switchyard(TSEnv *env, TSMapSpawns 
     ts_carve_rect(tiles, 14, 32, 14, 35);      /* Open bypass */
     ts_carve_rect(tiles, 17, 26, 20, 33);      /* Cabin -> Main Yard */
 
+    /* Open North-East & South-West Freight Aprons (boosts silhouette diversity vs Bazaar) */
+    ts_carve_rect(tiles, 39, 2, 60, 15);
+    ts_carve_rect(tiles, 3, 46, 20, 60);
+    ts_carve_rect(tiles, 4, 2, 20, 11);
+
     /* Extra Site cover */
     ts_low_hline(tiles, 26, 31, 19);           /* A platform rail */
     ts_place_crate(tiles, 33, 10, 34, 11);     /* A depot box */
     ts_low_hline(tiles, 18, 23, 44);           /* B platform rail */
     ts_place_crate(tiles, 16, 51, 17, 52);     /* B yard box */
-    /* Open North-East & South-West Freight Aprons (boosts silhouette diversity vs Bazaar) */
-    ts_carve_rect(tiles, 39, 2, 60, 15);
-    ts_carve_rect(tiles, 3, 46, 20, 60);
-    ts_carve_rect(tiles, 4, 2, 20, 11);
     ts_place_crate(tiles, 45, 7, 46, 9);       /* Ivy box (3w clear N/S/E/W) */
 
     /* Clear spawns */

@@ -306,6 +306,7 @@ TS_HD TS_NOINLINE static void generate_map_12_mirage_grand(TSEnv *env, TSMapSpaw
     /* SNIPER WINDOW ROOM (vaultable LOW_COVER east face into Mid!) */
     ts_carve_rect_dim(tiles, dim, 30, 56, 47, 68);
     ts_wall_rect_dim(tiles, dim, 47, 56, 47, 68);
+    ts_carve_rect_dim(tiles, dim, 47, 59, 47, 64);
     ts_low_vline_dim(tiles, dim, 47, 59, 64);
     ts_carve_rect_dim(tiles, dim, 18, 59, 29, 66);      /* CT -> Window rear */
     ts_wall_rect_dim(tiles, dim, 28, 59, 28, 66);
@@ -435,6 +436,7 @@ TS_HD TS_NOINLINE static void generate_map_13_dust_valley(TSEnv *env, TSMapSpawn
     ts_carve_rect_dim(tiles, dim, 37, 26, 48, 36);
     ts_wall_rect_dim(tiles, dim, 40, 26, 40, 36);
     ts_place_v_door_dim(tiles, dim, 40, 31);
+    ts_carve_rect_dim(tiles, dim, 40, 27, 40, 29);
     ts_low_vline_dim(tiles, dim, 40, 27, 29);
 
     /* CATWALK / SHORT A (Mid rises east & turns straight into Site A W!) */
