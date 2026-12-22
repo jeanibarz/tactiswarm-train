@@ -942,7 +942,7 @@ TS_HD TS_NOINLINE static void generate_map_19_agency(TSEnv *env, TSMapSpawns *sp
     ts_carve_rect_dim(tiles, dim, 25, 60, 50, 84);
 
     /* CENTRAL SKYLIGHT ATRIUM (marble pillar court + glass balustrades!) */
-    ts_carve_rect_dim(tiles, dim, 34, 38, 66, 56);
+    ts_carve_rect_dim(tiles, dim, 34, 38, 68, 56);
     ts_wall_rect_dim(tiles, dim, 47, 44, 53, 50);       /* Skylight core pillar */
     /* Atrium -> Site A (N) */
     ts_carve_rect_dim(tiles, dim, 36, 33, 44, 37);
@@ -973,7 +973,7 @@ TS_HD TS_NOINLINE static void generate_map_19_agency(TSEnv *env, TSMapSpawns *sp
     ts_wall_rect_dim(tiles, dim, 20, 68, 20, 78);
     ts_place_v_door_dim(tiles, dim, 20, 72);
     /* Back South Gallery linking Archive -> Site B S! */
-    ts_carve_rect_dim(tiles, dim, 18, 85, 48, 91);
+    ts_carve_rect_dim(tiles, dim, 16, 85, 48, 91);
     ts_carve_rect_dim(tiles, dim, 35, 84, 42, 86);
 
     /* Glass balustrades & executive desks */
