@@ -53,6 +53,26 @@
 #define TS_STATIC_ASSERT(cond, msg)  _Static_assert(cond, msg)
 #endif
 
+/* Correctly rounded FP32 sin/cos via FP64 so C99 (glibc libm) and CUDA (libdevice)
+ * agree bit-for-bit across exact trigonometric thresholds (e.g. cos(60 deg) == 0.5f,
+ * where CUDA cosf() differs by 1 ULP on ~21% of angles). Kept __noinline__ on CUDA
+ * to avoid inflating register pressure in step_env (193 regs on sm_86). */
+#ifdef __CUDACC__
+__device__ __noinline__ static float ts_cosf(float x) {
+    return (float)cos((double)x);
+}
+__device__ __noinline__ static float ts_sinf(float x) {
+    return (float)sin((double)x);
+}
+#else
+static inline float ts_cosf(float x) {
+    return (float)cos((double)x);
+}
+static inline float ts_sinf(float x) {
+    return (float)sin((double)x);
+}
+#endif
+
 TS_STATIC_ASSERT(sizeof(TSMutatorSpec) == 64, "TSMutatorSpec must be exactly 64 bytes");
 TS_STATIC_ASSERT(sizeof(TSAction) == 4, "TSAction must be exactly 4 bytes");
 TS_STATIC_ASSERT(sizeof(TSAgent) == 352, "TSAgent must be exactly 352 bytes (ABI v5)");

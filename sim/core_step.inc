@@ -179,8 +179,8 @@ TS_HD static uint8_t ts_dyn_try_start_evade(
                                             ? ts_dyn_pre_posture(a)
                                             : ts_posture_request(a)) << TS_DYN_PRE_POSTURE_SHIFT);
 
-    const float fx = cosf(a->aim_rad);
-    const float fy = sinf(a->aim_rad);
+    const float fx = ts_cosf(a->aim_rad);
+    const float fy = ts_sinf(a->aim_rad);
     float dx = (md != 0u) ? mdx : fx;
     float dy = (md != 0u) ? mdy : fy;
     const float spd = sqrtf(a->vx * a->vx + a->vy * a->vy);
@@ -326,7 +326,7 @@ TS_HD static void ts_dyn_rush_hit(TSEnv *env, int i, const TSRushHit *rh, float 
         float dot_victim = 1.0f;
         if (vd2 > 1e-8f) {
             float inv_vd = 1.0f / sqrtf(vd2);
-            dot_victim = cosf(v->aim_rad) * (vdx * inv_vd) + sinf(v->aim_rad) * (vdy * inv_vd);
+            dot_victim = ts_cosf(v->aim_rad) * (vdx * inv_vd) + ts_sinf(v->aim_rad) * (vdy * inv_vd);
         }
         int is_flank = (vd2 > 1e-8f && dot_victim < TS_FLANK_COS_LIM);
         int frontal_shield = (vd2 <= 1e-8f || dot_victim >= TS_SHIELD_COS_LIM);
@@ -537,10 +537,10 @@ TS_HD static void ts_update_k6_site_knowledge(TSEnv *env) {
             float eff_vr = compute_eff_vision_range(env, a);
             float sight_lim = fminf(TS_SITE_CLEAR_SIGHT_RANGE, eff_vr);
             float sight_lim2 = sight_lim * sight_lim;
-            float ca = cosf(a->aim_rad);
-            float sa = sinf(a->aim_rad);
+            float ca = ts_cosf(a->aim_rad);
+            float sa = ts_sinf(a->aim_rad);
             float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u];
-            float chf = cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+            float chf = ts_cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
 
             if (env->armed_site != 0u) {
                 float bdx = env->armed_x - eye_x;
@@ -932,7 +932,7 @@ TS_HD static void step_env(
             if (ego_move) {
                 pre_align = EGO_DIR_COS[md - 1u];
             } else {
-                pre_align = MOVE_DX[md] * cosf(a->aim_rad) + MOVE_DY[md] * sinf(a->aim_rad);
+                pre_align = MOVE_DX[md] * ts_cosf(a->aim_rad) + MOVE_DY[md] * ts_sinf(a->aim_rad);
             }
         }
         /* Prone (or shifting to/from prone): no sprint, kick-breach or vault, and a slow body turn */
@@ -978,8 +978,8 @@ TS_HD static void step_env(
         float post_align = 0.0f;
         if (md != 0u) {
             if (ego_move) {
-                float ca_p = cosf(a->aim_rad);
-                float sa_p = sinf(a->aim_rad);
+                float ca_p = ts_cosf(a->aim_rad);
+                float sa_p = ts_sinf(a->aim_rad);
                 float ec = EGO_DIR_COS[md - 1u];
                 float es = EGO_DIR_SIN[md - 1u];
                 exec_mdx[i] = ca_p * ec - sa_p * es;
@@ -988,7 +988,7 @@ TS_HD static void step_env(
             } else {
                 exec_mdx[i] = MOVE_DX[md];
                 exec_mdy[i] = MOVE_DY[md];
-                post_align = MOVE_DX[md] * cosf(a->aim_rad) + MOVE_DY[md] * sinf(a->aim_rad);
+                post_align = MOVE_DX[md] * ts_cosf(a->aim_rad) + MOVE_DY[md] * ts_sinf(a->aim_rad);
             }
         }
         int sprint_align_ok = (!realism || post_align >= 0.5f);
@@ -1274,8 +1274,8 @@ TS_HD static void step_env(
             if (realism && a->fire_cd < TS_UTIL_HOLSTER_CD) {
                 a->fire_cd = TS_UTIL_HOLSTER_CD;
             }
-            float ca = cosf(a->aim_rad);
-            float sa = sinf(a->aim_rad);
+            float ca = ts_cosf(a->aim_rad);
+            float sa = ts_sinf(a->aim_rad);
             const uint8_t uk = ts_agent_util_kind(a->role, flags);
             if (uk == TS_CANISTER_FLASH) {
                 /* Breacher signature utility: bouncing flashbang (18 m/s, 1 wall bounce, 12-tick fuse) */
@@ -1334,13 +1334,13 @@ TS_HD static void step_env(
                 emit_sound(env, a->x, a->y, TS_PING_SOUND_RADIUS * env->spec.sound_range_mult,
                            TS_PING_SOUND_TTL, a->team, TS_SOUND_RADIO_CALLOUT, (uint8_t)i);
             }
-            float ca = cosf(a->aim_rad);
-            float sa = sinf(a->aim_rad);
+            float ca = ts_cosf(a->aim_rad);
+            float sa = ts_sinf(a->aim_rad);
             uint8_t ht = TS_TILE_EMPTY;
             float max_p = 22.0f;
             float d = raycast_tiles(env->tiles, a->x, a->y, ca, sa, max_p, &ht, NULL, NULL);
             float p_fov = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3 ? a->role : 0];
-            float p_chf = cosf(clampf(p_fov, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+            float p_chf = ts_cosf(clampf(p_fov, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
             /* K1 (honest pings): stop on an enemy body only when the pinger can see it
              * (FOV, effective vision range / blind radius / smoke fog, smoke LOS, and vertical LOW_COVER LOS). */
             for (int j = 0; j < n_agents; ++j) {
@@ -1376,9 +1376,9 @@ TS_HD static void step_env(
                         if (t == i) continue;
                         const TSAgent *al = &env->agents[t];
                         if (!al->alive || al->team != a->team) continue;
-                        float al_ca = cosf(al->aim_rad), al_sa = sinf(al->aim_rad);
+                        float al_ca = ts_cosf(al->aim_rad), al_sa = ts_sinf(al->aim_rad);
                         float al_fov = env->spec.fov_deg + ROLE_FOV_BONUS[al->role < 3 ? al->role : 0];
-                        float al_chf = cosf(clampf(al_fov, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+                        float al_chf = ts_cosf(clampf(al_fov, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
                         if (can_see_agent_fast(env, t, ej, al_ca, al_sa, al_chf, NULL, NULL)) {
                             ally_sees = 1;
                             break;
@@ -1473,8 +1473,8 @@ TS_HD static void step_env(
 
             const float max_r = (a->blind_ticks > 0u) ? TS_MELEE_BLIND_RANGE : TS_MELEE_RANGE;
             const float max_r2 = max_r * max_r;
-            const float ca = cosf(a->aim_rad);
-            const float sa = sinf(a->aim_rad);
+            const float ca = ts_cosf(a->aim_rad);
+            const float sa = ts_sinf(a->aim_rad);
 
             int best_j = -1;
             float best_d2 = max_r2 + 1.0f;
@@ -1538,7 +1538,7 @@ TS_HD static void step_env(
                 float dot_victim = 1.0f;
                 if (vd2 > 1e-8f) {
                     float inv_vd = 1.0f / sqrtf(vd2);
-                    dot_victim = cosf(v->aim_rad) * (vdx * inv_vd) + sinf(v->aim_rad) * (vdy * inv_vd);
+                    dot_victim = ts_cosf(v->aim_rad) * (vdx * inv_vd) + ts_sinf(v->aim_rad) * (vdy * inv_vd);
                 }
 
                 if (v->team != a->team && a->blind_ticks == 0u &&
@@ -1924,8 +1924,8 @@ TS_HD static void step_env(
                     TSRushHit *rh = &rush_hits[i];
                     rh->active = 1u;
                     rh->target = (uint8_t)hit;
-                    rh->ux = (sp > 1e-6f) ? ux : cosf(a->aim_rad);
-                    rh->uy = (sp > 1e-6f) ? uy : sinf(a->aim_rad);
+                    rh->ux = (sp > 1e-6f) ? ux : ts_cosf(a->aim_rad);
+                    rh->uy = (sp > 1e-6f) ? uy : ts_sinf(a->aim_rad);
                     rh->start_x = a->x;
                     rh->start_y = a->y;
                     rh->end_x = env->agents[hit].x;
@@ -2225,10 +2225,10 @@ TS_HD static void step_env(
     for (int i = 0; i < n_agents; ++i) {
         TSAgent *a = &env->agents[i];
         if (!a->alive) continue;
-        float ca = cosf(a->aim_rad);
-        float sa = sinf(a->aim_rad);
+        float ca = ts_cosf(a->aim_rad);
+        float sa = ts_sinf(a->aim_rad);
         float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3 ? a->role : 0];
-        float chf = cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+        float chf = ts_cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
         int enemy_base = (a->team == 0u) ? ts : 0;
         uint16_t new_vis_mask = 0u;
         uint16_t k2_tick_vis = 0u;

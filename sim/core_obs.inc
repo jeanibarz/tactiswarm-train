@@ -278,10 +278,10 @@ static void observe_env(
         if (a->alive) {
             if (a->team == 0u) blue_alive++;
             else red_alive++;
-            a_cos[i] = cosf(a->aim_rad);
-            a_sin[i] = sinf(a->aim_rad);
+            a_cos[i] = ts_cosf(a->aim_rad);
+            a_sin[i] = ts_sinf(a->aim_rad);
             float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3 ? a->role : 0];
-            a_chf[i] = cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+            a_chf[i] = ts_cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
             compute_lean_pose_agent(env, env->tiles, a, &a_eye_x[i], &a_eye_y[i], &a_lean[i]);
             alive_ids[n_alive++] = i;
         }
@@ -428,10 +428,10 @@ static void observe_env(
         float fov_rad = clampf(fov_deg, 10.0f, 360.0f) * TS_DEG2RAD;
         float start_ang = a->aim_rad - 0.5f * fov_rad;
         float step_ang = fov_rad / (float)(TS_NUM_RAYS - 1);
-        float rdx = cosf(start_ang);
-        float rdy = sinf(start_ang);
-        float step_c = cosf(step_ang);
-        float step_s = sinf(step_ang);
+        float rdx = ts_cosf(start_ang);
+        float rdy = ts_sinf(start_ang);
+        float step_c = ts_cosf(step_ang);
+        float step_s = ts_sinf(step_ang);
         float *ro = &ray_obs[i * TS_NUM_RAYS * TS_RAY_FEAT_DIM];
 
         for (int r = 0; r < TS_NUM_RAYS; ++r) {

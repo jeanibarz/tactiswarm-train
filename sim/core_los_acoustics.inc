@@ -1024,8 +1024,8 @@ TS_HD static inline void compute_lean_pose_agent(
     if (a->crouched >= TS_POSTURE_PRONE || ts_posture_shift_ticks(a) != 0u) return; /* no corner-lean while prone */
     if (a->vx * a->vx + a->vy * a->vy > TS_LEAN_MAX_SPEED * TS_LEAN_MAX_SPEED) return;
 
-    float fx = cosf(a->aim_rad);
-    float fy = sinf(a->aim_rad);
+    float fx = ts_cosf(a->aim_rad);
+    float fy = ts_sinf(a->aim_rad);
     float px = -fy;
     float py = fx;
 

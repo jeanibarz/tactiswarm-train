@@ -481,8 +481,8 @@ void ts_get_render_snapshot(const TSEnv *env, TSRenderSnapshot *snap) {
 
         for (int r = 0; r < TS_NUM_RAYS; ++r) {
             float ang = start_ang + (float)r * step_ang;
-            float rdx = cosf(ang);
-            float rdy = sinf(ang);
+            float rdx = ts_cosf(ang);
+            float rdy = ts_sinf(ang);
             uint8_t ht = TS_TILE_EMPTY;
             float best_d = raycast_tiles(env->tiles, lx, ly, rdx, rdy, eff_vr, &ht, NULL, NULL);
             if ((env->spec.rule_flags & TS_RULE_SMOKE_CQB_LOS) != 0u) {
@@ -636,8 +636,8 @@ void ts_request_vault(TSEnv *env, int agent_idx) {
     const TSAgent *a = &env->agents[agent_idx];
     if (!a->alive || a->vault_ticks > 0u || ts_posture_locked(a)) return;
     /* Map aim_rad to nearest cardinal move_dir (E=1, N=3, W=5, S=7) */
-    float ca = cosf(a->aim_rad);
-    float sa = sinf(a->aim_rad);
+    float ca = ts_cosf(a->aim_rad);
+    float sa = ts_sinf(a->aim_rad);
     uint8_t md;
     if (fabsf(ca) >= fabsf(sa)) {
         md = (ca >= 0.0f) ? 1u : 5u;

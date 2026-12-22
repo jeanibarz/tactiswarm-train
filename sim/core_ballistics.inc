@@ -614,8 +614,8 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
     int n_sup_segs = 0;
 
     if (weapon == TS_WEAPON_SHOTGUN) {
-        float cdx = cosf(shooter->aim_rad);
-        float cdy = sinf(shooter->aim_rad);
+        float cdx = ts_cosf(shooter->aim_rad);
+        float cdy = ts_sinf(shooter->aim_rad);
         float p0_off = 0.35f;
         float p0x = sx_eye + cdx * p0_off;
         float p0y = sy_eye + cdy * p0_off;
@@ -705,8 +705,8 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
         float u1 = rng_f01(env->rng_state);
         float u2 = rng_f01(env->rng_state);
         float ang = shooter->aim_rad + (u1 + u2 - 1.0f) * spread_rad;
-        float dx = cosf(ang);
-        float dy = sinf(ang);
+        float dx = ts_cosf(ang);
+        float dy = ts_sinf(ang);
 
         float muzzle_off = 0.35f;
         float cur_x = sx_eye + dx * muzzle_off;
@@ -824,7 +824,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     /* Mutual exclusivity: frontal active Breacher shield does NOT stack with LOW_COVER hitbox shrink */
                     int v_frontal_shield = 0;
                     if (v->shield_up && v->shield_hp > 0.0f) {
-                        float vdot = cosf(v->aim_rad) * (-dx) + sinf(v->aim_rad) * (-dy);
+                        float vdot = ts_cosf(v->aim_rad) * (-dx) + ts_sinf(v->aim_rad) * (-dy);
                         if (vdot >= TS_FLANK_COS_LIM) {
                             float fsx = cov_ox - ag_hx[j];
                             float fsy = cov_oy - ag_hy[j];
@@ -833,7 +833,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                                 v_frontal_shield = 1;
                             } else {
                                 float inv_fsd = 1.0f / sqrtf(fsd2);
-                                float sdot = cosf(v->aim_rad) * (fsx * inv_fsd) + sinf(v->aim_rad) * (fsy * inv_fsd);
+                                float sdot = ts_cosf(v->aim_rad) * (fsx * inv_fsd) + ts_sinf(v->aim_rad) * (fsy * inv_fsd);
                                 v_frontal_shield = (sdot >= TS_SHIELD_COS_LIM);
                             }
                         }
@@ -850,8 +850,8 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         r_final = r_after_cov;
                         /* M8.2: Sheltered wall-corner lean hitbox (0.40m) iff tucked shoulder is occluded */
                         if (ag_lean[j] != 0) {
-                            float v_px = -sinf(v->aim_rad);
-                            float v_py = cosf(v->aim_rad);
+                            float v_px = -ts_sinf(v->aim_rad);
+                            float v_py = ts_cosf(v->aim_rad);
                             float tx = v->x - (float)ag_lean[j] * v_px * TS_LEAN_OFFSET;
                             float ty = v->y - (float)ag_lean[j] * v_py * TS_LEAN_OFFSET;
                             float sdx = tx - cov_ox;
@@ -988,7 +988,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     uint32_t tbit = 1u << (uint32_t)hit_agent;
 
                     /* 1. Flank multiplier outside target's front 120 deg cone */
-                    float dot = cosf(v->aim_rad) * (-dx) + sinf(v->aim_rad) * (-dy);
+                    float dot = ts_cosf(v->aim_rad) * (-dx) + ts_sinf(v->aim_rad) * (-dy);
                     int is_flank = (dot < TS_FLANK_COS_LIM);
                     is_flank_hit = is_flank;
                     float flank_mult = 1.0f;
@@ -1008,7 +1008,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         int frontal_shield = 1;
                         if (sd2 > 1e-8f) {
                             float inv_sd = 1.0f / sqrtf(sd2);
-                            float sdot = cosf(v->aim_rad) * (sdx * inv_sd) + sinf(v->aim_rad) * (sdy * inv_sd);
+                            float sdot = ts_cosf(v->aim_rad) * (sdx * inv_sd) + ts_sinf(v->aim_rad) * (sdy * inv_sd);
                             frontal_shield = (sdot >= TS_SHIELD_COS_LIM);
                         }
                         if (frontal_shield) {

@@ -103,7 +103,7 @@ TS_HD TS_NOINLINE static void pop_flash(TSEnv *env, TSFlash *fl, float *env_rew)
             int in_cone = 1;
             if (d2 >= 1e-6f) {
                 float inv_d = 1.0f / sqrtf(d2);
-                float dot = cosf(a->aim_rad) * (dx * inv_d) + sinf(a->aim_rad) * (dy * inv_d);
+                float dot = ts_cosf(a->aim_rad) * (dx * inv_d) + ts_sinf(a->aim_rad) * (dy * inv_d);
                 in_cone = (dot >= TS_FLASH_COS_LIM);
             }
             int in_concuss = (d2 <= concuss_r2);
@@ -125,7 +125,7 @@ TS_HD TS_NOINLINE static void pop_flash(TSEnv *env, TSFlash *fl, float *env_rew)
             if (!los && sm_blk && d >= TS_FLASH_CONCUSS_RADIUS) continue;
 
             float dot = (d2 >= 1e-6f)
-                ? clampf((cosf(a->aim_rad) * dx + sinf(a->aim_rad) * dy) / d, -1.0f, 1.0f)
+                ? clampf((ts_cosf(a->aim_rad) * dx + ts_sinf(a->aim_rad) * dy) / d, -1.0f, 1.0f)
                 : 1.0f;
             float ua = clampf((dot - TS_FLASH_COS_PERIPH) / (TS_FLASH_COS_FULL - TS_FLASH_COS_PERIPH), 0.0f, 1.0f);
             float fa = ua * ua * (3.0f - 2.0f * ua);
@@ -238,10 +238,10 @@ TS_HD static inline void ts_record_observed_death(TSEnv *env, int victim_idx) {
     for (int i = 0; i < n_agents; ++i) {
         TSAgent *obs = &env->agents[i];
         if (!obs->alive || obs->team == v->team) continue;
-        float ca = cosf(obs->aim_rad);
-        float sa = sinf(obs->aim_rad);
+        float ca = ts_cosf(obs->aim_rad);
+        float sa = ts_sinf(obs->aim_rad);
         float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[obs->role < 3u ? obs->role : 0u];
-        float chf = cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+        float chf = ts_cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
         if (can_see_agent_fast(env, i, victim_idx, ca, sa, chf, NULL, NULL)) {
             obs->mem_enemy_age[k] = 0xFFFFu;
             obs->mem_enemy_src_mask &= (uint16_t)~kbit;
@@ -873,7 +873,7 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
             int frontal_shield = 1;
             if (d2 > 1e-8f) {
                 float inv_d = 1.0f / dist;
-                float sdot = cosf(v->aim_rad) * (-dx * inv_d) + sinf(v->aim_rad) * (-dy * inv_d);
+                float sdot = ts_cosf(v->aim_rad) * (-dx * inv_d) + ts_sinf(v->aim_rad) * (-dy * inv_d);
                 frontal_shield = (sdot >= TS_SHIELD_COS_LIM);
             }
             if (frontal_shield) {

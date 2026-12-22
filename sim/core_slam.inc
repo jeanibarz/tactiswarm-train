@@ -46,10 +46,10 @@ TS_HD static inline void ts_slam_compute_ray_dirs(
     float fov_rad = clampf(fov_deg, 10.0f, 360.0f) * TS_DEG2RAD;
     float start_ang = a->aim_rad - 0.5f * fov_rad;
     float step_ang = fov_rad / (float)(TS_NUM_RAYS - 1);
-    float rdx = cosf(start_ang);
-    float rdy = sinf(start_ang);
-    float step_c = cosf(step_ang);
-    float step_s = sinf(step_ang);
+    float rdx = ts_cosf(start_ang);
+    float rdy = ts_sinf(start_ang);
+    float step_c = ts_cosf(step_ang);
+    float step_s = ts_sinf(step_ang);
     for (int r = 0; r < TS_NUM_RAYS; ++r) {
         out_rdx[r] = rdx;
         out_rdy[r] = rdy;
@@ -395,10 +395,10 @@ void ts_batch_compute_rollout_extras(
 
             if (env_nav) {
                 float *nav = &env_nav[(size_t)i * TS_NAV_OBS_DIM];
-                float ca = cosf(a->aim_rad);
-                float sa = sinf(a->aim_rad);
+                float ca = ts_cosf(a->aim_rad);
+                float sa = ts_sinf(a->aim_rad);
                 float fov_deg = clampf(env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u], 10.0f, 360.0f);
-                float eff_fov_cos = cosf(0.5f * fov_deg * TS_DEG2RAD);
+                float eff_fov_cos = ts_cosf(0.5f * fov_deg * TS_DEG2RAD);
                 uint32_t ally_mask = use_ally_swept
                     ? compute_honest_ally_nav_mask(env, env->tiles, n_agents, i, ca, sa, eff_fov_cos, eye_x, eye_y)
                     : 0u;

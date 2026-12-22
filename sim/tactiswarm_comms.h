@@ -246,10 +246,10 @@ TS_HD TS_NOINLINE static int ts_comms_speaker_knows_ally(
     if (!a->alive || !ally->alive || ally->team != a->team) return 0;
 
     const uint32_t flags = env->spec.rule_flags;
-    float ca = cosf(a->aim_rad);
-    float sa = sinf(a->aim_rad);
+    float ca = ts_cosf(a->aim_rad);
+    float sa = ts_sinf(a->aim_rad);
     float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u];
-    float chf = cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+    float chf = ts_cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
     if (can_see_agent_fast(env, i, j, ca, sa, chf, NULL, NULL)) {
         if (out_x) *out_x = ally->x;
         if (out_y) *out_y = ally->y;
@@ -345,10 +345,10 @@ TS_HD TS_NOINLINE static int ts_comms_build_call_candidate(
 
     const int ts = (int)env->spec.team_size;
     const uint32_t flags = env->spec.rule_flags;
-    const float ca = cosf(a->aim_rad);
-    const float sa = sinf(a->aim_rad);
+    const float ca = ts_cosf(a->aim_rad);
+    const float sa = ts_sinf(a->aim_rad);
     const float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u];
-    const float chf = cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+    const float chf = ts_cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
 
     float ax = a->x, ay = a->y;
     uint8_t payload = 0u;

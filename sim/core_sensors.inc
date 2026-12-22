@@ -74,8 +74,8 @@ TS_HD static void ts_vis_prepare_agent(
     int lean_side = 0;
     compute_lean_pose_agent(env, tiles, a, &eye_x, &eye_y, &lean_side);
 
-    float ca = cosf(a->aim_rad);
-    float sa = sinf(a->aim_rad);
+    float ca = ts_cosf(a->aim_rad);
+    float sa = ts_sinf(a->aim_rad);
     float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u];
     float fov_rad = clampf(fov_deg, 10.0f, 360.0f) * TS_DEG2RAD;
     float half_fov = 0.5f * fov_rad;
@@ -87,7 +87,7 @@ TS_HD static void ts_vis_prepare_agent(
     ctx->ca = ca;
     ctx->sa = sa;
     ctx->half_fov = half_fov;
-    ctx->cos_half_fov = cosf(half_fov);
+    ctx->cos_half_fov = ts_cosf(half_fov);
     ctx->inv_fov = 1.0f / fmaxf(fov_rad, 1e-4f);
     ctx->eff_vr = eff_vr;
     ctx->eff_vr2 = eff_vr2;
@@ -124,10 +124,10 @@ TS_HD static void ts_vis_prepare_agent(
     /* 128-bin polar wall & smoke shadow-casting buffer across [-half_fov, +half_fov] */
     float start_ang = a->aim_rad - half_fov;
     float step_ang = fov_rad / (float)(TS_VIS_ANG_BINS - 1);
-    float rdx = cosf(start_ang);
-    float rdy = sinf(start_ang);
-    float step_c = cosf(step_ang);
-    float step_s = sinf(step_ang);
+    float rdx = ts_cosf(start_ang);
+    float rdy = ts_sinf(start_ang);
+    float step_c = ts_cosf(step_ang);
+    float step_s = ts_sinf(step_ang);
     for (int b = 0; b < TS_VIS_ANG_BINS; ++b) {
         uint8_t ht = TS_TILE_EMPTY;
         float wd = raycast_tiles(tiles, eye_x, eye_y, rdx, rdy, eff_vr, &ht, NULL, NULL);
@@ -484,8 +484,8 @@ TS_HD static void ts_compute_agent_audio_env(
         return;
     }
     const TSAgent *a = &env->agents[agent_idx];
-    const float ca = cosf(a->aim_rad);
-    const float sa = sinf(a->aim_rad);
+    const float ca = ts_cosf(a->aim_rad);
+    const float sa = ts_sinf(a->aim_rad);
     const uint32_t flags = env->spec.rule_flags;
     const int legacy = ((flags & TS_RULE_LEGACY_ACOUSTICS) != 0u);
 

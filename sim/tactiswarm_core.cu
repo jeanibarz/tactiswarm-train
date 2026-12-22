@@ -301,10 +301,10 @@ __device__ static void observe_env_block(
             if (a->alive) {
                 if (a->team == 0u) blue_alive++;
                 else red_alive++;
-                s_a_cos[i] = cosf(a->aim_rad);
-                s_a_sin[i] = sinf(a->aim_rad);
+                s_a_cos[i] = ts_cosf(a->aim_rad);
+                s_a_sin[i] = ts_sinf(a->aim_rad);
                 float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3 ? a->role : 0];
-                s_a_chf[i] = cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+                s_a_chf[i] = ts_cosf(clampf(fov_deg, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
                 s_eff_vr[i] = compute_eff_vision_range(env, a);
                 compute_lean_pose_agent(env, s_tiles, a, &s_eye_x[i], &s_eye_y[i], &s_lean[i]);
                 s_alive_ids[n_alive++] = i;
@@ -425,10 +425,10 @@ __device__ static void observe_env_block(
         float fov_rad = clampf(fov_deg, 10.0f, 360.0f) * TS_DEG2RAD;
         float start_ang = a->aim_rad - 0.5f * fov_rad;
         float step_ang = fov_rad / (float)(TS_NUM_RAYS - 1);
-        float rdx = cosf(start_ang);
-        float rdy = sinf(start_ang);
-        float step_c = cosf(step_ang);
-        float step_s = sinf(step_ang);
+        float rdx = ts_cosf(start_ang);
+        float rdy = ts_sinf(start_ang);
+        float step_c = ts_cosf(step_ang);
+        float step_s = ts_sinf(step_ang);
         const int rbase = ai * TS_NUM_RAYS;
         for (int r = 0; r < TS_NUM_RAYS; ++r) {
             s_rdx[rbase + r] = rdx;
@@ -1399,12 +1399,12 @@ __global__ void k_batch_compute_rollout_extras(
             float db_n = (db == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)db * (1.0f / 64.0f), 0.0f, 1.0f);
 
             if (env_nav != nullptr) {
-                float ca = cosf(a->aim_rad);
-                float sa = sinf(a->aim_rad);
+                float ca = ts_cosf(a->aim_rad);
+                float sa = ts_sinf(a->aim_rad);
                 s_ca[i] = ca;
                 s_sa[i] = sa;
                 float fov_deg = clampf(env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3u ? a->role : 0u], 10.0f, 360.0f);
-                s_eff_fov_cos[i] = cosf(0.5f * fov_deg * TS_DEG2RAD);
+                s_eff_fov_cos[i] = ts_cosf(0.5f * fov_deg * TS_DEG2RAD);
 
                 float *nav = &env_nav[(size_t)i * TS_NAV_OBS_DIM];
                 float gx_a = 0.0f, gy_a = 0.0f;
