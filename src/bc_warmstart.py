@@ -860,10 +860,11 @@ def run_bc_warmstart(
         raise ValueError(
             f"teacher_fine_aim=True requires agent.num_aim_deltas >= {NUM_AIM_DELTAS_FINE}, got {agent_num_aim}"
         )
+    resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
     clone_callouts = bool(
         getattr(agent, "use_callout_head", False)
         and getattr(agent, "callout_head", None) is not None
-        and (int(rule_flags_or) & int(RULE_TEAM_COMMS)) != 0
+        and (resolved_rule_flags & int(RULE_TEAM_COMMS)) != 0
     )
     agent_num_callout = int(getattr(agent, "num_callout_acts", NUM_CALLOUT_ACTS))
     env = TactiSwarmVecEnv(
@@ -2292,6 +2293,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         | (int(RULE_SMOKE_CQB_LOS) if smoke_cqb_los_arg else 0)
         | (int(RULE_AMMO_CQB) if ammo_cqb_arg else 0)
         | (int(RULE_DYNAMIC_MOVEMENT) if dynamic_movement_arg else 0)
+        | (int(RULE_TEAM_COMMS) if team_comms_arg else 0)
     )
     rule_flags_clear = 0
     for bit in (
