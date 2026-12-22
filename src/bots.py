@@ -2818,6 +2818,8 @@ class ScriptedSquadBot:
         # Team Communication RFC v7 Slice K7: honest-view bot voice callouts (0..19) & state
         self.last_callouts: np.ndarray | None = None
         self._comms_prev_vis: np.ndarray | None = None
+        self._comms_sent_bomb: np.ndarray | None = None
+        self._comms_sent_not_here: np.ndarray | None = None
         self._comms_cd: np.ndarray | None = None
         self._comms_caller_cd: np.ndarray | None = None
         self._comms_last_time: np.ndarray | None = None
@@ -2932,6 +2934,8 @@ class ScriptedSquadBot:
         self.last_postures = None
         self.last_callouts = None
         self._comms_prev_vis = None
+        self._comms_sent_bomb = None
+        self._comms_sent_not_here = None
         self._comms_cd = None
         self._comms_caller_cd = None
         self._comms_last_time = None
@@ -3025,6 +3029,10 @@ class ScriptedSquadBot:
                     self._posture_last_time[done] = _FM1
             if self._comms_prev_vis is not None and self._comms_prev_vis.shape[0] == done.shape[0]:
                 self._comms_prev_vis[done] = False
+                if self._comms_sent_bomb is not None:
+                    self._comms_sent_bomb[done] = False
+                if self._comms_sent_not_here is not None:
+                    self._comms_sent_not_here[done] = False
                 if self._comms_cd is not None:
                     self._comms_cd[done] = 0
                 if self._comms_caller_cd is not None:
@@ -4655,8 +4663,15 @@ class ScriptedSquadBot:
             if (env_indices is not None and env_indices.size > 0)
             else max(self._n_envs, n)
         )
-        if self._comms_prev_vis is None or self._comms_prev_vis.shape != (buf_n, team_size):
+        if (
+            self._comms_prev_vis is None
+            or self._comms_sent_bomb is None
+            or self._comms_sent_not_here is None
+            or self._comms_prev_vis.shape != (buf_n, team_size)
+        ):
             self._comms_prev_vis = np.zeros((buf_n, team_size), dtype=bool)
+            self._comms_sent_bomb = np.zeros((buf_n, team_size), dtype=bool)
+            self._comms_sent_not_here = np.zeros((buf_n, team_size), dtype=bool)
             self._comms_cd = np.zeros((buf_n, team_size), dtype=np.int16)
             self._comms_caller_cd = np.zeros((buf_n, team_size), dtype=np.int16)
             self._comms_last_time = np.full((buf_n, team_size), _FM1, dtype=np.float32)
@@ -4665,6 +4680,8 @@ class ScriptedSquadBot:
             self._comms_cd is not None
             and self._comms_caller_cd is not None
             and self._comms_last_time is not None
+            and self._comms_sent_bomb is not None
+            and self._comms_sent_not_here is not None
         )
         rows = env_indices if env_indices is not None else np.arange(n, dtype=np.int64)
         cur_time = self_obs[..., OBS_TIME]
@@ -4785,30 +4802,42 @@ class ScriptedSquadBot:
         hp = self_obs[..., OBS_HP]
         any_armed_known = (self_obs[..., OBS_ARMED_A] > _F05) | (self_obs[..., OBS_ARMED_B] > _F05)
         bomb_armed_anywhere = self_obs[..., 68] > _F05
+        not_here_now = bomb_armed_anywhere & (~any_armed_known)
         net_busy = self_obs[..., 62] > _F05
         new_contact = enemy_vis.found & (~prev_vis)
+        sent_bomb = np.where(ep_rst | (~any_armed_known), False, self._comms_sent_bomb[rows])
+        sent_not_here = np.where(ep_rst | (~not_here_now), False, self._comms_sent_not_here[rows])
 
         def _can(kind: int) -> np.ndarray:
             if cm is None:
                 return comms_on
             return comms_on & (cm[..., kind] > 0)
 
-        def _pick(cond: np.ndarray, kind: int, set_cd: int = 50, *, urgent: bool = False) -> None:
-            elig = cond & (callouts == 0) & _can(kind)
+        def _pick(cond: np.ndarray, kind: int, set_cd: int = 50, *, urgent: bool = False) -> np.ndarray:
+            # Always gate on cd == 0 so urgent callouts override busy-net traffic without spamming every tick.
+            elig = cond & (callouts == 0) & (cd == 0) & _can(kind)
             if not urgent:
-                elig = elig & (cd == 0) & (~net_busy)
+                elig = elig & (~net_busy)
             if elig.any():
                 callouts[elig] = np.uint8(kind)
                 cd[elig] = np.int16(set_cd)
+            return elig
 
         if team == 1:
-            _pick(any_armed_known, CALLOUT_BOMB, set_cd=65, urgent=True)
-            _pick(bomb_armed_anywhere & (~any_armed_known), CALLOUT_NOT_HERE, set_cd=65, urgent=True)
-        _pick((s_new == ACT_UTIL) & (self_obs[..., OBS_SMOKES] > np.float32(0.75)), CALLOUT_UTIL_OUT, set_cd=45, urgent=True)
+            sent_bomb |= _pick(any_armed_known & (~sent_bomb), CALLOUT_BOMB, set_cd=65, urgent=True)
+            sent_not_here |= _pick(not_here_now & (~sent_not_here), CALLOUT_NOT_HERE, set_cd=65, urgent=True)
+        _pick(
+            (s_new == ACT_UTIL)
+            & (self_obs[..., OBS_SMOKES] > np.float32(0.75))
+            & (self_obs[..., OBS_SMOKE_CD] <= _F001),
+            CALLOUT_UTIL_OUT,
+            set_cd=45,
+            urgent=True,
+        )
         _pick(new_contact, CALLOUT_CONTACT, set_cd=65, urgent=False)
         _pick(comms_on, CALLOUT_ENEMY_DOWN, set_cd=55, urgent=False)
         _pick(hp < np.float32(0.40), CALLOUT_NEED_HEAL, set_cd=80, urgent=False)
-        _pick(comms_on, CALLOUT_YES, set_cd=40, urgent=True)
+        _pick(comms_on, CALLOUT_YES, set_cd=40, urgent=False)
 
         caller_ready = is_caller & (caller_cd == 0) & (callouts == 0) & (~net_busy)
         if caller_ready.any():
@@ -4836,6 +4865,8 @@ class ScriptedSquadBot:
                     cd[elig_hold] = np.int16(55)
 
         self._comms_prev_vis[rows] = enemy_vis.found & alive
+        self._comms_sent_bomb[rows] = sent_bomb & alive
+        self._comms_sent_not_here[rows] = sent_not_here & alive
         self._comms_cd[rows] = cd
         self._comms_caller_cd[rows] = caller_cd
         self._comms_last_time[rows] = cur_time
