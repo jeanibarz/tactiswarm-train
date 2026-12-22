@@ -4718,6 +4718,7 @@ class ScriptedSquadBot:
                 ks = np.flatnonzero(is_call[e_i, a_i])
                 if ks.size == 0:
                     continue
+                def_moving = (team == 1) and (int(move_dirs[e_i, a_i]) > 0)
                 best_k = -1
                 best_prio = 99
                 best_kind = 0
@@ -4726,6 +4727,16 @@ class ScriptedSquadBot:
                     tk = toks[e_i, a_i, int(k_i)]
                     kd = int(round(float(tk[12]) * 19.0))
                     fm = float(tk[18]) > 0.5
+                    # Preserve active defender routes/retakes: standing HOLD/ROTATE
+                    # and moving/stale CONTACT overrides break formation and FOV.
+                    if def_moving and kd in (CALLOUT_HOLD, CALLOUT_ROTATE):
+                        continue
+                    if (
+                        team == 1
+                        and kd == CALLOUT_CONTACT
+                        and (def_moving or (int(tk.shape[0]) > 22 and float(tk[22]) > 0.5))
+                    ):
+                        continue
                     if fm and kd in (CALLOUT_NEED_SMOKE, CALLOUT_NEED_FLASH, CALLOUT_COVER_ME):
                         pr = 0
                     elif kd in (CALLOUT_FALL_BACK, CALLOUT_GO, CALLOUT_HOLD, CALLOUT_ROTATE):
@@ -4788,7 +4799,12 @@ class ScriptedSquadBot:
                         if int(s_new[e_i, a_i]) == ACT_SPRINT:
                             s_new[e_i, a_i] = ACT_WALK
                 elif best_kind == CALLOUT_CONTACT:
-                    if not bool(enemy_vis.found[e_i, a_i]) and cdist > 1.0:
+                    can_look = (
+                        bool(free_to_obey[e_i, a_i])
+                        if team == 1
+                        else not bool(enemy_vis.found[e_i, a_i])
+                    )
+                    if can_look and cdist > 1.0:
                         a_new[e_i, a_i] = int(_select_aim_idx(np.float32(err), fine_aim=self.fine_aim))
 
         # ---- 2. TALK: emit honest callouts paced inside 15-30 calls/min ----
