@@ -409,6 +409,8 @@ class ActionEncoder(nn.Module):
 
     Post-LayerNorm ``keep_mask`` masking ensures tick-0 and episode-reset vectors stay
     identically ``0`` even after training pushes ``norm.bias`` away from zero.
+    Set ``use_norm=False`` for non-constant-norm action encodings (e.g. Era-3/4 barycentric
+    fine-aim or folded stance vectors) so closed-form isometric migration stays exact.
     """
 
     def __init__(
@@ -417,13 +419,17 @@ class ActionEncoder(nn.Module):
         action_embed_dim: int = CANONICAL_ACTION_DIM,
         *,
         eps: float = 1e-5,
+        use_norm: bool = True,
     ) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
         self.action_embed_dim = int(action_embed_dim)
+        self.use_norm = bool(use_norm)
         self.proj = nn.Linear(self.in_dim, self.action_embed_dim, bias=False)
         nn.init.orthogonal_(self.proj.weight, gain=1.0)
-        self.norm = nn.LayerNorm(self.action_embed_dim, eps=float(eps))
+        self.norm: nn.Module = (
+            nn.LayerNorm(self.action_embed_dim, eps=float(eps)) if self.use_norm else nn.Identity()
+        )
 
     def forward(
         self,
@@ -1691,6 +1697,7 @@ class GameAdapter(nn.Module):
         self.action_encoder = ActionEncoder(
             spec.action_dim,
             action_embed_dim=world_core.action_embed_dim,
+            use_norm=bool(spec.extra_config.get("action_encoder_norm", True)),
         )
 
         use_macro = bool(spec.use_macro_context and world_core.use_macro_mingru)
@@ -1970,6 +1977,7 @@ class MultiGameWorldModel(nn.Module):
                 "use_callout_head": use_callout_head,
                 "num_callout_acts": int(getattr(agent, "num_callout_acts", 20)),
                 "comms_trained": bool(getattr(agent, "comms_trained", False)),
+                "action_encoder_norm": bool(getattr(agent, "action_encoder_norm", True)),
                 "extra_actor_dim": extra_actor_dim,
             },
         )
@@ -2073,6 +2081,7 @@ class MultiGameWorldModel(nn.Module):
             use_macro_radio=wc.use_macro_radio,
             use_world_core=True,
             action_embed_dim=wc.action_embed_dim,
+            action_encoder_norm=bool(ec.get("action_encoder_norm", True)),
             clock_ratio=adapter.spec.clock_ratio,
             use_visual_cross_attn=bool(ec.get("use_visual_cross_attn", False)),
             use_audio_stem=bool(ec.get("use_audio_stem", False)),

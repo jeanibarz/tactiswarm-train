@@ -2680,6 +2680,7 @@ class TactiSwarmAgent(nn.Module):
         use_macro_radio: bool = False,
         use_world_core: bool = False,
         action_embed_dim: int = CANONICAL_ACTION_DIM,
+        action_encoder_norm: bool = True,
         clock_ratio: float = 1.0,
         use_visual_cross_attn: bool = False,
         use_audio_stem: bool = False,
@@ -2773,6 +2774,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_macro_radio = bool(use_macro_radio)
         self.use_world_core = bool(use_world_core)
         self.action_embed_dim = int(action_embed_dim)
+        self.action_encoder_norm = bool(action_encoder_norm)
         self.clock_ratio = float(clock_ratio)
         self.use_audio_stem = bool(use_audio_stem)
         self.use_pixel_stem = bool(use_pixel_stem)
@@ -2852,6 +2854,7 @@ class TactiSwarmAgent(nn.Module):
             self.action_encoder: ActionEncoder | None = ActionEncoder(
                 ACTION_OH_DIM,
                 action_embed_dim=self.action_embed_dim,
+                use_norm=self.action_encoder_norm,
             )
 
             # Tier 2: Universal clock-aware game-agnostic WorldCore.
@@ -5682,6 +5685,7 @@ class TactiSwarmAgent(nn.Module):
             "use_macro_radio": self.use_macro_radio,
             "use_world_core": self.use_world_core,
             "action_embed_dim": self.action_embed_dim,
+            "action_encoder_norm": self.action_encoder_norm,
             "clock_ratio": self.clock_ratio,
             "use_visual_cross_attn": self.use_visual_cross_attn,
             "use_audio_stem": self.use_audio_stem,
@@ -6572,6 +6576,7 @@ def upgrade_agent_checkpoint(
         "use_macro_manager",
         "use_macro_radio",
         "use_world_core",
+        "action_encoder_norm",
         "use_visual_cross_attn",
         "use_audio_stem",
         "use_pixel_stem",
@@ -6608,6 +6613,11 @@ def upgrade_agent_checkpoint(
         raise ValueError(
             f"Cannot change action_embed_dim during upgrade "
             f"(src={src_cfg['action_embed_dim']}, target={dst_cfg['action_embed_dim']})"
+        )
+    if bool(src_cfg["use_world_core"]) and dst_cfg["action_encoder_norm"] != src_cfg["action_encoder_norm"]:
+        raise ValueError(
+            f"Cannot change action_encoder_norm during upgrade "
+            f"(src={src_cfg['action_encoder_norm']}, target={dst_cfg['action_encoder_norm']})"
         )
 
     # Validate invariant backbone dimensions.
@@ -7238,6 +7248,7 @@ def build_agent_from_payload(
         "use_macro_radio",
         "use_world_core",
         "action_embed_dim",
+        "action_encoder_norm",
         "clock_ratio",
         "use_visual_cross_attn",
         "use_audio_stem",

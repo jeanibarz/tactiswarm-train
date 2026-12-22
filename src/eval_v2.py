@@ -11548,7 +11548,8 @@ def _world_core_param_delta(cpu_agent: TactiSwarmAgent) -> int:
     ``A = ACTION_OH_DIM``, 21). Its modular stem bank (proprio + ray + rule + base bias + norm)
     has exactly the legacy ``self_encoder`` + ``ray_encoder`` count, so it adds nothing. What differs:
 
-    - ``ActionEncoder``: bias-free ``Linear(A, E)`` + ``LayerNorm(E)`` (new; 736 at defaults).
+    - ``ActionEncoder``: bias-free ``Linear(A, E)`` + optional ``LayerNorm(E)`` (new; 736 at
+      defaults, 672 when ``action_encoder_norm=False`` for norm-free Era-3/4 WorldCore migrations).
     - ``phys_mingru`` / ``social_mingru``: input ``2 * d_model + E`` instead of ``2 * d_model + A``;
       each ``MinGRUCell`` projects to ``2 * hidden`` (+1,760 at defaults).
     - ``jepa_dyn``: ``dyn_fc1`` input ``d_model + E`` instead of ``d_model + A`` (+1,760); gone
@@ -11563,7 +11564,9 @@ def _world_core_param_delta(cpu_agent: TactiSwarmAgent) -> int:
     e_dim = int(cpu_agent.action_embed_dim)
     a_dim = int(ACTION_OH_DIM)
     widen = e_dim - a_dim
-    total = a_dim * e_dim + 2 * e_dim  # ActionEncoder proj (no bias) + LayerNorm
+    total = a_dim * e_dim  # ActionEncoder proj (no bias)
+    if bool(getattr(cpu_agent, "action_encoder_norm", True)):
+        total += 2 * e_dim  # ActionEncoder LayerNorm
     total += widen * 2 * (int(cpu_agent.phys_dim) + int(cpu_agent.social_dim))  # MinGRU proj inputs
     if not bool(getattr(cpu_agent, "strip_jepa_dyn", False)):
         total += widen * int(cpu_agent.dyn_hidden)  # jepa_dyn.dyn_fc1 input
