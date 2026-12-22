@@ -961,7 +961,7 @@ TS_HD TS_NOINLINE static void generate_map_5_depot(TSEnv *env, TSMapSpawns *sp) 
         ts_place_crate(tiles, 24, 21, 28, 22);
         ts_place_crate(tiles, 31, 35, 35, 36);
     } else {
-        ts_place_crate(tiles, 32, 21, 36, 22);
+        ts_place_crate(tiles, 26, 21, 30, 22); /* Blocks NW->CT diagonal SpLOS on flip=1 (#824) */
         ts_place_crate(tiles, 25, 35, 29, 36);
     }
     ts_low_hline(tiles, 46, 50, 35);           /* A-Site jersey rail */
