@@ -82,13 +82,11 @@ from sim.contract import (
     NUM_STANCE_ACTS,
     NUM_STANCE_ACTS_CQB,
     NUM_STANCE_ACTS_DYN,
-    NUM_SUBGOAL_REGIONS,
     NUM_TOTAL_MAPS,
     OBS_POS_SCALE,
     POSTURE_ACT_CROUCH,
     POSTURE_ACT_PRONE,
     RAY_FEAT_DIM,
-    REGION_STATIC_DIM,
     REW_ANTI_STALL,
     REW_COMBAT,
     REW_SITE_PROG,
@@ -155,19 +153,13 @@ from src.macro import (
     MacroAuxSiteHead,
     MacroRadioBusState,
     MacroRadioChannel,
-    REGION_TOTAL_FEAT_DIM,
     SPATIAL_MEM_CELLS,
     SPATIAL_MEM_DIM,
-    SUBGOAL_COMPASS_DIM,
-    SUBGOAL_DECISION_INTERVAL,
-    SUBGOAL_NUM_REGIONS,
     compute_macro_aux_loss,
     compute_macro_triggers,
     compute_option_potential_torch,
     compute_option_shaping,
     compute_option_shaping_torch,
-    compute_subgoal_shaping_torch,
-    query_subgoal_compass_torch,
 )
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, evaluate_matchup
 from src.model import (
@@ -3259,7 +3251,6 @@ def run_fine_aim_alignment(
     use_vis = bool(getattr(agent, "use_pixel_stem", False))
     use_slam = bool(getattr(agent, "use_slam_obs", False))
     use_smem = bool(getattr(agent, "use_spatial_mem", False))
-    use_sg = bool(getattr(agent, "use_subgoal_hierarchy", False))
     use_macro_mg = bool(getattr(agent, "use_macro_mingru", False))
     use_macro_mgr = bool(getattr(agent, "use_macro_manager", False))
     use_macro_rad = bool(getattr(agent, "use_macro_radio", False))
@@ -3400,11 +3391,6 @@ def run_fine_aim_alignment(
                 if use_smem
                 else None
             )
-            c_sgc = (
-                torch.empty((cur_t, n_streams_align, SUBGOAL_COMPASS_DIM), device=device, dtype=torch.float32)
-                if use_sg
-                else None
-            )
             c_z_phys = torch.empty((cur_t, n_streams_align, agent.phys_dim), device=device, dtype=torch.float32)
             c_z_team = torch.empty((cur_t, n_streams_align, agent.team_dim), device=device, dtype=torch.float32)
             c_z_opp = torch.empty((cur_t, n_streams_align, agent.opp_dim), device=device, dtype=torch.float32)
@@ -3468,16 +3454,6 @@ def run_fine_aim_alignment(
                         if (use_slam and obs.slam_obs is not None)
                         else None
                     )
-                    rbfs_t = (
-                        _to_dev_env(obs.region_bfs, torch.uint8)
-                        if (use_sg and obs.region_bfs is not None)
-                        else None
-                    )
-                    rfeats_t = (
-                        _to_dev_env(obs.region_static_feats, torch.float32)
-                        if (use_sg and obs.region_static_feats is not None)
-                        else None
-                    )
                     if c_env_dims is not None:
                         if getattr(obs, "env_dims", None) is not None:
                             ed_e = _to_dev_env(obs.env_dims, torch.float32)
@@ -3509,8 +3485,6 @@ def run_fine_aim_alignment(
                         audio_obs=aud_t,
                         vis_obs=vis_t,
                         slam_obs=slam_t,
-                        region_bfs=rbfs_t,
-                        region_static_feats=rfeats_t,
                         team_size=ts,
                         return_log_prob=False,
                         env_dims=ed_t,
@@ -3546,9 +3520,6 @@ def run_fine_aim_alignment(
                     if c_smem is not None:
                         sm_out = out.get("spatial_mem")
                         c_smem[t] = sm_out.float() if sm_out is not None else 0.0
-                    if c_sgc is not None:
-                        sgc_out = out.get("subgoal_compass")
-                        c_sgc[t] = sgc_out.float() if sgc_out is not None else 0.0
                     c_z_phys[t] = out["z_phys"].float()
                     c_z_team[t] = out["z_team"].float()
                     c_z_opp[t] = out["z_opp"].float()
@@ -3604,7 +3575,6 @@ def run_fine_aim_alignment(
             f_slam = c_slam.reshape(tb, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS) if c_slam is not None else None
             f_env_dims = c_env_dims.reshape(tb) if c_env_dims is not None else None
             f_smem = c_smem.reshape(tb, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM) if c_smem is not None else None
-            f_sgc = c_sgc.reshape(tb, SUBGOAL_COMPASS_DIM) if c_sgc is not None else None
             f_z_phys = c_z_phys.reshape(tb, agent.phys_dim)
             f_z_team = c_z_team.reshape(tb, agent.team_dim)
             f_z_opp = c_z_opp.reshape(tb, agent.opp_dim)
@@ -3639,7 +3609,6 @@ def run_fine_aim_alignment(
                     slam_mb = f_slam.index_select(0, idx) if f_slam is not None else None
                     env_dims_mb = f_env_dims.index_select(0, idx) if f_env_dims is not None else None
                     smem_mb = f_smem.index_select(0, idx) if f_smem is not None else None
-                    sgc_mb = f_sgc.index_select(0, idx) if f_sgc is not None else None
                     zp_mb = f_z_phys.index_select(0, idx)
                     zt_mb = f_z_team.index_select(0, idx)
                     zo_mb = f_z_opp.index_select(0, idx)
@@ -3679,7 +3648,6 @@ def run_fine_aim_alignment(
                         macro_radio_vec=mrv_mb,
                         slam_obs=slam_mb,
                         spatial_mem=smem_mb,
-                        subgoal_compass=sgc_mb,
                         prev_act=pa_mb,
                         env_dims=env_dims_mb,
                     )
@@ -3852,7 +3820,6 @@ class _EvalVecEnvAdapter:
         include_audio_obs: bool = False,
         include_vis_obs: bool = False,
         include_slam_obs: bool = False,
-        include_region_bfs: bool = False,
         rule_flags_or: int = 0,
         rule_flags_clear: int = 0,
         max_ticks: int | None = None,
@@ -3891,7 +3858,6 @@ class _EvalVecEnvAdapter:
             include_audio_obs=include_audio_obs,
             include_vis_obs=include_vis_obs,
             include_slam_obs=include_slam_obs,
-            include_region_bfs=include_region_bfs,
             vis_refresh_stride=vis_refresh_stride,
         )
         self.n_envs = self._env.n_envs
@@ -4577,7 +4543,6 @@ class _CompiledEvalRunner:
         self.use_slam_obs = bool(getattr(agent, "use_slam_obs", False))
         self.use_spatial_mem = bool(getattr(agent, "use_spatial_mem", False))
         self.need_env_dims = bool(self.use_slam_obs or self.use_spatial_mem)
-        self.use_subgoal_hierarchy = bool(getattr(agent, "use_subgoal_hierarchy", False))
         self.need_rc_phys = bool(self.use_vq_radio or self.use_macro_radio)
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
         self.amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else nullcontext()
@@ -4654,29 +4619,6 @@ class _CompiledEvalRunner:
             self.pin_env_dims_np = None
             self.gpu_env_dims = None
         self._env_dims_dirty = True
-        if self.use_subgoal_hierarchy:
-            self.pin_rbfs: torch.Tensor | None = torch.empty(
-                (n_envs, NUM_SUBGOAL_REGIONS, MAP_H, MAP_W), dtype=torch.uint8, pin_memory=True
-            )
-            self.pin_rbfs_np: np.ndarray | None = self.pin_rbfs.numpy()
-            self.gpu_rbfs: torch.Tensor | None = torch.full(
-                (n_envs, NUM_SUBGOAL_REGIONS, MAP_H, MAP_W), BFS_UNREACHABLE, dtype=torch.uint8, device=device
-            )
-            self.pin_rfeats: torch.Tensor | None = torch.empty(
-                (n_envs, NUM_SUBGOAL_REGIONS, REGION_STATIC_DIM), dtype=torch.float32, pin_memory=True
-            )
-            self.pin_rfeats_np: np.ndarray | None = self.pin_rfeats.numpy()
-            self.gpu_rfeats: torch.Tensor | None = torch.zeros(
-                (n_envs, NUM_SUBGOAL_REGIONS, REGION_STATIC_DIM), dtype=torch.float32, device=device
-            )
-        else:
-            self.pin_rbfs = None
-            self.pin_rbfs_np = None
-            self.gpu_rbfs = None
-            self.pin_rfeats = None
-            self.pin_rfeats_np = None
-            self.gpu_rfeats = None
-        self._rbfs_dirty = True
 
         st0 = agent.init_state(n_streams, device=device)
         self.state_bufs = (st0, _clone_agent_state(st0))
@@ -4704,7 +4646,6 @@ class _CompiledEvalRunner:
         use_slam_obs_static = self.use_slam_obs
         use_spatial_mem_static = self.use_spatial_mem
         need_env_dims_static = self.need_env_dims
-        use_subgoal_static = self.use_subgoal_hierarchy
 
         def _step_unified(
             so_t: torch.Tensor,
@@ -4720,8 +4661,6 @@ class _CompiledEvalRunner:
             has_prev: torch.Tensor,
             nav_t: torch.Tensor | None,
             slam_u8_t: torch.Tensor | None,
-            rbfs_t: torch.Tensor | None,
-            rfeats_t: torch.Tensor | None,
             r_prev_emb: torch.Tensor | None,
             r_prev_id: torch.Tensor | None,
             r_prev_xy: torch.Tensor | None,
@@ -4741,10 +4680,6 @@ class _CompiledEvalRunner:
             mr_timer: torch.Tensor | None,
             mr_has_prev: torch.Tensor | None,
             h_spatial_mem: torch.Tensor | None,
-            subgoal_id: torch.Tensor | None,
-            subgoal_tick: torch.Tensor | None,
-            subgoal_valid: torch.Tensor | None,
-            subgoal_prev_armed: torch.Tensor | None,
             env_dims_env_t: torch.Tensor | None,
         ) -> tuple[torch.Tensor, ...]:
             rc_t = rc_env_t.unsqueeze(1).expand(n_envs, ts, RULE_CARD_DIM).reshape(n_streams, RULE_CARD_DIM)
@@ -4760,10 +4695,6 @@ class _CompiledEvalRunner:
                 macro_prev_armed=macro_prev_armed if use_macro_manager_static else None,
                 macro_prev_alive=macro_prev_alive if use_macro_manager_static else None,
                 h_spatial_mem=h_spatial_mem if use_spatial_mem_static else None,
-                subgoal_id=subgoal_id if use_subgoal_static else None,
-                subgoal_tick=subgoal_tick if use_subgoal_static else None,
-                subgoal_valid=subgoal_valid if use_subgoal_static else None,
-                subgoal_prev_armed=subgoal_prev_armed if use_subgoal_static else None,
             )
             so_3d = so_t.view(n_envs, ts, SELF_OBS_DIM)
             rx_xy = so_3d[..., :2] * float(OBS_POS_SCALE)
@@ -4838,9 +4769,6 @@ class _CompiledEvalRunner:
                     macro_radio_mask=mr_mask,
                     team_size=ts,
                     slam_obs=slam_f,
-                    region_bfs=rbfs_t if use_subgoal_static else None,
-                    region_static_feats=rfeats_t if use_subgoal_static else None,
-                    return_subgoal_extras=False,
                     env_dims=env_dims_s,
                 )
                 adv_bus = (
@@ -4919,21 +4847,12 @@ class _CompiledEvalRunner:
             if use_spatial_mem_static:
                 assert ns.h_spatial_mem is not None
                 res.append(ns.h_spatial_mem.float())
-            if use_subgoal_static:
-                assert (
-                    ns.subgoal_id is not None
-                    and ns.subgoal_tick is not None
-                    and ns.subgoal_valid is not None
-                    and ns.subgoal_prev_armed is not None
-                )
-                res.extend([ns.subgoal_id, ns.subgoal_tick, ns.subgoal_valid, ns.subgoal_prev_armed])
             return tuple(res)
 
         self._step_fn = torch.compile(_step_unified, mode=compile_mode)
 
     def reset(self) -> None:
         self.parity = 0
-        self._rbfs_dirty = True
         self._env_dims_dirty = True
         for st in self.state_bufs:
             for f in dataclass_fields(st):
@@ -4961,7 +4880,6 @@ class _CompiledEvalRunner:
     def reset_envs(self, reset_mask: np.ndarray) -> None:
         if not np.any(reset_mask):
             return
-        self._rbfs_dirty = True
         self._env_dims_dirty = True
         st = self.state_bufs[self.parity]
         done_streams = torch.from_numpy(np.repeat(reset_mask, self.team_size)).to(self.device)
@@ -5013,23 +4931,6 @@ class _CompiledEvalRunner:
                 )
             self.gpu_slam.copy_(self.pin_slam, non_blocking=True)
         if (
-            self.use_subgoal_hierarchy
-            and self._rbfs_dirty
-            and self.pin_rbfs_np is not None
-            and self.pin_rbfs is not None
-            and self.gpu_rbfs is not None
-            and self.pin_rfeats_np is not None
-            and self.pin_rfeats is not None
-            and self.gpu_rfeats is not None
-            and obs.region_bfs is not None
-            and obs.region_static_feats is not None
-        ):
-            np.copyto(self.pin_rbfs_np, obs.region_bfs)
-            np.copyto(self.pin_rfeats_np, obs.region_static_feats)
-            self.gpu_rbfs.copy_(self.pin_rbfs, non_blocking=True)
-            self.gpu_rfeats.copy_(self.pin_rfeats, non_blocking=True)
-            self._rbfs_dirty = False
-        if (
             self.need_env_dims
             and self._env_dims_dirty
             and self.pin_env_dims_np is not None
@@ -5072,8 +4973,6 @@ class _CompiledEvalRunner:
             cur_st.has_prev,
             self.gpu_nav,
             self.gpu_slam,
-            self.gpu_rbfs,
-            self.gpu_rfeats,
             cur_b.prev_emb if cur_b is not None else None,
             cur_b.prev_id if cur_b is not None else None,
             cur_b.prev_xy if cur_b is not None else None,
@@ -5093,10 +4992,6 @@ class _CompiledEvalRunner:
             cur_mb.timer if cur_mb is not None else None,
             cur_mb.has_prev if cur_mb is not None else None,
             cur_st.h_spatial_mem,
-            cur_st.subgoal_id,
-            cur_st.subgoal_tick,
-            cur_st.subgoal_valid,
-            cur_st.subgoal_prev_armed,
             self.gpu_env_dims,
         )
         idx = 0
@@ -5136,17 +5031,6 @@ class _CompiledEvalRunner:
             dst_mb.has_prev.copy_(step_out[idx]); idx += 1
         if self.use_spatial_mem and dst_st.h_spatial_mem is not None:
             dst_st.h_spatial_mem.copy_(step_out[idx]); idx += 1
-        if self.use_subgoal_hierarchy:
-            assert (
-                dst_st.subgoal_id is not None
-                and dst_st.subgoal_tick is not None
-                and dst_st.subgoal_valid is not None
-                and dst_st.subgoal_prev_armed is not None
-            )
-            dst_st.subgoal_id.copy_(step_out[idx]); idx += 1
-            dst_st.subgoal_tick.copy_(step_out[idx]); idx += 1
-            dst_st.subgoal_valid.copy_(step_out[idx]); idx += 1
-            dst_st.subgoal_prev_armed.copy_(step_out[idx]); idx += 1
         self.parity = nxt_parity
         self.pin_acts.copy_(acts_t, non_blocking=False)
         return self.pin_acts_np
@@ -5185,7 +5069,6 @@ def run_eval_suite(
         include_audio_obs=bool(getattr(agent, "use_audio_stem", False)),
         include_vis_obs=bool(getattr(agent, "use_pixel_stem", False)),
         include_slam_obs=bool(getattr(agent, "use_slam_obs", False)),
-        include_region_bfs=bool(getattr(agent, "use_subgoal_hierarchy", False)),
         rule_flags_or=rule_flags_or,
         rule_flags_clear=rule_flags_clear,
         max_ticks=max_ticks,
@@ -5839,7 +5722,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.10,
         help="VQ commitment/codebook loss weight for --use-macro-radio",
     )
-    # Phase R4: Honest-View SLAM Actor Encoder, Spatial Grid Memory, 4x4 Subgoal Hierarchy & Critic Macro Conditioning
+    # Phase R4: Honest-View SLAM Actor Encoder, Spatial Grid Memory & Critic Macro Conditioning
     p.add_argument(
         "--use-slam-obs",
         action="store_true",
@@ -5857,47 +5740,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Gradient scale from SpatialWorldModelHead auxiliary losses into SpatialGridMemory (default: 0.75)",
     )
     p.add_argument(
-        "--use-subgoal-hierarchy",
-        action="store_true",
-        help="Phase R4: enable D4-equivariant 4x4 geometry-derived SubgoalManager + egocentric geodesic compass skip (mutually exclusive with --use-macro-manager)",
-    )
-    p.add_argument(
-        "--subgoal-interval",
-        type=int,
-        default=SUBGOAL_DECISION_INTERVAL,
-        help="Staggered agent-level subgoal decision interval in ticks (default: 20)",
-    )
-    p.add_argument(
-        "--subgoal-shape-coef",
-        type=float,
-        default=0.05,
-        help="Switch-safe geodesic PBRS subgoal shaping weight (Phi(terminal)=0; default: 0.05)",
-    )
-    p.add_argument(
-        "--subgoal-switch-cost",
-        type=float,
-        default=0.02,
-        help="Switching deliberation penalty paid on subgoal region changes in GPUEpisodeMacroBuffer (default: 0.02)",
-    )
-    p.add_argument(
-        "--subgoal-diversity-coef",
-        type=float,
-        default=0.05,
-        help="Marginal region diversity hinge penalty coefficient for SubgoalManager (default: 0.05)",
-    )
-    p.add_argument(
-        "--subgoal-min-eff-regions",
-        type=float,
-        default=4.0,
-        help="Minimum effective regions exp(H(p_bar)) target for SubgoalManager diversity hinge (default: 4.0)",
-    )
-    p.add_argument(
-        "--subgoal-ppo-coef",
-        type=float,
-        default=1.0,
-        help="Loss weight for SMDP SubgoalManager PPO update (default: 1.0)",
-    )
-    p.add_argument(
         "--macro-mingru-grad-scale",
         type=float,
         default=0.25,
@@ -5907,7 +5749,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-critic-macro",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Condition CTDECritic on detached macro_ctx (default: auto-enabled when macro_mingru, macro_manager, or subgoal_hierarchy is active)",
+        help="Condition CTDECritic on detached macro_ctx (default: auto-enabled when macro_mingru or macro_manager is active)",
     )
     p.add_argument(
         "--use-jepa",
@@ -7370,16 +7212,13 @@ def clip_disjoint_grad_norms_(
 def collect_r4_unbraked_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
     """Collect new Phase R4 / macro parameters that must stay unbraked under KL-adaptive LR.
 
-    Includes ``slam_encoder``, ``spatial_mem``, ``subgoal_manager``, ``subgoal_compass_skip``,
-    ``macro_manager``, and ``macro_mingru`` (including WorldCore's ``world_core.macro_mingru``)
-    so continual fine-tuning from an R3 policy trains spatial memory & hierarchy briskly without
-    destabilizing the R3 policy trunk.
+    Includes ``slam_encoder``, ``spatial_mem``, ``macro_manager``, and ``macro_mingru``
+    (including WorldCore's ``world_core.macro_mingru``) so continual fine-tuning from an R3
+    policy trains spatial memory & macro modules briskly without destabilizing the R3 policy trunk.
     """
     mods: list[nn.Module | None] = [
         getattr(agent, "slam_encoder", None),
         getattr(agent, "spatial_mem", None),
-        getattr(agent, "subgoal_manager", None),
-        getattr(agent, "subgoal_compass_skip", None),
         getattr(agent, "macro_manager", None),
         getattr(agent, "macro_mingru", None),
     ]
@@ -7481,13 +7320,9 @@ def _build_macro_ctx_tensor(
     *,
     z_macro: torch.Tensor | None,
     macro_option: torch.Tensor | None,
-    subgoal_id: torch.Tensor | None,
-    subgoal_valid: torch.Tensor | None,
-    subgoal_compass: torch.Tensor | None,
     use_macro_mingru: bool,
     macro_dim: int,
     use_macro_manager: bool,
-    use_subgoal_hierarchy: bool,
     lead_shape: tuple[int, ...],
     device: torch.device,
 ) -> torch.Tensor:
@@ -7505,20 +7340,8 @@ def _build_macro_ctx_tensor(
             )
         else:
             parts.append(torch.zeros((*lead_shape, MACRO_NUM_OPTIONS), dtype=torch.float32, device=device))
-    if use_subgoal_hierarchy:
-        if subgoal_id is not None:
-            sg_oh = F.one_hot(
-                subgoal_id.long().clamp(0, SUBGOAL_NUM_REGIONS - 1), SUBGOAL_NUM_REGIONS
-            ).to(torch.float32)
-            if subgoal_valid is not None:
-                sg_oh = sg_oh * subgoal_valid.bool().to(torch.float32).unsqueeze(-1)
-            parts.append(sg_oh)
-        else:
-            parts.append(torch.zeros((*lead_shape, SUBGOAL_NUM_REGIONS), dtype=torch.float32, device=device))
-        if subgoal_compass is not None:
-            parts.append(subgoal_compass.detach().float())
-        else:
-            parts.append(torch.zeros((*lead_shape, SUBGOAL_COMPASS_DIM), dtype=torch.float32, device=device))
+    if not parts:
+        return torch.zeros((*lead_shape, 0), dtype=torch.float32, device=device)
     if len(parts) == 1:
         return parts[0]
     return torch.cat(parts, dim=-1)
@@ -8035,31 +7858,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_slam_obs_arg = bool(getattr(args, "use_slam_obs", False))
         use_spatial_mem_arg = bool(getattr(args, "use_spatial_mem", False))
         swm_mem_grad_scale_f = float(getattr(args, "swm_mem_grad_scale", 0.75))
-        use_subgoal_hierarchy_arg = bool(getattr(args, "use_subgoal_hierarchy", False))
-        subgoal_interval_arg = int(getattr(args, "subgoal_interval", SUBGOAL_DECISION_INTERVAL))
-        subgoal_shape_coef = float(getattr(args, "subgoal_shape_coef", 0.05))
-        subgoal_switch_cost = float(getattr(args, "subgoal_switch_cost", 0.02))
-        subgoal_diversity_coef = float(getattr(args, "subgoal_diversity_coef", 0.05))
-        subgoal_min_eff_regions = float(getattr(args, "subgoal_min_eff_regions", 4.0))
-        subgoal_ppo_coef = float(getattr(args, "subgoal_ppo_coef", 1.0))
         macro_mingru_grad_scale = float(getattr(args, "macro_mingru_grad_scale", 0.25))
         raw_use_critic_macro = getattr(args, "use_critic_macro", None)
-        if use_subgoal_hierarchy_arg and use_macro_manager_arg:
-            raise ValueError("--use-subgoal-hierarchy and --use-macro-manager are mutually exclusive")
-        if subgoal_interval_arg < 1:
-            raise ValueError(f"--subgoal-interval must be >= 1, got {subgoal_interval_arg}")
         if not math.isfinite(swm_mem_grad_scale_f) or swm_mem_grad_scale_f < 0.0:
             raise ValueError(f"--swm-mem-grad-scale must be finite and >= 0, got {swm_mem_grad_scale_f}")
-        if not math.isfinite(subgoal_shape_coef) or subgoal_shape_coef < 0.0:
-            raise ValueError(f"--subgoal-shape-coef must be finite and >= 0, got {subgoal_shape_coef}")
-        if not math.isfinite(subgoal_switch_cost) or subgoal_switch_cost < 0.0:
-            raise ValueError(f"--subgoal-switch-cost must be finite and >= 0, got {subgoal_switch_cost}")
-        if not math.isfinite(subgoal_diversity_coef) or subgoal_diversity_coef < 0.0:
-            raise ValueError(f"--subgoal-diversity-coef must be finite and >= 0, got {subgoal_diversity_coef}")
-        if not math.isfinite(subgoal_min_eff_regions) or subgoal_min_eff_regions < 1.0:
-            raise ValueError(f"--subgoal-min-eff-regions must be finite and >= 1.0, got {subgoal_min_eff_regions}")
-        if not math.isfinite(subgoal_ppo_coef) or subgoal_ppo_coef < 0.0:
-            raise ValueError(f"--subgoal-ppo-coef must be finite and >= 0, got {subgoal_ppo_coef}")
         if not math.isfinite(macro_mingru_grad_scale) or macro_mingru_grad_scale < 0.0:
             raise ValueError(f"--macro-mingru-grad-scale must be finite and >= 0, got {macro_mingru_grad_scale}")
         use_audio_stem_arg = bool(getattr(args, "use_audio_stem", False))
@@ -8154,7 +7956,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         raw_allow_arch_upg = getattr(args, "allow_arch_upgrade", None)
         newly_added_vq_radio = False
         newly_added_macro_manager = False
-        newly_added_subgoal_hierarchy = False
         upgraded_fine_aim_from_legacy = False
         upgraded_cqb_stance_from_legacy = False
         upgraded_stance_src_num = int(NUM_STANCE_ACTS)
@@ -8164,14 +7965,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         def _compute_critic_macro_dim(ag: TactiSwarmAgent) -> tuple[bool, int]:
             mm_on = bool(getattr(ag, "use_macro_mingru", False))
             mgr_on = bool(getattr(ag, "use_macro_manager", False))
-            sg_on = bool(getattr(ag, "use_subgoal_hierarchy", False))
-            use_cm = (mm_on or mgr_on or sg_on) if raw_use_critic_macro is None else bool(raw_use_critic_macro)
+            use_cm = (mm_on or mgr_on) if raw_use_critic_macro is None else bool(raw_use_critic_macro)
             if not use_cm:
                 return False, 0
             dim = (
                 (int(getattr(ag, "macro_dim", 32)) if mm_on else 0)
                 + (MACRO_NUM_OPTIONS if mgr_on else 0)
-                + ((SUBGOAL_NUM_REGIONS + SUBGOAL_COMPASS_DIM) if sg_on else 0)
             )
             return dim > 0, dim
 
@@ -8257,14 +8056,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_macro_radio": bool(getattr(agent, "use_macro_radio", False) or use_macro_radio_arg),
                     "use_slam_obs": bool(getattr(agent, "use_slam_obs", False) or use_slam_obs_arg),
                     "use_spatial_mem": bool(getattr(agent, "use_spatial_mem", False) or use_spatial_mem_arg),
-                    "use_subgoal_hierarchy": bool(
-                        getattr(agent, "use_subgoal_hierarchy", False) or use_subgoal_hierarchy_arg
-                    ),
-                    "subgoal_interval": (
-                        subgoal_interval_arg
-                        if (use_subgoal_hierarchy_arg or subgoal_interval_arg != SUBGOAL_DECISION_INTERVAL)
-                        else int(getattr(agent, "subgoal_interval", SUBGOAL_DECISION_INTERVAL))
-                    ),
                     "use_voice_film": bool(agent.use_voice_film or use_voice_film_arg),
                     "use_stance_mask": bool(getattr(agent, "use_stance_mask", False) or use_stance_mask_arg),
                     "use_move_mask": bool(getattr(agent, "use_move_mask", False) or use_move_mask_arg),
@@ -8287,7 +8078,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     arch_upgraded_on_resume = True
                     newly_added_vq_radio = "use_vq_radio" in upg_rep["added_modules"]
                     newly_added_macro_manager = "use_macro_manager" in upg_rep["added_modules"]
-                    newly_added_subgoal_hierarchy = "use_subgoal_hierarchy" in upg_rep["added_modules"]
                     if prev_num_aim_deltas < int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)):
                         upgraded_fine_aim_from_legacy = True
                     if prev_num_stance_acts < int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)):
@@ -8380,11 +8170,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_spatial_mem_arg and not bool(getattr(agent, "use_spatial_mem", False)):
                     raise ValueError(
                         "--resume with --use-spatial-mem requires a checkpoint with use_spatial_mem=True "
-                        "(or pass --allow-arch-upgrade)"
-                    )
-                if use_subgoal_hierarchy_arg and not bool(getattr(agent, "use_subgoal_hierarchy", False)):
-                    raise ValueError(
-                        "--resume with --use-subgoal-hierarchy requires a checkpoint with use_subgoal_hierarchy=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_audio_stem_arg and not bool(getattr(agent, "use_audio_stem", False)):
@@ -8552,14 +8337,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_macro_radio": bool(getattr(agent, "use_macro_radio", False) or use_macro_radio_arg),
                     "use_slam_obs": bool(getattr(agent, "use_slam_obs", False) or use_slam_obs_arg),
                     "use_spatial_mem": bool(getattr(agent, "use_spatial_mem", False) or use_spatial_mem_arg),
-                    "use_subgoal_hierarchy": bool(
-                        getattr(agent, "use_subgoal_hierarchy", False) or use_subgoal_hierarchy_arg
-                    ),
-                    "subgoal_interval": (
-                        subgoal_interval_arg
-                        if (use_subgoal_hierarchy_arg or subgoal_interval_arg != SUBGOAL_DECISION_INTERVAL)
-                        else int(getattr(agent, "subgoal_interval", SUBGOAL_DECISION_INTERVAL))
-                    ),
                     "use_voice_film": bool(agent.use_voice_film or use_voice_film_arg),
                     "use_stance_mask": bool(getattr(agent, "use_stance_mask", False) or use_stance_mask_arg),
                     "use_move_mask": bool(getattr(agent, "use_move_mask", False) or use_move_mask_arg),
@@ -8581,7 +8358,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if bool(upg_rep["upgraded"]):
                     newly_added_vq_radio = "use_vq_radio" in upg_rep["added_modules"]
                     newly_added_macro_manager = "use_macro_manager" in upg_rep["added_modules"]
-                    newly_added_subgoal_hierarchy = "use_subgoal_hierarchy" in upg_rep["added_modules"]
                     if prev_num_aim_deltas < int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)):
                         upgraded_fine_aim_from_legacy = True
                     if prev_num_stance_acts < int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)):
@@ -8676,11 +8452,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-spatial-mem requires a checkpoint with use_spatial_mem=True "
                         "(or pass --allow-arch-upgrade)"
                     )
-                if use_subgoal_hierarchy_arg and not bool(getattr(agent, "use_subgoal_hierarchy", False)):
-                    raise ValueError(
-                        "--init-from with --use-subgoal-hierarchy requires a checkpoint with use_subgoal_hierarchy=True "
-                        "(or pass --allow-arch-upgrade)"
-                    )
                 if use_audio_stem_arg and not bool(getattr(agent, "use_audio_stem", False)):
                     raise ValueError(
                         "--init-from with --use-audio-stem requires a checkpoint with use_audio_stem=True "
@@ -8736,8 +8507,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
                 use_spatial_mem=use_spatial_mem_arg,
-                use_subgoal_hierarchy=use_subgoal_hierarchy_arg,
-                subgoal_interval=subgoal_interval_arg,
                 num_aim_deltas=num_aim_deltas_arg,
                 num_stance_acts=num_stance_acts_arg,
                 use_unit_bearing_enc=use_unit_bearing_enc_arg,
@@ -8806,10 +8575,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_macro_radio_active = bool(getattr(agent, "use_macro_radio", False))
         use_slam_obs_active = bool(getattr(agent, "use_slam_obs", False))
         use_spatial_mem_active = bool(getattr(agent, "use_spatial_mem", False))
-        use_subgoal_hierarchy_active = bool(getattr(agent, "use_subgoal_hierarchy", False))
-        subgoal_interval_active = int(getattr(agent, "subgoal_interval", subgoal_interval_arg))
-        if use_subgoal_hierarchy_active and use_macro_manager_active:
-            raise ValueError("use_subgoal_hierarchy and use_macro_manager are mutually exclusive")
         use_audio_stem_active = bool(getattr(agent, "use_audio_stem", False))
         use_pixel_stem_active = bool(getattr(agent, "use_pixel_stem", False))
         use_multimodal_active = use_audio_stem_active or use_pixel_stem_active
@@ -8824,8 +8589,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             env.enable_multimodal_obs(audio=use_audio_stem_active, vis=use_pixel_stem_active)
         if use_slam_obs_active:
             env.enable_slam_obs(True)
-        if use_subgoal_hierarchy_active:
-            env.enable_region_bfs(True)
         macro_aux_head: MacroAuxSiteHead | None = (
             MacroAuxSiteHead(macro_dim=agent.macro_dim).to(device)
             if use_macro_mingru_active
@@ -9134,32 +8897,27 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_macro_mingru_active
             else None
         )
-        smdp_active = bool(use_macro_manager_active or use_subgoal_hierarchy_active)
-        smdp_n_rows = n_streams if use_subgoal_hierarchy_active else n_squads
+        smdp_active = bool(use_macro_manager_active)
+        smdp_n_rows = n_squads
         smdp_feat_dim = (
             int(agent.d_model)
             + (int(agent.macro_dim) if use_macro_mingru_active else 0)
             + (MACRO_RADIO_DIM if use_macro_radio_active else 0)
         )
-        smdp_ppo_coef_active = float(subgoal_ppo_coef if use_subgoal_hierarchy_active else macro_ppo_coef)
-        active_smdp_mgr: nn.Module | None = (
-            agent.subgoal_manager
-            if use_subgoal_hierarchy_active
-            else (agent.macro_manager if use_macro_manager_active else None)
-        )
+        smdp_ppo_coef_active = float(macro_ppo_coef)
+        active_smdp_mgr: nn.Module | None = agent.macro_manager if use_macro_manager_active else None
         gpu_macro_buffer: GPUEpisodeMacroBuffer | None = (
             GPUEpisodeMacroBuffer(
                 n_rows=smdp_n_rows,
                 feat_dim=smdp_feat_dim,
-                num_actions=(SUBGOAL_NUM_REGIONS if use_subgoal_hierarchy_active else MACRO_NUM_OPTIONS),
+                num_actions=MACRO_NUM_OPTIONS,
                 max_ep_decisions=64,
                 completed_cap=max(8192, min(65536, smdp_n_rows * 8)),
                 num_rew_comps=NUM_REW_COMPS,
                 gamma=gae_gamma_arg,
-                switch_cost=(subgoal_switch_cost if use_subgoal_hierarchy_active else macro_switch_cost),
+                switch_cost=macro_switch_cost,
                 macro_dim=(int(agent.macro_dim) if use_macro_mingru_active else 0),
                 h_det_dim=int(agent.d_model),
-                region_feat_dim=(REGION_TOTAL_FEAT_DIM if use_subgoal_hierarchy_active else 0),
                 device=device,
             )
             if smdp_active
@@ -9273,8 +9031,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_slam_obs_resolved"] = bool(use_slam_obs_active)
         save_config["use_spatial_mem_resolved"] = bool(use_spatial_mem_active)
         save_config["swm_mem_grad_scale_resolved"] = float(swm_mem_grad_scale_f)
-        save_config["use_subgoal_hierarchy_resolved"] = bool(use_subgoal_hierarchy_active)
-        save_config["subgoal_interval_resolved"] = int(subgoal_interval_active)
         save_config["use_critic_macro_resolved"] = bool(use_critic_macro_active)
         save_config["critic_macro_dim_resolved"] = int(critic_macro_dim_active)
         save_config["realism_rules_resolved"] = bool(realism_rules_active)
@@ -10009,7 +9765,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         # Group 2 (optional) = auxiliary heads (JEPA/SpatialWM/VQ-Radio/aligner),
         # Group 3 (optional) = decoupled phys_mingru (unstarved from KL-LR actor braking),
         # Group 4 (optional) = unbraked R4 spatial/macro modules (slam_encoder, spatial_mem,
-        #                      subgoal_manager, subgoal_compass_skip, macro_manager, macro_mingru).
+        #                      macro_manager, macro_mingru).
         # --armed-relative-nav: the zero-initialised projections get their own groups (eps 1e-8, a
         # learning-rate multiple), as the zero-init fine-aim heads do; their clip groups are unchanged.
         arn_actor_params: list[nn.Parameter] = (
@@ -10155,53 +9911,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if (use_macro_mingru_active and (macro_aux_ring is not None or smdp_active))
             else None
         )
-        # Phase R4 Subgoal Hierarchy rollout buffers + GPU 16-region BFS cache
-        buf_subgoal_compass: torch.Tensor | None = (
-            torch.zeros((t_len, n_streams, SUBGOAL_COMPASS_DIM), dtype=torch.float32, device=device)
-            if use_subgoal_hierarchy_active
-            else None
-        )
-        buf_subgoal_id: torch.Tensor | None = (
-            torch.zeros((t_len, n_streams), dtype=torch.long, device=device)
-            if use_subgoal_hierarchy_active
-            else None
-        )
-        buf_subgoal_valid: torch.Tensor | None = (
-            torch.zeros((t_len, n_streams), dtype=torch.bool, device=device)
-            if use_subgoal_hierarchy_active
-            else None
-        )
-        gpu_region_bfs: torch.Tensor | None = None
-        gpu_region_static_feats: torch.Tensor | None = None
-        pin_region_bfs: torch.Tensor | None = None
-        pin_region_bfs_np: np.ndarray | None = None
-        pin_region_static_feats: torch.Tensor | None = None
-        pin_region_static_feats_np: np.ndarray | None = None
-        if use_subgoal_hierarchy_active and not use_cuda_sim:
-            gpu_region_bfs = torch.full(
-                (n_envs, NUM_SUBGOAL_REGIONS, MAP_H, MAP_W),
-                BFS_UNREACHABLE,
-                dtype=torch.uint8,
-                device=device,
-            )
-            gpu_region_static_feats = torch.zeros(
-                (n_envs, NUM_SUBGOAL_REGIONS, REGION_STATIC_DIM),
-                dtype=torch.float32,
-                device=device,
-            )
-            pin_region_bfs = torch.empty(
-                (n_envs, NUM_SUBGOAL_REGIONS, MAP_H, MAP_W),
-                dtype=torch.uint8,
-                pin_memory=(device.type == "cuda"),
-            )
-            pin_region_bfs_np = pin_region_bfs.numpy()
-            pin_region_static_feats = torch.empty(
-                (n_envs, NUM_SUBGOAL_REGIONS, REGION_STATIC_DIM),
-                dtype=torch.float32,
-                pin_memory=(device.type == "cuda"),
-            )
-            pin_region_static_feats_np = pin_region_static_feats.numpy()
-        region_bfs_dirty_rollout = True
         scratch_next_self: torch.Tensor | None = (
             torch.zeros((n_streams, SELF_OBS_DIM), dtype=torch.float32, device=device)
             if smdp_active
@@ -10884,25 +10593,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if use_pixel_stem_active and hasattr(env, "set_vis_refresh_stride"):
             env.set_vis_refresh_stride(int(agent.visual_refresh_stride))
         obs = env.reset()
-        if use_subgoal_hierarchy_active:
-            if use_cuda_sim:
-                gpu_region_bfs, _, gpu_region_static_feats = env.ensure_region_bfs()
-                region_bfs_dirty_rollout = False
-            else:
-                assert (
-                    gpu_region_bfs is not None
-                    and gpu_region_static_feats is not None
-                    and pin_region_bfs is not None
-                    and pin_region_bfs_np is not None
-                    and pin_region_static_feats is not None
-                    and pin_region_static_feats_np is not None
-                )
-                r_bfs_np0, _, r_sf_np0 = env.ensure_region_bfs()
-                np.copyto(pin_region_bfs_np, r_bfs_np0)
-                np.copyto(pin_region_static_feats_np, r_sf_np0)
-                gpu_region_bfs.copy_(pin_region_bfs, non_blocking=False)
-                gpu_region_static_feats.copy_(pin_region_static_feats, non_blocking=False)
-                region_bfs_dirty_rollout = False
         # Exactly 2 init_state calls (learner + opp) and 2 RadioChannel.init_state calls at startup when n_opp_envs > 0.
         learner_state = agent.init_state(n_streams, device=device)
         n_opp_streams = n_opp_envs * team_size
@@ -11034,7 +10724,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             use_slot_slam = bool(getattr(slot_model, "use_slam_obs", False))
             use_slot_smem = bool(getattr(slot_model, "use_spatial_mem", False))
-            use_slot_sg = bool(getattr(slot_model, "use_subgoal_hierarchy", False))
             opp_rr_view = env_radio_range_t.narrow(0, opp_env_start, n_opp_envs)
 
             def _opp_step_unified(
@@ -11052,8 +10741,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 has_prev: torch.Tensor,
                 onav_t: torch.Tensor | None,
                 oslam_u8_t: torch.Tensor | None,
-                orbfs_t: torch.Tensor | None,
-                orfeats_t: torch.Tensor | None,
                 r_prev_emb: torch.Tensor | None,
                 r_prev_id: torch.Tensor | None,
                 r_prev_xy: torch.Tensor | None,
@@ -11073,10 +10760,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mr_timer: torch.Tensor | None,
                 mr_has_prev: torch.Tensor | None,
                 h_spatial_mem: torch.Tensor | None,
-                subgoal_id: torch.Tensor | None,
-                subgoal_tick: torch.Tensor | None,
-                subgoal_valid: torch.Tensor | None,
-                subgoal_prev_armed: torch.Tensor | None,
                 oenv_dims_t: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 rc_t = rc_env_t.unsqueeze(1).expand(n_opp_envs, team_size, RULE_CARD_DIM).reshape(
@@ -11094,10 +10777,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     macro_prev_armed=macro_prev_armed if use_slot_macro_mgr else None,
                     macro_prev_alive=macro_prev_alive if use_slot_macro_mgr else None,
                     h_spatial_mem=h_spatial_mem if use_slot_smem else None,
-                    subgoal_id=subgoal_id if use_slot_sg else None,
-                    subgoal_tick=subgoal_tick if use_slot_sg else None,
-                    subgoal_valid=subgoal_valid if use_slot_sg else None,
-                    subgoal_prev_armed=subgoal_prev_armed if use_slot_sg else None,
                 )
                 rc_phys = gs_env_t[:, 112:128]
                 so_3d = oso_t.view(n_opp_envs, team_size, SELF_OBS_DIM)
@@ -11179,9 +10858,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         macro_radio_mask=mr_mask,
                         team_size=team_size,
                         slam_obs=oslam_f,
-                        region_bfs=orbfs_t if use_slot_sg else None,
-                        region_static_feats=orfeats_t if use_slot_sg else None,
-                        return_subgoal_extras=False,
                         env_dims=oenv_dims_s,
                     )
                     adv_bus = (
@@ -11293,25 +10969,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_slot_smem:
                     assert ns.h_spatial_mem is not None and h_spatial_mem is not None
                     res.append(torch.where(sm_3d, ns.h_spatial_mem.float(), h_spatial_mem))
-                if use_slot_sg:
-                    assert (
-                        ns.subgoal_id is not None
-                        and ns.subgoal_tick is not None
-                        and ns.subgoal_valid is not None
-                        and ns.subgoal_prev_armed is not None
-                        and subgoal_id is not None
-                        and subgoal_tick is not None
-                        and subgoal_valid is not None
-                        and subgoal_prev_armed is not None
-                    )
-                    res.extend(
-                        [
-                            torch.where(sm_1d, ns.subgoal_id, subgoal_id),
-                            torch.where(sm_1d, ns.subgoal_tick, subgoal_tick),
-                            torch.where(sm_1d, ns.subgoal_valid, subgoal_valid),
-                            torch.where(sm_1d, ns.subgoal_prev_armed, subgoal_prev_armed),
-                        ]
-                    )
                 return tuple(res)
 
             fn = torch.compile(_opp_step_unified, mode=compile_mode)
@@ -11483,8 +11140,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             nav_t: torch.Tensor | None,
             cmap_env_t: torch.Tensor | None,
             slam_u8_t: torch.Tensor | None,
-            rbfs_t: torch.Tensor | None,
-            rfeats_t: torch.Tensor | None,
             r_prev_emb: torch.Tensor | None,
             r_prev_id: torch.Tensor | None,
             r_prev_xy: torch.Tensor | None,
@@ -11504,10 +11159,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             mr_timer: torch.Tensor | None,
             mr_has_prev: torch.Tensor | None,
             h_spatial_mem: torch.Tensor | None,
-            subgoal_id: torch.Tensor | None,
-            subgoal_tick: torch.Tensor | None,
-            subgoal_valid: torch.Tensor | None,
-            subgoal_prev_armed: torch.Tensor | None,
             env_dims_env_t: torch.Tensor | None = None,
             callout_mask_t: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
@@ -11536,10 +11187,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 macro_prev_armed=macro_prev_armed if use_macro_manager_active else None,
                 macro_prev_alive=macro_prev_alive if use_macro_manager_active else None,
                 h_spatial_mem=h_spatial_mem if use_spatial_mem_active else None,
-                subgoal_id=subgoal_id if use_subgoal_hierarchy_active else None,
-                subgoal_tick=subgoal_tick if use_subgoal_hierarchy_active else None,
-                subgoal_valid=subgoal_valid if use_subgoal_hierarchy_active else None,
-                subgoal_prev_armed=subgoal_prev_armed if use_subgoal_hierarchy_active else None,
             )
             rc_phys = gs_sq[:, 112:128]
             so_3d = so_t.view(n_squads, team_size, SELF_OBS_DIM)
@@ -11626,9 +11273,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     macro_radio_mask=macro_radio_mask,
                     team_size=team_size,
                     slam_obs=slam_f,
-                    region_bfs=rbfs_t if use_subgoal_hierarchy_active else None,
-                    region_static_feats=rfeats_t if use_subgoal_hierarchy_active else None,
-                    stream_env_idx=stream_to_env_t if use_subgoal_hierarchy_active else None,
                     callout_mask=callout_mask_t if use_callout_head_active else None,
                     env_dims=env_dims_s_t,
                 )
@@ -11669,13 +11313,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     macro_ctx_now = _build_macro_ctx_tensor(
                         z_macro=out.get("z_macro"),
                         macro_option=out.get("macro_option"),
-                        subgoal_id=out.get("subgoal_id"),
-                        subgoal_valid=out.get("subgoal_valid"),
-                        subgoal_compass=out.get("subgoal_compass"),
                         use_macro_mingru=use_macro_mingru_active,
                         macro_dim=agent.macro_dim,
                         use_macro_manager=use_macro_manager_active,
-                        use_subgoal_hierarchy=use_subgoal_hierarchy_active,
                         lead_shape=(n_streams,),
                         device=device,
                     )
@@ -11774,31 +11414,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_spatial_mem_active:
                 assert ns.h_spatial_mem is not None
                 res.append(ns.h_spatial_mem.float())
-            if use_subgoal_hierarchy_active:
-                assert (
-                    ns.subgoal_id is not None
-                    and ns.subgoal_tick is not None
-                    and ns.subgoal_valid is not None
-                    and ns.subgoal_prev_armed is not None
-                )
-                res.extend(
-                    [
-                        ns.subgoal_id,
-                        ns.subgoal_tick,
-                        ns.subgoal_valid,
-                        ns.subgoal_prev_armed,
-                        out["subgoal_id"].long(),
-                        out["subgoal_valid"].bool(),
-                        out["subgoal_triggered"].bool(),
-                        out["subgoal_switched"].bool(),
-                        out["subgoal_log_prob"].float(),
-                        out["subgoal_compass"].float(),
-                        out["subgoal_d_raw"].float(),
-                        out["subgoal_region_feats"].float(),
-                        out["subgoal_region_valid"].bool(),
-                        out["subgoal_feat"].float(),
-                    ]
-                )
             if use_callout_head_active:
                 c_act_t = out.get("callout_act")
                 res.append(torch.zeros_like(stance) if c_act_t is None else c_act_t.long())
@@ -11952,9 +11567,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_slam_u8: torch.Tensor | None = None,
                 init_h_spatial_mem: torch.Tensor | None = None,
                 mb_rst_h_spatial_mem: torch.Tensor | None = None,
-                mb_subgoal_compass: torch.Tensor | None = None,
-                mb_subgoal_id: torch.Tensor | None = None,
-                mb_subgoal_valid: torch.Tensor | None = None,
                 mb_aux_h_det: torch.Tensor | None = None,
                 mb_aux_init_hm: torch.Tensor | None = None,
                 mb_aux_done_prev: torch.Tensor | None = None,
@@ -12162,7 +11774,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             nav_obs=mb_nav if (use_nav_obs_active and mb_nav is not None) else None,
                             slam_obs=mb_slam_f,
                             spatial_mem=spatial_mem_seq,
-                            subgoal_compass=mb_subgoal_compass if use_subgoal_hierarchy_active else None,
                             prev_act=mb_prev_act,
                             callout_mask=mb_callout_mask,
                             return_callout=True,
@@ -12184,7 +11795,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             nav_obs=mb_nav if (use_nav_obs_active and mb_nav is not None) else None,
                             slam_obs=mb_slam_f,
                             spatial_mem=spatial_mem_seq,
-                            subgoal_compass=mb_subgoal_compass if use_subgoal_hierarchy_active else None,
                             prev_act=mb_prev_act,
                             env_dims=mb_swm_env_dims,
                         )
@@ -12312,13 +11922,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mc_seq = _build_macro_ctx_tensor(
                             z_macro=z_macro_seq,
                             macro_option=mb_macro_opt,
-                            subgoal_id=mb_subgoal_id,
-                            subgoal_valid=mb_subgoal_valid,
-                            subgoal_compass=mb_subgoal_compass,
                             use_macro_mingru=use_macro_mingru_active,
                             macro_dim=agent.macro_dim,
                             use_macro_manager=use_macro_manager_active,
-                            use_subgoal_hierarchy=use_subgoal_hierarchy_active,
                             lead_shape=(t_len, mb_b),
                             device=device,
                         )
@@ -12809,9 +12415,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ema_has_spatial_mem_static = bool(
                 use_spatial_mem_active and getattr(ema_agent, "use_spatial_mem", False)
             )
-            ema_has_subgoal_static = bool(
-                use_subgoal_hierarchy_active and getattr(ema_agent, "use_subgoal_hierarchy", False)
-            )
 
             def _ema_chunk_fwd_impl(
                 c_self: torch.Tensor,
@@ -12842,7 +12445,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 c_slam_u8: torch.Tensor | None = None,
                 init_h_spatial_mem: torch.Tensor | None = None,
                 c_rst_h_spatial_mem: torch.Tensor | None = None,
-                c_subgoal_compass: torch.Tensor | None = None,
                 c_env_dims_sq: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 c_b_i = c_self.shape[1]
@@ -12948,7 +12550,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         nav_obs=c_nav if (ema_has_nav_static and c_nav is not None) else None,
                         slam_obs=ema_slam_f,
                         spatial_mem=ema_sm,
-                        subgoal_compass=c_subgoal_compass if ema_has_subgoal_static else None,
                         prev_act=c_prev_act,
                         env_dims=c_env_dims_f,
                     )
@@ -13718,26 +13319,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if src_state.h_spatial_mem is not None
                 else None
             )
-            sgid_np = (
-                src_state.subgoal_id.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
-                if src_state.subgoal_id is not None
-                else None
-            )
-            sgtik_np = (
-                src_state.subgoal_tick.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
-                if src_state.subgoal_tick is not None
-                else None
-            )
-            sgval_np = (
-                src_state.subgoal_valid.index_select(0, idx_t).detach().to(torch.bool).cpu().numpy()
-                if src_state.subgoal_valid is not None
-                else None
-            )
-            sgarm_np = (
-                src_state.subgoal_prev_armed.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
-                if src_state.subgoal_prev_armed is not None
-                else None
-            )
             for k, (e, pfx, _s) in enumerate(entries):
                 lo = k * team_size
                 hi = lo + team_size
@@ -13759,14 +13340,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     snap_d[pfx + "macro_prev_alive"] = np.ascontiguousarray(malv_np[lo:hi])
                 if hsm_np is not None:
                     snap_d[pfx + "h_spatial_mem"] = np.ascontiguousarray(hsm_np[lo:hi])
-                if sgid_np is not None:
-                    snap_d[pfx + "subgoal_id"] = np.ascontiguousarray(sgid_np[lo:hi])
-                if sgtik_np is not None:
-                    snap_d[pfx + "subgoal_tick"] = np.ascontiguousarray(sgtik_np[lo:hi])
-                if sgval_np is not None:
-                    snap_d[pfx + "subgoal_valid"] = np.ascontiguousarray(sgval_np[lo:hi])
-                if sgarm_np is not None:
-                    snap_d[pfx + "subgoal_prev_armed"] = np.ascontiguousarray(sgarm_np[lo:hi])
 
         def _extract_retake_hidden_snapshots(
             elig_idxs: np.ndarray,
@@ -13877,10 +13450,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 ("macro_prev_armed", None),
                 ("macro_prev_alive", None),
                 ("h_spatial_mem", rst_h_spatial_mem),
-                ("subgoal_id", None),
-                ("subgoal_tick", None),
-                ("subgoal_valid", None),
-                ("subgoal_prev_armed", None),
             ):
                 dst_f = getattr(dst_state, attr_name, None)
                 if dst_f is None:
@@ -14573,16 +14142,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if newly_added_macro_manager
                 else macro_shape_coef
             )
-            eff_subgoal_shape_coef = (
-                (
-                    0.0
-                    if pg_scale == 0.0
-                    else subgoal_shape_coef
-                    * min(1.0, float(max(1, update - warmup_u)) / float(max(1, bc_actor_lr_warmup)))
-                )
-                if newly_added_subgoal_hierarchy
-                else subgoal_shape_coef
-            )
             if squad_mradio_latch_tick is not None:
                 squad_mradio_latch_tick.fill_(-1)
             if retake_preserve_state_active:
@@ -14609,24 +14168,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             sq_row_arange_t = torch.arange(n_squads, device=device, dtype=torch.long)
             for t in range(t_len):
                 phase_timer.mark("roll_obs_prep")
-                if use_subgoal_hierarchy_active and region_bfs_dirty_rollout:
-                    if use_cuda_sim:
-                        gpu_region_bfs, _, gpu_region_static_feats = env.ensure_region_bfs()
-                    else:
-                        assert (
-                            gpu_region_bfs is not None
-                            and gpu_region_static_feats is not None
-                            and pin_region_bfs is not None
-                            and pin_region_bfs_np is not None
-                            and pin_region_static_feats is not None
-                            and pin_region_static_feats_np is not None
-                        )
-                        r_bfs_np, _, r_sf_np = env.ensure_region_bfs()
-                        np.copyto(pin_region_bfs_np, r_bfs_np)
-                        np.copyto(pin_region_static_feats_np, r_sf_np)
-                        gpu_region_bfs.copy_(pin_region_bfs, non_blocking=True)
-                        gpu_region_static_feats.copy_(pin_region_static_feats, non_blocking=True)
-                    region_bfs_dirty_rollout = False
                 cuda_scr_jobs: list[tuple[Any, slice, int, np.ndarray | None]] = []
                 if use_cuda_sim:
                     if need_rollout_extras:
@@ -14855,15 +14396,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 cur_macro_sw_t: torch.Tensor | None = None
                 cur_macro_lp_t: torch.Tensor | None = None
                 cur_macro_feat_t: torch.Tensor | None = None
-                cur_sg_id_t: torch.Tensor | None = None
-                cur_sg_valid_t: torch.Tensor | None = None
-                cur_sg_trig_t: torch.Tensor | None = None
-                cur_sg_sw_t: torch.Tensor | None = None
-                cur_sg_lp_t: torch.Tensor | None = None
-                cur_sg_d_raw_t: torch.Tensor | None = None
-                cur_sg_rfeats_t: torch.Tensor | None = None
-                cur_sg_rvalid_t: torch.Tensor | None = None
-                cur_sg_feat_t: torch.Tensor | None = None
 
                 phase_timer.mark("roll_learner_act")
                 with torch.no_grad():
@@ -14911,8 +14443,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             buf_nav[t] if (use_nav_obs_active and buf_nav is not None) else None,
                             buf_cmap_env[t] if buf_cmap_env is not None else None,
                             buf_slam[t] if (use_slam_obs_active and buf_slam is not None) else None,
-                            gpu_region_bfs if use_subgoal_hierarchy_active else None,
-                            gpu_region_static_feats if use_subgoal_hierarchy_active else None,
                             learner_radio_bus.prev_emb if learner_radio_bus is not None else None,
                             learner_radio_bus.prev_id if learner_radio_bus is not None else None,
                             learner_radio_bus.prev_xy if learner_radio_bus is not None else None,
@@ -14932,10 +14462,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             learner_macro_radio_bus.timer if learner_macro_radio_bus is not None else None,
                             learner_macro_radio_bus.has_prev if learner_macro_radio_bus is not None else None,
                             learner_state.h_spatial_mem,
-                            learner_state.subgoal_id,
-                            learner_state.subgoal_tick,
-                            learner_state.subgoal_valid,
-                            learner_state.subgoal_prev_armed,
                             cur_swm_env_dims_env,
                             buf_callout_mask[t] if (use_callout_head_active and buf_callout_mask is not None) else None,
                         )
@@ -15012,33 +14538,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if use_spatial_mem_active:
                             assert dst_state.h_spatial_mem is not None
                             dst_state.h_spatial_mem.copy_(step_out[s_i]); s_i += 1
-                        if use_subgoal_hierarchy_active:
-                            assert (
-                                dst_state.subgoal_id is not None
-                                and dst_state.subgoal_tick is not None
-                                and dst_state.subgoal_valid is not None
-                                and dst_state.subgoal_prev_armed is not None
-                                and buf_subgoal_compass is not None
-                                and buf_subgoal_id is not None
-                                and buf_subgoal_valid is not None
-                            )
-                            dst_state.subgoal_id.copy_(step_out[s_i]); s_i += 1
-                            dst_state.subgoal_tick.copy_(step_out[s_i]); s_i += 1
-                            dst_state.subgoal_valid.copy_(step_out[s_i]); s_i += 1
-                            dst_state.subgoal_prev_armed.copy_(step_out[s_i]); s_i += 1
-                            cur_sg_id_t = step_out[s_i].clone(); s_i += 1
-                            cur_sg_valid_t = step_out[s_i].clone(); s_i += 1
-                            cur_sg_trig_t = step_out[s_i].clone(); s_i += 1
-                            cur_sg_sw_t = step_out[s_i].clone(); s_i += 1
-                            cur_sg_lp_t = step_out[s_i].clone(); s_i += 1
-                            sg_comp_t = step_out[s_i]; s_i += 1
-                            cur_sg_d_raw_t = step_out[s_i].clone(); s_i += 1
-                            cur_sg_rfeats_t = step_out[s_i].clone(); s_i += 1
-                            cur_sg_rvalid_t = step_out[s_i].clone(); s_i += 1
-                            cur_sg_feat_t = step_out[s_i].clone(); s_i += 1
-                            buf_subgoal_compass[t].copy_(sg_comp_t)
-                            buf_subgoal_id[t].copy_(cur_sg_id_t)
-                            buf_subgoal_valid[t].copy_(cur_sg_valid_t)
                         learner_state = dst_state
                         state_parity = nxt_parity
                         last_alive_h.copy_(new_last_h)
@@ -15191,9 +14690,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 audio_obs=buf_audio[t] if (use_audio_stem_active and buf_audio is not None) else None,
                                 vis_obs=buf_vis[t] if (use_pixel_stem_active and buf_vis is not None) else None,
                                 slam_obs=slam_f_eager,
-                                region_bfs=gpu_region_bfs if use_subgoal_hierarchy_active else None,
-                                region_static_feats=gpu_region_static_feats if use_subgoal_hierarchy_active else None,
-                                stream_env_idx=stream_to_env_t if use_subgoal_hierarchy_active else None,
                                 callout_mask=buf_callout_mask[t] if (use_callout_head_active and buf_callout_mask is not None) else None,
                                 env_dims=(
                                     cur_swm_env_dims_env.index_select(0, stream_to_env_t)
@@ -15242,24 +14738,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 )
                                 cur_macro_lp_t = out.get("macro_log_prob")
                                 cur_macro_feat_t = out.get("macro_feat")
-                            if use_subgoal_hierarchy_active:
-                                assert (
-                                    buf_subgoal_compass is not None
-                                    and buf_subgoal_id is not None
-                                    and buf_subgoal_valid is not None
-                                )
-                                cur_sg_id_t = out["subgoal_id"].long()
-                                cur_sg_valid_t = out["subgoal_valid"].bool()
-                                cur_sg_trig_t = out["subgoal_triggered"].bool()
-                                cur_sg_sw_t = out["subgoal_switched"].bool()
-                                cur_sg_lp_t = out["subgoal_log_prob"].float()
-                                cur_sg_d_raw_t = out["subgoal_d_raw"].float()
-                                cur_sg_rfeats_t = out["subgoal_region_feats"].float()
-                                cur_sg_rvalid_t = out["subgoal_region_valid"].bool()
-                                cur_sg_feat_t = out["subgoal_feat"].float()
-                                buf_subgoal_compass[t].copy_(out["subgoal_compass"].float())
-                                buf_subgoal_id[t].copy_(cur_sg_id_t)
-                                buf_subgoal_valid[t].copy_(cur_sg_valid_t)
                             if (
                                 use_vq_radio_active
                                 and learner_radio_bus is not None
@@ -15288,13 +14766,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 macro_ctx_now = _build_macro_ctx_tensor(
                                     z_macro=out.get("z_macro"),
                                     macro_option=out.get("macro_option"),
-                                    subgoal_id=out.get("subgoal_id"),
-                                    subgoal_valid=out.get("subgoal_valid"),
-                                    subgoal_compass=out.get("subgoal_compass"),
                                     use_macro_mingru=use_macro_mingru_active,
                                     macro_dim=agent.macro_dim,
                                     use_macro_manager=use_macro_manager_active,
-                                    use_subgoal_hierarchy=use_subgoal_hierarchy_active,
                                     lead_shape=(n_streams,),
                                     device=device,
                                 )
@@ -15341,10 +14815,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             latched_vis_valid=ns.latched_vis_valid,
                             vis_tick=ns.vis_tick,
                             h_spatial_mem=ns.h_spatial_mem.float() if ns.h_spatial_mem is not None else None,
-                            subgoal_id=ns.subgoal_id,
-                            subgoal_tick=ns.subgoal_tick,
-                            subgoal_valid=ns.subgoal_valid,
-                            subgoal_prev_armed=ns.subgoal_prev_armed,
                         )
                         move_t = out["move_dir"].long()
                         aim_t = out["aim_delta"].long()
@@ -15467,47 +14937,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 h_det=cap_h_det,
                                 h_macro_prev=cap_hm_prev,
                             )
-                        elif (
-                            use_subgoal_hierarchy_active
-                            and cur_sg_trig_t is not None
-                            and cur_sg_id_t is not None
-                            and cur_sg_valid_t is not None
-                            and cur_sg_lp_t is not None
-                            and cur_sg_d_raw_t is not None
-                            and cur_sg_rfeats_t is not None
-                            and cur_sg_rvalid_t is not None
-                            and cur_sg_feat_t is not None
-                        ):
-                            sg_prev_ok = buf_alive[t] & cur_sg_valid_t & torch.isfinite(cur_sg_d_raw_t)
-                            sg_d_safe = torch.where(
-                                sg_prev_ok,
-                                cur_sg_d_raw_t.float(),
-                                torch.zeros_like(cur_sg_d_raw_t, dtype=torch.float32),
-                            )
-                            sg_phi_prev = torch.where(
-                                sg_prev_ok,
-                                (1.5 - sg_d_safe).clamp_min(0.0),
-                                torch.zeros_like(sg_d_safe),
-                            )
-                            v_w_ag = (val_t_for_smdp * cur_rew_weights_t.view(1, NUM_REW_COMPS)).sum(dim=-1)
-                            v_task_ag = (
-                                v_w_ag
-                                + cur_rew_weights_t[REW_SITE_PROG] * float(eff_subgoal_shape_coef) * sg_phi_prev
-                            )
-                            gpu_macro_buffer.record_decisions_gpu(
-                                cur_sg_trig_t & cur_sg_valid_t,
-                                cur_sg_feat_t,
-                                cur_sg_id_t,
-                                cur_sg_lp_t,
-                                smdp_ep_tick,
-                                is_red=(stream_team_ids_t == 1),
-                                valid_mask=cur_sg_rvalid_t,
-                                switched=cur_sg_sw_t,
-                                value_baseline=v_task_ag,
-                                h_det=cur_h_det_for_smdp if use_macro_mingru_active else None,
-                                h_macro_prev=buf_h_macro_in[t] if (use_macro_mingru_active and buf_h_macro_in is not None) else None,
-                                region_feats=cur_sg_rfeats_t,
-                            )
 
                 if (
                     critic_only_warmup
@@ -15549,16 +14978,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 gpu_opp_slam.copy_(pin_opp_slam, non_blocking=True)
                         opp_rc_t = buf_rc_env[t, opp_env_sl]
                         opp_gs_t = buf_gs_env[t, opp_env_sl]
-                        opp_rbfs_t = (
-                            gpu_region_bfs[opp_env_sl]
-                            if (use_subgoal_hierarchy_active and gpu_region_bfs is not None)
-                            else None
-                        )
-                        opp_rfeats_t = (
-                            gpu_region_static_feats[opp_env_sl]
-                            if (use_subgoal_hierarchy_active and gpu_region_static_feats is not None)
-                            else None
-                        )
                         opp_env_dims_t = (
                             cur_swm_env_dims_env[opp_env_sl]
                             if cur_swm_env_dims_env is not None
@@ -15587,7 +15006,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 and opp_mbus_bufs is not None
                             )
                             use_slot_smem_c = bool(getattr(slot_model_c, "use_spatial_mem", False))
-                            use_slot_sg_c = bool(getattr(slot_model_c, "use_subgoal_hierarchy", False))
                             with torch.no_grad():
                                 torch.compiler.cudagraph_mark_step_begin()
                                 o_step_out = opp_fn(
@@ -15605,8 +15023,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_state.has_prev,
                                     gpu_opp_nav,
                                     gpu_opp_slam,
-                                    opp_rbfs_t,
-                                    opp_rfeats_t,
                                     opp_radio_bus.prev_emb if opp_radio_bus is not None else None,
                                     opp_radio_bus.prev_id if opp_radio_bus is not None else None,
                                     opp_radio_bus.prev_xy if opp_radio_bus is not None else None,
@@ -15626,10 +15042,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_macro_radio_bus.timer if opp_macro_radio_bus is not None else None,
                                     opp_macro_radio_bus.has_prev if opp_macro_radio_bus is not None else None,
                                     opp_state.h_spatial_mem,
-                                    opp_state.subgoal_id,
-                                    opp_state.subgoal_tick,
-                                    opp_state.subgoal_valid,
-                                    opp_state.subgoal_prev_armed,
                                     opp_env_dims_t,
                                 )
                                 oi = 0
@@ -15673,17 +15085,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_macro_radio_bus = dst_omb
                                 if use_slot_smem_c and dst_ost.h_spatial_mem is not None:
                                     dst_ost.h_spatial_mem.copy_(o_step_out[oi]); oi += 1
-                                if use_slot_sg_c:
-                                    assert (
-                                        dst_ost.subgoal_id is not None
-                                        and dst_ost.subgoal_tick is not None
-                                        and dst_ost.subgoal_valid is not None
-                                        and dst_ost.subgoal_prev_armed is not None
-                                    )
-                                    dst_ost.subgoal_id.copy_(o_step_out[oi]); oi += 1
-                                    dst_ost.subgoal_tick.copy_(o_step_out[oi]); oi += 1
-                                    dst_ost.subgoal_valid.copy_(o_step_out[oi]); oi += 1
-                                    dst_ost.subgoal_prev_armed.copy_(o_step_out[oi]); oi += 1
                                 opp_state = dst_ost
                                 opp_state_parity = nxt_op
                                 if use_cuda_sim:
@@ -15868,19 +15269,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             onav_t = torch.from_numpy(onav).to(device, non_blocking=True) if onav is not None else None
                             oslam_t = torch.from_numpy(oslam).to(device, non_blocking=True) if oslam is not None else None
                         sub_opp_state = _index_select_agent_state(opp_state, slot_streams_t)
-                        orbfs_sub_t = (
-                            gpu_region_bfs.index_select(0, slot_glob_idx_t)
-                            if (getattr(slot_model, "use_subgoal_hierarchy", False) and gpu_region_bfs is not None)
-                            else None
-                        )
-                        orfeats_sub_t = (
-                            gpu_region_static_feats.index_select(0, slot_glob_idx_t)
-                            if (
-                                getattr(slot_model, "use_subgoal_hierarchy", False)
-                                and gpu_region_static_feats is not None
-                            )
-                            else None
-                        )
                         if getattr(slot_model, "use_slam_obs", False) or getattr(
                             slot_model, "use_spatial_mem", False
                         ):
@@ -16004,9 +15392,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     team_size=team_size,
                                     skip_macro_radio_tx=skip_opp_mr_tx,
                                     slam_obs=oslam_t,
-                                    region_bfs=orbfs_sub_t,
-                                    region_static_feats=orfeats_sub_t,
-                                    return_subgoal_extras=False,
                                     env_dims=oenv_dims_sub_t,
                                 )
                             new_sub_state = o_out["state"]
@@ -16543,52 +15928,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     switched=cur_macro_sw_t,
                                 )
                                 buf_rew[t, :, REW_SITE_PROG].add_(sh_opt_t.reshape(n_streams))
-                        elif use_subgoal_hierarchy_active:
-                            done_ag_t = buf_done[t]
-                            if record_smdp:
-                                gpu_macro_buffer.add_step_rewards_gpu(buf_rew[t], tick=smdp_ep_tick)
-                                if np.any(dones_bool):
-                                    gpu_macro_buffer.finish_episodes_gpu(done_ag_t, cur_rew_weights_t)
-                            smdp_ep_tick = torch.where(done_ag_t, torch.zeros_like(smdp_ep_tick), smdp_ep_tick + 1)
-
-                            if (
-                                eff_subgoal_shape_coef > 0.0
-                                and cur_sg_id_t is not None
-                                and cur_sg_valid_t is not None
-                                and cur_sg_d_raw_t is not None
-                                and cur_sg_sw_t is not None
-                                and gpu_region_bfs is not None
-                                and scratch_next_self is not None
-                            ):
-                                if use_cuda_sim:
-                                    _slice_learner_self_gpu(next_obs.self_obs, scratch_next_self)
-                                else:
-                                    _slice_learner_self_into_pinned(next_obs.self_obs)
-                                    scratch_next_self.copy_(pin_self, non_blocking=True)
-                                next_pos_xy_sg = scratch_next_self[:, 0:2] * float(OBS_POS_SCALE)
-                                next_alive_sg = scratch_next_self[:, 8] > 0.5
-                                _, sg_d_next_raw_t = query_subgoal_compass_torch(
-                                    next_pos_xy_sg,
-                                    scratch_next_self[:, 4],
-                                    scratch_next_self[:, 5],
-                                    next_alive_sg,
-                                    gpu_region_bfs,
-                                    stream_to_env_t,
-                                    cur_sg_id_t,
-                                    cur_sg_valid_t,
-                                )
-                                sh_sg_t, _ = compute_subgoal_shaping_torch(
-                                    cur_sg_d_raw_t,
-                                    sg_d_next_raw_t,
-                                    buf_alive[t],
-                                    next_alive_sg,
-                                    done_ag_t,
-                                    cur_sg_valid_t,
-                                    cur_sg_sw_t,
-                                    gamma=site_prog_gamma,
-                                    coef=eff_subgoal_shape_coef,
-                                )
-                                buf_rew[t, :, REW_SITE_PROG].add_(sh_sg_t)
 
                 if vlm_coach_hooks is not None:
                     # After this tick's rewards land (and after the SMDP block, which accumulates raw
@@ -16880,13 +16219,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         next_obs = env.reset(reset_mask=normal_reset_u8)
                         static_tiles_dirty_rollout = True
                         env_dims_dirty_rollout = True
-                        region_bfs_dirty_rollout = True
                     restored_hs: list[tuple[int, dict[str, np.ndarray]]] = []
                     if restore_idxs:
                         assert retake_bank is not None
                         static_tiles_dirty_rollout = True
                         env_dims_dirty_rollout = True
-                        region_bfs_dirty_rollout = True
                         for idx_i in restore_idxs:
                             allow_cl = bool(env_is_single_red_np[idx_i] and (not env_is_dual_np[idx_i]))
                             snap_bytes, _snap_rr, snap_hs = retake_bank.sample_with_state(rng, allow_cleared=allow_cl)
@@ -17255,52 +16592,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         z_macro_last: torch.Tensor | None = None
                         if use_macro_mingru_active:
                             z_macro_last, _ = agent.step_macro_context(h_last, learner_state)
-                        sg_compass_last: torch.Tensor | None = None
-                        if use_subgoal_hierarchy_active:
-                            if region_bfs_dirty_rollout:
-                                if use_cuda_sim:
-                                    gpu_region_bfs, _, gpu_region_static_feats = env.ensure_region_bfs()
-                                else:
-                                    assert (
-                                        gpu_region_bfs is not None
-                                        and gpu_region_static_feats is not None
-                                        and pin_region_bfs is not None
-                                        and pin_region_bfs_np is not None
-                                        and pin_region_static_feats is not None
-                                        and pin_region_static_feats_np is not None
-                                    )
-                                    r_bfs_np_b, _, r_sf_np_b = env.ensure_region_bfs()
-                                    np.copyto(pin_region_bfs_np, r_bfs_np_b)
-                                    np.copyto(pin_region_static_feats_np, r_sf_np_b)
-                                    gpu_region_bfs.copy_(pin_region_bfs, non_blocking=True)
-                                    gpu_region_static_feats.copy_(pin_region_static_feats, non_blocking=True)
-                                region_bfs_dirty_rollout = False
-                            if (
-                                gpu_region_bfs is not None
-                                and learner_state.subgoal_id is not None
-                                and learner_state.subgoal_valid is not None
-                            ):
-                                so_l_f = buf_self[t_len].float()
-                                sg_compass_last, _ = query_subgoal_compass_torch(
-                                    so_l_f[:, 0:2] * float(OBS_POS_SCALE),
-                                    so_l_f[:, 4],
-                                    so_l_f[:, 5],
-                                    so_l_f[:, 8] > 0.5,
-                                    gpu_region_bfs,
-                                    stream_to_env_t,
-                                    learner_state.subgoal_id,
-                                    learner_state.subgoal_valid,
-                                )
                         mc_last_now = _build_macro_ctx_tensor(
                             z_macro=z_macro_last,
                             macro_option=learner_state.macro_option,
-                            subgoal_id=learner_state.subgoal_id,
-                            subgoal_valid=learner_state.subgoal_valid,
-                            subgoal_compass=sg_compass_last,
                             use_macro_mingru=use_macro_mingru_active,
                             macro_dim=agent.macro_dim,
                             use_macro_manager=use_macro_manager_active,
-                            use_subgoal_hierarchy=use_subgoal_hierarchy_active,
                             lead_shape=(n_streams,),
                             device=device,
                         )
@@ -17417,7 +16714,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             if (use_spatial_mem_active and chunk_init_state.h_spatial_mem is not None)
                             else None,
                             buf_rst_h_spatial_mem[:, s_lo:s_hi] if buf_rst_h_spatial_mem is not None else None,
-                            buf_subgoal_compass[:, s_lo:s_hi] if buf_subgoal_compass is not None else None,
                             c_env_dims_sq,
                         )
                         buf_ema_m[:, s_lo:s_hi].copy_(em_l)
@@ -17905,9 +17201,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     mb_rst_h_spatial_mem = (
                         buf_rst_h_spatial_mem[:, mb_idx_t] if buf_rst_h_spatial_mem is not None else None
                     )
-                    mb_subgoal_compass = buf_subgoal_compass[:, mb_idx_t] if buf_subgoal_compass is not None else None
-                    mb_subgoal_id = buf_subgoal_id[:, mb_idx_t] if buf_subgoal_id is not None else None
-                    mb_subgoal_valid = buf_subgoal_valid[:, mb_idx_t] if buf_subgoal_valid is not None else None
                     if aux_win is not None:
                         mb_aux_h_det = aux_win["h_det"][:, mb_idx_t]
                         mb_aux_init_hm = aux_win["init_h_macro"][mb_idx_t]
@@ -18043,9 +17336,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_slam_u8,
                         init_h_spatial_mem,
                         mb_rst_h_spatial_mem,
-                        mb_subgoal_compass,
-                        mb_subgoal_id,
-                        mb_subgoal_valid,
                         mb_aux_h_det,
                         mb_aux_init_hm,
                         mb_aux_done_prev,
@@ -18123,7 +17413,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     cur_rst_h_macro=buf_rst_h_macro,
                 )
 
-            # Episode-atomic GPU SMDP Macro/Subgoal Manager PPO update (flushed strictly on completed episodes)
+            # Episode-atomic GPU SMDP Macro Manager PPO update (flushed strictly on completed episodes)
             smdp_stats: dict[str, float] | None = None
             if (
                 record_smdp
@@ -18138,8 +17428,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     clip_eps=float(args.clip_coef),
                     vtrace_c=1.0,
                     ent_coef=max(float(ent_coef), 0.005),
-                    diversity_coef=(subgoal_diversity_coef if use_subgoal_hierarchy_active else 0.0),
-                    min_eff_regions=subgoal_min_eff_regions,
+                    diversity_coef=0.0,
                     min_batch_size=4,
                     clear=True,
                 )
@@ -18818,17 +18107,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     if (smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0)
                     else None
                 )
-                if use_subgoal_hierarchy_active:
-                    record["subgoal_eff_regions"] = (
-                        round(float(smdp_stats["macro_eff_regions"]), 3)
-                        if (smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0)
-                        else None
-                    )
-                    record["subgoal_active_regions"] = (
-                        round(float(smdp_stats["macro_active_regions"]), 2)
-                        if (smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0)
-                        else None
-                    )
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
             if life_value_deaths_t is not None:
@@ -18892,14 +18170,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             tag = "[EVAL]" if eval_res is not None else "[UPD] "
             sg_log_str = ""
             if smdp_active and smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0:
-                if use_subgoal_hierarchy_active:
-                    sg_log_str = (
-                        f" sgEff={smdp_stats['macro_eff_regions']:.2f}"
-                        f"({smdp_stats['macro_active_regions']:.0f})"
-                        f" mEnt={smdp_stats['macro_ent']:.2f}"
-                    )
-                else:
-                    sg_log_str = f" mEnt={smdp_stats['macro_ent']:.2f}"
+                sg_log_str = f" mEnt={smdp_stats['macro_ent']:.2f}"
             print(
                 f"{tag} upd={update:4d}/{total_updates} step={global_step:9,d} "
                 f"SPS={sps:7,.0f} t={elapsed:5.1f}s | "

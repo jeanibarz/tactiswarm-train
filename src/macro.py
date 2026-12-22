@@ -85,7 +85,7 @@ MACRO_RADIO_INTERVAL = 20   # 1 Hz @ 20 Hz tick rate (latched for 20 ticks)
 DEFAULT_MACRO_RADIO_RANGE = 14.0
 
 # ---------------------------------------------------------------------------
-# Phase R4 Constants — SLAM Actor Encoder, Spatial Grid Memory & 4x4 Subgoals
+# Phase R4 Constants — SLAM Actor Encoder & Spatial Grid Memory
 # (Defined locally to stay decoupled from sim.contract edits.)
 # ---------------------------------------------------------------------------
 SLAM_GRID = 16
@@ -95,15 +95,6 @@ SLAM_CHANNELS = 3
 SPATIAL_MEM_GRID = 8
 SPATIAL_MEM_CELLS = SPATIAL_MEM_GRID * SPATIAL_MEM_GRID  # 64
 SPATIAL_MEM_DIM = 4
-
-SUBGOAL_GRID = 4
-SUBGOAL_NUM_REGIONS = SUBGOAL_GRID * SUBGOAL_GRID  # 16
-SUBGOAL_COMPASS_DIM = 6
-SUBGOAL_DECISION_INTERVAL = 20
-
-REGION_STATIC_DIM = 6
-REGION_DYN_FEAT_DIM = 8
-REGION_TOTAL_FEAT_DIM = REGION_STATIC_DIM + REGION_DYN_FEAT_DIM  # 14
 
 NUM_REW_COMPS = 6
 
@@ -818,7 +809,7 @@ class EpisodeMacroBuffer:
 
 
 class GPUEpisodeMacroBuffer:
-    """Sync-free fixed-shape GPU episode-atomic SMDP buffer supporting ``MacroManager`` & ``SubgoalManager``.
+    """Sync-free fixed-shape GPU episode-atomic SMDP buffer supporting ``MacroManager``.
 
     - Zero ``.any()`` / ``.nonzero()`` / ``.item()`` GPU->CPU syncs during rollout ticks.
     - Exact multi-gamma backward SMDP discounting via a ``ceil(log2(M))`` (6-step for ``M=64``)
@@ -841,7 +832,6 @@ class GPUEpisodeMacroBuffer:
         switch_gamma: float | None = None,
         macro_dim: int = 0,
         h_det_dim: int = 128,
-        region_feat_dim: int = 0,
         device: torch.device | str = "cpu",
     ) -> None:
         self.n_rows = int(n_rows)
@@ -853,7 +843,6 @@ class GPUEpisodeMacroBuffer:
         self.switch_cost = float(switch_cost)
         self.macro_dim = int(macro_dim)
         self.h_det_dim = int(h_det_dim)
-        self.region_feat_dim = int(region_feat_dim)
         self.device = torch.device(device)
 
         if self.n_rows < 1 or self.max_ep_decisions < 1 or self.completed_cap < 1 or self.num_rew_comps < 1:
@@ -900,11 +889,6 @@ class GPUEpisodeMacroBuffer:
             if self.macro_dim > 0
             else None
         )
-        self.act_region_feats: torch.Tensor | None = (
-            torch.zeros((n, m, a, self.region_feat_dim), dtype=torch.float32, device=self.device)
-            if self.region_feat_dim > 0
-            else None
-        )
         self.act_action = torch.zeros((n, m), dtype=torch.long, device=self.device)
         self.act_is_red = torch.zeros((n, m), dtype=torch.bool, device=self.device)
         self.act_valid_mask = torch.ones((n, m, a), dtype=torch.bool, device=self.device)
@@ -926,11 +910,6 @@ class GPUEpisodeMacroBuffer:
         self.comp_h_macro_prev: torch.Tensor | None = (
             torch.zeros((k_cap, self.macro_dim), dtype=torch.float32, device=self.device)
             if self.macro_dim > 0
-            else None
-        )
-        self.comp_region_feats: torch.Tensor | None = (
-            torch.zeros((k_cap, a, self.region_feat_dim), dtype=torch.float32, device=self.device)
-            if self.region_feat_dim > 0
             else None
         )
         self.comp_action = torch.zeros((k_cap,), dtype=torch.long, device=self.device)
@@ -974,7 +953,6 @@ class GPUEpisodeMacroBuffer:
         value_baseline: torch.Tensor | None = None,
         h_det: torch.Tensor | None = None,
         h_macro_prev: torch.Tensor | None = None,
-        region_feats: torch.Tensor | None = None,
     ) -> None:
         """Branchlessly record triggered decisions at ``(row_idx, act_count.clamp_max(M-1))`` (zero syncs)."""
         n = self.n_rows
@@ -985,7 +963,6 @@ class GPUEpisodeMacroBuffer:
 
         cw1 = can_write
         cw2 = can_write.unsqueeze(-1)
-        cw3 = can_write.view(n, 1, 1)
 
         f_in = feat.detach().to(device=self.device, dtype=torch.float32).reshape(n, self.feat_dim)
         a_in = action.detach().to(device=self.device, dtype=torch.long).reshape(n)
@@ -1036,11 +1013,6 @@ class GPUEpisodeMacroBuffer:
         if self.act_h_macro_prev is not None and h_macro_prev is not None:
             hm_in = h_macro_prev.detach().to(device=self.device, dtype=torch.float32).reshape(n, self.macro_dim)
             self.act_h_macro_prev[row_idx, slot] = torch.where(cw2, hm_in, self.act_h_macro_prev[row_idx, slot])
-        if self.act_region_feats is not None and region_feats is not None:
-            rf_in = region_feats.detach().to(device=self.device, dtype=torch.float32).reshape(
-                n, self.num_actions, self.region_feat_dim
-            )
-            self.act_region_feats[row_idx, slot] = torch.where(cw3, rf_in, self.act_region_feats[row_idx, slot])
 
         self.act_count = self.act_count + can_write.long()
         self.cur_tick = torch.where(can_write, tick_t, self.cur_tick)
@@ -1164,10 +1136,6 @@ class GPUEpisodeMacroBuffer:
             self.comp_h_det.index_copy_(0, safe_dest, self.act_h_det.reshape(-1, self.h_det_dim))
         if self.comp_h_macro_prev is not None and self.act_h_macro_prev is not None:
             self.comp_h_macro_prev.index_copy_(0, safe_dest, self.act_h_macro_prev.reshape(-1, self.macro_dim))
-        if self.comp_region_feats is not None and self.act_region_feats is not None:
-            self.comp_region_feats.index_copy_(
-                0, safe_dest, self.act_region_feats.reshape(-1, self.num_actions, self.region_feat_dim)
-            )
 
         self.comp_write_ptr = (self.comp_write_ptr + n_new) % self.completed_cap
         self.comp_count = (self.comp_count + n_new).clamp_max(self.completed_cap)
@@ -1248,13 +1216,7 @@ class GPUEpisodeMacroBuffer:
                     parts.append(feats[:, end:])
                 feats = torch.cat(parts, dim=-1)
 
-        if hasattr(manager, "masked_logits"):
-            if self.comp_region_feats is None:
-                raise ValueError("SubgoalManager requires region_feat_dim > 0 in GPUEpisodeMacroBuffer")
-            r_feats = self.comp_region_feats.index_select(0, idx).to(dev)
-            logits = manager.masked_logits(feats, r_feats, valid_mask).float()
-        else:
-            logits = manager.logits_for_side(feats, is_red).float()
+        logits = manager.logits_for_side(feats, is_red).float()
 
         log_probs = F.log_softmax(logits, dim=-1)
         new_lp = log_probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
@@ -2030,7 +1992,7 @@ class SlamActorEncoder(nn.Module):
 
         Args:
             env_dims: optional per-env logical map dim in meters (64/96/112/128, e.g. from
-                ``infer_region_dims_torch(region_bfs)``). Defaults to ``OBS_POS_SCALE`` (64 m).
+                ``obs.env_dims``). Defaults to ``OBS_POS_SCALE`` (64 m).
         """
         lead = slam_obs.shape[:-3]
         bsz = int(math.prod(lead)) if lead else 1
@@ -2345,544 +2307,3 @@ class SpatialGridMemory(nn.Module):
             out = out * alive_f
         return out.reshape(*lead, self.d_model)
 
-
-# ---------------------------------------------------------------------------
-# Phase R4 — D4-Equivariant 4x4 Geometry-Derived Subgoal Hierarchy
-# ---------------------------------------------------------------------------
-
-
-def query_all_region_dists_torch(
-    pos_xy: torch.Tensor,
-    alive: torch.Tensor,
-    region_bfs: torch.Tensor,
-    env_idx: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather normalized geodesic BFS distances to all 16 regions in a single indexed lookup.
-
-    Args:
-        pos_xy: ``(*lead, 2)`` agent world positions in meters.
-        alive: ``(*lead,)`` bool alive mask.
-        region_bfs: ``(E, 16, H, W)`` or ``(E, 16, H*W)`` BFS distances (255 = unreachable).
-        env_idx: ``(*lead,)`` long env indices.
-    Returns:
-        ``(region_dists (*lead, 16) fp32 in [0, 1], region_valid (*lead, 16) bool)``.
-    """
-    device = pos_xy.device
-    if region_bfs.ndim == 4:
-        h_sz = int(region_bfs.shape[-2])
-        w_sz = int(region_bfs.shape[-1])
-    else:
-        n_cells = int(region_bfs.shape[-1])
-        dim = int(math.isqrt(n_cells))
-        h_sz = dim
-        w_sz = dim
-    tx = pos_xy[..., 0].float().floor().long().clamp(0, w_sz - 1)
-    ty = pos_xy[..., 1].float().floor().long().clamp(0, h_sz - 1)
-    e_idx = env_idx.long()
-    bfs_flat = region_bfs.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz * w_sz)
-    raw = bfs_flat[e_idx, :, ty * w_sz + tx]
-
-    dx_c = torch.tensor([1, -1, 0, 0], device=device, dtype=torch.long)
-    dy_c = torch.tensor([0, 0, 1, -1], device=device, dtype=torch.long)
-    nx = tx.unsqueeze(-1) + dx_c
-    ny = ty.unsqueeze(-1) + dy_c
-    in_b = (nx >= 0) & (nx < w_sz) & (ny >= 0) & (ny < h_sz)
-    ncell = ny.clamp(0, h_sz - 1) * w_sz + nx.clamp(0, w_sz - 1)
-    card = bfs_flat[e_idx.unsqueeze(-1).expand_as(ncell), :, ncell].to(torch.float32)
-    min_card = torch.where(in_b.unsqueeze(-1), card, torch.full_like(card, 255.0)).amin(dim=-2)
-
-    raw_f = raw.to(torch.float32)
-    raw_f = torch.where((raw_f >= 254.5) & (min_card < 254.5), (min_card + 1.0).clamp_max(254.0), raw_f)
-    valid = alive.bool().unsqueeze(-1) & (raw_f < 254.5)
-    dists = torch.where(valid, (raw_f * (1.0 / 64.0)).clamp(0.0, 1.0), torch.ones_like(raw_f))
-    return dists, valid
-
-
-def infer_region_dims_torch(region_bfs: torch.Tensor) -> torch.Tensor:
-    """Infer per-env logical square map dim (64/96/112/128) from ``region_bfs`` seed boxes.
-
-    Uses the disjoint ``rx=0`` (regions 0,4,8,12) and ``ry=0`` (regions 0,1,2,3) ``d == 0``
-    bounds, which stay exact even if a 128x128 map has thick solid walls at ``x/y >= 112``.
-    """
-    if region_bfs.ndim == 4:
-        h_sz = int(region_bfs.shape[-2])
-        w_sz = int(region_bfs.shape[-1])
-        bfs4 = region_bfs
-    else:
-        dim = int(math.isqrt(int(region_bfs.shape[-1])))
-        h_sz = dim
-        w_sz = dim
-        bfs4 = region_bfs.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
-    n_e = int(bfs4.shape[0])
-    dev = bfs4.device
-    if w_sz <= 64 and h_sz <= 64:
-        return torch.full((n_e,), float(w_sz), device=dev, dtype=torch.float32)
-
-    xs = torch.arange(32, device=dev, dtype=torch.long).view(1, 32)
-    rx0_hit = (bfs4[:, [0, 4, 8, 12], :, :32] == 0).any(dim=1).any(dim=1)  # (E, 32)
-    ry0_hit = (bfs4[:, [0, 1, 2, 3], :32, :] == 0).any(dim=1).any(dim=2)  # (E, 32)
-    mx = torch.where(rx0_hit, xs, torch.full_like(xs, -1)).amax(dim=-1)
-    my = torch.where(ry0_hit, xs, torch.full_like(xs, -1)).amax(dim=-1)
-    mc = torch.maximum(mx, my)
-    return torch.where(
-        mc <= 15,
-        torch.full((n_e,), 64.0, device=dev, dtype=torch.float32),
-        torch.where(
-            mc <= 23,
-            torch.full((n_e,), 96.0, device=dev, dtype=torch.float32),
-            torch.where(
-                mc <= 27,
-                torch.full((n_e,), 112.0, device=dev, dtype=torch.float32),
-                torch.full((n_e,), float(w_sz), device=dev, dtype=torch.float32),
-            ),
-        ),
-    )
-
-
-def query_subgoal_compass_torch(
-    pos_xy: torch.Tensor,
-    aim_cos: torch.Tensor,
-    aim_sin: torch.Tensor,
-    alive: torch.Tensor,
-    region_bfs: torch.Tensor,
-    env_idx: torch.Tensor,
-    subgoal_id: torch.Tensor,
-    subgoal_valid: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute strictly SO(2)/D4-invariant 6d egocentric subgoal compass matching C99 BFS descent.
-
-    Returns:
-        - ``compass (*lead, 6)`` fp32: ``[clamp(d/64,0,1), geo_ego_fwd, geo_ego_right,
-          euclid_ego_fwd, euclid_ego_right, valid_f]`` (exact ``0.0`` where dead/invalid).
-        - ``d_raw (*lead,)`` fp32: unclipped ``d / 64.0`` where valid, ``nan`` otherwise.
-    """
-    device = pos_xy.device
-    if region_bfs.ndim == 4:
-        h_sz = int(region_bfs.shape[-2])
-        w_sz = int(region_bfs.shape[-1])
-        bfs4 = region_bfs
-    else:
-        dim = int(math.isqrt(int(region_bfs.shape[-1])))
-        h_sz = dim
-        w_sz = dim
-        bfs4 = region_bfs.view(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
-    tx = pos_xy[..., 0].float().floor().long().clamp(0, w_sz - 1)
-    ty = pos_xy[..., 1].float().floor().long().clamp(0, h_sz - 1)
-    e_idx = env_idx.long()
-    r_id = subgoal_id.long().clamp(0, SUBGOAL_NUM_REGIONS - 1)
-
-    d_self = bfs4[e_idx, r_id, ty, tx].to(torch.float32)
-
-    # 8-neighbor finite-difference geodesic descent matching C99 compute_bfs_descent_grad
-    dx_t = torch.tensor([1, -1, 0, 0, 1, 1, -1, -1], device=device, dtype=torch.long)
-    dy_t = torch.tensor([0, 0, 1, -1, 1, -1, 1, -1], device=device, dtype=torch.long)
-    inv_t = torch.tensor(
-        [1.0, 1.0, 1.0, 1.0, 0.70710678, 0.70710678, 0.70710678, 0.70710678],
-        device=device,
-        dtype=torch.float32,
-    )
-    nx = tx.unsqueeze(-1) + dx_t
-    ny = ty.unsqueeze(-1) + dy_t
-    in_b = (nx >= 0) & (nx < w_sz) & (ny >= 0) & (ny < h_sz)
-    nd = bfs4[e_idx.unsqueeze(-1), r_id.unsqueeze(-1), ny.clamp(0, h_sz - 1), nx.clamp(0, w_sz - 1)].to(torch.float32)
-
-    card_nd = torch.where(in_b[..., :4], nd[..., :4], torch.full_like(nd[..., :4], 255.0)).amin(dim=-1)
-    d_self = torch.where((d_self >= 254.5) & (card_nd < 254.5), (card_nd + 1.0).clamp_max(254.0), d_self)
-
-    ok = alive.bool() & (d_self < 254.5)
-    if subgoal_valid is not None:
-        ok = ok & subgoal_valid.bool()
-
-    flank_x_idx = [0, 1, 2, 3, 0, 0, 1, 1]
-    flank_y_idx = [0, 1, 2, 3, 2, 3, 2, 3]
-    corner_ok = (nd[..., flank_x_idx] < 254.5) & (nd[..., flank_y_idx] < 254.5)
-
-    d_self_u = d_self.unsqueeze(-1)
-    is_desc = in_b & corner_ok & (nd < d_self_u) & (d_self_u > 0.0) & (d_self_u < 254.5)
-    gain = torch.where(is_desc, (d_self_u - nd) * inv_t, torch.zeros_like(nd))
-    gx = (gain * dx_t.to(torch.float32)).sum(dim=-1)
-    gy = (gain * dy_t.to(torch.float32)).sum(dim=-1)
-    gnorm = torch.hypot(gx, gy)
-    has_g = gnorm > 1e-6
-    gx = torch.where(has_g, gx / gnorm.clamp_min(1e-6), torch.zeros_like(gx))
-    gy = torch.where(has_g, gy / gnorm.clamp_min(1e-6), torch.zeros_like(gy))
-
-    ca_raw = aim_cos.float()
-    sa_raw = aim_sin.float()
-    anorm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
-    ca = ca_raw / anorm
-    sa = sa_raw / anorm
-
-    # Exact egocentric projection matching sim/tactiswarm_core.c nav_obs[19:21]
-    geo_ego_fwd = gx * ca + gy * sa
-    geo_ego_right = -gx * sa + gy * ca
-
-    # Egocentric unit vector toward chosen region center ((rx + 0.5) * reg_w, (ry + 0.5) * reg_h).
-    # Use exact seed-box dim inference (identical to C99/NumPy) when packed inside 128x128 buffers.
-    if w_sz == 128 and h_sz == 128:
-        eff_dim = infer_region_dims_torch(bfs4)
-        reg_w = eff_dim[e_idx] / float(SUBGOAL_GRID)
-        reg_h = reg_w
-    else:
-        reg_w = float(w_sz) / float(SUBGOAL_GRID)
-        reg_h = float(h_sz) / float(SUBGOAL_GRID)
-    rx = (r_id % SUBGOAL_GRID).to(torch.float32)
-    ry = (r_id // SUBGOAL_GRID).to(torch.float32)
-    cx = (rx + 0.5) * reg_w
-    cy = (ry + 0.5) * reg_h
-    ex = cx - pos_xy[..., 0].float()
-    ey = cy - pos_xy[..., 1].float()
-    enorm = torch.hypot(ex, ey)
-    has_e = enorm > 1e-6
-    ux = torch.where(has_e, ex / enorm.clamp_min(1e-6), torch.zeros_like(ex))
-    uy = torch.where(has_e, ey / enorm.clamp_min(1e-6), torch.zeros_like(ey))
-    euclid_ego_fwd = ux * ca + uy * sa
-    euclid_ego_right = -ux * sa + uy * ca
-
-    d_raw_val = d_self * (1.0 / 64.0)
-    d_norm = d_raw_val.clamp(0.0, 1.0)
-    valid_f = ok.to(torch.float32)
-    compass = (
-        torch.stack(
-            [d_norm, geo_ego_fwd, geo_ego_right, euclid_ego_fwd, euclid_ego_right, torch.ones_like(d_norm)],
-            dim=-1,
-        )
-        * valid_f.unsqueeze(-1)
-    )
-    d_raw = torch.where(ok, d_raw_val, torch.full_like(d_raw_val, float("nan")))
-    return compass, d_raw
-
-
-def build_region_pointer_feats_torch(
-    self_obs: torch.Tensor,
-    region_static_feats: torch.Tensor,
-    region_dists: torch.Tensor,
-    prev_subgoal_id: torch.Tensor,
-    subgoal_valid: torch.Tensor,
-    env_idx: torch.Tensor,
-    *,
-    slam_obs: torch.Tensor | None = None,
-    spatial_mem: torch.Tensor | None = None,
-    map_w: int = 64,
-    map_h: int = 64,
-    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
-) -> torch.Tensor:
-    """Build strictly D4-invariant ``(*lead, 16, 14)`` pointer features per 4x4 region.
-
-    Concatenates 6 static geometry features ``[walk_frac, low_cover_frac, wall_frac, has_site_a,
-    has_site_b, border_dist_norm]`` with 8 Honest-View dynamic features ``[geo_dist_r,
-    euclid_dist_r/64, ego_fwd_r, ego_right_r, is_prev_r, is_armed_site_r, mem_ch0_r, mem_ch1_r]``.
-
-    ``env_dims`` is **env-indexed** ``(E,)`` (or scalar ``float``/``int``/0-D tensor), indexed by
-    ``env_idx`` (not per-agent ``(B,)``); non-finite or ``<= 0`` entries fall back to
-    ``float(OBS_POS_SCALE)`` (64.0).
-    """
-    lead = self_obs.shape[:-1]
-    device = self_obs.device
-    e_long = env_idx.long()
-    static = region_static_feats[e_long].to(device=device, dtype=torch.float32)  # (*lead, 16, 6)
-
-    ego_x = self_obs[..., 0].float() * 64.0
-    ego_y = self_obs[..., 1].float() * 64.0
-    ca_raw = self_obs[..., 4].float()
-    sa_raw = self_obs[..., 5].float()
-    anorm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
-    ca = (ca_raw / anorm).unsqueeze(-1)  # (*lead, 1)
-    sa = (sa_raw / anorm).unsqueeze(-1)  # (*lead, 1)
-
-    r_ids = torch.arange(SUBGOAL_NUM_REGIONS, device=device, dtype=torch.long)
-    view_shape = (1,) * len(lead) + (SUBGOAL_NUM_REGIONS,)
-    if env_dims is not None:
-        pos_scale = float(OBS_POS_SCALE)
-        if isinstance(env_dims, (int, float)):
-            val = float(env_dims)
-            if not math.isfinite(val) or val <= 0.0:
-                val = pos_scale
-            env_dims_sel = torch.full(lead, val, device=device, dtype=torch.float32)
-        else:
-            d_all = (
-                env_dims.to(device=device, dtype=torch.float32)
-                if isinstance(env_dims, torch.Tensor)
-                else torch.as_tensor(env_dims, device=device, dtype=torch.float32)
-            )
-            if d_all.ndim == 0:
-                env_dims_sel = d_all.expand(lead)
-            else:
-                # env_dims is env-indexed (E,); gather by env_idx before sanitizing.
-                env_dims_sel = d_all.reshape(-1)[e_long]
-            env_dims_sel = torch.where(
-                torch.isfinite(env_dims_sel) & (env_dims_sel > 0.0),
-                env_dims_sel,
-                torch.full_like(env_dims_sel, pos_scale),
-            )
-        reg_sz = (env_dims_sel / float(SUBGOAL_GRID)).unsqueeze(-1)
-        cx = ((r_ids % SUBGOAL_GRID).to(torch.float32) + 0.5).view(view_shape) * reg_sz
-        cy = ((r_ids // SUBGOAL_GRID).to(torch.float32) + 0.5).view(view_shape) * reg_sz
-    else:
-        reg_w = float(map_w) / float(SUBGOAL_GRID)
-        reg_h = float(map_h) / float(SUBGOAL_GRID)
-        cx = (((r_ids % SUBGOAL_GRID).to(torch.float32) + 0.5) * reg_w).view(view_shape)
-        cy = (((r_ids // SUBGOAL_GRID).to(torch.float32) + 0.5) * reg_h).view(view_shape)
-    dx = cx - ego_x.unsqueeze(-1)
-    dy = cy - ego_y.unsqueeze(-1)
-    ed = torch.hypot(dx, dy)
-    has_e = ed > 1e-6
-    ux = torch.where(has_e, dx / ed.clamp_min(1e-6), torch.zeros_like(dx))
-    uy = torch.where(has_e, dy / ed.clamp_min(1e-6), torch.zeros_like(dy))
-
-    geo_dist_r = region_dists.to(device=device, dtype=torch.float32)
-    euclid_dist_r = (ed * (1.0 / 64.0)).clamp(0.0, 1.0)
-    ego_fwd_r = ux * ca + uy * sa
-    ego_right_r = -ux * sa + uy * ca
-
-    is_prev_r = (
-        F.one_hot(prev_subgoal_id.long().clamp(0, SUBGOAL_NUM_REGIONS - 1), SUBGOAL_NUM_REGIONS).to(torch.float32)
-        * subgoal_valid.bool().to(torch.float32).unsqueeze(-1)
-    )
-
-    if self_obs.shape[-1] > 24:
-        site_a_armed = (self_obs[..., 23].float() > 0.5).unsqueeze(-1)
-        site_b_armed = (self_obs[..., 24].float() > 0.5).unsqueeze(-1)
-        has_site_a = static[..., 3] > 0.5
-        has_site_b = static[..., 4] > 0.5
-        is_armed_site_r = ((site_a_armed & has_site_a) | (site_b_armed & has_site_b)).to(torch.float32)
-    else:
-        is_armed_site_r = torch.zeros_like(geo_dist_r)
-
-    if slam_obs is not None:
-        # Pool 16x16xC -> 4x4 blocks (each 4x4 block corresponds to one dim/4 x dim/4 region)
-        s_blk = slam_obs.float().reshape(*lead, SUBGOAL_GRID, 4, SUBGOAL_GRID, 4, -1).mean(dim=(-4, -2))
-        s_reg = s_blk.reshape(*lead, SUBGOAL_NUM_REGIONS, -1)
-        mem_ch0_r = s_reg[..., 0]
-        mem_ch1_r = s_reg[..., 1] if s_reg.shape[-1] > 1 else torch.zeros_like(mem_ch0_r)
-    elif spatial_mem is not None:
-        # Pool 8x8xC -> 4x4 blocks (each 2x2 block corresponds to one dim/4 x dim/4 region)
-        m_blk = spatial_mem.float().reshape(*lead, SUBGOAL_GRID, 2, SUBGOAL_GRID, 2, -1).mean(dim=(-4, -2))
-        m_reg = m_blk.reshape(*lead, SUBGOAL_NUM_REGIONS, -1)
-        mem_ch0_r = m_reg[..., 0]
-        mem_ch1_r = m_reg[..., 1] if m_reg.shape[-1] > 1 else torch.zeros_like(mem_ch0_r)
-    else:
-        mem_ch0_r = torch.zeros_like(geo_dist_r)
-        mem_ch1_r = torch.zeros_like(geo_dist_r)
-
-    dyn = torch.stack(
-        [
-            geo_dist_r,
-            euclid_dist_r,
-            ego_fwd_r,
-            ego_right_r,
-            is_prev_r,
-            is_armed_site_r,
-            mem_ch0_r,
-            mem_ch1_r,
-        ],
-        dim=-1,
-    )  # (*lead, 16, 8)
-    return torch.cat([static, dyn], dim=-1)
-
-
-def compute_subgoal_triggers(
-    subgoal_tick: torch.Tensor,
-    alive: torch.Tensor,
-    prev_armed: torch.Tensor,
-    cur_armed: torch.Tensor,
-    subgoal_valid: torch.Tensor,
-    agent_slots: torch.Tensor,
-    interval: int = SUBGOAL_DECISION_INTERVAL,
-) -> torch.Tensor:
-    """Staggered agent-level subgoal trigger firing at most 1 agent/tick on normal ticks.
-
-    Slot ``s`` fires at ``subgoal_tick % interval == s % interval`` (so a 5-agent squad
-    initializes all agents within ticks 0..4 = 0.25 s), on armed-site transitions, or as a
-    fallback if ``subgoal_tick >= interval`` while ``~subgoal_valid``. Dead agents never fire.
-    """
-    k_int = max(1, int(interval))
-    phase = agent_slots.long() % k_int
-    t_l = subgoal_tick.long()
-    sv = subgoal_valid.bool()
-    is_staggered = (t_l % k_int) == phase
-    is_armed_chg = (cur_armed.long() != prev_armed.long()) & sv
-    is_fallback = (t_l >= k_int) & (~sv)
-    return alive.bool() & (is_staggered | is_armed_chg | is_fallback)
-
-
-def subgoal_manager_param_count(
-    in_dim: int = 128,
-    region_feat_dim: int = REGION_TOTAL_FEAT_DIM,
-    key_dim: int = 32,
-) -> int:
-    """Exact parameter count of ``SubgoalManager`` (9,393 for ``in_dim=128, region_feat_dim=14, key_dim=32``)."""
-    d_in = int(in_dim)
-    r_dim = int(region_feat_dim)
-    k_dim = int(key_dim)
-    q_params = (d_in * 48 + 48) + (48 * k_dim + k_dim)
-    k_params = (r_dim * 32 + 32) + (2 * 32) + (32 * k_dim + k_dim)
-    bias_params = k_dim + 1
-    return q_params + k_params + bias_params
-
-
-class SubgoalManager(nn.Module):
-    """Strictly D4-equivariant pointer-attention manager over 16 geometry-derived 4x4 regions.
-
-    Contains ZERO world-ID embeddings: region scores depend purely on the agent query and each
-    region's D4-invariant feature vector, guaranteeing exact D4 equivariance under map rotations.
-    """
-
-    def __init__(
-        self,
-        in_dim: int = 128,
-        region_feat_dim: int = REGION_TOTAL_FEAT_DIM,
-        key_dim: int = 32,
-        num_regions: int = SUBGOAL_NUM_REGIONS,
-    ) -> None:
-        super().__init__()
-        self.in_dim = int(in_dim)
-        self.region_feat_dim = int(region_feat_dim)
-        self.key_dim = int(key_dim)
-        self.num_regions = int(num_regions)
-        self._scale = 1.0 / math.sqrt(float(self.key_dim))
-
-        self.q_net = nn.Sequential(
-            _ortho_init(nn.Linear(self.in_dim, 48)),
-            nn.SiLU(),
-            _ortho_init(nn.Linear(48, self.key_dim), std=1.0),
-        )
-        self.k_net = nn.Sequential(
-            _ortho_init(nn.Linear(self.region_feat_dim, 32)),
-            nn.LayerNorm(32),
-            nn.SiLU(),
-            _ortho_init(nn.Linear(32, self.key_dim), std=1.0),
-        )
-        self.k_bias = _ortho_init(nn.Linear(self.key_dim, 1), std=0.01)
-
-    def masked_logits(
-        self,
-        feat: torch.Tensor,
-        region_feats: torch.Tensor,
-        valid_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute masked pointer logits ``(*lead, num_regions)`` with ``-1e4`` on unwalkable regions."""
-        q = self.q_net(feat)  # (*lead, key_dim)
-        k = self.k_net(region_feats.to(dtype=q.dtype))  # (*lead, R, key_dim)
-        scores = (q.unsqueeze(-2) * k).sum(dim=-1) * self._scale + self.k_bias(k).squeeze(-1)
-        vm = valid_mask.bool()
-        has_any = vm.any(dim=-1, keepdim=True)
-        eff_mask = torch.where(has_any, vm, torch.ones_like(vm))
-        return scores.masked_fill(~eff_mask, -1e4)
-
-    def select_subgoals(
-        self,
-        feat: torch.Tensor,
-        region_feats: torch.Tensor,
-        valid_mask: torch.Tensor,
-        trigger: torch.Tensor,
-        prev_subgoal: torch.Tensor,
-        prev_valid: torch.Tensor,
-        *,
-        deterministic: bool = False,
-        temperature: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select 4x4 region subgoals on triggered rows (selective on eager CPU, branchless on CUDA/compile).
-
-        Returns:
-            ``(new_subgoal (B,) long, new_valid (B,) bool, logp (B,) fp32, switched (B,) bool)``.
-        """
-        bsz = feat.shape[0]
-        device = feat.device
-        trig = trigger.bool().reshape(bsz)
-        prev_sg = prev_subgoal.long().reshape(bsz)
-        prev_v = prev_valid.bool().reshape(bsz)
-
-        if feat.device.type == "cpu" and not torch.compiler.is_compiling():
-            new_sg = prev_sg.clone()
-            new_v = prev_v.clone()
-            logp = torch.zeros((bsz,), device=device, dtype=torch.float32)
-            switched = torch.zeros((bsz,), device=device, dtype=torch.bool)
-            if bool(trig.any()):
-                trig_idx = torch.nonzero(trig, as_tuple=False).squeeze(-1)
-                vm_t = valid_mask[trig_idx].bool()
-                has_any_t = vm_t.any(dim=-1)
-                eff_mask_t = torch.where(has_any_t.unsqueeze(-1), vm_t, torch.ones_like(vm_t))
-                logits = self.masked_logits(feat[trig_idx], region_feats[trig_idx], vm_t).float()
-                if temperature != 1.0:
-                    logits = logits * (1.0 / max(float(temperature), 1e-3))
-                if deterministic:
-                    chosen = logits.masked_fill(~eff_mask_t, float("-inf")).argmax(dim=-1)
-                else:
-                    q = torch.empty_like(logits).exponential_()
-                    noisy = (logits - q.clamp_min(1e-30).log()).masked_fill(~eff_mask_t, float("-inf"))
-                    chosen = noisy.argmax(dim=-1)
-                lp = F.log_softmax(logits, dim=-1).gather(-1, chosen.unsqueeze(-1)).squeeze(-1)
-                new_sg[trig_idx] = torch.where(has_any_t, chosen, prev_sg[trig_idx])
-                new_v[trig_idx] = has_any_t
-                logp[trig_idx] = torch.where(has_any_t, lp, torch.zeros_like(lp))
-                switched[trig_idx] = has_any_t & prev_v[trig_idx] & (chosen != prev_sg[trig_idx])
-            return new_sg, new_v, logp, switched
-
-        # CUDA or torch.compile path: 100% branchless static-shape (zero host syncs)
-        vm = valid_mask.bool()
-        has_any = vm.any(dim=-1)
-        eff_mask = torch.where(has_any.unsqueeze(-1), vm, torch.ones_like(vm))
-        logits = self.masked_logits(feat, region_feats, vm).float()
-        if temperature != 1.0:
-            logits = logits * (1.0 / max(float(temperature), 1e-3))
-        if deterministic:
-            chosen = logits.masked_fill(~eff_mask, float("-inf")).argmax(dim=-1)
-        else:
-            q = torch.empty_like(logits).exponential_()
-            noisy = (logits - q.clamp_min(1e-30).log()).masked_fill(~eff_mask, float("-inf"))
-            chosen = noisy.argmax(dim=-1)
-        lp = F.log_softmax(logits, dim=-1).gather(-1, chosen.unsqueeze(-1)).squeeze(-1)
-        eff_trig = trig & has_any
-        new_sg = torch.where(eff_trig, chosen, prev_sg)
-        new_v = torch.where(trig, has_any, prev_v)
-        logp = torch.where(eff_trig, lp, torch.zeros_like(lp))
-        switched = eff_trig & prev_v & (chosen != prev_sg)
-        return new_sg, new_v, logp, switched
-
-
-def compute_subgoal_shaping_torch(
-    d_prev_raw: torch.Tensor,
-    d_next_raw: torch.Tensor,
-    alive_prev: torch.Tensor,
-    alive_next: torch.Tensor,
-    done: torch.Tensor,
-    subgoal_valid_prev: torch.Tensor,
-    switched: torch.Tensor,
-    *,
-    gamma: float = 0.997,
-    coef: float = 0.05,
-    floor: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Switch-safe non-negative PBRS subgoal shaping with ``Phi(d) = max(0, 1.5 - max(d, floor))``.
-
-    Guarantees ``Phi >= 0``, ``Phi(terminal/dead) == 0``, exact ``0.0`` on mid-episode switch ticks,
-    and NaN-safety when ``d_prev_raw`` or ``d_next_raw`` contains ``nan``.
-
-    Returns:
-        ``(shaping_reward, phi_prev_active)`` matching ``d_prev_raw`` shape.
-    """
-    fl = float(floor)
-    prev_ok = alive_prev.bool() & subgoal_valid_prev.bool() & torch.isfinite(d_prev_raw)
-    d_prev_safe = torch.where(prev_ok, d_prev_raw.float(), torch.zeros_like(d_prev_raw, dtype=torch.float32))
-    phi_prev = torch.where(
-        prev_ok, (1.5 - d_prev_safe.clamp_min(fl)).clamp_min(0.0), torch.zeros_like(d_prev_safe)
-    )
-
-    done_b = done.bool()
-    if done_b.ndim < alive_next.ndim:
-        done_b = done_b.unsqueeze(-1).expand_as(alive_next)
-    next_ok = alive_next.bool() & (~done_b) & subgoal_valid_prev.bool() & torch.isfinite(d_next_raw)
-    d_next_safe = torch.where(next_ok, d_next_raw.float(), torch.zeros_like(d_next_raw, dtype=torch.float32))
-    phi_next = torch.where(
-        next_ok, (1.5 - d_next_safe.clamp_min(fl)).clamp_min(0.0), torch.zeros_like(d_next_safe)
-    )
-
-    sw_b = switched.bool()
-    if sw_b.ndim < prev_ok.ndim:
-        sw_b = sw_b.unsqueeze(-1).expand_as(prev_ok)
-    active = prev_ok & (~sw_b)
-    delta = torch.where(active, float(gamma) * phi_next - phi_prev, torch.zeros_like(phi_prev))
-    shaping = float(coef) * delta
-    phi_prev_active = torch.where(active, phi_prev, torch.zeros_like(phi_prev))
-    return shaping, phi_prev_active

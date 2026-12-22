@@ -14,7 +14,7 @@
  * Map 15: Overpass Park (128x128, full-scale Overpass, SW->NE)
  * Map 16: Vertigo Deck  (96x96,   CS Vertigo construction deck, S->N)
  * Map 17: Cobblestone   (128x128, CS Cbble castle & courtyard, NW->SE)
- * Map 18: Ziggurat      (112x112, CS Aztec/Ancient twin bridges, N->S)
+ * Map 18: Ziggurat      (112x112, CS Aztec/Ancient 3 bridges, N->S)
  * Map 19: Agency        (96x96,   CS Agency skylight atrium & penthouse, E->W)
  *
  * All Blue/Red mentions are ENGINE-keyed (engine Blue = team 0 = displayed
@@ -27,8 +27,8 @@
 /* ============================================================================
  * MAP 10 — BELLA ITALIA (128x128, Asymmetric CS Italy Hill-Town, S -> N)
  * Strongly asymmetric layout directly echoing cs_italy:
- *   Site B (NW Wine Cellar, y=41): mid-north-west vault off West Long Alley
- *   Site A (SE Villa Piazza, y=68): pushed FAR south-east from CT Spawn!
+ *   Site B (NW Wine Cellar, y=41.5): mid-north-west vault off West Long Alley
+ *   Site A (SE Villa Piazza, y=62.5): pushed FAR south-east from CT Spawn!
  *   Winding S-curve central Market/Cellar house + side apartments + outer alleys
  *   4 distinct CT-retake entrances per site (no mirror symmetry!)
  * ============================================================================ */
@@ -241,9 +241,9 @@ TS_HD TS_NOINLINE static void generate_map_11_corporate(TSEnv *env, TSMapSpawns 
     ts_low_hline_dim(tiles, dim, 61, 67, 59 + jy);      /* Cubicle row N */
     ts_low_hline_dim(tiles, dim, 61, 67, 68 - jy);      /* Cubicle row S */
     ts_low_vline_dim(tiles, dim, 14, 52, 60);           /* Courtyard planter rail */
-    ts_place_crate_dim(tiles, dim, 65, 22, 68, 25);     /* Projector rack B */
+    ts_place_crate_dim(tiles, dim, 62, 21, 65, 24);     /* Projector rack B */
     ts_low_hline_dim(tiles, dim, 71, 76, 30);           /* B-Table rail */
-    ts_place_crate_dim(tiles, dim, 86, 65, 89, 68);     /* Boardroom pillar A */
+    ts_place_crate_dim(tiles, dim, 83, 62, 86, 65);     /* Boardroom pillar A */
     ts_low_vline_dim(tiles, dim, 94, 62, 69);           /* A-Desk rail */
     ts_place_crate_dim(tiles, dim, 19, 20, 23, 23);     /* NW conf desk */
     ts_place_crate_dim(tiles, dim, 91, 43, 93, 46);     /* CT-A hallway box */
@@ -371,8 +371,8 @@ TS_HD TS_NOINLINE static void generate_map_12_mirage_grand(TSEnv *env, TSMapSpaw
  * MAP 13 — DUST VALLEY (128x128, Authentic Asymmetric Dust2, S -> N)
  * Faithful de_dust2 asymmetry from Ref #3:
  *   CT-Spawn shifted right-of-center (closer to A!), T-Spawn left-of-center!
- *   Site B (NW corner, y=25): MUCH farther from CT -> deep B-retake challenge!
- *   Site A (NE-east, y=38):   pushed south along Long A + Catwalk / Short A!
+ *   Site B (NW corner, y=26.5): MUCH farther from CT -> deep B-retake challenge!
+ *   Site A (NE-east, y=45.5):   pushed south along Long A + Catwalk / Short A!
  *   Winding Upper/Lower B Tunnels, dogleg Long Doors, angled Mid Doors!
  * ============================================================================ */
 
@@ -462,7 +462,7 @@ TS_HD TS_NOINLINE static void generate_map_13_dust_valley(TSEnv *env, TSMapSpawn
     ts_low_hline_dim(tiles, dim, 104, 111, 70);                /* Long A Pit rail */
     ts_place_crate_dim(tiles, dim, 106, 61, 109, 64);          /* A-Long corner box */
     ts_low_hline_dim(tiles, dim, 89, 95, 49);                  /* Short A rail */
-    ts_place_crate_dim(tiles, dim, 99, 41, 103, 44);           /* A-Site default */
+    ts_place_crate_dim(tiles, dim, 99, 38, 103, 41);           /* A-Site default */
     ts_place_crate_dim(tiles, dim, 109, 37, 111, 39);          /* Goose */
     ts_low_hline_dim(tiles, dim, 10, 17, 32);                  /* B-Car (flush W) */
     ts_low_hline_dim(tiles, dim, 18, 25, 17);                  /* B-Platform */
@@ -735,9 +735,9 @@ TS_HD TS_NOINLINE static void generate_map_16_vertigo_deck(TSEnv *env, TSMapSpaw
     /* Scaffolding guardrails & unfinished drywall cover */
     int jy = jit ? rng_range(mrng, -1, 1) : 0;
     ts_low_hline_dim(tiles, dim, 69, 77, 48);           /* A-Crane rail */
-    ts_place_crate_dim(tiles, dim, 76, 39 + jy, 79, 42 + jy);
+    ts_place_crate_dim(tiles, dim, 77, 39 + jy, 80, 42 + jy);
     ts_low_hline_dim(tiles, dim, 17, 25, 34);           /* B-Stairs rail */
-    ts_place_crate_dim(tiles, dim, 22, 23 - jy, 25, 26 - jy);
+    ts_place_crate_dim(tiles, dim, 22, 22 - jy, 25, 25 - jy);
     ts_low_vline_dim(tiles, dim, 76, 62, 69);           /* A-Ramp rail */
     ts_place_crate_dim(tiles, dim, 11, 60, 13, 64);     /* West Scaffold box */
 
@@ -872,7 +872,7 @@ TS_HD TS_NOINLINE static void generate_map_18_ziggurat(TSEnv *env, TSMapSpawns *
     ts_carve_rect_dim(tiles, dim, 17, 62, 42, 87);
     ts_carve_rect_dim(tiles, dim, 72, 58, 98, 84);
 
-    /* 4-DOOR INNER SANCTUM SHRINE (fast central rotation hub!) */
+    /* 1-DOOR INNER SANCTUM SHRINE (fast central rotation hub!) */
     ts_carve_rect_dim(tiles, dim, 46, 50, 66, 76);
     ts_wall_rect_dim(tiles, dim, 54, 61, 58, 65);       /* Inner altar */
     ts_carve_rect_dim(tiles, dim, 43, 66, 46, 74);      /* Sanctum -> B (E!) */
@@ -979,7 +979,7 @@ TS_HD TS_NOINLINE static void generate_map_19_agency(TSEnv *env, TSMapSpawns *sp
     /* Glass balustrades & executive desks */
     int jy = jit ? rng_range(mrng, -1, 1) : 0;
     ts_low_hline_dim(tiles, dim, 36, 46, 27);           /* A-Helipad rail */
-    ts_place_crate_dim(tiles, dim, 39, 15 + jy, 42, 18 + jy);
+    ts_place_crate_dim(tiles, dim, 39, 14 + jy, 42, 17 + jy);
     ts_low_hline_dim(tiles, dim, 33, 43, 66);           /* B-Gallery rail */
     ts_place_crate_dim(tiles, dim, 35, 76 - jy, 38, 79 - jy);
     ts_place_crate_dim(tiles, dim, 72, 22, 75, 25);     /* Security desk */

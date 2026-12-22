@@ -99,26 +99,16 @@ from src.macro import (
     MacroRadioBusState,
     MacroRadioChannel,
     MacroVQRadio,
-    REGION_TOTAL_FEAT_DIM,
     SLAM_CHANNELS,
     SLAM_GRID,
     SPATIAL_MEM_CELLS,
     SPATIAL_MEM_DIM,
     SPATIAL_MEM_GRID,
-    SUBGOAL_COMPASS_DIM,
-    SUBGOAL_DECISION_INTERVAL,
-    SUBGOAL_NUM_REGIONS,
     SlamActorEncoder,
     SpatialGridMemory,
-    SubgoalManager,
     _normalize_env_dims_np,
     _normalize_env_dims_torch,
-    build_region_pointer_feats_torch,
     compute_macro_triggers,
-    compute_subgoal_triggers,
-    infer_region_dims_torch,
-    query_all_region_dists_torch,
-    query_subgoal_compass_torch,
 )
 from src.voice_to_weights import TACTIC_DIM, VoiceFiLMParams
 from src.vq_radio import (
@@ -211,274 +201,8 @@ def _get_aim_bary_table(device: torch.device | str, dtype: torch.dtype) -> torch
         _AIM_BARY_CACHE[key] = tbl
         _AIM_BARY_CACHE[(tbl.device, tbl.dtype)] = tbl
     return tbl
-_SG_DX_NP = np.array([1, -1, 0, 0, 1, 1, -1, -1], dtype=np.int64)
-_SG_DY_NP = np.array([0, 0, 1, -1, 1, -1, 1, -1], dtype=np.int64)
-_SG_DX_F32 = _SG_DX_NP.astype(np.float32)
-_SG_DY_F32 = _SG_DY_NP.astype(np.float32)
-_SG_INV_F32 = np.array(
-    [1.0, 1.0, 1.0, 1.0, 0.70710678, 0.70710678, 0.70710678, 0.70710678], dtype=np.float32
-)
-_FLANK_X_IDX = np.array([0, 1, 2, 3, 0, 0, 1, 1], dtype=np.int64)
-_FLANK_Y_IDX = np.array([0, 1, 2, 3, 2, 3, 2, 3], dtype=np.int64)
-_SG_R_CX = ((np.arange(SUBGOAL_NUM_REGIONS, dtype=np.float32) % 4) + np.float32(0.5)) * np.float32(16.0)
-_SG_R_CY = ((np.arange(SUBGOAL_NUM_REGIONS, dtype=np.float32) // 4) + np.float32(0.5)) * np.float32(16.0)
 
 
-def _infer_region_dims_np(bfs4: np.ndarray) -> np.ndarray:
-    """Exact NumPy counterpart to C99/Torch seed-box logical map dim inference (64/96/112/128)."""
-    n_e = int(bfs4.shape[0])
-    w_sz = int(bfs4.shape[-1])
-    h_sz = int(bfs4.shape[-2])
-    if w_sz <= 64 and h_sz <= 64:
-        return np.full((n_e,), np.float32(w_sz), dtype=np.float32)
-    xs = np.arange(32, dtype=np.int32)[None, :]
-    rx0_hit = (bfs4[:, (0, 4, 8, 12), :, :32] == 0).any(axis=(1, 2))
-    ry0_hit = (bfs4[:, (0, 1, 2, 3), :32, :] == 0).any(axis=(1, 3))
-    mx = np.where(rx0_hit, xs, -1).max(axis=-1)
-    my = np.where(ry0_hit, xs, -1).max(axis=-1)
-    mc = np.maximum(mx, my)
-    return np.where(
-        mc <= 15,
-        np.float32(64.0),
-        np.where(
-            mc <= 23,
-            np.float32(96.0),
-            np.where(mc <= 27, np.float32(112.0), np.float32(w_sz)),
-        ),
-    ).astype(np.float32)
-
-
-def _query_subgoal_compass_np(
-    so_np: np.ndarray,
-    bfs_np: np.ndarray,
-    env_idx_np: np.ndarray,
-    sg_id_np: np.ndarray,
-    sg_valid_np: np.ndarray,
-    *,
-    use_c99: bool = True,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Exact fp32 C99/NumPy counterpart to ``query_subgoal_compass_torch`` for eager CPU inference."""
-    bsz = so_np.shape[0]
-    n_envs_bfs = int(bfs_np.shape[0])
-    if bfs_np.ndim == 4:
-        h_sz = int(bfs_np.shape[-2])
-        w_sz = int(bfs_np.shape[-1])
-        bfs_shape_ok = int(bfs_np.shape[1]) == SUBGOAL_NUM_REGIONS
-    else:
-        n_cells = int(bfs_np.shape[-1])
-        dim = int(math.isqrt(n_cells))
-        h_sz = dim
-        w_sz = dim
-        bfs_shape_ok = (
-            bfs_np.ndim == 3
-            and int(bfs_np.shape[1]) == SUBGOAL_NUM_REGIONS
-            and dim * dim == n_cells
-        )
-    # ts_query_subgoal_compass_cpu indexes with fixed TS_MAP_W/TS_MAP_H strides (no h_sz/w_sz args),
-    # so only dispatch to C99 when region_bfs matches (n_envs, SUBGOAL_NUM_REGIONS, MAP_H, MAP_W).
-    from src.macro import _get_c99_fast_lib
-    lib = (
-        _get_c99_fast_lib()
-        if (
-            use_c99
-            and bfs_shape_ok
-            and h_sz == MAP_H
-            and w_sz == MAP_W
-            and bsz > 0
-            and n_envs_bfs > 0
-            and so_np.ndim == 2
-            and so_np.shape[1] >= 9
-        )
-        else None
-    )
-    if lib is not None and hasattr(lib, "ts_query_subgoal_compass_cpu"):
-        import ctypes
-        so_c = np.ascontiguousarray(so_np, dtype=np.float32)
-        bfs_c = np.ascontiguousarray(bfs_np, dtype=np.uint8)
-        env_c = np.ascontiguousarray(env_idx_np, dtype=np.int64)
-        sg_c = np.ascontiguousarray(sg_id_np, dtype=np.int64)
-        sv_c = np.ascontiguousarray(sg_valid_np, dtype=np.uint8)
-        compass = np.empty((bsz, SUBGOAL_COMPASS_DIM), dtype=np.float32)
-        d_raw = np.empty((bsz,), dtype=np.float32)
-        lib.ts_query_subgoal_compass_cpu(
-            so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            int(so_c.shape[1]),
-            bfs_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            n_envs_bfs,
-            env_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            sg_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            sv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            int(bsz),
-            compass.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            d_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        )
-        return compass, d_raw
-    px = so_np[:, 0] * np.float32(OBS_POS_SCALE)
-    py = so_np[:, 1] * np.float32(OBS_POS_SCALE)
-    tx = np.clip(np.floor(px).astype(np.int64), 0, w_sz - 1)
-    ty = np.clip(np.floor(py).astype(np.int64), 0, h_sz - 1)
-    r_id = np.clip(sg_id_np, 0, SUBGOAL_NUM_REGIONS - 1)
-    env_ok = (env_idx_np >= 0) & (env_idx_np < n_envs_bfs)
-    env_safe = np.clip(env_idx_np, 0, max(n_envs_bfs - 1, 0))
-    bfs_flat = bfs_np.reshape(-1)
-    er_off = (env_safe * SUBGOAL_NUM_REGIONS + r_id) * (h_sz * w_sz)
-    d_self = bfs_flat[er_off + ty * w_sz + tx].astype(np.float32)
-
-    nx = tx[:, None] + _SG_DX_NP[None, :]
-    ny = ty[:, None] + _SG_DY_NP[None, :]
-    in_b = (nx >= 0) & (nx < w_sz) & (ny >= 0) & (ny < h_sz)
-    nd = bfs_flat[er_off[:, None] + np.clip(ny, 0, h_sz - 1) * w_sz + np.clip(nx, 0, w_sz - 1)].astype(np.float32)
-    card_nd = np.where(in_b[:, :4], nd[:, :4], np.float32(255.0)).min(axis=-1)
-    d_self = np.where(
-        (d_self >= np.float32(254.5)) & (card_nd < np.float32(254.5)),
-        np.minimum(card_nd + np.float32(1.0), np.float32(254.0)),
-        d_self,
-    )
-
-    alive = so_np[:, 8] > np.float32(0.5)
-    ok = alive & env_ok & (d_self < np.float32(254.5)) & sg_valid_np
-
-    d_self_u = d_self[:, None]
-    corner_ok = (nd[:, _FLANK_X_IDX] < np.float32(254.5)) & (nd[:, _FLANK_Y_IDX] < np.float32(254.5))
-    is_desc = in_b & corner_ok & (nd < d_self_u) & (d_self_u > np.float32(0.0)) & (d_self_u < np.float32(254.5))
-    gain = np.where(is_desc, (d_self_u - nd) * _SG_INV_F32[None, :], np.float32(0.0))
-    gx = gain @ _SG_DX_F32
-    gy = gain @ _SG_DY_F32
-    gnorm = np.hypot(gx, gy)
-    has_g = gnorm > np.float32(1e-6)
-    gx = np.where(has_g, gx / np.maximum(gnorm, np.float32(1e-6)), np.float32(0.0))
-    gy = np.where(has_g, gy / np.maximum(gnorm, np.float32(1e-6)), np.float32(0.0))
-
-    ca_raw = so_np[:, 4]
-    sa_raw = so_np[:, 5]
-    anorm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
-    ca = ca_raw / anorm
-    sa = sa_raw / anorm
-
-    geo_ego_fwd = gx * ca + gy * sa
-    geo_ego_right = -gx * sa + gy * ca
-
-    bfs4 = bfs_np if bfs_np.ndim == 4 else bfs_np.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
-    env_dims = _infer_region_dims_np(bfs4)
-    reg_scale = (env_dims[env_safe] / np.float32(64.0))
-    ex = _SG_R_CX[r_id] * reg_scale - px
-    ey = _SG_R_CY[r_id] * reg_scale - py
-    enorm = np.hypot(ex, ey)
-    has_e = enorm > np.float32(1e-6)
-    ux = np.where(has_e, ex / np.maximum(enorm, np.float32(1e-6)), np.float32(0.0))
-    uy = np.where(has_e, ey / np.maximum(enorm, np.float32(1e-6)), np.float32(0.0))
-    euclid_ego_fwd = ux * ca + uy * sa
-    euclid_ego_right = -ux * sa + uy * ca
-
-    d_raw_val = d_self * np.float32(1.0 / 64.0)
-    d_norm = np.clip(d_raw_val, np.float32(0.0), np.float32(1.0))
-    vf = ok.astype(np.float32)
-
-    compass = np.empty((bsz, SUBGOAL_COMPASS_DIM), dtype=np.float32)
-    compass[:, 0] = d_norm * vf
-    compass[:, 1] = geo_ego_fwd * vf
-    compass[:, 2] = geo_ego_right * vf
-    compass[:, 3] = euclid_ego_fwd * vf
-    compass[:, 4] = euclid_ego_right * vf
-    compass[:, 5] = vf
-    d_raw = np.where(ok, d_raw_val, np.float32(np.nan))
-    return compass, d_raw
-
-
-def _build_region_pointer_feats_subset_np(
-    so_sub: np.ndarray,
-    bfs_np: np.ndarray,
-    rfeats_np: np.ndarray,
-    env_sub: np.ndarray,
-    prev_sg_sub: np.ndarray,
-    prev_v_sub: np.ndarray,
-    slam_sub: np.ndarray | None,
-    smem_sub: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Exact fp32 NumPy region dist + pointer feat builder for triggered CPU rows."""
-    k_n = so_sub.shape[0]
-    if bfs_np.ndim == 4:
-        h_sz = int(bfs_np.shape[-2])
-        w_sz = int(bfs_np.shape[-1])
-        bfs4 = bfs_np
-    else:
-        dim = int(math.isqrt(int(bfs_np.shape[-1])))
-        h_sz = dim
-        w_sz = dim
-        bfs4 = bfs_np.reshape(-1, SUBGOAL_NUM_REGIONS, h_sz, w_sz)
-    px = so_sub[:, 0] * np.float32(OBS_POS_SCALE)
-    py = so_sub[:, 1] * np.float32(OBS_POS_SCALE)
-    tx = np.clip(np.floor(px).astype(np.int64), 0, w_sz - 1)
-    ty = np.clip(np.floor(py).astype(np.int64), 0, h_sz - 1)
-    raw = bfs4[env_sub, :, ty, tx].astype(np.float32)  # (K, 16)
-    nx4 = tx[:, None] + _SG_DX_NP[None, :4]
-    ny4 = ty[:, None] + _SG_DY_NP[None, :4]
-    in_b4 = (nx4 >= 0) & (nx4 < w_sz) & (ny4 >= 0) & (ny4 < h_sz)
-    nd4 = bfs4[env_sub[:, None], :, np.clip(ny4, 0, h_sz - 1), np.clip(nx4, 0, w_sz - 1)].astype(np.float32)  # (K, 4, 16)
-    card_min = np.where(in_b4[:, :, None], nd4, np.float32(255.0)).min(axis=1)  # (K, 16)
-    raw = np.where(
-        (raw >= np.float32(254.5)) & (card_min < np.float32(254.5)),
-        np.minimum(card_min + np.float32(1.0), np.float32(254.0)),
-        raw,
-    )
-    alive = so_sub[:, 8] > np.float32(0.5)
-    valid = alive[:, None] & (raw < np.float32(254.5))
-    geo_dist = np.where(valid, np.clip(raw * np.float32(1.0 / 64.0), np.float32(0.0), np.float32(1.0)), np.float32(1.0))
-
-    static = rfeats_np[env_sub].astype(np.float32, copy=False)  # (K, 16, 6)
-    ca_raw = so_sub[:, 4:5]
-    sa_raw = so_sub[:, 5:6]
-    anorm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
-    ca = ca_raw / anorm
-    sa = sa_raw / anorm
-
-    env_dims = _infer_region_dims_np(bfs4)
-    reg_scale = (env_dims[env_sub] / np.float32(64.0))[:, None]
-    dx = (_SG_R_CX[None, :] * reg_scale) - px[:, None]
-    dy = (_SG_R_CY[None, :] * reg_scale) - py[:, None]
-    ed = np.hypot(dx, dy)
-    has_e = ed > np.float32(1e-6)
-    ux = np.where(has_e, dx / np.maximum(ed, np.float32(1e-6)), np.float32(0.0))
-    uy = np.where(has_e, dy / np.maximum(ed, np.float32(1e-6)), np.float32(0.0))
-    euclid_dist = np.clip(ed * np.float32(1.0 / 64.0), np.float32(0.0), np.float32(1.0))
-    ego_fwd = ux * ca + uy * sa
-    ego_right = -ux * sa + uy * ca
-
-    is_prev = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
-    pv_rows = np.flatnonzero(prev_v_sub)
-    if pv_rows.size > 0:
-        is_prev[pv_rows, np.clip(prev_sg_sub[pv_rows], 0, SUBGOAL_NUM_REGIONS - 1)] = np.float32(1.0)
-
-    if so_sub.shape[-1] > 24:
-        sa_arm = (so_sub[:, 23:24] > np.float32(0.5)) & (static[..., 3] > np.float32(0.5))
-        sb_arm = (so_sub[:, 24:25] > np.float32(0.5)) & (static[..., 4] > np.float32(0.5))
-        is_armed = (sa_arm | sb_arm).astype(np.float32)
-    else:
-        is_armed = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
-
-    if slam_sub is not None:
-        s_reg = slam_sub.reshape(k_n, 4, 4, 4, 4, -1).mean(axis=(2, 4)).reshape(k_n, SUBGOAL_NUM_REGIONS, -1)
-        mem0 = s_reg[..., 0]
-        mem1 = s_reg[..., 1] if s_reg.shape[-1] > 1 else np.zeros_like(mem0)
-    elif smem_sub is not None:
-        m_reg = smem_sub.reshape(k_n, 4, 2, 4, 2, -1).mean(axis=(2, 4)).reshape(k_n, SUBGOAL_NUM_REGIONS, -1)
-        mem0 = m_reg[..., 0]
-        mem1 = m_reg[..., 1] if m_reg.shape[-1] > 1 else np.zeros_like(mem0)
-    else:
-        mem0 = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
-        mem1 = np.zeros((k_n, SUBGOAL_NUM_REGIONS), dtype=np.float32)
-
-    out = np.empty((k_n, SUBGOAL_NUM_REGIONS, REGION_TOTAL_FEAT_DIM), dtype=np.float32)
-    out[..., :6] = static
-    out[..., 6] = geo_dist
-    out[..., 7] = euclid_dist
-    out[..., 8] = ego_fwd
-    out[..., 9] = ego_right
-    out[..., 10] = is_prev
-    out[..., 11] = is_armed
-    out[..., 12] = mem0
-    out[..., 13] = mem1
-    return out, valid
 _WORLD_CORE_FORWARD_ATTRS: frozenset[str] = frozenset(
     {
         "cross_attn_layers",
@@ -1167,12 +891,8 @@ class AgentState:
     latched_vis_tokens: torch.Tensor | None = None  # (B, K_vis, d_model)
     latched_vis_valid: torch.Tensor | None = None   # (B,) bool
     vis_tick: torch.Tensor | None = None            # (B,) long
-    # Phase R4 optional spatial grid memory & 4x4 subgoal hierarchy state (None when disabled)
+    # Phase R4 optional spatial grid memory state (None when disabled)
     h_spatial_mem: torch.Tensor | None = None       # (B, 64, 4) float32
-    subgoal_id: torch.Tensor | None = None          # (B,) long in 0..15
-    subgoal_tick: torch.Tensor | None = None        # (B,) long
-    subgoal_valid: torch.Tensor | None = None       # (B,) bool
-    subgoal_prev_armed: torch.Tensor | None = None  # (B,) long in {0, 1, 2}
 
     def reset_where(self, done_mask: torch.Tensor) -> "AgentState":
         """Zero recurrent state for environments/agents where ``done_mask`` is True."""
@@ -1202,12 +922,6 @@ class AgentState:
                 if self.h_spatial_mem is not None
                 else None
             ),
-            subgoal_id=(self.subgoal_id * keep_l) if self.subgoal_id is not None else None,
-            subgoal_tick=(self.subgoal_tick * keep_l) if self.subgoal_tick is not None else None,
-            subgoal_valid=(self.subgoal_valid & (~m)) if self.subgoal_valid is not None else None,
-            subgoal_prev_armed=(
-                self.subgoal_prev_armed * keep_l if self.subgoal_prev_armed is not None else None
-            ),
         )
 
     def detach(self) -> "AgentState":
@@ -1226,10 +940,6 @@ class AgentState:
             latched_vis_valid=self.latched_vis_valid.detach() if self.latched_vis_valid is not None else None,
             vis_tick=self.vis_tick.detach() if self.vis_tick is not None else None,
             h_spatial_mem=self.h_spatial_mem.detach() if self.h_spatial_mem is not None else None,
-            subgoal_id=self.subgoal_id.detach() if self.subgoal_id is not None else None,
-            subgoal_tick=self.subgoal_tick.detach() if self.subgoal_tick is not None else None,
-            subgoal_valid=self.subgoal_valid.detach() if self.subgoal_valid is not None else None,
-            subgoal_prev_armed=self.subgoal_prev_armed.detach() if self.subgoal_prev_armed is not None else None,
         )
 
 
@@ -2458,7 +2168,6 @@ class DirectionalMoveHead(nn.Module):
         feat: torch.Tensor,
         nav_obs: torch.Tensor,
         self_obs: torch.Tensor | None = None,
-        subgoal_compass: torch.Tensor | None = None,
         prev_act: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute residual logits ``delta_dirs`` of shape ``(*lead, 8)`` for ``move_dir=1..8``."""
@@ -2471,7 +2180,6 @@ class DirectionalMoveHead(nn.Module):
             and nav_obs.device.type == "cpu"
             and nav_obs.ndim == 2
             and (self_obs is None or (self_obs.device.type == "cpu" and self_obs.ndim == 2))
-            and (subgoal_compass is None or (subgoal_compass.device.type == "cpu" and subgoal_compass.ndim == 2))
             and (prev_act is None or (prev_act.device.type == "cpu" and prev_act.ndim == 2))
             and isinstance(self.ctx_proj.weight, torch.Tensor)
             and isinstance(self.ctx_proj.bias, torch.Tensor)
@@ -2519,17 +2227,8 @@ class DirectionalMoveHead(nn.Module):
                 u[:, :, 5] = 0.0
             u[:, :, 6] = nav_np[:, 19:21] @ self._geo_mat_np
             u[:, :, 7] = nav_np[:, 24:26] @ self._geo_mat_np
-            if subgoal_compass is not None and subgoal_compass.shape[-1] >= 6:
-                sg_np = (
-                    subgoal_compass.detach().numpy()
-                    if subgoal_compass.dtype == torch.float32
-                    else subgoal_compass.detach().float().numpy()
-                )
-                u[:, :, 8] = (sg_np[:, 1:3] @ self._geo_mat_np) * (
-                    sg_np[:, 5:6] > 0.5
-                ).astype(np.float32, copy=False)
-            else:
-                u[:, :, 8] = 0.0
+            # Slot 8 (ex-subgoal compass alignment) retained as zero for dir_move_head checkpoint compat (#329).
+            u[:, :, 8] = 0.0
             if prev_act is not None and prev_act.shape[-1] >= 9:
                 pa_np = (
                     prev_act.detach().numpy()
@@ -2594,12 +2293,8 @@ class DirectionalMoveHead(nn.Module):
 
         align_geo_a = torch.matmul(nav_f[..., 19:21], geo_mat)
         align_geo_b = torch.matmul(nav_f[..., 24:26], geo_mat)
-
-        if subgoal_compass is not None and subgoal_compass.shape[-1] >= 6:
-            sg_f = subgoal_compass if subgoal_compass.dtype == torch.float32 else subgoal_compass.float()
-            align_sg = torch.matmul(sg_f[..., 1:3], geo_mat) * (sg_f[..., 5:6] > 0.5).to(dtype=torch.float32)
-        else:
-            align_sg = torch.zeros_like(clr)
+        # Slot 8 (ex-subgoal compass alignment) retained as zero for dir_move_head checkpoint compat (#329).
+        align_sg = torch.zeros_like(clr)
 
         if prev_act is not None and prev_act.shape[-1] >= 9:
             pa_f = prev_act if prev_act.dtype == torch.float32 else prev_act.float()
@@ -2696,8 +2391,6 @@ class TactiSwarmAgent(nn.Module):
         use_structured_rays: bool = False,
         use_slam_obs: bool = False,
         use_spatial_mem: bool = False,
-        use_subgoal_hierarchy: bool = False,
-        subgoal_interval: int = SUBGOAL_DECISION_INTERVAL,
         use_move_mask: bool = False,
         num_aim_deltas: int = NUM_AIM_DELTAS,
         use_dir_move_head: bool = False,
@@ -2725,10 +2418,6 @@ class TactiSwarmAgent(nn.Module):
             )
         if bool(use_local_geo_skip) and not bool(use_nav_obs):
             raise ValueError("use_local_geo_skip requires use_nav_obs=True")
-        if bool(use_subgoal_hierarchy) and bool(use_macro_manager):
-            raise ValueError("use_subgoal_hierarchy and use_macro_manager are mutually exclusive")
-        if int(subgoal_interval) < 1:
-            raise ValueError(f"subgoal_interval must be >= 1, got {subgoal_interval}")
         if int(num_aim_deltas) not in (NUM_AIM_DELTAS, NUM_AIM_DELTAS_FINE):
             raise ValueError(
                 f"num_aim_deltas must be {NUM_AIM_DELTAS} or {NUM_AIM_DELTAS_FINE}, got {num_aim_deltas}"
@@ -2790,8 +2479,6 @@ class TactiSwarmAgent(nn.Module):
         self.use_structured_rays = bool(use_structured_rays)
         self.use_slam_obs = bool(use_slam_obs)
         self.use_spatial_mem = bool(use_spatial_mem)
-        self.use_subgoal_hierarchy = bool(use_subgoal_hierarchy)
-        self.subgoal_interval = int(subgoal_interval)
         self.use_move_mask = bool(use_move_mask)
         self.num_aim_deltas = int(num_aim_deltas)
         self.use_dir_move_head = bool(use_dir_move_head)
@@ -3111,27 +2798,6 @@ class TactiSwarmAgent(nn.Module):
         self.spatial_mem: SpatialGridMemory | None = (
             SpatialGridMemory(d_model=d_model) if self.use_spatial_mem else None
         )
-        if self.use_subgoal_hierarchy:
-            sg_in_dim = (
-                d_model
-                + (self.macro_dim if self.use_macro_mingru else 0)
-                + (MACRO_RADIO_DIM if self.use_macro_radio else 0)
-            )
-            self.subgoal_manager: SubgoalManager | None = SubgoalManager(
-                in_dim=sg_in_dim,
-                region_feat_dim=REGION_TOTAL_FEAT_DIM,
-                key_dim=32,
-                num_regions=SUBGOAL_NUM_REGIONS,
-            )
-            self.subgoal_compass_skip: nn.Sequential | None = nn.Sequential(
-                _layer_init(nn.Linear(SUBGOAL_COMPASS_DIM, 32)),
-                nn.SiLU(),
-                nn.Linear(32, d_model, bias=False),
-            )
-            nn.init.zeros_(self.subgoal_compass_skip[2].weight)
-        else:
-            self.subgoal_manager = None
-            self.subgoal_compass_skip = None
 
         # 10. RFC #120 Slice N2 optional directional move residual head.
         # Placed strictly at the end of __init__ so legacy RNG order is bit-identical when False.
@@ -3433,26 +3099,6 @@ class TactiSwarmAgent(nn.Module):
             h_spatial_mem=(
                 torch.zeros((batch_size, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM), device=device, dtype=torch.float32)
                 if self.use_spatial_mem
-                else None
-            ),
-            subgoal_id=(
-                torch.zeros((batch_size,), device=device, dtype=torch.long)
-                if self.use_subgoal_hierarchy
-                else None
-            ),
-            subgoal_tick=(
-                torch.zeros((batch_size,), device=device, dtype=torch.long)
-                if self.use_subgoal_hierarchy
-                else None
-            ),
-            subgoal_valid=(
-                torch.zeros((batch_size,), device=device, dtype=torch.bool)
-                if self.use_subgoal_hierarchy
-                else None
-            ),
-            subgoal_prev_armed=(
-                torch.zeros((batch_size,), device=device, dtype=torch.long)
-                if self.use_subgoal_hierarchy
                 else None
             ),
         )
@@ -3921,7 +3567,6 @@ class TactiSwarmAgent(nn.Module):
         macro_radio_vec: torch.Tensor | None = None,
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
-        subgoal_compass: torch.Tensor | None = None,
         prev_act: torch.Tensor | None = None,
         ammo_cqb: bool | None = None,
         callout_mask: torch.Tensor | None = None,
@@ -3976,10 +3621,6 @@ class TactiSwarmAgent(nn.Module):
             if mem_res.dtype != feat.dtype:
                 mem_res = mem_res.to(dtype=feat.dtype)
             feat = feat + mem_res
-        if self.use_subgoal_hierarchy and self.subgoal_compass_skip is not None and subgoal_compass is not None:
-            sg_c = subgoal_compass if subgoal_compass.dtype == feat.dtype else subgoal_compass.to(dtype=feat.dtype)
-            sg_v = (sg_c[..., 5:6] > 0.5).to(dtype=feat.dtype)
-            feat = feat + self.subgoal_compass_skip(sg_c) * sg_v
         if voice_film is not None and self.use_voice_film:
             feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
         move_logits = self.move_head(feat)
@@ -3989,7 +3630,6 @@ class TactiSwarmAgent(nn.Module):
                 feat,
                 nav_dir,
                 self_obs=self_obs,
-                subgoal_compass=subgoal_compass if self.use_subgoal_hierarchy else None,
                 prev_act=prev_act,
             )
             if delta_dirs.dtype != move_logits.dtype:
@@ -4142,12 +3782,6 @@ class TactiSwarmAgent(nn.Module):
         stance_mask: torch.Tensor | None = None,
         raw_stance_logits: bool = False,
         slam_obs: torch.Tensor | None = None,
-        region_bfs: torch.Tensor | None = None,
-        region_static_feats: torch.Tensor | None = None,
-        stream_env_idx: torch.Tensor | None = None,
-        deterministic_subgoal: bool = False,
-        subgoal_temperature: float = 1.0,
-        return_subgoal_extras: bool = True,
         move_mask: torch.Tensor | None = None,
         raw_move_logits: bool = False,
         ammo_cqb: bool | None = None,
@@ -4159,8 +3793,6 @@ class TactiSwarmAgent(nn.Module):
 
         ``env_dims`` is optional **per-agent** ``(B,)`` (or scalar) logical map dim in meters
         (never env-indexed ``(E,)``); ``None`` stays bit-identical to ``OBS_POS_SCALE`` (64.0).
-        When ``region_bfs`` is provided, the subgoal hierarchy derives per-env ``(E,)`` dims from
-        ``region_bfs`` so CPU and PyTorch subgoal paths remain consistent.
         """
         bsz = self_obs.shape[0]
         st = state if state is not None else hidden
@@ -4519,276 +4151,6 @@ class TactiSwarmAgent(nn.Module):
                 next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
                 next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
 
-        # Phase R4: D4-equivariant 4x4 geometry-derived Subgoal Hierarchy
-        sg_compass: torch.Tensor | None = None
-        sg_d_raw: torch.Tensor | None = None
-        sg_id_out: torch.Tensor | None = None
-        sg_valid_out: torch.Tensor | None = None
-        sg_trig_out: torch.Tensor | None = None
-        sg_switched_out: torch.Tensor | None = None
-        sg_lp_out: torch.Tensor | None = None
-        sg_region_feats_out: torch.Tensor | None = None
-        sg_region_valid_out: torch.Tensor | None = None
-        sg_feat_out: torch.Tensor | None = None
-        if (
-            self.use_subgoal_hierarchy
-            and self.subgoal_manager is not None
-            and region_bfs is not None
-            and region_static_feats is not None
-        ):
-            dev = self_obs.device
-            if team_size is not None and int(team_size) > 0 and bsz % int(team_size) == 0:
-                ts_sg = int(team_size)
-            elif region_bfs.shape[0] > 0 and bsz % int(region_bfs.shape[0]) == 0:
-                ts_sg = max(1, bsz // int(region_bfs.shape[0]))
-            else:
-                ts_sg = max(1, bsz)
-
-            use_cpu_sg_fast = (
-                (not return_subgoal_extras)
-                and (dev.type == "cpu")
-                and (region_bfs.device.type == "cpu")
-                and (region_static_feats.device.type == "cpu")
-                and (not torch.is_grad_enabled())
-                and (not torch.compiler.is_compiling())
-            )
-            if use_cpu_sg_fast:
-                so_np = self_obs.numpy() if self_obs.dtype == torch.float32 else self_obs.float().numpy()
-                bfs_np = region_bfs.numpy()
-                rfeats_np = (
-                    region_static_feats.numpy()
-                    if region_static_feats.dtype == torch.float32
-                    else region_static_feats.float().numpy()
-                )
-                ar_np = np.arange(bsz, dtype=np.int64)
-                env_np = (
-                    stream_env_idx.detach().cpu().numpy().astype(np.int64, copy=False).reshape(bsz)
-                    if stream_env_idx is not None
-                    else (ar_np // ts_sg)
-                )
-                slots_np = ar_np % ts_sg
-                alive_np = so_np[:, 8] > np.float32(0.5)
-                cur_armed_np = (so_np[:, 23] > np.float32(0.5)).astype(np.int64) + (
-                    so_np[:, 24] > np.float32(0.5)
-                ).astype(np.int64) * 2
-                prev_sg_np = st.subgoal_id.numpy() if st.subgoal_id is not None else np.zeros(bsz, dtype=np.int64)
-                prev_tk_np = st.subgoal_tick.numpy() if st.subgoal_tick is not None else np.zeros(bsz, dtype=np.int64)
-                prev_v_np = st.subgoal_valid.numpy() if st.subgoal_valid is not None else np.zeros(bsz, dtype=np.bool_)
-                prev_arm_np = (
-                    st.subgoal_prev_armed.numpy()
-                    if st.subgoal_prev_armed is not None
-                    else np.zeros(bsz, dtype=np.int64)
-                )
-
-                k_int = max(1, int(self.subgoal_interval))
-                phase_np = slots_np % k_int
-                trig_np = alive_np & (
-                    ((prev_tk_np % k_int) == phase_np)
-                    | ((cur_armed_np != prev_arm_np) & prev_v_np)
-                    | ((prev_tk_np >= k_int) & (~prev_v_np))
-                )
-
-                trig_rows = np.flatnonzero(trig_np)
-                if trig_rows.size > 0:
-                    new_sg_np = prev_sg_np.copy()
-                    new_v_np = prev_v_np.copy()
-                    sg_sw_np = np.zeros(bsz, dtype=np.bool_)
-                    slam_sub = (
-                        (slam_obs.numpy() if slam_obs.dtype == torch.float32 else slam_obs.float().numpy())[trig_rows]
-                        if slam_obs is not None
-                        else None
-                    )
-                    smem_sub = (
-                        (
-                            next_h_spatial_mem.numpy()
-                            if next_h_spatial_mem.dtype == torch.float32
-                            else next_h_spatial_mem.float().numpy()
-                        )[trig_rows]
-                        if next_h_spatial_mem is not None
-                        else None
-                    )
-                    rf_sub_np, rv_sub_np = _build_region_pointer_feats_subset_np(
-                        so_np[trig_rows],
-                        bfs_np,
-                        rfeats_np,
-                        env_np[trig_rows],
-                        prev_sg_np[trig_rows],
-                        prev_v_np[trig_rows],
-                        slam_sub,
-                        smem_sub,
-                    )
-                    t_idx_t = torch.from_numpy(trig_rows)
-                    sg_parts_t = [h_t.index_select(0, t_idx_t)]
-                    if self.use_macro_mingru:
-                        sg_parts_t.append(
-                            z_macro.index_select(0, t_idx_t)
-                            if z_macro is not None
-                            else h_t.new_zeros((trig_rows.size, self.macro_dim))
-                        )
-                    if self.use_macro_radio:
-                        sg_parts_t.append(
-                            mr_t.index_select(0, t_idx_t)
-                            if mr_t is not None
-                            else h_t.new_zeros((trig_rows.size, MACRO_RADIO_DIM))
-                        )
-                    mf_sub = torch.cat(sg_parts_t, dim=-1) if len(sg_parts_t) > 1 else sg_parts_t[0]
-                    rf_sub_t = torch.from_numpy(rf_sub_np)
-                    rv_sub_t = torch.from_numpy(rv_sub_np)
-                    has_any_t = rv_sub_t.any(dim=-1)
-                    eff_mask_t = torch.where(has_any_t.unsqueeze(-1), rv_sub_t, torch.ones_like(rv_sub_t))
-                    logits_t = self.subgoal_manager.masked_logits(mf_sub, rf_sub_t, rv_sub_t).float()
-                    if subgoal_temperature != 1.0:
-                        logits_t = logits_t * (1.0 / max(float(subgoal_temperature), 1e-3))
-                    if deterministic_subgoal:
-                        chosen_t = logits_t.masked_fill(~eff_mask_t, float("-inf")).argmax(dim=-1)
-                    else:
-                        q_sg = torch.empty_like(logits_t).exponential_()
-                        chosen_t = (logits_t - q_sg.clamp_min(1e-30).log()).masked_fill(
-                            ~eff_mask_t, float("-inf")
-                        ).argmax(dim=-1)
-                    ch_np = chosen_t.numpy()
-                    ha_np = has_any_t.numpy()
-                    new_sg_np[trig_rows] = np.where(ha_np, ch_np, prev_sg_np[trig_rows])
-                    new_v_np[trig_rows] = ha_np
-                    sg_sw_np[trig_rows] = ha_np & prev_v_np[trig_rows] & (ch_np != prev_sg_np[trig_rows])
-                    new_sg = torch.from_numpy(new_sg_np)
-                    new_sg_valid = torch.from_numpy(new_v_np)
-                    sg_switched = torch.from_numpy(sg_sw_np)
-                else:
-                    new_sg_np = prev_sg_np
-                    new_v_np = prev_v_np
-                    new_sg = st.subgoal_id if st.subgoal_id is not None else torch.from_numpy(new_sg_np)
-                    new_sg_valid = st.subgoal_valid if st.subgoal_valid is not None else torch.from_numpy(new_v_np)
-                    sg_switched = torch.zeros((bsz,), dtype=torch.bool)
-
-                sg_c_np, sg_d_np = _query_subgoal_compass_np(so_np, bfs_np, env_np, new_sg_np, new_v_np)
-                sg_trig = torch.from_numpy(trig_np)
-                sg_lp = torch.zeros((bsz,), dtype=torch.float32)
-                sg_compass = torch.from_numpy(sg_c_np)
-                sg_d_raw = torch.from_numpy(sg_d_np)
-                region_feats = None
-                region_valid = None
-                mgr_feat_sg = None
-
-                next_state.subgoal_id = new_sg
-                next_state.subgoal_tick = torch.from_numpy(prev_tk_np + 1)
-                next_state.subgoal_valid = new_sg_valid
-                next_state.subgoal_prev_armed = (
-                    st.subgoal_prev_armed
-                    if (st.subgoal_prev_armed is not None and bool(np.array_equal(cur_armed_np, prev_arm_np)))
-                    else torch.from_numpy(cur_armed_np)
-                )
-
-                sg_id_out = new_sg
-                sg_valid_out = new_sg_valid
-                sg_trig_out = sg_trig
-                sg_switched_out = sg_switched
-                sg_lp_out = sg_lp
-                sg_region_feats_out = region_feats
-                sg_region_valid_out = region_valid
-                sg_feat_out = mgr_feat_sg
-            else:
-                ar_b = torch.arange(bsz, device=dev, dtype=torch.long)
-                if stream_env_idx is not None:
-                    env_idx = stream_env_idx.to(device=dev, dtype=torch.long).reshape(bsz)
-                else:
-                    env_idx = ar_b // ts_sg
-                agent_slots = ar_b % ts_sg
-
-                so_f = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
-                pos_xy = so_f[..., 0:2] * float(OBS_POS_SCALE)
-                aim_cos = so_f[..., 4]
-                aim_sin = so_f[..., 5]
-                alive_b = so_f[..., 8] > 0.5
-                armed_a_b = so_f[..., 23] > 0.5
-                armed_b_b = so_f[..., 24] > 0.5
-                cur_armed = armed_a_b.long() + armed_b_b.long() * 2
-
-                prev_sg_id = (
-                    st.subgoal_id
-                    if st.subgoal_id is not None
-                    else torch.zeros((bsz,), device=dev, dtype=torch.long)
-                )
-                prev_sg_tick = (
-                    st.subgoal_tick
-                    if st.subgoal_tick is not None
-                    else torch.zeros((bsz,), device=dev, dtype=torch.long)
-                )
-                prev_sg_valid = (
-                    st.subgoal_valid
-                    if st.subgoal_valid is not None
-                    else torch.zeros((bsz,), device=dev, dtype=torch.bool)
-                )
-                prev_sg_armed = (
-                    st.subgoal_prev_armed
-                    if st.subgoal_prev_armed is not None
-                    else torch.zeros((bsz,), device=dev, dtype=torch.long)
-                )
-
-                sg_trig = compute_subgoal_triggers(
-                    prev_sg_tick,
-                    alive_b,
-                    prev_sg_armed,
-                    cur_armed,
-                    prev_sg_valid,
-                    agent_slots,
-                    interval=self.subgoal_interval,
-                )
-
-                region_dists, region_valid = query_all_region_dists_torch(
-                    pos_xy, alive_b, region_bfs, env_idx
-                )
-                _env_dims_t = infer_region_dims_torch(region_bfs)
-                region_feats = build_region_pointer_feats_torch(
-                    self_obs,
-                    region_static_feats,
-                    region_dists,
-                    prev_sg_id,
-                    prev_sg_valid,
-                    env_idx,
-                    slam_obs=slam_obs,
-                    spatial_mem=next_h_spatial_mem,
-                    env_dims=_env_dims_t,
-                )
-                sg_parts = [h_t]
-                if self.use_macro_mingru:
-                    sg_parts.append(
-                        z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
-                    )
-                if self.use_macro_radio:
-                    sg_parts.append(
-                        mr_t if mr_t is not None else h_t.new_zeros((bsz, MACRO_RADIO_DIM))
-                    )
-                mgr_feat_sg = torch.cat(sg_parts, dim=-1) if len(sg_parts) > 1 else h_t
-                # SubgoalManager.select_subgoals returns (new_subgoal, new_valid, logp, switched)
-                new_sg, new_sg_valid, sg_lp, sg_switched = self.subgoal_manager.select_subgoals(
-                    mgr_feat_sg,
-                    region_feats,
-                    region_valid,
-                    sg_trig,
-                    prev_sg_id,
-                    prev_sg_valid,
-                    deterministic=deterministic_subgoal,
-                    temperature=subgoal_temperature,
-                )
-
-                sg_compass, sg_d_raw = query_subgoal_compass_torch(
-                    pos_xy, aim_cos, aim_sin, alive_b, region_bfs, env_idx, new_sg, new_sg_valid
-                )
-                next_state.subgoal_id = new_sg.detach()
-                next_state.subgoal_tick = (prev_sg_tick + 1).detach()
-                next_state.subgoal_valid = new_sg_valid.detach()
-                next_state.subgoal_prev_armed = cur_armed.detach()
-
-                sg_id_out = new_sg
-                sg_valid_out = new_sg_valid
-                sg_trig_out = sg_trig
-                sg_switched_out = sg_switched
-                sg_lp_out = sg_lp
-                sg_region_feats_out = region_feats
-                sg_region_valid_out = region_valid
-                sg_feat_out = mgr_feat_sg
-
         callout_logits: torch.Tensor | None = None
         if self.use_callout_head and self.callout_head is not None:
             move_logits, aim_logits, stance_logits, callout_logits = self.actor_logits(
@@ -4809,7 +4171,6 @@ class TactiSwarmAgent(nn.Module):
                 macro_radio_vec=mr_t,
                 slam_obs=slam_obs,
                 spatial_mem=next_h_spatial_mem,
-                subgoal_compass=sg_compass,
                 prev_act=(
                     st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
                     if self.use_dir_move_head
@@ -4840,7 +4201,6 @@ class TactiSwarmAgent(nn.Module):
                 macro_radio_vec=mr_t,
                 slam_obs=slam_obs,
                 spatial_mem=next_h_spatial_mem,
-                subgoal_compass=sg_compass,
                 prev_act=(
                     st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
                     if self.use_dir_move_head
@@ -4878,20 +4238,6 @@ class TactiSwarmAgent(nn.Module):
             out["macro_switched"] = macro_switched
         if macro_cap_feat is not None:
             out["macro_feat"] = macro_cap_feat
-        if sg_id_out is not None:
-            out["subgoal_id"] = sg_id_out
-            out["subgoal_valid"] = sg_valid_out
-            out["subgoal_triggered"] = sg_trig_out
-            out["subgoal_switched"] = sg_switched_out
-            out["subgoal_log_prob"] = sg_lp_out
-            out["subgoal_compass"] = sg_compass
-            out["subgoal_d_raw"] = sg_d_raw
-            if sg_region_feats_out is not None:
-                out["subgoal_region_feats"] = sg_region_feats_out
-            if sg_region_valid_out is not None:
-                out["subgoal_region_valid"] = sg_region_valid_out
-            if sg_feat_out is not None:
-                out["subgoal_feat"] = sg_feat_out
         if self.use_macro_radio and self.macro_radio is not None:
             if not skip_macro_radio_tx:
                 mr_tx_in = (
@@ -4953,10 +4299,6 @@ class TactiSwarmAgent(nn.Module):
         vis_agent_slots: torch.Tensor | None = None,
         return_log_prob: bool = True,
         slam_obs: torch.Tensor | None = None,
-        region_bfs: torch.Tensor | None = None,
-        region_static_feats: torch.Tensor | None = None,
-        stream_env_idx: torch.Tensor | None = None,
-        return_subgoal_extras: bool | None = None,
         ammo_cqb: bool | None = None,
         callout_mask: torch.Tensor | None = None,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
@@ -5014,12 +4356,6 @@ class TactiSwarmAgent(nn.Module):
             stance_mask=sm,
             raw_stance_logits=(temperature != 1.0),
             slam_obs=slam_obs,
-            region_bfs=region_bfs,
-            region_static_feats=region_static_feats,
-            stream_env_idx=stream_env_idx,
-            deterministic_subgoal=deterministic,
-            subgoal_temperature=temperature,
-            return_subgoal_extras=(return_log_prob if return_subgoal_extras is None else bool(return_subgoal_extras)),
             move_mask=mm,
             raw_move_logits=(temperature != 1.0),
             ammo_cqb=ammo_cqb,
@@ -5701,8 +5037,6 @@ class TactiSwarmAgent(nn.Module):
             "use_structured_rays": self.use_structured_rays,
             "use_slam_obs": self.use_slam_obs,
             "use_spatial_mem": self.use_spatial_mem,
-            "use_subgoal_hierarchy": self.use_subgoal_hierarchy,
-            "subgoal_interval": self.subgoal_interval,
             "use_move_mask": self.use_move_mask,
             "num_aim_deltas": self.num_aim_deltas,
             "use_dir_move_head": self.use_dir_move_head,
@@ -6522,17 +5856,18 @@ def upgrade_agent_checkpoint(
 
     src_cfg = src_agent.config_dict()
     dst_cfg: dict[str, Any] = dict(src_cfg)
-    if target_config is not None:
-        for k, v in target_config.items():
+    for mapping in (target_config, overrides):
+        if mapping is None:
+            continue
+        for k, v in mapping.items():
+            if k in ("use_subgoal_hierarchy", "subgoal_interval"):
+                if k == "use_subgoal_hierarchy" and bool(v):
+                    raise ValueError("use_subgoal_hierarchy has been removed (#329)")
+                continue
             if k not in dst_cfg:
                 raise ValueError(f"Unknown TactiSwarmAgent config key in upgrade_agent_checkpoint: {k!r}")
             if v is not None:
                 dst_cfg[k] = v
-    for k, v in overrides.items():
-        if k not in dst_cfg:
-            raise ValueError(f"Unknown TactiSwarmAgent config key in upgrade_agent_checkpoint: {k!r}")
-        if v is not None:
-            dst_cfg[k] = v
 
     # Normalize integer and boolean fields
     int_keys = (
@@ -6559,7 +5894,6 @@ def upgrade_agent_checkpoint(
         "audio_dim",
         "audio_ears",
         "spatial_wm_grid",
-        "subgoal_interval",
         "num_aim_deltas",
         "num_stance_acts",
         "num_callout_acts",
@@ -6587,7 +5921,6 @@ def upgrade_agent_checkpoint(
         "use_structured_rays",
         "use_slam_obs",
         "use_spatial_mem",
-        "use_subgoal_hierarchy",
         "use_move_mask",
         "use_dir_move_head",
         "use_unit_bearing_enc",
@@ -6661,10 +5994,6 @@ def upgrade_agent_checkpoint(
         raise ValueError(f"use_dir_move_head requires nav_obs_dim >= 26, got {dst_cfg['nav_obs_dim']}")
     if dst_cfg["use_unit_bearing_enc"] and dst_cfg["token_dim"] < 10:
         raise ValueError(f"use_unit_bearing_enc requires token_dim >= 10, got {dst_cfg['token_dim']}")
-    if dst_cfg["use_subgoal_hierarchy"] and dst_cfg["use_macro_manager"]:
-        raise ValueError("use_subgoal_hierarchy and use_macro_manager are mutually exclusive")
-    if dst_cfg["subgoal_interval"] < 1:
-        raise ValueError(f"subgoal_interval must be >= 1, got {dst_cfg['subgoal_interval']}")
     if src_cfg["use_macro_mingru"] and dst_cfg["macro_dim"] != src_cfg["macro_dim"]:
         raise ValueError(
             f"Cannot change macro_dim on an agent with existing macro_mingru weights "
@@ -6743,7 +6072,6 @@ def upgrade_agent_checkpoint(
         "use_local_geo_skip",
         "use_slam_obs",
         "use_spatial_mem",
-        "use_subgoal_hierarchy",
         "use_dir_move_head",
         "use_unit_bearing_enc",
         "armed_relative_nav",
@@ -6778,7 +6106,6 @@ def upgrade_agent_checkpoint(
         or (dst_cfg["visual_refresh_stride"] != src_cfg["visual_refresh_stride"])
         or (dst_cfg["use_spatial_wm"] != src_cfg["use_spatial_wm"])
         or (dst_cfg["strip_belief_ghost"] != src_cfg["strip_belief_ghost"])
-        or (dst_cfg["subgoal_interval"] != src_cfg["subgoal_interval"])
         or (dst_cfg["use_move_mask"] != src_cfg["use_move_mask"])
         or (dst_cfg["comms_trained"] != src_cfg["comms_trained"])
     )
@@ -6909,22 +6236,6 @@ def upgrade_agent_checkpoint(
             )
             spliced_weight_keys.update(
                 {"macro_manager.policy_net.0.weight", "macro_manager.policy_net.0.bias"}
-            )
-
-    if src_cfg["use_subgoal_hierarchy"] and dst_cfg["use_subgoal_hierarchy"]:
-        if _macro_manager_blocks(src_cfg) != _macro_manager_blocks(dst_cfg):
-            assert upgraded.subgoal_manager is not None
-            sg_linear = upgraded.subgoal_manager.q_net[0]
-            assert isinstance(sg_linear, nn.Linear)
-            spliced_tensors["subgoal_manager.q_net.0.weight"] = _splice_named_input_blocks(
-                sg_linear,
-                src_sd["subgoal_manager.q_net.0.weight"],
-                src_sd.get("subgoal_manager.q_net.0.bias"),
-                _macro_manager_blocks(src_cfg),
-                _macro_manager_blocks(dst_cfg),
-            )
-            spliced_weight_keys.update(
-                {"subgoal_manager.q_net.0.weight", "subgoal_manager.q_net.0.bias"}
             )
 
     if dst_cfg["num_aim_deltas"] > src_cfg["num_aim_deltas"]:
@@ -7264,8 +6575,6 @@ def build_agent_from_payload(
         "use_structured_rays",
         "use_slam_obs",
         "use_spatial_mem",
-        "use_subgoal_hierarchy",
-        "subgoal_interval",
         "use_move_mask",
         "num_aim_deltas",
         "use_dir_move_head",
@@ -7279,6 +6588,16 @@ def build_agent_from_payload(
     filtered = {k: v for k, v in cfg.items() if k in valid_keys}
     agent = TactiSwarmAgent(**filtered).to(device)
     state_dict = payload.get("agent_state_dict", payload.get("state_dict"))
+    # Legacy checkpoints saved before #329 carry subgoal_manager.* / subgoal_compass_skip.* weights;
+    # strip them on load while keeping strict=True for every remaining parameter.
+    if isinstance(state_dict, Mapping) and any(
+        k.startswith(("subgoal_manager.", "subgoal_compass_skip.")) for k in state_dict
+    ):
+        state_dict = {
+            k: v
+            for k, v in state_dict.items()
+            if not k.startswith(("subgoal_manager.", "subgoal_compass_skip."))
+        }
     agent.load_state_dict(state_dict, strict=True)
     agent.eval()
     return agent
@@ -7437,11 +6756,9 @@ class SquadPolicyWrapper:
         self.macro_radio_bus: MacroRadioBusState | None = None
         self.last_radio_codes: np.ndarray | None = None
         self.last_callouts: np.ndarray | None = None
-        self._last_subgoal_triggered: torch.Tensor | None = None
-        self._last_subgoal_switched: torch.Tensor | None = None
-        # Opt-in: keep the agent's last raw forward output (``h_t``, ``z_team``, subgoal
-        # fields, ...) so offline probes can rebuild the training critic's inputs from the
-        # exact forward pass that chose the actions. Off by default; never changes actions.
+        # Opt-in: keep the agent's last raw forward output (``h_t``, ``z_team``, ...) so offline
+        # probes can rebuild the training critic's inputs from the exact forward pass that chose
+        # the actions. Off by default; never changes actions.
         self.capture_last_out: bool = False
         self.last_out: dict[str, Any] | None = None
         self._staging_key: tuple[int, int, int, int, int, int, str] | None = None
@@ -7540,8 +6857,6 @@ class SquadPolicyWrapper:
             ]
         self.last_radio_codes = None
         self.last_callouts = None
-        self._last_subgoal_triggered = None
-        self._last_subgoal_switched = None
 
     def reset_envs(self, done_mask: np.ndarray | torch.Tensor) -> None:
         if self.state is None or self.team_size <= 0:
@@ -7632,9 +6947,6 @@ class SquadPolicyWrapper:
         use_vis = bool(self.agent.use_pixel_stem and vis_raw is not None)
         slam_raw = getattr(obs, "slam_obs", None)
         use_slam = bool(self.agent.use_slam_obs and slam_raw is not None)
-        rbfs_raw = getattr(obs, "region_bfs", None)
-        rfeats_raw = getattr(obs, "region_static_feats", None)
-        use_sg = bool(self.agent.use_subgoal_hierarchy and rbfs_raw is not None and rfeats_raw is not None)
         use_cuda_staging = self.device.type == "cuda"
 
         # Detect sorted [0, ..., 0, 1, ..., 1] team layout (works for both full batch and sorted active subsets!)
@@ -7659,8 +6971,6 @@ class SquadPolicyWrapper:
         aud_t: torch.Tensor | None = None
         vis_t: torch.Tensor | None = None
         slam_t: torch.Tensor | None = None
-        rbfs_t: torch.Tensor | None = None
-        rfeats_t: torch.Tensor | None = None
 
         def _extract_agent_modal(raw_arr: Any) -> torch.Tensor:
             if isinstance(raw_arr, torch.Tensor):
@@ -7708,25 +7018,6 @@ class SquadPolicyWrapper:
             vis_t = _extract_agent_modal(vis_raw)
         if use_slam and slam_raw is not None:
             slam_t = _extract_agent_modal(slam_raw)
-        if use_sg and rbfs_raw is not None and rfeats_raw is not None:
-            if isinstance(rbfs_raw, torch.Tensor):
-                rbfs_sub = rbfs_raw[env_idx] if (is_subset and env_idx is not None) else rbfs_raw
-                rbfs_t = rbfs_sub.to(device=self.device, non_blocking=True)
-            else:
-                rbfs_np = np.asarray(rbfs_raw, dtype=np.uint8)
-                rbfs_sub = rbfs_np[env_idx] if (is_subset and env_idx is not None) else rbfs_np
-                rbfs_t = torch.from_numpy(np.ascontiguousarray(rbfs_sub)).to(
-                    self.device, non_blocking=use_cuda_staging
-                )
-            if isinstance(rfeats_raw, torch.Tensor):
-                rf_sub = rfeats_raw[env_idx] if (is_subset and env_idx is not None) else rfeats_raw
-                rfeats_t = rf_sub.to(device=self.device, dtype=torch.float32, non_blocking=True)
-            else:
-                rf_np = np.asarray(rfeats_raw, dtype=np.float32)
-                rf_sub = rf_np[env_idx] if (is_subset and env_idx is not None) else rf_np
-                rfeats_t = torch.from_numpy(np.ascontiguousarray(rf_sub)).to(
-                    self.device, non_blocking=use_cuda_staging
-                )
 
         if use_cuda_staging:
             so_arr = np.asarray(obs.self_obs, dtype=np.float32)
@@ -7904,10 +7195,6 @@ class SquadPolicyWrapper:
                 latched_vis_valid=self.state.latched_vis_valid[stream_idx_t] if self.state.latched_vis_valid is not None else None,
                 vis_tick=self.state.vis_tick[stream_idx_t] if self.state.vis_tick is not None else None,
                 h_spatial_mem=self.state.h_spatial_mem[stream_idx_t] if self.state.h_spatial_mem is not None else None,
-                subgoal_id=self.state.subgoal_id[stream_idx_t] if self.state.subgoal_id is not None else None,
-                subgoal_tick=self.state.subgoal_tick[stream_idx_t] if self.state.subgoal_tick is not None else None,
-                subgoal_valid=self.state.subgoal_valid[stream_idx_t] if self.state.subgoal_valid is not None else None,
-                subgoal_prev_armed=self.state.subgoal_prev_armed[stream_idx_t] if self.state.subgoal_prev_armed is not None else None,
             )
         else:
             sub_state = self.state
@@ -8287,8 +7574,6 @@ class SquadPolicyWrapper:
                     drop_base_stems=jam_drop,
                     return_log_prob=False,
                     slam_obs=slam_t,
-                    region_bfs=rbfs_t,
-                    region_static_feats=rfeats_t,
                     ammo_cqb=eff_ammo_cqb,
                     **act_extra_kw,
                 )
@@ -8317,14 +7602,10 @@ class SquadPolicyWrapper:
                 drop_base_stems=jam_drop,
                 return_log_prob=False,
                 slam_obs=slam_t,
-                region_bfs=rbfs_t,
-                region_static_feats=rfeats_t,
                 ammo_cqb=eff_ammo_cqb,
                 **act_extra_kw,
             )
 
-        self._last_subgoal_triggered = out.get("subgoal_triggered")
-        self._last_subgoal_switched = out.get("subgoal_switched")
         self.last_out = out if self.capture_last_out else None
 
         new_st: AgentState = out["state"]
@@ -8356,16 +7637,6 @@ class SquadPolicyWrapper:
                 self.state.vis_tick[stream_idx_t] = new_st.vis_tick.to(self.state.vis_tick.dtype)
             if self.state.h_spatial_mem is not None and new_st.h_spatial_mem is not None:
                 self.state.h_spatial_mem[stream_idx_t] = new_st.h_spatial_mem.to(self.state.h_spatial_mem.dtype)
-            if self.state.subgoal_id is not None and new_st.subgoal_id is not None:
-                self.state.subgoal_id[stream_idx_t] = new_st.subgoal_id.to(self.state.subgoal_id.dtype)
-            if self.state.subgoal_tick is not None and new_st.subgoal_tick is not None:
-                self.state.subgoal_tick[stream_idx_t] = new_st.subgoal_tick.to(self.state.subgoal_tick.dtype)
-            if self.state.subgoal_valid is not None and new_st.subgoal_valid is not None:
-                self.state.subgoal_valid[stream_idx_t] = new_st.subgoal_valid.to(self.state.subgoal_valid.dtype)
-            if self.state.subgoal_prev_armed is not None and new_st.subgoal_prev_armed is not None:
-                self.state.subgoal_prev_armed[stream_idx_t] = new_st.subgoal_prev_armed.to(
-                    self.state.subgoal_prev_armed.dtype
-                )
         else:
             self.state = AgentState(
                 h_phys=new_st.h_phys.to(self.state.h_phys.dtype),
@@ -8417,26 +7688,6 @@ class SquadPolicyWrapper:
                     new_st.h_spatial_mem.to(self.state.h_spatial_mem.dtype)
                     if (self.state.h_spatial_mem is not None and new_st.h_spatial_mem is not None)
                     else self.state.h_spatial_mem
-                ),
-                subgoal_id=(
-                    new_st.subgoal_id.to(self.state.subgoal_id.dtype)
-                    if (self.state.subgoal_id is not None and new_st.subgoal_id is not None)
-                    else self.state.subgoal_id
-                ),
-                subgoal_tick=(
-                    new_st.subgoal_tick.to(self.state.subgoal_tick.dtype)
-                    if (self.state.subgoal_tick is not None and new_st.subgoal_tick is not None)
-                    else self.state.subgoal_tick
-                ),
-                subgoal_valid=(
-                    new_st.subgoal_valid.to(self.state.subgoal_valid.dtype)
-                    if (self.state.subgoal_valid is not None and new_st.subgoal_valid is not None)
-                    else self.state.subgoal_valid
-                ),
-                subgoal_prev_armed=(
-                    new_st.subgoal_prev_armed.to(self.state.subgoal_prev_armed.dtype)
-                    if (self.state.subgoal_prev_armed is not None and new_st.subgoal_prev_armed is not None)
-                    else self.state.subgoal_prev_armed
                 ),
             )
 

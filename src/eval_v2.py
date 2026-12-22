@@ -143,7 +143,6 @@ from sim.contract import (
     MAP_POOLS,
     MAP_SELECT_EXPLICIT,
     NUM_TOTAL_MAPS,
-    REGION_STATIC_DIM,
     AUTO_POSTURE_CROUCH_HOLD_TICKS as _AP_CROUCH_HOLD_TICKS,
     AUTO_POSTURE_PRONE_HOLD_TICKS as _AP_PRONE_HOLD_TICKS,
     AUTO_POSTURE_PRONE_RELEASE_MOVE_TICKS as _AP_PRONE_RELEASE_MOVE_TICKS,
@@ -169,14 +168,10 @@ from src.gpu_lock import gpu_lock
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, mask_ally_tokens
 from src.macro import (
     MACRO_RADIO_DIM,
-    REGION_TOTAL_FEAT_DIM,
     SLAM_CHANNELS,
     SLAM_GRID,
-    SUBGOAL_COMPASS_DIM,
-    SUBGOAL_NUM_REGIONS,
     slam_actor_encoder_param_count,
     spatial_grid_memory_param_count,
-    subgoal_manager_param_count,
 )
 import src.model as _model_mod
 from src.model import (
@@ -3467,10 +3462,6 @@ def play_matchup(
         getattr(getattr(blue, "agent", None), "use_slam_obs", False)
         or getattr(getattr(red, "agent", None), "use_slam_obs", False)
     )
-    use_sg = bool(
-        getattr(getattr(blue, "agent", None), "use_subgoal_hierarchy", False)
-        or getattr(getattr(red, "agent", None), "use_subgoal_hierarchy", False)
-    )
     use_aud, use_vis = _multimodal_obs_flags([getattr(blue, "agent", None), getattr(red, "agent", None)])
     env = TactiSwarmVecEnv(
         n_envs=n_episodes,
@@ -3482,7 +3473,6 @@ def play_matchup(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
-        include_region_bfs=use_sg,
         # One reset, then both policies act on every env every tick, so their ``vis_tick`` is the env's.
         vis_refresh_stride=_shared_vis_refresh_stride([blue, red]),
     )
@@ -3875,7 +3865,6 @@ def play_batched_matchups(
         or any(_bot_needs_nav_obs(bot_obj) for bot_obj, _, _ in bots_inst)
     )
     use_slam = any(bool(getattr(ag, "use_slam_obs", False)) for ag in all_agents)
-    use_sg = any(bool(getattr(ag, "use_subgoal_hierarchy", False)) for ag in all_agents)
     use_aud, use_vis = _multimodal_obs_flags(all_agents)
     env = TactiSwarmVecEnv(
         n_envs=n_total,
@@ -3887,7 +3876,6 @@ def play_batched_matchups(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
-        include_region_bfs=use_sg,
         # One round per env and no reset: each policy acts on all its live envs every tick (the
         # active-env compaction and the all-done opponent skip drop only finished rounds).
         vis_refresh_stride=_shared_vis_refresh_stride(all_agents),
@@ -6179,7 +6167,6 @@ def vq_radio_eval(
                     macro_option=out.get("macro_option"),
                     macro_radio_vec=out.get("macro_radio_vec"),
                     spatial_mem=out.get("spatial_mem"),
-                    subgoal_compass=out.get("subgoal_compass"),
                     env_dims=ed_ag,
                 )
                 kl_bo = _factored_policy_kl(
@@ -6209,7 +6196,6 @@ def vq_radio_eval(
                     macro_option=out.get("macro_option"),
                     macro_radio_vec=out.get("macro_radio_vec"),
                     spatial_mem=out.get("spatial_mem"),
-                    subgoal_compass=out.get("subgoal_compass"),
                     env_dims=ed_ag,
                 )
                 kl_sh = _factored_policy_kl(
@@ -6608,7 +6594,6 @@ def _play_voice_round_ex(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=bool(getattr(agent, "use_slam_obs", False)),
-        include_region_bfs=bool(getattr(agent, "use_subgoal_hierarchy", False)),
     )
     try:
         ts = env.team_size
@@ -7846,7 +7831,6 @@ def _run_strategy_rollout(
         or _bot_needs_nav_obs(o_pol)
     )
     use_slam = bool(getattr(learner_or_name, "use_slam_obs", False))
-    use_sg = bool(getattr(learner_or_name, "use_subgoal_hierarchy", False))
     use_aud, use_vis = _multimodal_obs_flags([learner_or_name])
     env = TactiSwarmVecEnv(
         n_envs=n_ep,
@@ -7858,7 +7842,6 @@ def _run_strategy_rollout(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
-        include_region_bfs=use_sg,
     )
     try:
         ts = env.team_size
@@ -8071,9 +8054,6 @@ def _sync_probe_nav_cache(env: TactiSwarmVecEnv) -> None:
     env._site_bfs_dirty.fill(1)
     env._any_bfs_dirty = True
     env.ensure_site_bfs()
-    if env.include_region_bfs:
-        env._region_bfs_dirty.fill(1)
-        env._any_region_bfs_dirty = True
     env._static_tiles_dirty.fill(0)
     env._any_static_tiles_dirty = False
 
@@ -8223,7 +8203,6 @@ def eval_memory_probe(
     stack_is_b = (np.arange(n_ep) % 2) == 1
     use_nav = _needs_nav_obs(learner_or_name)
     use_slam = bool(getattr(learner_or_name, "use_slam_obs", False))
-    use_sg = bool(getattr(learner_or_name, "use_subgoal_hierarchy", False))
     use_aud, use_vis = _multimodal_obs_flags([learner_or_name])
     agent_rf = agent_env_rule_flags(learner_or_name)
 
@@ -8264,7 +8243,6 @@ def eval_memory_probe(
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
             include_slam_obs=use_slam,
-            include_region_bfs=use_sg,
         )
         try:
             ts = env.team_size
@@ -9256,7 +9234,6 @@ def _run_spatial_rollout(
     is_ego_move = bool(is_neural and getattr(learner_or_name, "ego_move_frame", False))
     use_slam = bool(getattr(learner_or_name, "use_slam_obs", False))
     use_smem = bool(getattr(learner_or_name, "use_spatial_mem", False))
-    use_sg = bool(getattr(learner_or_name, "use_subgoal_hierarchy", False))
     track_ghosts = bool(
         (not both_sides)
         and is_neural
@@ -9269,7 +9246,6 @@ def _run_spatial_rollout(
         and is_neural
         and (getattr(learner_or_name, "spatial_wm", None) is not None)
     )
-    track_subgoal = bool((not both_sides) and is_neural and use_sg)
     track_ht_probe = bool((not both_sides) and is_neural)
     probe_stride = max(4, 2 * g_stride)
 
@@ -9309,7 +9285,6 @@ def _run_spatial_rollout(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
-        include_region_bfs=use_sg,
     )
     try:
         ts = env.team_size
@@ -9512,11 +9487,6 @@ def _run_spatial_rollout(
         viol_all = {"samples": 0, "oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
         viol_conf = {"samples": 0, "oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
 
-        # R4 Subgoal diversity accumulators (when use_subgoal_hierarchy=True)
-        sg_region_counts = np.zeros(SUBGOAL_NUM_REGIONS, dtype=np.int64)
-        sg_trigger_count = 0
-        sg_switch_count = 0
-
         done = np.zeros(n_total, dtype=bool)
         move = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
         aim = np.full((n_total, MAX_AGENTS), 3, dtype=np.uint8)
@@ -9606,22 +9576,6 @@ def _run_spatial_rollout(
             if pre_posture_tr is not None:
                 lean_ticks += int((pre_alive_tr & ((pre_posture_tr & 6) != 0)).sum())
             idle_in_cover_ticks += int((in_cover_hold_tr & ((cmd_move_tr & 0x7F) == 0)).sum())
-            if track_subgoal and learner_pol is not None and learner_pol.state is not None:
-                st_sg_id = learner_pol.state.subgoal_id
-                st_sg_val = learner_pol.state.subgoal_valid
-                if st_sg_id is not None and st_sg_val is not None:
-                    sg_id_np = st_sg_id.detach().cpu().numpy().reshape(n_total, ts)
-                    sg_val_np = st_sg_val.detach().cpu().numpy().reshape(n_total, ts)
-                    valid_sg_m = pre_alive_tr & sg_val_np
-                    if bool(valid_sg_m.any()):
-                        vals = np.clip(sg_id_np[valid_sg_m], 0, SUBGOAL_NUM_REGIONS - 1)
-                        sg_region_counts += np.bincount(vals, minlength=SUBGOAL_NUM_REGIONS)
-                if learner_pol._last_subgoal_triggered is not None:
-                    tr_np = learner_pol._last_subgoal_triggered.detach().cpu().numpy().reshape(n_total, ts)
-                    sg_trigger_count += int((tr_np & pre_alive_tr).sum())
-                if learner_pol._last_subgoal_switched is not None:
-                    sw_np = learner_pol._last_subgoal_switched.detach().cpu().numpy().reshape(n_total, ts)
-                    sg_switch_count += int((sw_np & pre_alive_tr).sum())
             pre_vault_tr = pre_so_tr[..., 37] > 0.5
             vis_tok_mask = (pre_tm_tr > 0) & (pre_tok_tr[..., 1] > 0.5)
             has_vis_en_tr = vis_tok_mask.any(axis=-1)
@@ -10698,28 +10652,6 @@ def _run_spatial_rollout(
             worst_map_snag_4t = 0.0
             worst_map_vel_bp = 0.0
 
-        if track_subgoal:
-            sg_tot = int(sg_region_counts.sum())
-            if sg_tot > 0:
-                sg_p = sg_region_counts.astype(np.float64) / float(sg_tot)
-                sg_active = int((sg_p > 0.02).sum())
-                sg_nz = sg_p[sg_p > 0.0]
-                sg_eff = float(math.exp(-float((sg_nz * np.log(sg_nz)).sum())))
-            else:
-                sg_active = 0
-                sg_eff = 0.0
-            sg_sw_rate = float(sg_switch_count / sg_trigger_count) if sg_trigger_count > 0 else 0.0
-            subgoal_summary: dict[str, Any] = {
-                "enabled": True,
-                "subgoal_active_regions": sg_active,
-                "subgoal_eff_regions": round(sg_eff, 4),
-                "subgoal_switch_rate": round(sg_sw_rate, 4),
-                "trigger_count": int(sg_trigger_count),
-                "switch_count": int(sg_switch_count),
-            }
-        else:
-            subgoal_summary = {"enabled": False}
-
         out_res: dict[str, Any] = {
             "n_episodes_per_seat": int(n_ep),
             "n_team_rounds": int(n_team_rounds),
@@ -10734,17 +10666,12 @@ def _run_spatial_rollout(
             "belief_ghosts": ghosts_summary,
             "occupancy_belief": occupancy_summary,
             "h_t_probe": ht_probe_summary,
-            "subgoal_diversity": subgoal_summary,
             "per_map": per_map,
             "worst_map_snag_4t": worst_map_snag_4t,
             "worst_map_snag_4t_map": worst_snag_key,
             "worst_map_vel_bp": worst_map_vel_bp,
             "worst_map_vel_bp_map": worst_bp_key,
         }
-        if track_subgoal:
-            out_res["subgoal_active_regions"] = subgoal_summary["subgoal_active_regions"]
-            out_res["subgoal_eff_regions"] = subgoal_summary["subgoal_eff_regions"]
-            out_res["subgoal_switch_rate"] = subgoal_summary["subgoal_switch_rate"]
         return out_res
     finally:
         env.close()
@@ -10839,7 +10766,6 @@ def eval_memory_wipe(
         return {"skipped": True, "reason": "no_spatial_memory"}
 
     use_nav = _needs_nav_obs(agent)
-    use_sg = bool(getattr(agent, "use_subgoal_hierarchy", False))
     use_aud, use_vis = _multimodal_obs_flags([agent])
     has_swm = getattr(agent, "spatial_wm", None) is not None
     n_ep = max(1, int(n_episodes))
@@ -10902,7 +10828,6 @@ def eval_memory_wipe(
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
             include_slam_obs=use_slam,
-            include_region_bfs=use_sg,
         )
         try:
             ts = env.team_size
@@ -10982,11 +10907,6 @@ def eval_memory_wipe(
             inst_vis_zero: list[float] = []
             inst_vis_lbl: list[float] = []
 
-            # Subgoal diversity accumulators
-            sg_counts = np.zeros(SUBGOAL_NUM_REGIONS, dtype=np.int64)
-            sg_trigs = 0
-            sg_switches = 0
-
             for t in range(round_loop_ticks(specs)):
                 live_e = ~done
                 if not bool(live_e.any()):
@@ -11045,25 +10965,6 @@ def eval_memory_wipe(
 
                 pre_so_tr = _extract_l(obs.self_obs[:, :n_act])
                 pre_alive_tr = (pre_so_tr[..., 8] > 0.5) & live_e[:, None]
-
-                if use_sg and learner_pol.state is not None:
-                    if learner_pol.state.subgoal_id is not None and learner_pol.state.subgoal_valid is not None:
-                        sg_id_np = learner_pol.state.subgoal_id.detach().cpu().numpy().reshape(n_total, ts)
-                        sg_v_np = learner_pol.state.subgoal_valid.detach().cpu().numpy().reshape(n_total, ts)
-                        vm_sg = pre_alive_tr & sg_v_np
-                        if bool(vm_sg.any()):
-                            sg_counts += np.bincount(
-                                np.clip(sg_id_np[vm_sg], 0, SUBGOAL_NUM_REGIONS - 1),
-                                minlength=SUBGOAL_NUM_REGIONS,
-                            )
-                    if learner_pol._last_subgoal_triggered is not None:
-                        sg_trigs += int(
-                            (learner_pol._last_subgoal_triggered.detach().cpu().numpy().reshape(n_total, ts) & pre_alive_tr).sum()
-                        )
-                    if learner_pol._last_subgoal_switched is not None:
-                        sg_switches += int(
-                            (learner_pol._last_subgoal_switched.detach().cpu().numpy().reshape(n_total, ts) & pre_alive_tr).sum()
-                        )
 
                 if has_swm and t >= t_wipe and ((t - t_wipe) % stride == 0):
                     assert learner_pol.state is not None and agent.spatial_wm is not None
@@ -11291,22 +11192,6 @@ def eval_memory_wipe(
                     break
 
             wins = (winners == learner_team_arr).astype(np.float64)
-            sg_stats: dict[str, Any] | None = None
-            if use_sg:
-                sg_tot = int(sg_counts.sum())
-                if sg_tot > 0:
-                    sg_p = sg_counts.astype(np.float64) / float(sg_tot)
-                    sg_act = int((sg_p > 0.02).sum())
-                    sg_nz = sg_p[sg_p > 0.0]
-                    sg_eff = float(math.exp(-float((sg_nz * np.log(sg_nz)).sum())))
-                else:
-                    sg_act = 0
-                    sg_eff = 0.0
-                sg_stats = {
-                    "subgoal_active_regions": sg_act,
-                    "subgoal_eff_regions": round(sg_eff, 4),
-                    "subgoal_switch_rate": round(float(sg_switches / sg_trigs), 4) if sg_trigs > 0 else 0.0,
-                }
             return {
                 "wins": wins,
                 "n_unfinished": int((~done).sum()),
@@ -11321,7 +11206,6 @@ def eval_memory_wipe(
                 "inst_vis_intact": inst_vis_intact,
                 "inst_vis_zero": inst_vis_zero,
                 "inst_vis_lbl": inst_vis_lbl,
-                "sg_stats": sg_stats,
             }
         finally:
             env.close()
@@ -11417,11 +11301,6 @@ def eval_memory_wipe(
         "post_wipe_clear_fov_viol_intact": round(intact["post_cfov"], 6) if intact["post_cfov"] is not None else None,
         "post_wipe_clear_fov_viol_wiped": round(wiped["post_cfov"], 6) if wiped["post_cfov"] is not None else None,
     }
-    if use_sg and intact["sg_stats"] is not None:
-        result["subgoal_active_regions"] = intact["sg_stats"]["subgoal_active_regions"]
-        result["subgoal_eff_regions"] = intact["sg_stats"]["subgoal_eff_regions"]
-        result["subgoal_switch_rate"] = intact["sg_stats"]["subgoal_switch_rate"]
-        result["subgoal_wiped"] = wiped["sg_stats"]
     return result
 
 
@@ -11467,16 +11346,6 @@ def _make_nano_bench_aux_inputs(
         if getattr(cpu_agent, "use_slam_obs", False)
         else None
     )
-    if getattr(cpu_agent, "use_subgoal_hierarchy", False):
-        region_bfs: torch.Tensor | None = torch.randint(
-            0, 64, (1, SUBGOAL_NUM_REGIONS, 64, 64), generator=gen, dtype=torch.uint8
-        )
-        region_static_feats: torch.Tensor | None = torch.rand(
-            1, SUBGOAL_NUM_REGIONS, REGION_STATIC_DIM, generator=gen
-        )
-    else:
-        region_bfs = None
-        region_static_feats = None
     # CT-4 stems (#348): synthetic sensor tensors of the env's shapes, drawn last so a stem-free
     # agent's inputs stay unchanged (in ``paired_nano_ab_bench`` a multimodal arm A still shifts
     # arm B's draws, which latency does not depend on).
@@ -11499,8 +11368,6 @@ def _make_nano_bench_aux_inputs(
         "mr_mask": mr_mask,
         "vf": vf,
         "slam_obs": slam_obs,
-        "region_bfs": region_bfs,
-        "region_static_feats": region_static_feats,
         "audio_obs": audio_obs,
         "vis_obs": vis_obs,
         "state": cpu_agent.init_state(5),
@@ -11633,7 +11500,6 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
     expected_params_ref += _multimodal_stem_param_count(cpu_agent)
     has_slam = bool(getattr(cpu_agent, "use_slam_obs", False))
     has_smem = bool(getattr(cpu_agent, "use_spatial_mem", False))
-    has_sg = bool(getattr(cpu_agent, "use_subgoal_hierarchy", False))
     if getattr(cpu_agent, "use_spatial_wm", False) and not getattr(cpu_agent, "strip_jepa_dyn", False):
         expected_params_ref += spatial_wm_param_count(
             d_model=cpu_agent.d_model,
@@ -11663,12 +11529,6 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += slam_actor_encoder_param_count(d_model=cpu_agent.d_model)
     if has_smem:
         expected_params_ref += spatial_grid_memory_param_count(d_model=cpu_agent.d_model)
-    if has_sg:
-        sg_in = int(cpu_agent.d_model) + (int(cpu_agent.macro_dim) if has_mm else 0) + (MACRO_RADIO_DIM if has_mrad else 0)
-        expected_params_ref += subgoal_manager_param_count(
-            in_dim=sg_in, region_feat_dim=REGION_TOTAL_FEAT_DIM, key_dim=32
-        )
-        expected_params_ref += (SUBGOAL_COMPASS_DIM * 32 + 32) + (32 * int(cpu_agent.d_model))
     expected_params_ref += _world_core_param_delta(cpu_agent)
     return expected_params_ref
 
@@ -11738,8 +11598,6 @@ def nano_audit(
         mr_mask = aux["mr_mask"]
         vf = aux["vf"]
         slam_obs = aux["slam_obs"]
-        region_bfs = aux["region_bfs"]
-        region_static_feats = aux["region_static_feats"]
         audio_obs = aux["audio_obs"]
         vis_obs = aux["vis_obs"]
         vis_stride = max(1, int(getattr(cpu_agent, "visual_refresh_stride", 1)))
@@ -11748,7 +11606,6 @@ def nano_audit(
         times: list[float] = []
         sensor_times: list[float] = []
         e2e_times: list[float] = []
-        sg_trigger_times: list[float] = []
         vis_crops: list[int] = []
         tick_buf = np.zeros((1,), dtype=np.int64)
         with torch.inference_mode():
@@ -11779,8 +11636,6 @@ def nano_audit(
                     skip_macro_radio_tx=(i % 20 != 0),
                     return_log_prob=bool(return_log_prob),
                     slam_obs=slam_obs,
-                    region_bfs=region_bfs,
-                    region_static_feats=region_static_feats,
                     audio_obs=audio_obs,
                     vis_obs=vis_obs,
                 )
@@ -11800,9 +11655,6 @@ def nano_audit(
                         if vis_obs is not None:
                             n_ag = sensor_env.n_agents
                             vis_crops.append(n_ag if vis_mask is None else int(vis_mask[0, :n_ag].sum()))
-                    sg_tr = out.get("subgoal_triggered")
-                    if sg_tr is not None and bool(sg_tr.any()):
-                        sg_trigger_times.append(dt_ms)
         n_params = int(cpu_agent.count_parameters())
         p10_ms = float(np.percentile(times, 10))
         p25_ms = float(np.percentile(times, 25))
@@ -11818,7 +11670,6 @@ def nano_audit(
         n_stance = int(getattr(cpu_agent, "num_stance_acts", NUM_STANCE_ACTS))
         has_slam = bool(getattr(cpu_agent, "use_slam_obs", False))
         has_smem = bool(getattr(cpu_agent, "use_spatial_mem", False))
-        has_sg = bool(getattr(cpu_agent, "use_subgoal_hierarchy", False))
         has_mm = bool(getattr(cpu_agent, "use_macro_mingru", False))
         has_mgr = bool(getattr(cpu_agent, "use_macro_manager", False))
         has_mrad = bool(getattr(cpu_agent, "use_macro_radio", False))
@@ -11839,7 +11690,6 @@ def nano_audit(
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),
             "use_slam_obs": has_slam,
             "use_spatial_mem": has_smem,
-            "use_subgoal_hierarchy": has_sg,
             "use_macro_mingru": has_mm,
             "use_macro_manager": has_mgr,
             "use_macro_radio": has_mrad,
@@ -11873,9 +11723,6 @@ def nano_audit(
         audit_out["cpu_b5_e2e_median_ms"] = float(np.median(e2e_times)) if e2e_times else None
         audit_out["cpu_b5_e2e_p99_ms"] = e2e_p99
         audit_out["e2e_p99_ok"] = bool(e2e_p99 < 5.0) if e2e_p99 is not None else None
-        if sg_trigger_times:
-            audit_out["cpu_b5_subgoal_trigger_median_ms"] = float(np.median(sg_trigger_times))
-            audit_out["cpu_b5_subgoal_trigger_p99_ms"] = float(np.percentile(sg_trigger_times, 99))
         return audit_out
     finally:
         if sensor_env is not None:
@@ -11951,8 +11798,6 @@ def paired_nano_ab_bench(
             nav = aux["nav"]
             vf = aux["vf"]
             slam_obs = aux["slam_obs"]
-            region_bfs = aux["region_bfs"]
-            region_static_feats = aux["region_static_feats"]
             audio_obs = aux["audio_obs"]
             vis_obs = aux["vis_obs"]
             use_vq = bool(getattr(ag, "use_vq_radio", False))
@@ -11973,8 +11818,6 @@ def paired_nano_ab_bench(
                     skip_macro_radio_tx=(step_i % 20 != 0),
                     return_log_prob=False,
                     slam_obs=slam_obs,
-                    region_bfs=region_bfs,
-                    region_static_feats=region_static_feats,
                     audio_obs=audio_obs,
                     vis_obs=vis_obs,
                 )
@@ -12098,8 +11941,6 @@ def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mo
         audio_obs=obs.audio_obs,
         vis_obs=obs.vis_obs,
         slam_obs=obs.slam_obs,
-        region_bfs=obs.region_bfs,
-        region_static_feats=obs.region_static_feats,
         callout_mask=obs.callout_mask,
         env_dims=obs.env_dims,
     )
@@ -13362,13 +13203,6 @@ def format_report(rep: dict[str, Any]) -> str:
                 f"aim8={_fp(hp.get('aim_8dir_025m_auc'))} fwd={_fp(hp.get('forward_aim_025m_auc'))} "
                 f"world8={_fp(hp.get('world_8dir_025m_auc'))} cmd={_fp(hp.get('cmd_move_025m_auc'))} "
                 f"next_blk={_fp(hp.get('next_tick_blocked_auc'))}"
-            )
-        sg_div = sp.get("subgoal_diversity") or {}
-        if sg_div.get("enabled"):
-            lines.append(
-                f"    subgoals: active={sg_div.get('subgoal_active_regions', 0)}/16 "
-                f"eff={sg_div.get('subgoal_eff_regions', 0.0):.2f} "
-                f"sw_rate={sg_div.get('subgoal_switch_rate', 0.0)*100:.1f}%"
             )
     if "memory_wipe" in rep:
         mw = rep["memory_wipe"]
