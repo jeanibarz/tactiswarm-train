@@ -166,8 +166,19 @@ from sim.env import (
 )
 from src.bots import BOT_REGISTRY, ScriptedSquadBot, make_bot
 from src.gpu_lock import gpu_lock
+from src.horizon_pyramid import (
+    CF_LATENT_DIM,
+    CF_Q_BINS,
+    PYRAMID_GRID_SIZE,
+    PYRAMID_LATENT_DIM,
+    horizon_pyramid_bottleneck_param_count,
+    horizon_pyramid_decoders_param_count,
+    macro_cf_decoders_param_count,
+    macro_cf_planner_param_count,
+)
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, mask_ally_tokens
 from src.macro import (
+    MACRO_NUM_OPTIONS,
     MACRO_RADIO_DIM,
     SLAM_CHANNELS,
     SLAM_GRID,
@@ -11589,6 +11600,41 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += slam_actor_encoder_param_count(d_model=cpu_agent.d_model)
     if has_smem:
         expected_params_ref += spatial_grid_memory_param_count(d_model=cpu_agent.d_model)
+    # Multi-Horizon Anticipation Pyramid (Slices 2-3)
+    has_hp = bool(getattr(cpu_agent, "use_horizon_pyramid", False))
+    has_cf = bool(getattr(cpu_agent, "use_macro_counterfactual", False))
+    if has_hp or has_cf:
+        dm_ref = int(cpu_agent.d_model)
+        opp_ref = int(getattr(cpu_agent, "opp_dim", 24))
+        team_ref = int(getattr(cpu_agent, "team_dim", 24))
+        macro_ref = int(getattr(cpu_agent, "macro_dim", 32))
+        pyr_d_ref = int(getattr(cpu_agent, "pyramid_dim", PYRAMID_LATENT_DIM))
+        pyr_g_ref = int(getattr(cpu_agent, "pyramid_grid_size", PYRAMID_GRID_SIZE))
+        cf_d_ref = int(getattr(cpu_agent, "cf_planner_dim", CF_LATENT_DIM))
+        cf_qb_ref = int(getattr(cpu_agent, "cf_q_bins", CF_Q_BINS))
+        base_ctx = dm_ref + opp_ref + team_ref + (macro_ref if has_mm else 0)
+        if has_hp:
+            expected_params_ref += horizon_pyramid_bottleneck_param_count(
+                base_ctx,
+                d_model=dm_ref,
+                pyramid_dim=pyr_d_ref,
+            )
+            if getattr(cpu_agent, "horizon_pyramid_decoders", None) is not None:
+                expected_params_ref += horizon_pyramid_decoders_param_count(
+                    pyramid_dim=pyr_d_ref,
+                    grid_size=pyr_g_ref,
+                )
+        if has_cf:
+            cf_in_ref = base_ctx + (pyr_d_ref if has_hp else 0)
+            expected_params_ref += macro_cf_planner_param_count(
+                cf_in_ref,
+                planner_dim=cf_d_ref,
+                num_options=MACRO_NUM_OPTIONS,
+                q_bins=cf_qb_ref,
+                use_to_macro=has_mgr,
+            )
+            if getattr(cpu_agent, "macro_cf_decoders", None) is not None:
+                expected_params_ref += macro_cf_decoders_param_count(planner_dim=cf_d_ref)
     expected_params_ref += _world_core_param_delta(cpu_agent)
     return expected_params_ref
 
@@ -11733,6 +11779,8 @@ def nano_audit(
         has_mm = bool(getattr(cpu_agent, "use_macro_mingru", False))
         has_mgr = bool(getattr(cpu_agent, "use_macro_manager", False))
         has_mrad = bool(getattr(cpu_agent, "use_macro_radio", False))
+        has_hp = bool(getattr(cpu_agent, "use_horizon_pyramid", False))
+        has_cf = bool(getattr(cpu_agent, "use_macro_counterfactual", False))
         expected_params_ref = nano_expected_params_ref(cpu_agent)
         audit_out: dict[str, Any] = {
             "params": n_params,
@@ -11753,6 +11801,14 @@ def nano_audit(
             "use_macro_mingru": has_mm,
             "use_macro_manager": has_mgr,
             "use_macro_radio": has_mrad,
+            "use_horizon_pyramid": has_hp,
+            "strip_pyramid_decoders": bool(getattr(cpu_agent, "strip_pyramid_decoders", False)),
+            "pyramid_dim": int(getattr(cpu_agent, "pyramid_dim", PYRAMID_LATENT_DIM)),
+            "pyramid_grid_size": int(getattr(cpu_agent, "pyramid_grid_size", PYRAMID_GRID_SIZE)),
+            "use_macro_counterfactual": has_cf,
+            "strip_cf_decoders": bool(getattr(cpu_agent, "strip_cf_decoders", False)),
+            "cf_planner_dim": int(getattr(cpu_agent, "cf_planner_dim", CF_LATENT_DIM)),
+            "cf_q_bins": int(getattr(cpu_agent, "cf_q_bins", CF_Q_BINS)),
             "voice_film_active_bench": bool(vf is not None),
             # CT-4 stems timed inside ``act`` (synthetic sensor tensors), and the pixel stagger.
             "audio_stem_timed": bool(audio_obs is not None),
@@ -11952,8 +12008,9 @@ def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mo
     tm = obs.token_mask.copy()
     nav = obs.nav_obs.copy() if obs.nav_obs is not None else None
     if mode == "no_k2_contacts":
-        # Mask out teammate-shared ENEMY_MEM tokens (slot 2, f16 > 0.5)
-        is_k2 = (tm[:, lo:hi] > 0) & (tk[:, lo:hi, :, 2] > 0.5) & (tk[:, lo:hi, :, 16] > 0.5)
+        # Mask out teammate-shared ENEMY_MEM tokens (slot 2, f13 > 0.5 per sim/core_obs.inc:194-199;
+        # f16 is enemy speed, not shared source).
+        is_k2 = (tm[:, lo:hi] > 0) & (tk[:, lo:hi, :, 2] > 0.5) & (tk[:, lo:hi, :, 13] > 0.5)
         tk[:, lo:hi][is_k2] = 0.0
         tm[:, lo:hi][is_k2] = 0
     elif mode == "no_k3_status":
@@ -11962,9 +12019,12 @@ def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mo
         sub = tk[:, lo:hi]
         sub[..., 16:24] = np.where(is_ally[..., None], 0.0, sub[..., 16:24])
     elif mode == "no_k6_site_know":
-        # Zero out K6 site-knowledge nav slots 28..31 and self_obs[68]
+        # Zero out K6 site-knowledge nav slots 28..31, self_obs[68], and defender K6-gated
+        # plant progress / armed flags self_obs[19, 22, 23, 24] (sim/core_obs.inc:162-170).
         if so.shape[-1] > 68:
             so[:, lo:hi, 68] = 0.0
+        if team == 1 and so.shape[-1] > 24:
+            so[:, lo:hi, [19, 22, 23, 24]] = 0.0
         if nav is not None and nav.shape[-1] >= 32:
             nav[:, lo:hi, 28:32] = 0.0
     elif mode == "no_rx_calls":
@@ -12599,7 +12659,7 @@ def evaluate_checkpoint(
             dev,
             seed,
             n_episodes=c_ep,
-            bot_name=bots_tuple[0] if bots_tuple else "tactical",
+            bot_name="tactical" if "tactical" in bots_tuple else (bots_tuple[-1] if bots_tuple else "tactical"),
             map_pool=map_pool,
             map_id=map_id,
             rule_flags_or=rule_flags_or,

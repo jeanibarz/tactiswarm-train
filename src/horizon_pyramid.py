@@ -2621,3 +2621,84 @@ class CounterfactualMacroDecoders(nn.Module):
             metrics["cf_n"] = float(bsz)
             return total, metrics
         return total
+
+
+def horizon_pyramid_bottleneck_param_count(
+    in_dim: int,
+    d_model: int = 128,
+    *,
+    pyramid_dim: int = PYRAMID_LATENT_DIM,
+    hidden_dim: int = 64,
+) -> int:
+    """Closed-form parameter count for ``HorizonPyramidBottleneck``."""
+    in_d = int(in_dim)
+    dm = int(d_model)
+    p = int(pyramid_dim)
+    h = int(hidden_dim)
+    summary_logits = (
+        PYRAMID_SITE_MAJ_CLASSES + PYRAMID_ENEMY_INTENT_CLASSES + PYRAMID_NUM_SURVIVAL_BINS + 1
+    )
+    encoder_params = h * (in_d + p + 1) + 3 * p
+    summary_head_params = summary_logits * (p + 1)
+    to_actor_params = (p + PYRAMID_SUMMARY_VEC_DIM) * dm
+    return encoder_params + summary_head_params + to_actor_params
+
+
+def horizon_pyramid_decoders_param_count(
+    pyramid_dim: int = PYRAMID_LATENT_DIM,
+    *,
+    grid_size: int = PYRAMID_GRID_SIZE,
+    hidden_dim: int = 128,
+    horizons: tuple[int, ...] = PYRAMID_FIXED_HORIZONS,
+    gammas: tuple[float, ...] = PYRAMID_GAMMAS,
+    q16_emb_dim: int = 16,
+) -> int:
+    """Closed-form parameter count for export-strippable ``MultiHorizonPyramidDecoders``."""
+    p = int(pyramid_dim)
+    h = int(hidden_dim)
+    n_h = len(horizons)
+    cone_total = sum(cg * cg for cg in resolve_cone_grids(int(grid_size), gammas))
+    trunk_params = p * h + 3 * h
+    lin_out = (
+        3 * cone_total
+        + n_h * (PYRAMID_SITE_MAJ_CLASSES + PYRAMID_DELTA_BINS + 2 * PYRAMID_HP_BINS)
+        + 3 * PYRAMID_NUM_SURVIVAL_BINS
+        + 3
+        + PYRAMID_OUTCOME_REASON_CLASSES
+        + FOVEAL_NUM_CELLS
+    )
+    q16_single = QUADTREE16_BRANCHING * (3 * h + 5 * int(q16_emb_dim) + 3)
+    return trunk_params + lin_out * (h + 1) + 3 * q16_single + NUM_PYRAMID_LOSS_TERMS
+
+
+def macro_cf_planner_param_count(
+    in_dim: int,
+    *,
+    planner_dim: int = CF_LATENT_DIM,
+    hidden_dim: int = 64,
+    num_options: int = CF_NUM_OPTIONS,
+    num_opp_intents: int = CF_NUM_OPP_INTENTS,
+    opt_emb_dim: int = CF_OPT_EMB_DIM,
+    q_bins: int = CF_Q_BINS,
+    use_to_macro: bool = False,
+) -> int:
+    """Closed-form parameter count for ``CounterfactualMacroPlanner``."""
+    in_d = int(in_dim)
+    p = int(planner_dim)
+    h = int(hidden_dim)
+    k = int(num_options)
+    n_i = int(num_opp_intents)
+    e = int(opt_emb_dim)
+    qb = int(q_bins)
+    state_enc = h * (in_d + p + 1) + 3 * p
+    opp_head = n_i * (p + 1)
+    transition = (2 * k + n_i) * e + 2 * p * (p + 2 * e + 2)
+    q_and_win = (k * qb + qb + k) * (p + 1)
+    to_macro = (3 * k) * (2 * k) if use_to_macro else 0
+    return state_enc + opp_head + transition + q_and_win + to_macro
+
+
+def macro_cf_decoders_param_count(planner_dim: int = CF_LATENT_DIM) -> int:
+    """Closed-form parameter count for export-strippable ``CounterfactualMacroDecoders``."""
+    p = int(planner_dim)
+    return (PYRAMID_SITE_MAJ_CLASSES + 1) * (p + 1) + NUM_CF_LOSS_TERMS
