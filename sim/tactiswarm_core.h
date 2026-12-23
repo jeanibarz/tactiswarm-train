@@ -116,11 +116,11 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
 #define TS_ROLE_SMOKER      1   /* 100 HP, 40 armor, 30 med_pool, 1.00x speed, 2 smokes, Carbine */
 #define TS_ROLE_SCOUT       2   /*  90 HP, 25 armor, 1.15x speed, +20 deg FOV, 1 smoke, DMR */
 
-/* Role Firearms & CQB Weapons */
-#define TS_WEAPON_SHOTGUN   0   /* Breacher: 5 pellets x 13->5 dmg, mag 8, cd 10 */
-#define TS_WEAPON_CARBINE   1   /* Smoker:   1 round x 22->15 dmg, mag 24, cd 3 */
-#define TS_WEAPON_DMR       2   /* Scout:    1 round x 46 flat dmg, mag 8, cd 9 */
-#define TS_WEAPON_PISTOL    3   /* Sidearm:  1 round x 17->10 dmg, mag 12, cd 5 */
+/* Role Firearms & CQB Weapons (1 tile = 1.0 m; aerodynamic drag + 2D buckshot cone) */
+#define TS_WEAPON_SHOTGUN   0   /* Breacher: 5 pellets x 13->0.65 dmg (drag 0..100m), mag 8, cd 10 */
+#define TS_WEAPON_CARBINE   1   /* Smoker:   1 round x 22->14.3 dmg (drag 0..180m), mag 24, cd 3 */
+#define TS_WEAPON_DMR       2   /* Scout:    1 round x 46->37.7 dmg (drag 0..180m), mag 8, cd 9 */
+#define TS_WEAPON_PISTOL    3   /* Sidearm:  1 round x 17->6.2 dmg (drag 0..180m), mag 12, cd 5 */
 #define TS_WEAPON_KNIFE     4   /* CQB:      45 front / 120 backstab, reach 2.15m, cd 9 */
 #define TS_NUM_WEAPONS      5
 #define TS_SLOT_PRIMARY     0u

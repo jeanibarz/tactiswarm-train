@@ -64,12 +64,18 @@ __device__ __noinline__ static float ts_cosf(float x) {
 __device__ __noinline__ static float ts_sinf(float x) {
     return (float)sin((double)x);
 }
+__device__ __noinline__ static float ts_expf(float x) {
+    return (float)exp((double)x);
+}
 #else
 static inline float ts_cosf(float x) {
     return (float)cos((double)x);
 }
 static inline float ts_sinf(float x) {
     return (float)sin((double)x);
+}
+static inline float ts_expf(float x) {
+    return (float)exp((double)x);
 }
 #endif
 
@@ -811,29 +817,29 @@ typedef struct {
 } TSWeaponSpec;
 
 TS_STATIC_CONST TSWeaponSpec WEAPONS[5] = {
-    /* 0 = Shotgun (Breacher): 5 pellets x 13 -> 5 dmg (10..18m), max 400m (map-wide), cd 10, mag 8, reload 36 */
+    /* 0 = Shotgun (Breacher): 5 pellets x 13 -> 0.65 dmg (drag 0..100m, k=0.015/m), max 400m (map-wide), cd 10, mag 8, reload 36 */
     {
         5u, 10u, 8u, 36u,
-        13.0f, 5.0f, 10.0f, 18.0f, 400.0f,
-        6.5f * TS_DEG2RAD, 5.5f * TS_DEG2RAD, 2.5f * TS_DEG2RAD, 0.78f
+        13.0f, 0.65f, 0.0f, 100.0f, 400.0f,
+        0.8f * TS_DEG2RAD, 6.0f * TS_DEG2RAD, 2.8f * TS_DEG2RAD, 0.78f
     },
-    /* 1 = Carbine (Smoker/Support): 1 round x 22 -> 15 dmg (10..26m), max 400m (map-wide), cd 3, mag 24, reload 40 */
+    /* 1 = Carbine (Smoker/Support): 1 round x 22 -> 14.3 dmg (drag 0..180m, k=0.0012/m), max 400m (map-wide), cd 3, mag 24, reload 40 */
     {
         1u, 3u, 24u, 40u,
-        22.0f, 15.0f, 10.0f, 26.0f, 400.0f,
-        1.8f * TS_DEG2RAD, 14.0f * TS_DEG2RAD, 1.8f * TS_DEG2RAD, 0.78f
+        22.0f, 14.3f, 0.0f, 180.0f, 400.0f,
+        0.75f * TS_DEG2RAD, 12.0f * TS_DEG2RAD, 1.8f * TS_DEG2RAD, 0.78f
     },
-    /* 2 = DMR (Scout/Marksman): 1 round x 46 flat (92 on 2x flank!), max 400m (map-wide), cd 9, mag 8, reload 34 */
+    /* 2 = DMR (Scout/Marksman): 1 round x 46 -> 37.7 dmg (drag 0..180m, k=0.00055/m), max 400m (map-wide), cd 9, mag 8, reload 34 */
     {
         1u, 9u, 8u, 34u,
-        46.0f, 46.0f, 0.0f, 30.0f, 400.0f,
-        0.8f * TS_DEG2RAD, 20.0f * TS_DEG2RAD, 5.5f * TS_DEG2RAD, 0.80f
+        46.0f, 37.7f, 0.0f, 180.0f, 400.0f,
+        0.35f * TS_DEG2RAD, 20.0f * TS_DEG2RAD, 6.0f * TS_DEG2RAD, 0.82f
     },
-    /* 3 = Pistol (Sidearm): 1 round x 17 -> 10 dmg (8..20m), max 400m (map-wide), cd 5, mag 12, reload 24 */
+    /* 3 = Pistol (Sidearm): 1 round x 17 -> 6.2 dmg (drag 0..180m, k=0.0028/m), max 400m (map-wide), cd 5, mag 12, reload 24 */
     {
         1u, 5u, 12u, 24u,
-        17.0f, 10.0f, 8.0f, 20.0f, 400.0f,
-        2.2f * TS_DEG2RAD, 10.0f * TS_DEG2RAD, 2.8f * TS_DEG2RAD, 0.78f
+        17.0f, 6.2f, 0.0f, 180.0f, 400.0f,
+        1.25f * TS_DEG2RAD, 9.0f * TS_DEG2RAD, 2.8f * TS_DEG2RAD, 0.78f
     },
     /* 4 = Knife (Quick-Knife CQB): 0 pellets, cd 9, mag 1, reload 0, 45 dmg, 2.15m reach */
     {
@@ -849,6 +855,39 @@ TS_STATIC_CONST uint8_t WEAPON_DRAW_TICKS[5]   = { 8u, 8u, 8u, 5u, 4u };
 TS_STATIC_CONST float   WEAPON_SPEED_MULT[5]   = { 1.00f, 1.00f, 1.00f, 1.05f, 1.10f };
 TS_STATIC_CONST float   WEAPON_SOUND_RADIUS[5] = { 26.0f, 26.0f, 26.0f, 18.0f, 5.0f };
 TS_STATIC_CONST uint8_t WEAPON_INIT_RESERVE[5] = { 16u, 24u, 12u, 12u, 0u };
+
+/* Physical-scale ballistics tables (Era 6, 1 tile = 1.0 m; zero ABI struct change).
+ * Aerodynamic drag: v(d)/v0 = exp(-k*d), E(d)/E0 = exp(-2*k*d).
+ * Mechanical dispersion (WEAPON_MECH_RAD) is sampled as a uniform 2D disk per projectile,
+ * separated from operator sway/bloom (WEAPONS[i].base_rad).
+ * Over-penetration unifies drag, shield, helmet, cover, armor & tissue loss under one ke fraction. */
+#define TS_SILHOUETTE_H_STAND    1.70f
+#define TS_SILHOUETTE_H_CROUCH   1.10f
+#define TS_SILHOUETTE_H_PRONE    0.45f
+#define TS_COVER_MIN_SILHOUETTE  0.25f
+#define TS_KE_EXIT_THRESH        0.25f
+
+TS_STATIC_CONST float WEAPON_DRAG_K[5]         = { 0.015f, 0.0012f, 0.00055f, 0.0028f, 0.0f };
+TS_STATIC_CONST float WEAPON_MECH_RAD[5]       = {
+    5.0f * TS_DEG2RAD,   /* 12-ga 00 buck: 2D disk cone (scaled to 1.30m width, ~1.9 deg on 0.50m torso) */
+    0.05f * TS_DEG2RAD,  /* 5.56 mm carbine: ~3 MOA */
+    0.03f * TS_DEG2RAD,  /* 7.62 mm DMR: ~1.8 MOA */
+    0.12f * TS_DEG2RAD,  /* 9 mm service pistol: ~7 MOA */
+    0.0f
+};
+TS_STATIC_CONST float WEAPON_ARMOR_PASS[5]     = { 0.55f, 0.70f, 0.75f, 0.50f, 1.00f };
+TS_STATIC_CONST float WEAPON_TISSUE_KE_COST[5] = { 0.85f, 0.65f, 0.42f, 0.85f, 1.00f };
+
+TS_HD static inline float weapon_ke_drag(uint8_t weapon, float dist) {
+    if (dist <= 0.0f || weapon >= TS_NUM_WEAPONS) return 1.0f;
+    float k = WEAPON_DRAG_K[weapon];
+    return (k > 0.0f) ? ts_expf(-2.0f * k * dist) : 1.0f;
+}
+
+TS_HD static inline float ts_posture_silhouette_h(const TSAgent *v) {
+    if (v->crouched >= TS_POSTURE_PRONE) return TS_SILHOUETTE_H_PRONE;
+    return v->crouched ? TS_SILHOUETTE_H_CROUCH : TS_SILHOUETTE_H_STAND;
+}
 
 /* Vertical LOS / bore height constants kept in tactiswarm_core.c so
  * tests/test_mechanics_docs.py parses all authoritative engine #defines in-file. */

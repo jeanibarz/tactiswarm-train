@@ -287,15 +287,9 @@ TS_HD static inline void push_tracer(
     tr->owner = owner;
 }
 
-TS_HD static inline float weapon_damage_at_dist(const TSWeaponSpec *w, float dist) {
-    if (w->dmg_close == w->dmg_far || dist <= w->falloff_start) {
-        return w->dmg_close;
-    }
-    if (dist >= w->falloff_end || w->falloff_end <= w->falloff_start) {
-        return w->dmg_far;
-    }
-    float u = (dist - w->falloff_start) / (w->falloff_end - w->falloff_start);
-    return w->dmg_close + u * (w->dmg_far - w->dmg_close);
+TS_HD static inline float weapon_damage_at_dist(uint8_t weapon, float dist) {
+    if (weapon >= TS_NUM_WEAPONS) return 0.0f;
+    return WEAPONS[weapon].dmg_close * weapon_ke_drag(weapon, dist);
 }
 
 TS_HD static inline uint8_t compute_agent_in_cover(const uint8_t *tiles, float x, float y) {

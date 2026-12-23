@@ -342,7 +342,8 @@ LEGACY_PHYSICS_MASK = RULE_LEGACY_DEFUSE | RULE_LEGACY_ACOUSTICS | RULE_LEGACY_F
 #   3 = finalized door/HE/flash realism stack (#485) + Era-3 default rule set
 #   4 = Era-3 + default-ON TS_RULE_TEAM_COMMS (RFC v7 Slice 8b, #319)
 #   5 = Era-4 + map-wide vision (200.0 m) & firearm range (400.0 m), no prone distance cap at default range
-CURRENT_PHYSICS_ERA = 5
+#   6 = Era-5 + physical-scale ballistics (#841): aerodynamic drag (E ~ exp(-2kd)), 2D shotgun cone + vertical silhouette, unified ke over-penetration & energy-scaled suppression
+CURRENT_PHYSICS_ERA = 6
 # Default rule_flags set by C99 ts_default_mutator (matches Era-4 flagship checkpoints;
 # explicit rule_flags=RULE_NONE restores legacy behavior).
 DEFAULT_RULE_FLAGS = (

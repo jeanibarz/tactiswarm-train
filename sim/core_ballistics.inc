@@ -560,7 +560,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
     const TSWeaponSpec *w = &WEAPONS[weapon];
     const float spread_rad = shooter->spread_rad;
     const float onetap_mult =
-        ((flags & TS_RULE_REALISM_ONETAP) && spread_rad < TS_ONETAP_SPREAD_RAD) ? TS_ONETAP_DMG_MULT : 1.0f;
+        ((flags & TS_RULE_REALISM_ONETAP) &&
+         (spread_rad + WEAPON_MECH_RAD[weapon]) < TS_ONETAP_SPREAD_RAD)
+        ? TS_ONETAP_DMG_MULT : 1.0f;
     const uint8_t team = shooter->team;
     const int realism = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
     const int dyn_tag = (flags & TS_RULE_DYNAMIC_MOVEMENT) != 0u;
@@ -609,8 +611,12 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
     int door_hit_count = 0;
 
     /* Finite hitscan ray segment(s) [p0, p_hit] used for post-shot suppression:
-     * Shotgun uses its single center ray; Carbine/DMR use their actual traced segment(s). */
-    float sup_segs[2][4];
+     * Shotgun uses its single center ray (split on door pierce); Carbine/DMR/Pistol
+     * use their actual traced segment(s) (split on door/thin pierce, ricochet & over-penetration). */
+    float sup_segs[4][4];
+    float sup_seg_ox[4];
+    float sup_seg_oy[4];
+    float sup_seg_ke[4];
     int n_sup_segs = 0;
 
     if (weapon == TS_WEAPON_SHOTGUN) {
@@ -626,6 +632,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
             p0_off = 0.0f;
         }
         float best_t = w->max_range;
+        float sdoor_t = -1.0f;
         {
             float scx = p0x, scy = p0y, srem = w->max_range, strav = 0.0f;
             int sdoor_used = 0;
@@ -638,7 +645,10 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     uint8_t pre_t = tile_at(env->tiles, (int)floorf(scx + cdx * (t_h - back)),
                                             (int)floorf(scy + cdy * (t_h - back)));
                     if (pre_t == TS_TILE_DOOR || !sdoor_used) {
-                        if (pre_t != TS_TILE_DOOR) sdoor_used = 1;
+                        if (pre_t != TS_TILE_DOOR) {
+                            sdoor_used = 1;
+                            sdoor_t = strav + t_h;
+                        }
                         float sd = t_h + 1e-3f;
                         scx += cdx * sd;
                         scy += cdy * sd;
@@ -693,20 +703,63 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
             }
             best_t = min_gt;
         }
-        sup_segs[0][0] = p0x;
-        sup_segs[0][1] = p0y;
-        sup_segs[0][2] = p0x + cdx * best_t;
-        sup_segs[0][3] = p0y + cdy * best_t;
-        n_sup_segs = 1;
+        if (sdoor_t >= 0.0f && sdoor_t < best_t - 1e-3f) {
+            float d0x = p0x + cdx * sdoor_t;
+            float d0y = p0y + cdy * sdoor_t;
+            float d1x = p0x + cdx * (sdoor_t + 1e-3f);
+            float d1y = p0y + cdy * (sdoor_t + 1e-3f);
+            sup_segs[0][0] = p0x;
+            sup_segs[0][1] = p0y;
+            sup_segs[0][2] = d0x;
+            sup_segs[0][3] = d0y;
+            sup_seg_ox[0] = sx_eye;
+            sup_seg_oy[0] = sy_eye;
+            sup_seg_ke[0] = 1.0f;
+            sup_segs[1][0] = d1x;
+            sup_segs[1][1] = d1y;
+            sup_segs[1][2] = p0x + cdx * best_t;
+            sup_segs[1][3] = p0y + cdy * best_t;
+            sup_seg_ox[1] = sx_eye;
+            sup_seg_oy[1] = sy_eye;
+            sup_seg_ke[1] = weapon_ke_drag(weapon, sdoor_t + 1e-3f) * TS_DOOR_PEN_MULT_SHOTGUN;
+            n_sup_segs = 2;
+        } else {
+            sup_segs[0][0] = p0x;
+            sup_segs[0][1] = p0y;
+            sup_segs[0][2] = p0x + cdx * best_t;
+            sup_segs[0][3] = p0y + cdy * best_t;
+            sup_seg_ox[0] = sx_eye;
+            sup_seg_oy[0] = sy_eye;
+            sup_seg_ke[0] = 1.0f;
+            n_sup_segs = 1;
+        }
     }
 
+    /* Operator bore sway sampled once per trigger pull (zero under TS_RULE_NO_SPREAD),
+     * separated from per-projectile 2D mechanical dispersion (WEAPON_MECH_RAD). */
+    const int no_spread = (flags & TS_RULE_NO_SPREAD) != 0u;
+    float bore_az = shooter->aim_rad;
+    if (!no_spread && spread_rad > 0.0f) {
+        float su1 = rng_f01(env->rng_state);
+        float su2 = rng_f01(env->rng_state);
+        bore_az += (su1 + su2 - 1.0f) * spread_rad;
+    }
+    const float mech_r = no_spread ? 0.0f : WEAPON_MECH_RAD[weapon];
+
     for (int pel = 0; pel < (int)w->pellets; ++pel) {
-        /* Triangular deterministic offset in [-spread_rad, +spread_rad) for Gaussian-like core */
-        float u1 = rng_f01(env->rng_state);
-        float u2 = rng_f01(env->rng_state);
-        float ang = shooter->aim_rad + (u1 + u2 - 1.0f) * spread_rad;
+        /* Uniform 2D circular pattern disk (area ~ d^2 -> 1/d^2 hit fraction vs target silhouette). */
+        float ang = bore_az;
+        float pel_el = 0.0f;
+        if (mech_r > 0.0f) {
+            float rho = sqrtf(rng_f01(env->rng_state)) * mech_r;
+            float theta = rng_f01(env->rng_state) * TS_TWO_PI;
+            ang += rho * ts_cosf(theta);
+            pel_el = rho * ts_sinf(theta);
+        }
         float dx = ts_cosf(ang);
         float dy = ts_sinf(ang);
+        const float pel_sin_el = (pel_el != 0.0f) ? fabsf(ts_sinf(pel_el)) : 0.0f;
+        const float pel_cos_el = (pel_el != 0.0f) ? ts_cosf(pel_el) : 1.0f;
 
         float muzzle_off = 0.35f;
         float cur_x = sx_eye + dx * muzzle_off;
@@ -719,16 +772,23 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
         }
         float seg_x0 = cur_x;
         float seg_y0 = cur_y;
+        float sup_seg_x0 = cur_x;
+        float sup_seg_y0 = cur_y;
+        float sup_ox = sx_eye;
+        float sup_oy = sy_eye;
         float rem_range = w->max_range;
         float total_dist = 0.0f;
-        float dmg_mult = onetap_mult;
+        /* Unified kinetic-energy fraction relative to muzzle energy (drag, door, thin, ricochet, armor & tissue). */
+        float ke = 1.0f;
+        float sup_ke = 1.0f;
+        uint32_t hit_agents_mask = 0u;
         int bounces_left = (flags & TS_RULE_RICOCHET) ? 1 : 0;
         int pierces_left = (flags & TS_RULE_PAPER_WALLS) ? 1 : 0;
         int door_pierces_left = 1;
         int emitted = 0;
         int track_sup = (weapon != TS_WEAPON_SHOTGUN && pel == 0);
 
-        /* Multi-segment instant DDA (handles 1x wooden DOOR wallbang, THIN_COVER pierce & 1x WALL ricochet) */
+        /* Multi-segment instant DDA (handles door wallbang, THIN_COVER pierce, WALL ricochet & body over-penetration) */
         for (int seg = 0; seg < 16 && rem_range > 1e-3f; ++seg) {
             uint8_t hit_tile = TS_TILE_EMPTY;
             float nx = 0.0f, ny = 0.0f;
@@ -748,6 +808,8 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
             const float cov_ox = (seg == 0) ? sx_eye : cur_x;
             const float cov_oy = (seg == 0) ? sy_eye : cur_y;
             for (int j = 0; j < n_agents; ++j) {
+                uint32_t jbit = 1u << (uint32_t)j;
+                if ((hit_agents_mask & jbit) != 0u) continue;
                 const TSAgent *v = &env->agents[j];
                 if (!v->alive) continue;
                 if (j == owner_idx) continue;
@@ -760,7 +822,6 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     continue;
                 }
 
-                uint32_t jbit = 1u << (uint32_t)j;
                 float z_min_j = 0.0f;
                 float cov_hit_t = 0.0f;
                 int is_occ = 0;
@@ -795,7 +856,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                                         ts_posture_hit_radius(v, (ag_hx[j] - sx_eye) * (ag_hx[j] - sx_eye) +
                                                                  (ag_hy[j] - sy_eye) * (ag_hy[j] - sy_eye)),
                                         best_t);
-                    if (ta_full >= 0.0f) {
+                    if (ta_full >= 0.0f &&
+                        (pel_sin_el == 0.0f ||
+                         (total_dist + ta_full) * pel_sin_el <= 0.5f * ts_posture_silhouette_h(v) * pel_cos_el)) {
                         float gt_cur = (seg == 0) ? fmaxf(0.0f, cov_hit_t - muzzle_off) : cov_hit_t;
                         graze_mask |= jbit;
                         graze_ta[j] = ta_full;
@@ -873,8 +936,14 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     }
                 }
 
+                const float base_h = ts_posture_silhouette_h(v);
+                const float eff_h = (exposed_f < 1.0f)
+                    ? fmaxf(TS_COVER_MIN_SILHOUETTE, base_h * exposed_f)
+                    : base_h;
                 float ta = ray_agent_hit(cur_x, cur_y, dx, dy, ag_hx[j], ag_hy[j], r_final, best_t);
-                if (ta >= 0.0f && ta < best_t) {
+                const int vert_ok = (ta >= 0.0f) &&
+                    (pel_sin_el == 0.0f || (total_dist + ta) * pel_sin_el <= 0.5f * eff_h * pel_cos_el);
+                if (vert_ok && ta < best_t) {
                     best_t = ta;
                     hit_agent = j;
                     hit_exposed_f = exposed_f;
@@ -882,14 +951,16 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     float ta_lean = has_lean_cov
                         ? ray_agent_hit(cur_x, cur_y, dx, dy, ag_hx[j], ag_hy[j], r_after_cov, best_t)
                         : -1.0f;
-                    if (ta_lean >= 0.0f) {
+                    if (ta_lean >= 0.0f &&
+                        (pel_sin_el == 0.0f || (total_dist + ta_lean) * pel_sin_el <= 0.5f * eff_h * pel_cos_el)) {
                         /* M8.2: Wall-corner lean grazing miss -> record without stopping ray in mid-air */
                         lean_graze_mask |= jbit;
                         lean_graze_t[j] = ta_lean;
                     } else if (low_cov_shrank) {
                         /* #269 Item 5: Grazing miss on shrunk LOW_COVER hitbox -> sandbag deflection spark */
                         float ta_full = ray_agent_hit(cur_x, cur_y, dx, dy, ag_hx[j], ag_hy[j], r_pre_cov, best_t);
-                        if (ta_full >= 0.0f) {
+                        if (ta_full >= 0.0f &&
+                            (pel_sin_el == 0.0f || (total_dist + ta_full) * pel_sin_el <= 0.5f * base_h * pel_cos_el)) {
                             float gt_cur = (seg == 0) ? fmaxf(0.0f, cov_hit_t - muzzle_off) : cov_hit_t;
                             graze_mask |= jbit;
                             graze_ta[j] = ta_full;
@@ -935,11 +1006,14 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     else env->stats.cover_blocks_red++;
                 }
                 push_tracer(env, seg_x0, seg_y0, gx, gy, TS_TRACER_THIN_COVER, weapon, team, (uint8_t)owner_idx);
-                if (track_sup && n_sup_segs < 2) {
-                    sup_segs[n_sup_segs][0] = seg_x0;
-                    sup_segs[n_sup_segs][1] = seg_y0;
+                if (track_sup && n_sup_segs < 4) {
+                    sup_segs[n_sup_segs][0] = sup_seg_x0;
+                    sup_segs[n_sup_segs][1] = sup_seg_y0;
                     sup_segs[n_sup_segs][2] = gx;
                     sup_segs[n_sup_segs][3] = gy;
+                    sup_seg_ox[n_sup_segs] = sup_ox;
+                    sup_seg_oy[n_sup_segs] = sup_oy;
+                    sup_seg_ke[n_sup_segs] = sup_ke;
                     n_sup_segs++;
                 }
                 emitted = 1;
@@ -953,22 +1027,29 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 if (v->team == team && !(flags & TS_RULE_FRIENDLY_FIRE)) {
                     /* M6: Allied-body bullet block (zero dmg, no calm_ticks reset, stops suppression ray) */
                     push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_ALLY_BLOCK, weapon, team, (uint8_t)owner_idx);
-                    if (track_sup && n_sup_segs < 2) {
-                        sup_segs[n_sup_segs][0] = seg_x0;
-                        sup_segs[n_sup_segs][1] = seg_y0;
+                    if (track_sup && n_sup_segs < 4) {
+                        sup_segs[n_sup_segs][0] = sup_seg_x0;
+                        sup_segs[n_sup_segs][1] = sup_seg_y0;
                         sup_segs[n_sup_segs][2] = hx;
                         sup_segs[n_sup_segs][3] = hy;
+                        sup_seg_ox[n_sup_segs] = sup_ox;
+                        sup_seg_oy[n_sup_segs] = sup_oy;
+                        sup_seg_ke[n_sup_segs] = sup_ke;
                         n_sup_segs++;
                     }
                     emitted = 1;
                     break;
                 }
 
-                float hit_dist = total_dist + best_t;
-                float raw_dmg = weapon_damage_at_dist(w, hit_dist) * dmg_mult;
+                float ke_at_hit = ke * weapon_ke_drag(weapon, best_t);
+                float raw_dmg = w->dmg_close * ke_at_hit * onetap_mult;
                 float dmg = raw_dmg;
                 uint8_t hit_kind = TS_TRACER_FLESH;
 
+                float shield_pass = 1.0f;
+                float cover_mult = 1.0f;
+                float helmet_mult = 1.0f;
+                float armor_pass_eff = 1.0f;
                 uint8_t kill_flags_xfire = 0u;
                 int shield_hit_flag = 0;
                 int is_flank_hit = 0;
@@ -1018,6 +1099,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                             if (absorb > v->shield_hp) absorb = v->shield_hp;
                             v->shield_hp -= absorb;
                             dmg_after_shield = raw_dmg - absorb;
+                            shield_pass = (raw_dmg > 1e-6f) ? clampf(dmg_after_shield / raw_dmg, 0.0f, 1.0f) : 0.0f;
                             hit_kind = TS_TRACER_SHIELD_CLANG;
                             if (!(shield_counted_mask & tbit)) {
                                 shield_counted_mask |= tbit;
@@ -1034,7 +1116,6 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     }
 
                     /* 3. Waist-high directional LOW_COVER multiplier (mutually exclusive with shield!) */
-                    float cover_mult = 1.0f;
                     int head_only_hit = 0;
                     if (!shield_hit) {
                         if (realism) {
@@ -1075,7 +1156,6 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     }
 
                     /* 4. Breakable Helmet check (per-projectile, NEVER shotgun pellets; applies to dmg_after_shield) */
-                    float helmet_mult = 1.0f;
                     if (weapon != TS_WEAPON_SHOTGUN && v->has_helmet &&
                         ((dmg_after_shield * flank_mult) >= TS_HELMET_MIN_DMG || head_only_hit)) {
                         helmet_mult = 0.50f;
@@ -1086,10 +1166,10 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         hit_kind = TS_TRACER_HELMET_DINK;
                     }
 
-                    /* 5. Kevlar Armor check (ignored on flanks; clamp cover * armor >= 0.45f) */
+                    /* 5. Kevlar Armor check (ignored on flanks; per-weapon passthrough; clamp cover * armor >= 0.45f) */
                     float pre_armor = dmg_after_shield * flank_mult * helmet_mult;
                     if (!is_flank && v->armor > 0.0f) {
-                        float eff_mult = cover_mult * 0.70f;
+                        float eff_mult = cover_mult * WEAPON_ARMOR_PASS[weapon];
                         if (eff_mult < TS_COVER_ARMOR_FLOOR) eff_mult = TS_COVER_ARMOR_FLOOR;
                         if (realism && eff_mult > cover_mult) eff_mult = cover_mult;
                         float unarmored = pre_armor * cover_mult;
@@ -1101,6 +1181,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         } else {
                             dmg = hp_target;
                         }
+                        armor_pass_eff = (unarmored > 1e-6f) ? clampf(dmg / unarmored, 0.0f, 1.0f) : 0.0f;
                         v->armor = fmaxf(0.0f, v->armor - absorb);
                     } else {
                         dmg = pre_armor * cover_mult;
@@ -1194,12 +1275,34 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 }
 
                 push_tracer(env, seg_x0, seg_y0, hx, hy, hit_kind, weapon, team, (uint8_t)owner_idx);
-                if (track_sup && n_sup_segs < 2) {
-                    sup_segs[n_sup_segs][0] = seg_x0;
-                    sup_segs[n_sup_segs][1] = seg_y0;
+                if (track_sup && n_sup_segs < 4) {
+                    sup_segs[n_sup_segs][0] = sup_seg_x0;
+                    sup_segs[n_sup_segs][1] = sup_seg_y0;
                     sup_segs[n_sup_segs][2] = hx;
                     sup_segs[n_sup_segs][3] = hy;
+                    sup_seg_ox[n_sup_segs] = sup_ox;
+                    sup_seg_oy[n_sup_segs] = sup_oy;
+                    sup_seg_ke[n_sup_segs] = sup_ke;
                     n_sup_segs++;
+                }
+                /* Unified over-penetration check: retain drag + shield + helmet + cover + armor + tissue loss in one ke. */
+                float ke_exit = ke_at_hit * shield_pass * helmet_mult * cover_mult * armor_pass_eff
+                              - WEAPON_TISSUE_KE_COST[weapon];
+                float exit_step = best_t + 1e-3f;
+                if (ke_exit > TS_KE_EXIT_THRESH && t_tile - best_t > 1e-3f && rem_range > exit_step) {
+                    hit_agents_mask |= hbit;
+                    ke = ke_exit;
+                    cur_x = hx + dx * 1e-3f;
+                    cur_y = hy + dy * 1e-3f;
+                    seg_x0 = cur_x;
+                    seg_y0 = cur_y;
+                    sup_seg_x0 = cur_x;
+                    sup_seg_y0 = cur_y;
+                    sup_ke = ke;
+                    total_dist += exit_step;
+                    rem_range -= exit_step;
+                    emitted = 0;
+                    continue;
                 }
                 emitted = 1;
                 break;
@@ -1216,7 +1319,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     uint8_t pre_tile = tile_at(env->tiles, (int)floorf(hx - dx * back),
                                                (int)floorf(hy - dy * back));
                     if (pre_tile == TS_TILE_DOOR || door_pierces_left > 0) {
-                        if (pre_tile != TS_TILE_DOOR) {
+                        float step_d = t_tile + 1e-3f;
+                        int entered_door = (pre_tile != TS_TILE_DOOR);
+                        if (entered_door) {
                             float d_door = total_dist + t_tile;
                             uint8_t door_dmg = (weapon == TS_WEAPON_SHOTGUN)
                                 ? ((d_door <= TS_SHOTGUN_DOOR_BREACH_RANGE) ? 1u : 0u)
@@ -1238,21 +1343,38 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                                     door_hit_count++;
                                 }
                             }
+                            if (track_sup && n_sup_segs < 4) {
+                                sup_segs[n_sup_segs][0] = sup_seg_x0;
+                                sup_segs[n_sup_segs][1] = sup_seg_y0;
+                                sup_segs[n_sup_segs][2] = hx;
+                                sup_segs[n_sup_segs][3] = hy;
+                                sup_seg_ox[n_sup_segs] = sup_ox;
+                                sup_seg_oy[n_sup_segs] = sup_oy;
+                                sup_seg_ke[n_sup_segs] = sup_ke;
+                                n_sup_segs++;
+                            }
                             door_pierces_left--;
-                            dmg_mult *= ts_door_pen_mult(weapon);
+                            ke *= weapon_ke_drag(weapon, step_d) * ts_door_pen_mult(weapon);
+                            sup_seg_x0 = cur_x + dx * step_d;
+                            sup_seg_y0 = cur_y + dy * step_d;
+                            sup_ke = ke;
+                        } else {
+                            ke *= weapon_ke_drag(weapon, step_d);
                         }
-                        float step_d = t_tile + 1e-3f;
                         cur_x += dx * step_d;
                         cur_y += dy * step_d;
                         total_dist += step_d;
                         rem_range -= step_d;
                     } else {
                         push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_THIN_COVER, weapon, team, (uint8_t)owner_idx);
-                        if (track_sup && n_sup_segs < 2) {
-                            sup_segs[n_sup_segs][0] = seg_x0;
-                            sup_segs[n_sup_segs][1] = seg_y0;
+                        if (track_sup && n_sup_segs < 4) {
+                            sup_segs[n_sup_segs][0] = sup_seg_x0;
+                            sup_segs[n_sup_segs][1] = sup_seg_y0;
                             sup_segs[n_sup_segs][2] = hx;
                             sup_segs[n_sup_segs][3] = hy;
+                            sup_seg_ox[n_sup_segs] = sup_ox;
+                            sup_seg_oy[n_sup_segs] = sup_oy;
+                            sup_seg_ke[n_sup_segs] = sup_ke;
                             n_sup_segs++;
                         }
                         emitted = 1;
@@ -1261,31 +1383,42 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 } else if (hit_tile == TS_TILE_WALL) {
                     if (bounces_left > 0) {
                         push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_RICOCHET_WALL, weapon, team, (uint8_t)owner_idx);
-                        if (track_sup && n_sup_segs < 2) {
-                            sup_segs[n_sup_segs][0] = seg_x0;
-                            sup_segs[n_sup_segs][1] = seg_y0;
+                        if (track_sup && n_sup_segs < 4) {
+                            sup_segs[n_sup_segs][0] = sup_seg_x0;
+                            sup_segs[n_sup_segs][1] = sup_seg_y0;
                             sup_segs[n_sup_segs][2] = hx;
                             sup_segs[n_sup_segs][3] = hy;
+                            sup_seg_ox[n_sup_segs] = sup_ox;
+                            sup_seg_oy[n_sup_segs] = sup_oy;
+                            sup_seg_ke[n_sup_segs] = sup_ke;
                             n_sup_segs++;
                         }
                         bounces_left--;
-                        dmg_mult *= 0.75f;
+                        ke *= weapon_ke_drag(weapon, t_tile) * 0.75f;
                         if (nx != 0.0f) dx = -dx;
                         if (ny != 0.0f) dy = -dy;
                         cur_x = hx + nx * 1e-3f;
                         cur_y = hy + ny * 1e-3f;
                         seg_x0 = cur_x;
                         seg_y0 = cur_y;
+                        sup_seg_x0 = cur_x;
+                        sup_seg_y0 = cur_y;
+                        sup_ox = cur_x;
+                        sup_oy = cur_y;
+                        sup_ke = ke;
                         total_dist += t_tile;
                         rem_range -= t_tile;
                         emitted = 0;
                     } else {
                         push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_WALL, weapon, team, (uint8_t)owner_idx);
-                        if (track_sup && n_sup_segs < 2) {
-                            sup_segs[n_sup_segs][0] = seg_x0;
-                            sup_segs[n_sup_segs][1] = seg_y0;
+                        if (track_sup && n_sup_segs < 4) {
+                            sup_segs[n_sup_segs][0] = sup_seg_x0;
+                            sup_segs[n_sup_segs][1] = sup_seg_y0;
                             sup_segs[n_sup_segs][2] = hx;
                             sup_segs[n_sup_segs][3] = hy;
+                            sup_seg_ox[n_sup_segs] = sup_ox;
+                            sup_seg_oy[n_sup_segs] = sup_oy;
+                            sup_seg_ke[n_sup_segs] = sup_ke;
                             n_sup_segs++;
                         }
                         emitted = 1;
@@ -1296,23 +1429,41 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     uint8_t pre_tile = tile_at(env->tiles, (int)floorf(hx - dx * back),
                                                (int)floorf(hy - dy * back));
                     if ((flags & TS_RULE_PAPER_WALLS) && (pre_tile == TS_TILE_THIN_COVER || pierces_left > 0)) {
-                        /* Pierce contiguous THIN_COVER block once at 0.5x damage */
-                        if (pre_tile != TS_TILE_THIN_COVER) {
-                            pierces_left--;
-                            dmg_mult *= 0.5f;
-                        }
+                        /* Pierce contiguous THIN_COVER block once at 0.5x remaining energy */
                         float step_d = t_tile + 1e-3f;
+                        if (pre_tile != TS_TILE_THIN_COVER) {
+                            if (track_sup && n_sup_segs < 4) {
+                                sup_segs[n_sup_segs][0] = sup_seg_x0;
+                                sup_segs[n_sup_segs][1] = sup_seg_y0;
+                                sup_segs[n_sup_segs][2] = hx;
+                                sup_segs[n_sup_segs][3] = hy;
+                                sup_seg_ox[n_sup_segs] = sup_ox;
+                                sup_seg_oy[n_sup_segs] = sup_oy;
+                                sup_seg_ke[n_sup_segs] = sup_ke;
+                                n_sup_segs++;
+                            }
+                            pierces_left--;
+                            ke *= weapon_ke_drag(weapon, step_d) * 0.5f;
+                            sup_seg_x0 = cur_x + dx * step_d;
+                            sup_seg_y0 = cur_y + dy * step_d;
+                            sup_ke = ke;
+                        } else {
+                            ke *= weapon_ke_drag(weapon, step_d);
+                        }
                         cur_x += dx * step_d;
                         cur_y += dy * step_d;
                         total_dist += step_d;
                         rem_range -= step_d;
                     } else {
                         push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_THIN_COVER, weapon, team, (uint8_t)owner_idx);
-                        if (track_sup && n_sup_segs < 2) {
-                            sup_segs[n_sup_segs][0] = seg_x0;
-                            sup_segs[n_sup_segs][1] = seg_y0;
+                        if (track_sup && n_sup_segs < 4) {
+                            sup_segs[n_sup_segs][0] = sup_seg_x0;
+                            sup_segs[n_sup_segs][1] = sup_seg_y0;
                             sup_segs[n_sup_segs][2] = hx;
                             sup_segs[n_sup_segs][3] = hy;
+                            sup_seg_ox[n_sup_segs] = sup_ox;
+                            sup_seg_oy[n_sup_segs] = sup_oy;
+                            sup_seg_ke[n_sup_segs] = sup_ke;
                             n_sup_segs++;
                         }
                         emitted = 1;
@@ -1320,11 +1471,14 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     }
                 } else {
                     push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_WALL, weapon, team, (uint8_t)owner_idx);
-                    if (track_sup && n_sup_segs < 2) {
-                        sup_segs[n_sup_segs][0] = seg_x0;
-                        sup_segs[n_sup_segs][1] = seg_y0;
+                    if (track_sup && n_sup_segs < 4) {
+                        sup_segs[n_sup_segs][0] = sup_seg_x0;
+                        sup_segs[n_sup_segs][1] = sup_seg_y0;
                         sup_segs[n_sup_segs][2] = hx;
                         sup_segs[n_sup_segs][3] = hy;
+                        sup_seg_ox[n_sup_segs] = sup_ox;
+                        sup_seg_oy[n_sup_segs] = sup_oy;
+                        sup_seg_ke[n_sup_segs] = sup_ke;
                         n_sup_segs++;
                     }
                     emitted = 1;
@@ -1334,11 +1488,14 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 float hx = cur_x + dx * rem_range;
                 float hy = cur_y + dy * rem_range;
                 push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_MISS, weapon, team, (uint8_t)owner_idx);
-                if (track_sup && n_sup_segs < 2) {
-                    sup_segs[n_sup_segs][0] = seg_x0;
-                    sup_segs[n_sup_segs][1] = seg_y0;
+                if (track_sup && n_sup_segs < 4) {
+                    sup_segs[n_sup_segs][0] = sup_seg_x0;
+                    sup_segs[n_sup_segs][1] = sup_seg_y0;
                     sup_segs[n_sup_segs][2] = hx;
                     sup_segs[n_sup_segs][3] = hy;
+                    sup_seg_ox[n_sup_segs] = sup_ox;
+                    sup_seg_oy[n_sup_segs] = sup_oy;
+                    sup_seg_ke[n_sup_segs] = sup_ke;
                     n_sup_segs++;
                 }
                 emitted = 1;
@@ -1348,11 +1505,14 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
 
         if (!emitted) {
             push_tracer(env, seg_x0, seg_y0, cur_x, cur_y, TS_TRACER_MISS, weapon, team, (uint8_t)owner_idx);
-            if (track_sup && n_sup_segs < 2) {
-                sup_segs[n_sup_segs][0] = seg_x0;
-                sup_segs[n_sup_segs][1] = seg_y0;
+            if (track_sup && n_sup_segs < 4) {
+                sup_segs[n_sup_segs][0] = sup_seg_x0;
+                sup_segs[n_sup_segs][1] = sup_seg_y0;
                 sup_segs[n_sup_segs][2] = cur_x;
                 sup_segs[n_sup_segs][3] = cur_y;
+                sup_seg_ox[n_sup_segs] = sup_ox;
+                sup_seg_oy[n_sup_segs] = sup_oy;
+                sup_seg_ke[n_sup_segs] = sup_ke;
                 n_sup_segs++;
             }
         }
@@ -1446,16 +1606,17 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
         }
     }
 
-    /* Post-shot finite-segment tactical suppression (evaluated ONCE per shot/blast) */
+    /* Post-shot finite-segment tactical suppression (evaluated ONCE per shot/blast, scaled by remaining ke) */
     if (n_sup_segs > 0) {
         const float sup_rad = (flags & TS_RULE_HEAVY_SUPPRESS) ? TS_SUPPRESS_HEAVY_RAD : TS_SUPPRESS_RADIUS;
         const float sup_rad2 = sup_rad * sup_rad;
-        const float add_sup = WEAPON_SUPPRESS[weapon] * suppress_mult * heavy_sup;
+        const float base_sup = WEAPON_SUPPRESS[weapon] * suppress_mult * heavy_sup;
 
         for (int j = 0; j < n_agents; ++j) {
             TSAgent *v = &env->agents[j];
             if (!v->alive || v->team == team) continue;
 
+            float best_pass_ke = 0.0f;
             int suppressed_by_seg = 0;
             for (int si = 0; si < n_sup_segs; ++si) {
                 float sx0 = sup_segs[si][0];
@@ -1475,28 +1636,31 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 }
                 float ex = ag_hx[j] - px;
                 float ey = ag_hy[j] - py;
-                float ox = (si == 0) ? sx_eye : sx0;
-                float oy = (si == 0) ? sy_eye : sy0;
                 if (ex * ex + ey * ey <= sup_rad2 &&
-                    !wall_blocks_suppression(env, ox, oy, ag_hx[j], ag_hy[j])) {
+                    !wall_blocks_suppression(env, sup_seg_ox[si], sup_seg_oy[si], ag_hx[j], ag_hy[j])) {
+                    float d_along = sqrtf((px - sx0) * (px - sx0) + (py - sy0) * (py - sy0));
+                    float pass_ke = sup_seg_ke[si] * weapon_ke_drag(weapon, d_along);
+                    if (pass_ke > best_pass_ke) best_pass_ke = pass_ke;
                     suppressed_by_seg = 1;
-                    break;
                 }
             }
 
             if (suppressed_by_seg) {
-                float posture_sup_mult = 1.0f;
-                if (realism) {
-                    if (v->crouched || ag_lean[j] != 0) {
-                        posture_sup_mult = TS_SUPPRESS_COVER_MULT;
-                    } else if (!v->in_cover) {
-                        posture_sup_mult = TS_SUPPRESS_OPEN_MULT;
+                float add_sup = base_sup * best_pass_ke;
+                if (add_sup > 1e-4f) {
+                    float posture_sup_mult = 1.0f;
+                    if (realism) {
+                        if (v->crouched || ag_lean[j] != 0) {
+                            posture_sup_mult = TS_SUPPRESS_COVER_MULT;
+                        } else if (!v->in_cover) {
+                            posture_sup_mult = TS_SUPPRESS_OPEN_MULT;
+                        }
                     }
+                    v->suppression = fminf(1.0f, v->suppression + add_sup * posture_sup_mult);
+                    v->suppress_calm_ticks = 0u;
+                    v->last_suppressor = (uint8_t)owner_idx;
+                    v->last_suppress_tick = env->tick;
                 }
-                v->suppression = fminf(1.0f, v->suppression + add_sup * posture_sup_mult);
-                v->suppress_calm_ticks = 0u;
-                v->last_suppressor = (uint8_t)owner_idx;
-                v->last_suppress_tick = env->tick;
             }
         }
     }
