@@ -2387,6 +2387,146 @@ class SpatialGridMemory(nn.Module):
             nn.Linear(48, self.d_model, bias=False),
         )
         nn.init.zeros_(self.read_net[-1].weight)
+        self._c99_read_cache: tuple[Any, ...] | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Strip unpicklable ctypes pointer cache so copy.deepcopy / pickle succeed cleanly.
+        st = self.__dict__.copy()
+        st["_c99_read_cache"] = None
+        return st
+
+    def _read_net_has_hooks(self) -> bool:
+        rn = self.read_net
+        if rn._forward_hooks or rn._forward_pre_hooks:
+            return True
+        for m in rn:
+            if m._forward_hooks or m._forward_pre_hooks:
+                return True
+        return False
+
+    def _get_c99_read_packed(self) -> tuple[Any, ...] | None:
+        """Pack and cache CPU fp32 ctypes pointers for ``read_actor`` fused C99 call."""
+        rn = self.read_net
+        cached = self._c99_read_cache
+        if cached is not None:
+            l0_w = rn[0].weight
+            l0_b = rn[0].bias
+            ln_w = rn[1].weight
+            ln_b = rn[1].bias
+            l1_w = rn[3].weight
+            if (
+                cached[0]
+                == (
+                    id(self),
+                    l0_w.data_ptr(),
+                    l0_w._version,
+                    l0_b.data_ptr() if l0_b is not None else 0,
+                    l0_b._version if l0_b is not None else -1,
+                    ln_w.data_ptr() if ln_w is not None else 0,
+                    ln_w._version if ln_w is not None else -1,
+                    ln_b.data_ptr() if ln_b is not None else 0,
+                    ln_b._version if ln_b is not None else -1,
+                    l1_w.data_ptr(),
+                    l1_w._version,
+                    id(self._fwd_flat_np),
+                    id(self._lat_flat_np),
+                )
+            ):
+                return cached[1]
+        if (
+            len(rn) != 4
+            or not isinstance(rn[0], nn.Linear)
+            or not isinstance(rn[1], nn.LayerNorm)
+            or not isinstance(rn[2], nn.SiLU)
+            or not isinstance(rn[3], nn.Linear)
+            or rn[3].bias is not None
+        ):
+            self._c99_read_cache = None
+            return None
+        l0, ln, l1 = rn[0], rn[1], rn[3]
+        if l0.bias is None or ln.weight is None or ln.bias is None:
+            self._c99_read_cache = None
+            return None
+        read_in_dim = int(l0.in_features)
+        hid_dim = int(l0.out_features)
+        d_model = int(l1.out_features)
+        fwd_np = self._fwd_flat_np
+        lat_np = self._lat_flat_np
+        if (
+            fwd_np.dtype != np.float32
+            or lat_np.dtype != np.float32
+            or not fwd_np.flags.c_contiguous
+            or not lat_np.flags.c_contiguous
+            or fwd_np.ndim != 1
+            or lat_np.shape != fwd_np.shape
+        ):
+            self._c99_read_cache = None
+            return None
+        n_pts = int(fwd_np.shape[0])
+        if (
+            n_pts <= 0
+            or not (0 < read_in_dim <= 512)
+            or not (0 < hid_dim <= 128)
+            or read_in_dim != n_pts * self.mem_dim + 2 * self.mem_dim
+            or int(ln.normalized_shape[0]) != hid_dim
+            or int(l1.in_features) != hid_dim
+            or d_model != self.d_model
+        ):
+            self._c99_read_cache = None
+            return None
+
+        params = (l0.weight, l0.bias, ln.weight, ln.bias, l1.weight)
+        if any(
+            p.device.type != "cpu"
+            or p.dtype != torch.float32
+            or not p.is_contiguous()
+            or p.is_inference()
+            for p in params
+        ):
+            self._c99_read_cache = None
+            return None
+
+        key = (
+            id(self),
+            l0.weight.data_ptr(),
+            l0.weight._version,
+            l0.bias.data_ptr(),
+            l0.bias._version,
+            ln.weight.data_ptr(),
+            ln.weight._version,
+            ln.bias.data_ptr(),
+            ln.bias._version,
+            l1.weight.data_ptr(),
+            l1.weight._version,
+            id(fwd_np),
+            id(lat_np),
+        )
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        import ctypes
+
+        c_float_p = ctypes.POINTER(ctypes.c_float)
+        w0_np = l0.weight.detach().numpy()
+        b0_np = l0.bias.detach().numpy()
+        ln_w_np = ln.weight.detach().numpy()
+        ln_b_np = ln.bias.detach().numpy()
+        w1_np = l1.weight.detach().numpy()
+        kept_refs = (w0_np, b0_np, ln_w_np, ln_b_np, w1_np, fwd_np, lat_np)
+        packed = (
+            int(w0_np.ctypes.data),
+            int(b0_np.ctypes.data),
+            int(ln_w_np.ctypes.data),
+            int(ln_b_np.ctypes.data),
+            int(w1_np.ctypes.data),
+            int(fwd_np.ctypes.data),
+            int(lat_np.ctypes.data),
+            n_pts,
+            read_in_dim,
+            hid_dim,
+        )
+        self._c99_read_cache = (key, packed, kept_refs)
+        return packed
 
     def _write_ab(
         self,
@@ -2505,9 +2645,69 @@ class SpatialGridMemory(nn.Module):
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
-            mem_np = mem_grid.numpy() if mem_grid.dtype == torch.float32 else mem_grid.float().numpy()
-            so_np = so_flat.numpy() if so_flat.dtype == torch.float32 else so_flat.float().numpy()
             dims_np = _normalize_env_dims_np(env_dims, lead)
+            if (
+                not self.training
+                and bsz > 0
+                and mem_grid.dtype == torch.float32
+                and so_flat.dtype == torch.float32
+                and mem_grid.is_contiguous()
+                and so_flat.is_contiguous()
+                and so_flat.shape[-1] >= 6
+                and out_dtype == torch.float32
+                and not self._read_net_has_hooks()
+            ):
+                lib = _get_c99_fast_lib()
+                if lib is not None and hasattr(lib, "ts_spatial_mem_read_actor_cpu"):
+                    packed = self._get_c99_read_packed()
+                    if packed is not None:
+                        (
+                            w0_ptr,
+                            b0_ptr,
+                            ln_w_ptr,
+                            ln_b_ptr,
+                            w1_ptr,
+                            fwd_ptr,
+                            lat_ptr,
+                            n_pts,
+                            read_in_dim,
+                            hid_dim,
+                        ) = packed
+                        if dims_np is not None:
+                            dims_c = np.ascontiguousarray(dims_np, dtype=np.float32)
+                            dims_ptr = int(dims_c.ctypes.data)
+                        else:
+                            dims_c = None
+                            dims_ptr = 0
+                        out_t = torch.empty((bsz, self.d_model), dtype=torch.float32)
+                        so_stride = int(so_flat.shape[1])
+                        lib.ts_spatial_mem_read_actor_cpu(
+                            mem_grid.data_ptr(),
+                            bsz,
+                            self.grid_size,
+                            self.grid_size,
+                            self.mem_dim,
+                            so_flat.data_ptr(),
+                            so_stride,
+                            fwd_ptr,
+                            lat_ptr,
+                            n_pts,
+                            dims_ptr,
+                            read_in_dim,
+                            hid_dim,
+                            self.d_model,
+                            w0_ptr,
+                            b0_ptr,
+                            ln_w_ptr,
+                            ln_b_ptr,
+                            float(self.read_net[1].eps),
+                            w1_ptr,
+                            out_t.data_ptr(),
+                        )
+                        return out_t.reshape(*lead, self.d_model)
+
+            mem_np = mem_grid.detach().numpy() if mem_grid.dtype == torch.float32 else mem_grid.detach().float().numpy()
+            so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
             feats_np = _bilinear_stencil_feats_cpu(
                 mem_np, so_np, self._fwd_flat_np, self._lat_flat_np, include_max=True, env_dims=dims_np
             )

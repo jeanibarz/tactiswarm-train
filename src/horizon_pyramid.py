@@ -1788,6 +1788,38 @@ def _scale_grad(x: torch.Tensor, grad_scale: float) -> torch.Tensor:
     return x.detach() + s * (x - x.detach())
 
 
+_C99_PYR_RT_CACHE: Any = False
+
+
+def _get_c99_pyr_rt() -> Any:
+    """Lazily resolve C99 pyramid bottleneck symbol + ctypes helpers (cached)."""
+    global _C99_PYR_RT_CACHE
+    if _C99_PYR_RT_CACHE is False:
+        try:
+            import ctypes
+            import numpy as np
+            from src.macro import _get_c99_fast_lib
+
+            lib = _get_c99_fast_lib()
+            if lib is not None and hasattr(lib, "ts_horizon_pyramid_bottleneck_cpu"):
+                c_float_p = ctypes.POINTER(ctypes.c_float)
+                dummy_arr = np.zeros((1,), dtype=np.float32)
+                _C99_PYR_RT_CACHE = (
+                    lib,
+                    np,
+                    ctypes,
+                    c_float_p,
+                    c_float_p(),
+                    dummy_arr,
+                    dummy_arr.ctypes.data_as(c_float_p),
+                )
+            else:
+                _C99_PYR_RT_CACHE = None
+        except Exception:
+            _C99_PYR_RT_CACHE = None
+    return _C99_PYR_RT_CACHE
+
+
 class HorizonPyramidBottleneck(nn.Module):
     """Compact deployed ``z_forecast`` bottleneck + zero-init actor residual adapter.
 
@@ -1829,6 +1861,392 @@ class HorizonPyramidBottleneck(nn.Module):
         # Zero-init bias-free actor residual adapter -> exact identity at initialization.
         self.to_actor = nn.Linear(self.summary_dim, self.d_model, bias=False)
         nn.init.zeros_(self.to_actor.weight)
+        self._c99_cache: tuple[Any, ...] | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Strip unpicklable ctypes pointer cache so copy.deepcopy / pickle succeed cleanly.
+        st = self.__dict__.copy()
+        st["_c99_cache"] = None
+        return st
+
+    def _has_submodule_hooks(self) -> bool:
+        if self._forward_hooks or self._forward_pre_hooks:
+            return True
+        enc = self.encoder
+        if enc._forward_hooks or enc._forward_pre_hooks:
+            return True
+        for m in enc:
+            if m._forward_hooks or m._forward_pre_hooks:
+                return True
+        for m in (
+            self.site_maj_5s_head,
+            self.enemy_intent_head,
+            self.tte_contact_head,
+            self.terminal_win_head,
+            self.to_actor,
+        ):
+            if m._forward_hooks or m._forward_pre_hooks:
+                return True
+        return False
+
+    def _get_c99_packed(self) -> tuple[Any, ...] | None:
+        """Pack and cache CPU fp32 ctypes pointers for all 15 bottleneck weight/bias tensors."""
+        enc = self.encoder
+        cached = self._c99_cache
+        if cached is not None:
+            e0_w, e0_b = enc[0].weight, enc[0].bias
+            e2_w, e2_b = enc[2].weight, enc[2].bias
+            ln_w, ln_b = enc[3].weight, enc[3].bias
+            sm_w, sm_b = self.site_maj_5s_head.weight, self.site_maj_5s_head.bias
+            ei_w, ei_b = self.enemy_intent_head.weight, self.enemy_intent_head.bias
+            tc_w, tc_b = self.tte_contact_head.weight, self.tte_contact_head.bias
+            tw_w, tw_b = self.terminal_win_head.weight, self.terminal_win_head.bias
+            ta_w = self.to_actor.weight
+            if (
+                e0_b is not None
+                and e2_b is not None
+                and ln_w is not None
+                and ln_b is not None
+                and sm_b is not None
+                and ei_b is not None
+                and tc_b is not None
+                and tw_b is not None
+                and cached[0]
+                == (
+                    id(self),
+                    e0_w.data_ptr(), e0_w._version, e0_b.data_ptr(), e0_b._version,
+                    e2_w.data_ptr(), e2_w._version, e2_b.data_ptr(), e2_b._version,
+                    ln_w.data_ptr(), ln_w._version, ln_b.data_ptr(), ln_b._version,
+                    sm_w.data_ptr(), sm_w._version, sm_b.data_ptr(), sm_b._version,
+                    ei_w.data_ptr(), ei_w._version, ei_b.data_ptr(), ei_b._version,
+                    tc_w.data_ptr(), tc_w._version, tc_b.data_ptr(), tc_b._version,
+                    tw_w.data_ptr(), tw_w._version, tw_b.data_ptr(), tw_b._version,
+                    ta_w.data_ptr(), ta_w._version,
+                )
+            ):
+                return cached[1]
+
+        rt = _get_c99_pyr_rt()
+        if rt is None:
+            return None
+        _lib, np, _ctypes, c_float_p, _null_f32, _dummy_arr, _dummy_ptr = rt
+
+        if (
+            len(enc) != 5
+            or not isinstance(enc[0], nn.Linear)
+            or not isinstance(enc[1], nn.SiLU)
+            or not isinstance(enc[2], nn.Linear)
+            or not isinstance(enc[3], nn.LayerNorm)
+            or not isinstance(enc[4], nn.SiLU)
+            or not isinstance(self.site_maj_5s_head, nn.Linear)
+            or not isinstance(self.enemy_intent_head, nn.Linear)
+            or not isinstance(self.tte_contact_head, nn.Linear)
+            or not isinstance(self.terminal_win_head, nn.Linear)
+            or not isinstance(self.to_actor, nn.Linear)
+            or self.to_actor.bias is not None
+        ):
+            self._c99_cache = None
+            return None
+        if (
+            PYRAMID_SITE_MAJ_CLASSES != 3
+            or PYRAMID_ENEMY_INTENT_CLASSES != 7
+            or PYRAMID_NUM_SURVIVAL_BINS != 7
+            or self.summary_dim != self.pyramid_dim + 22
+        ):
+            self._c99_cache = None
+            return None
+
+        e0_w, e0_b = enc[0].weight, enc[0].bias
+        e2_w, e2_b = enc[2].weight, enc[2].bias
+        ln_w, ln_b = enc[3].weight, enc[3].bias
+        sm_w, sm_b = self.site_maj_5s_head.weight, self.site_maj_5s_head.bias
+        ei_w, ei_b = self.enemy_intent_head.weight, self.enemy_intent_head.bias
+        tc_w, tc_b = self.tte_contact_head.weight, self.tte_contact_head.bias
+        tw_w, tw_b = self.terminal_win_head.weight, self.terminal_win_head.bias
+        ta_w = self.to_actor.weight
+        if (
+            e0_b is None
+            or e2_b is None
+            or ln_w is None
+            or ln_b is None
+            or sm_b is None
+            or ei_b is None
+            or tc_b is None
+            or tw_b is None
+        ):
+            self._c99_cache = None
+            return None
+
+        params = (
+            e0_w,
+            e0_b,
+            e2_w,
+            e2_b,
+            ln_w,
+            ln_b,
+            sm_w,
+            sm_b,
+            ei_w,
+            ei_b,
+            tc_w,
+            tc_b,
+            tw_w,
+            tw_b,
+            ta_w,
+        )
+        if any(
+            p.device.type != "cpu"
+            or p.dtype != torch.float32
+            or not p.is_contiguous()
+            or p.is_inference()
+            for p in params
+        ):
+            self._c99_cache = None
+            return None
+
+        key = (
+            id(self),
+            e0_w.data_ptr(), e0_w._version, e0_b.data_ptr(), e0_b._version,
+            e2_w.data_ptr(), e2_w._version, e2_b.data_ptr(), e2_b._version,
+            ln_w.data_ptr(), ln_w._version, ln_b.data_ptr(), ln_b._version,
+            sm_w.data_ptr(), sm_w._version, sm_b.data_ptr(), sm_b._version,
+            ei_w.data_ptr(), ei_w._version, ei_b.data_ptr(), ei_b._version,
+            tc_w.data_ptr(), tc_w._version, tc_b.data_ptr(), tc_b._version,
+            tw_w.data_ptr(), tw_w._version, tw_b.data_ptr(), tw_b._version,
+            ta_w.data_ptr(), ta_w._version,
+        )
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        if (
+            tuple(e0_w.shape) != (self.hidden_dim, self.in_dim)
+            or tuple(e0_b.shape) != (self.hidden_dim,)
+            or tuple(e2_w.shape) != (self.pyramid_dim, self.hidden_dim)
+            or tuple(e2_b.shape) != (self.pyramid_dim,)
+            or tuple(ln_w.shape) != (self.pyramid_dim,)
+            or tuple(ln_b.shape) != (self.pyramid_dim,)
+            or tuple(sm_w.shape) != (3, self.pyramid_dim)
+            or tuple(sm_b.shape) != (3,)
+            or tuple(ei_w.shape) != (7, self.pyramid_dim)
+            or tuple(ei_b.shape) != (7,)
+            or tuple(tc_w.shape) != (7, self.pyramid_dim)
+            or tuple(tc_b.shape) != (7,)
+            or tuple(tw_w.shape) != (1, self.pyramid_dim)
+            or tuple(tw_b.shape) != (1,)
+            or tuple(ta_w.shape) != (self.d_model, self.summary_dim)
+        ):
+            self._c99_cache = None
+            return None
+
+        e0_w_np = e0_w.detach().numpy()
+        e0_b_np = e0_b.detach().numpy()
+        e2_w_np = e2_w.detach().numpy()
+        e2_b_np = e2_b.detach().numpy()
+        ln_w_np = ln_w.detach().numpy()
+        ln_b_np = ln_b.detach().numpy()
+        ta_w_np = ta_w.detach().numpy()
+        heads_w_np = np.ascontiguousarray(
+            np.concatenate(
+                [
+                    sm_w.detach().numpy(),
+                    ei_w.detach().numpy(),
+                    tc_w.detach().numpy(),
+                    tw_w.detach().numpy(),
+                ],
+                axis=0,
+            ),
+            dtype=np.float32,
+        )
+        heads_b_np = np.ascontiguousarray(
+            np.concatenate(
+                [
+                    sm_b.detach().numpy(),
+                    ei_b.detach().numpy(),
+                    tc_b.detach().numpy(),
+                    tw_b.detach().numpy(),
+                ],
+                axis=0,
+            ),
+            dtype=np.float32,
+        )
+        kept_refs = (
+            e0_w_np,
+            e0_b_np,
+            e2_w_np,
+            e2_b_np,
+            ln_w_np,
+            ln_b_np,
+            heads_w_np,
+            heads_b_np,
+            ta_w_np,
+        )
+        ptrs = (
+            int(e0_w_np.ctypes.data),
+            int(e0_b_np.ctypes.data),
+            int(e2_w_np.ctypes.data),
+            int(e2_b_np.ctypes.data),
+            int(ln_w_np.ctypes.data),
+            int(ln_b_np.ctypes.data),
+            int(heads_w_np.ctypes.data),
+            int(heads_b_np.ctypes.data),
+            int(ta_w_np.ctypes.data),
+        )
+        self._c99_cache = (key, ptrs, kept_refs)
+        return ptrs
+
+    def forward_fast_cpu(
+        self,
+        h_t: torch.Tensor,
+        z_opp: torch.Tensor,
+        z_team: torch.Tensor,
+        z_macro: torch.Tensor | None = None,
+        *,
+        grad_scale: float = 1.0,
+        need_summary: bool = False,
+        need_actor_res: bool = False,
+    ) -> dict[str, Any] | None:
+        """Single-call fused C99 CPU inference path; returns ``None`` when ineligible."""
+        if (
+            self.training
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or float(grad_scale) != 1.0
+            or self._has_submodule_hooks()
+        ):
+            return None
+        if (
+            h_t.ndim != 2
+            or z_opp.ndim != 2
+            or z_team.ndim != 2
+            or (z_macro is not None and z_macro.ndim != 2)
+        ):
+            return None
+        bsz = int(h_t.shape[0])
+        h_dim = int(h_t.shape[1])
+        opp_dim = int(z_opp.shape[1])
+        team_dim = int(z_team.shape[1])
+        macro_dim = 0 if z_macro is None else int(z_macro.shape[1])
+        if (
+            bsz <= 0
+            or h_dim <= 0
+            or int(z_opp.shape[0]) != bsz
+            or int(z_team.shape[0]) != bsz
+            or (z_macro is not None and int(z_macro.shape[0]) != bsz)
+            or self.in_dim != h_dim + opp_dim + team_dim + macro_dim
+            or not (0 < self.hidden_dim <= 256)
+            or not (0 < self.pyramid_dim <= 128)
+            or self.d_model <= 0
+        ):
+            return None
+        if (
+            h_t.device.type != "cpu"
+            or h_t.dtype != torch.float32
+            or not h_t.is_contiguous()
+            or z_opp.device.type != "cpu"
+            or z_opp.dtype != torch.float32
+            or not z_opp.is_contiguous()
+            or z_team.device.type != "cpu"
+            or z_team.dtype != torch.float32
+            or not z_team.is_contiguous()
+            or (
+                z_macro is not None
+                and (
+                    z_macro.device.type != "cpu"
+                    or z_macro.dtype != torch.float32
+                    or not z_macro.is_contiguous()
+                )
+            )
+        ):
+            return None
+
+        rt = _get_c99_pyr_rt()
+        if rt is None:
+            return None
+        ptrs = self._get_c99_packed()
+        if ptrs is None:
+            return None
+        lib, _np, _ctypes, _c_float_p, _null_f32, dummy_arr, _dummy_ptr = rt
+        (
+            e0_w_ptr,
+            e0_b_ptr,
+            e2_w_ptr,
+            e2_b_ptr,
+            ln_w_ptr,
+            ln_b_ptr,
+            heads_w_ptr,
+            heads_b_ptr,
+            ta_w_ptr,
+        ) = ptrs
+
+        opp_ptr = z_opp.data_ptr() if opp_dim > 0 else int(dummy_arr.ctypes.data)
+        team_ptr = z_team.data_ptr() if team_dim > 0 else int(dummy_arr.ctypes.data)
+        macro_ptr = (
+            z_macro.data_ptr()
+            if (z_macro is not None and macro_dim > 0)
+            else 0
+        )
+
+        z_lat_t = torch.empty((bsz, self.pyramid_dim), dtype=torch.float32)
+        ent_t = torch.empty((bsz, 4), dtype=torch.float32)
+        if need_summary:
+            summary_t: torch.Tensor | None = torch.empty((bsz, self.summary_dim), dtype=torch.float32)
+            out_summary_ptr = summary_t.data_ptr()
+        else:
+            summary_t = None
+            out_summary_ptr = 0
+        if need_actor_res:
+            actor_res_t: torch.Tensor | None = torch.empty((bsz, self.d_model), dtype=torch.float32)
+            out_actor_res_ptr = actor_res_t.data_ptr()
+            use_ta_w_ptr = ta_w_ptr
+        else:
+            actor_res_t = None
+            out_actor_res_ptr = 0
+            use_ta_w_ptr = 0
+
+        lib.ts_horizon_pyramid_bottleneck_cpu(
+            bsz,
+            h_t.data_ptr(),
+            h_dim,
+            opp_ptr,
+            opp_dim,
+            team_ptr,
+            team_dim,
+            macro_ptr,
+            macro_dim,
+            self.in_dim,
+            self.hidden_dim,
+            self.pyramid_dim,
+            e0_w_ptr,
+            e0_b_ptr,
+            e2_w_ptr,
+            e2_b_ptr,
+            ln_w_ptr,
+            ln_b_ptr,
+            float(self.encoder[3].eps),
+            heads_w_ptr,
+            heads_b_ptr,
+            use_ta_w_ptr,
+            self.d_model,
+            z_lat_t.data_ptr(),
+            ent_t.data_ptr(),
+            out_summary_ptr,
+            out_actor_res_ptr,
+        )
+
+        res: dict[str, Any] = {
+            "z_lat": z_lat_t,
+            "entropies": {
+                "site_maj_5s": ent_t[:, 0],
+                "enemy_intent": ent_t[:, 1],
+                "tte_contact": ent_t[:, 2],
+                "terminal_win": ent_t[:, 3],
+            },
+        }
+        if summary_t is not None:
+            res["summary"] = summary_t
+        if actor_res_t is not None:
+            res["actor_residual"] = actor_res_t
+        return res
 
     def forward(
         self,

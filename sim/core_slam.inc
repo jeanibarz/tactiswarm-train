@@ -793,6 +793,90 @@ void ts_batch_compute_region_bfs(
     ts_release_active_indices(&active);
 }
 
+static inline void ts_bilinear_stencil_sample_one(
+    const float *g,
+    int h_sz,
+    int w_sz,
+    int c_sz,
+    const float *so,
+    const float *fwd_flat,
+    const float *lat_flat,
+    int n_pts,
+    int include_max,
+    float dim_b,
+    float *dst
+) {
+    const int hw = h_sz * w_sz;
+    const float inv_hw = 1.0f / (float)hw;
+    const float ego_x_m = so[0] * 64.0f;
+    const float ego_y_m = so[1] * 64.0f;
+    const float ca_raw = so[4];
+    const float sa_raw = so[5];
+    float h_norm = hypotf(ca_raw, sa_raw);
+    if (h_norm < 1e-6f) h_norm = 1e-6f;
+    const float ca = ca_raw / h_norm;
+    const float sa = sa_raw / h_norm;
+
+    for (int p = 0; p < n_pts; ++p) {
+        const float fp = fwd_flat[p];
+        const float lp = lat_flat[p];
+        const float wx_n = (ego_x_m + (ca * fp - sa * lp)) / dim_b;
+        const float wy_n = (ego_y_m + (sa * fp + ca * lp)) / dim_b;
+        const float ix = wx_n * (float)w_sz - 0.5f;
+        const float iy = wy_n * (float)h_sz - 0.5f;
+        const int x0 = (int)floorf(ix);
+        const int y0 = (int)floorf(iy);
+        const int x1 = x0 + 1;
+        const int y1 = y0 + 1;
+        const float dx = ix - (float)x0;
+        const float dy = iy - (float)y0;
+        const float omx = 1.0f - dx;
+        const float omy = 1.0f - dy;
+
+        const int ok00 = (x0 >= 0 && x0 < w_sz && y0 >= 0 && y0 < h_sz);
+        const int ok10 = (x1 >= 0 && x1 < w_sz && y0 >= 0 && y0 < h_sz);
+        const int ok01 = (x0 >= 0 && x0 < w_sz && y1 >= 0 && y1 < h_sz);
+        const int ok11 = (x1 >= 0 && x1 < w_sz && y1 >= 0 && y1 < h_sz);
+
+        const float w00 = ok00 ? (omx * omy) : 0.0f;
+        const float w10 = ok10 ? (dx * omy) : 0.0f;
+        const float w01 = ok01 ? (omx * dy) : 0.0f;
+        const float w11 = ok11 ? (dx * dy) : 0.0f;
+
+        const float *p00 = ok00 ? &g[((size_t)y0 * (size_t)w_sz + (size_t)x0) * (size_t)c_sz] : NULL;
+        const float *p10 = ok10 ? &g[((size_t)y0 * (size_t)w_sz + (size_t)x1) * (size_t)c_sz] : NULL;
+        const float *p01 = ok01 ? &g[((size_t)y1 * (size_t)w_sz + (size_t)x0) * (size_t)c_sz] : NULL;
+        const float *p11 = ok11 ? &g[((size_t)y1 * (size_t)w_sz + (size_t)x1) * (size_t)c_sz] : NULL;
+
+        for (int c = 0; c < c_sz; ++c) {
+            float v = 0.0f;
+            if (p00) v += p00[c] * w00;
+            if (p10) v += p10[c] * w10;
+            if (p01) v += p01[c] * w01;
+            if (p11) v += p11[c] * w11;
+            dst[(size_t)c * (size_t)n_pts + (size_t)p] = v;
+        }
+    }
+
+    float *mean_dst = &dst[(size_t)c_sz * (size_t)n_pts];
+    float *max_dst = include_max ? &mean_dst[c_sz] : NULL;
+    for (int c = 0; c < c_sz; ++c) {
+        mean_dst[c] = 0.0f;
+        if (max_dst) max_dst[c] = g[c];
+    }
+    for (int i = 0; i < hw; ++i) {
+        const float *gc = &g[(size_t)i * (size_t)c_sz];
+        for (int c = 0; c < c_sz; ++c) {
+            const float v = gc[c];
+            mean_dst[c] += v;
+            if (max_dst && v > max_dst[c]) max_dst[c] = v;
+        }
+    }
+    for (int c = 0; c < c_sz; ++c) {
+        mean_dst[c] *= inv_hw;
+    }
+}
+
 void ts_bilinear_stencil_sample(
     const float *grid_bhwc,
     int bsz,
@@ -810,83 +894,18 @@ void ts_bilinear_stencil_sample(
 ) {
     if (!grid_bhwc || !self_obs || !fwd_flat || !lat_flat || !out_feats) return;
     if (bsz <= 0 || h_sz <= 0 || w_sz <= 0 || c_sz <= 0 || n_pts <= 0 || so_stride < 6) return;
-    const int hw = h_sz * w_sz;
-    const float inv_hw = 1.0f / (float)hw;
+    const size_t hw = (size_t)h_sz * (size_t)w_sz;
     const int out_stride = c_sz * n_pts + c_sz * (include_max ? 2 : 1);
 
     for (int b = 0; b < bsz; ++b) {
         const float *so = &self_obs[(size_t)b * (size_t)so_stride];
         const float raw_dim = env_dims ? env_dims[b] : 64.0f;
         const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
-        const float ego_x_m = so[0] * 64.0f;
-        const float ego_y_m = so[1] * 64.0f;
-        const float ca_raw = so[4];
-        const float sa_raw = so[5];
-        float h_norm = hypotf(ca_raw, sa_raw);
-        if (h_norm < 1e-6f) h_norm = 1e-6f;
-        const float ca = ca_raw / h_norm;
-        const float sa = sa_raw / h_norm;
-        const float *g = &grid_bhwc[(size_t)b * (size_t)hw * (size_t)c_sz];
+        const float *g = &grid_bhwc[(size_t)b * hw * (size_t)c_sz];
         float *dst = &out_feats[(size_t)b * (size_t)out_stride];
-
-        for (int p = 0; p < n_pts; ++p) {
-            const float fp = fwd_flat[p];
-            const float lp = lat_flat[p];
-            const float wx_n = (ego_x_m + (ca * fp - sa * lp)) / dim_b;
-            const float wy_n = (ego_y_m + (sa * fp + ca * lp)) / dim_b;
-            const float ix = wx_n * (float)w_sz - 0.5f;
-            const float iy = wy_n * (float)h_sz - 0.5f;
-            const int x0 = (int)floorf(ix);
-            const int y0 = (int)floorf(iy);
-            const int x1 = x0 + 1;
-            const int y1 = y0 + 1;
-            const float dx = ix - (float)x0;
-            const float dy = iy - (float)y0;
-            const float omx = 1.0f - dx;
-            const float omy = 1.0f - dy;
-
-            const int ok00 = (x0 >= 0 && x0 < w_sz && y0 >= 0 && y0 < h_sz);
-            const int ok10 = (x1 >= 0 && x1 < w_sz && y0 >= 0 && y0 < h_sz);
-            const int ok01 = (x0 >= 0 && x0 < w_sz && y1 >= 0 && y1 < h_sz);
-            const int ok11 = (x1 >= 0 && x1 < w_sz && y1 >= 0 && y1 < h_sz);
-
-            const float w00 = ok00 ? (omx * omy) : 0.0f;
-            const float w10 = ok10 ? (dx * omy) : 0.0f;
-            const float w01 = ok01 ? (omx * dy) : 0.0f;
-            const float w11 = ok11 ? (dx * dy) : 0.0f;
-
-            const float *p00 = ok00 ? &g[((size_t)y0 * (size_t)w_sz + (size_t)x0) * (size_t)c_sz] : NULL;
-            const float *p10 = ok10 ? &g[((size_t)y0 * (size_t)w_sz + (size_t)x1) * (size_t)c_sz] : NULL;
-            const float *p01 = ok01 ? &g[((size_t)y1 * (size_t)w_sz + (size_t)x0) * (size_t)c_sz] : NULL;
-            const float *p11 = ok11 ? &g[((size_t)y1 * (size_t)w_sz + (size_t)x1) * (size_t)c_sz] : NULL;
-
-            for (int c = 0; c < c_sz; ++c) {
-                float v = 0.0f;
-                if (p00) v += p00[c] * w00;
-                if (p10) v += p10[c] * w10;
-                if (p01) v += p01[c] * w01;
-                if (p11) v += p11[c] * w11;
-                dst[(size_t)c * (size_t)n_pts + (size_t)p] = v;
-            }
-        }
-
-        float *mean_dst = &dst[(size_t)c_sz * (size_t)n_pts];
-        float *max_dst = include_max ? &mean_dst[c_sz] : NULL;
-        for (int c = 0; c < c_sz; ++c) {
-            mean_dst[c] = 0.0f;
-            if (max_dst) max_dst[c] = g[c];
-        }
-        for (int i = 0; i < hw; ++i) {
-            const float *gc = &g[(size_t)i * (size_t)c_sz];
-            for (int c = 0; c < c_sz; ++c) {
-                const float v = gc[c];
-                mean_dst[c] += v;
-                if (max_dst && v > max_dst[c]) max_dst[c] = v;
-            }
-        }
-        for (int c = 0; c < c_sz; ++c) {
-            mean_dst[c] *= inv_hw;
-        }
+        ts_bilinear_stencil_sample_one(
+            g, h_sz, w_sz, c_sz, so, fwd_flat, lat_flat, n_pts, include_max, dim_b, dst
+        );
     }
 }
 
@@ -1133,6 +1152,281 @@ void ts_spatial_mem_step_write_cpu(
         out_mem,
         NULL
     );
+}
+
+static inline float ts_silu_f32(float x) {
+    return (x <= -88.0f) ? 0.0f : (x / (1.0f + expf(-x)));
+}
+
+/* Safe in-place when out == x. */
+static inline void ts_layernorm_f32(
+    const float *x,
+    const float *w,
+    const float *b,
+    int dim,
+    float eps,
+    float *out
+) {
+    const float inv_d = 1.0f / (float)dim;
+    float mean = 0.0f;
+    for (int i = 0; i < dim; ++i) mean += x[i];
+    mean *= inv_d;
+    float var = 0.0f;
+    for (int i = 0; i < dim; ++i) {
+        const float diff = x[i] - mean;
+        var += diff * diff;
+    }
+    var *= inv_d;
+    const float inv_std = 1.0f / sqrtf(var + eps);
+    for (int i = 0; i < dim; ++i) {
+        out[i] = ((x[i] - mean) * inv_std) * w[i] + b[i];
+    }
+}
+
+static inline float ts_softmax_norm_ent_f32(const float *lg, int k, float *out_p) {
+    float m = lg[0];
+    for (int i = 1; i < k; ++i) {
+        if (lg[i] > m) m = lg[i];
+    }
+    float sum_e = 0.0f;
+    for (int i = 0; i < k; ++i) sum_e += expf(lg[i] - m);
+    const float lse = m + logf(sum_e);
+    float ent = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        const float lp = lg[i] - lse;
+        const float p = expf(lp);
+        out_p[i] = p;
+        ent -= p * lp;
+    }
+    ent /= logf((float)k);
+    if (ent < 0.0f) ent = 0.0f;
+    else if (ent > 1.0f) ent = 1.0f;
+    return ent;
+}
+
+static inline float ts_sigmoid_norm_ent_f32(float x, float *out_p) {
+    float p;
+    if (x >= 0.0f) {
+        p = 1.0f / (1.0f + expf(-x));
+    } else {
+        const float ex = expf(x);
+        p = ex / (1.0f + ex);
+    }
+    if (p < 1e-6f) p = 1e-6f;
+    else if (p > 1.0f - 1e-6f) p = 1.0f - 1e-6f;
+    *out_p = p;
+    float ent = -(p * logf(p) + (1.0f - p) * logf(1.0f - p)) / logf(2.0f);
+    if (ent < 0.0f) ent = 0.0f;
+    else if (ent > 1.0f) ent = 1.0f;
+    return ent;
+}
+
+/* Deterministic 8-accumulator dot product: breaks serial FP32 add dependency chain
+ * under -ffp-contract=off -fno-fast-math for ~4-6x faster tiny-batch GEMVs. */
+static inline float ts_dot_f32_8(const float *a, const float *b, int n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        s0 += a[i + 0] * b[i + 0];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        s4 += a[i + 4] * b[i + 4];
+        s5 += a[i + 5] * b[i + 5];
+        s6 += a[i + 6] * b[i + 6];
+        s7 += a[i + 7] * b[i + 7];
+    }
+    float acc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for (; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+
+void ts_spatial_mem_read_actor_cpu(
+    const float *grid_bhwc,
+    int bsz,
+    int h_sz,
+    int w_sz,
+    int c_sz,
+    const float *self_obs,
+    int so_stride,
+    const float *fwd_flat,
+    const float *lat_flat,
+    int n_pts,
+    const float *env_dims,
+    int read_in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    float *out_actor
+) {
+    if (!grid_bhwc || !self_obs || !fwd_flat || !lat_flat
+        || !w0 || !b0 || !ln_w || !ln_b || !w1 || !out_actor) {
+        return;
+    }
+    if (bsz <= 0 || h_sz <= 0 || w_sz <= 0 || c_sz <= 0 || n_pts <= 0
+        || so_stride < 6 || read_in_dim <= 0 || read_in_dim > 512
+        || hid_dim <= 0 || hid_dim > 128 || d_model <= 0) {
+        return;
+    }
+    if (n_pts > 510 || c_sz > 512 / (n_pts + 2) || read_in_dim != c_sz * (n_pts + 2)) {
+        return;
+    }
+
+    const size_t hw = (size_t)h_sz * (size_t)w_sz;
+    float feat_buf[512];
+    float hid_buf[128];
+    float norm_buf[128];
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        float *out_b = &out_actor[(size_t)b * (size_t)d_model];
+        if (so_stride > 8 && !(so[8] > 0.5f)) {
+            memset(out_b, 0, (size_t)d_model * sizeof(float));
+            continue;
+        }
+        const float raw_dim = env_dims ? env_dims[b] : 64.0f;
+        const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
+        const float *g = &grid_bhwc[(size_t)b * hw * (size_t)c_sz];
+        ts_bilinear_stencil_sample_one(
+            g, h_sz, w_sz, c_sz, so, fwd_flat, lat_flat, n_pts, 1, dim_b, feat_buf
+        );
+        for (int o = 0; o < hid_dim; ++o) {
+            const float *w_row = &w0[(size_t)o * (size_t)read_in_dim];
+            hid_buf[o] = b0[o] + ts_dot_f32_8(w_row, feat_buf, read_in_dim);
+        }
+        ts_layernorm_f32(hid_buf, ln_w, ln_b, hid_dim, ln_eps, norm_buf);
+        for (int o = 0; o < hid_dim; ++o) norm_buf[o] = ts_silu_f32(norm_buf[o]);
+        for (int d = 0; d < d_model; ++d) {
+            const float *w_row = &w1[(size_t)d * (size_t)hid_dim];
+            out_b[d] = ts_dot_f32_8(w_row, norm_buf, hid_dim);
+        }
+    }
+}
+
+void ts_horizon_pyramid_bottleneck_cpu(
+    int bsz,
+    const float *h_t,
+    int h_dim,
+    const float *z_opp,
+    int opp_dim,
+    const float *z_team,
+    int team_dim,
+    const float *z_macro,
+    int macro_dim,
+    int in_dim,
+    int hidden_dim,
+    int pyr_dim,
+    const float *enc0_w,
+    const float *enc0_b,
+    const float *enc2_w,
+    const float *enc2_b,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *heads_w,
+    const float *heads_b,
+    const float *to_actor_w,
+    int d_model,
+    float *out_z_lat,
+    float *out_entropies,
+    float *out_summary,
+    float *out_actor_res
+) {
+    if (!h_t || !z_opp || !z_team || !enc0_w || !enc0_b || !enc2_w || !enc2_b
+        || !ln_w || !ln_b || !heads_w || !heads_b || !out_z_lat || !out_entropies) {
+        return;
+    }
+    if (bsz <= 0 || h_dim <= 0 || opp_dim < 0 || team_dim < 0 || macro_dim < 0
+        || hidden_dim <= 0 || hidden_dim > 256 || pyr_dim <= 0 || pyr_dim > 128) {
+        return;
+    }
+    if (macro_dim > 0 && !z_macro) return;
+    if ((int64_t)h_dim + (int64_t)opp_dim + (int64_t)team_dim + (int64_t)macro_dim != (int64_t)in_dim) {
+        return;
+    }
+    if (to_actor_w != NULL && (d_model <= 0 || out_actor_res == NULL)) {
+        return;
+    }
+
+    const int off_opp = h_dim;
+    const int off_team = off_opp + opp_dim;
+    const int off_macro = off_team + team_dim;
+    const int sum_dim = pyr_dim + 22;
+
+    float hid_buf[256];
+    float z_buf[128];
+    float sum_buf[128 + 22];
+    float logits[18];
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *ht_b = &h_t[(size_t)b * (size_t)h_dim];
+        const float *zo_b = &z_opp[(size_t)b * (size_t)opp_dim];
+        const float *zt_b = &z_team[(size_t)b * (size_t)team_dim];
+        const float *zm_b = (macro_dim > 0) ? &z_macro[(size_t)b * (size_t)macro_dim] : NULL;
+
+        for (int o = 0; o < hidden_dim; ++o) {
+            const float *w_row = &enc0_w[(size_t)o * (size_t)in_dim];
+            float acc = enc0_b[o] + ts_dot_f32_8(w_row, ht_b, h_dim);
+            acc += ts_dot_f32_8(w_row + off_opp, zo_b, opp_dim);
+            acc += ts_dot_f32_8(w_row + off_team, zt_b, team_dim);
+            if (macro_dim > 0) {
+                acc += ts_dot_f32_8(w_row + off_macro, zm_b, macro_dim);
+            }
+            hid_buf[o] = ts_silu_f32(acc);
+        }
+
+        for (int o = 0; o < pyr_dim; ++o) {
+            const float *w_row = &enc2_w[(size_t)o * (size_t)hidden_dim];
+            z_buf[o] = enc2_b[o] + ts_dot_f32_8(w_row, hid_buf, hidden_dim);
+        }
+        ts_layernorm_f32(z_buf, ln_w, ln_b, pyr_dim, ln_eps, z_buf);
+        for (int o = 0; o < pyr_dim; ++o) z_buf[o] = ts_silu_f32(z_buf[o]);
+        memcpy(&out_z_lat[(size_t)b * (size_t)pyr_dim], z_buf, (size_t)pyr_dim * sizeof(float));
+
+        for (int k = 0; k < 18; ++k) {
+            const float *w_row = &heads_w[(size_t)k * (size_t)pyr_dim];
+            logits[k] = heads_b[k] + ts_dot_f32_8(w_row, z_buf, pyr_dim);
+        }
+
+        memcpy(sum_buf, z_buf, (size_t)pyr_dim * sizeof(float));
+        float *p_cur = sum_buf + pyr_dim;
+        const float sm_h = ts_softmax_norm_ent_f32(&logits[0], 3, p_cur);
+        p_cur[3] = sm_h;
+        p_cur += 4;
+        const float ei_h = ts_softmax_norm_ent_f32(&logits[3], 7, p_cur);
+        p_cur[7] = ei_h;
+        p_cur += 8;
+        const float tc_h = ts_softmax_norm_ent_f32(&logits[10], 7, p_cur);
+        p_cur[7] = tc_h;
+        p_cur += 8;
+        float tw_p = 0.0f;
+        const float tw_h = ts_sigmoid_norm_ent_f32(logits[17], &tw_p);
+        p_cur[0] = tw_p;
+        p_cur[1] = tw_h;
+
+        float *ent_b = &out_entropies[(size_t)b * 4u];
+        ent_b[0] = sm_h;
+        ent_b[1] = ei_h;
+        ent_b[2] = tc_h;
+        ent_b[3] = tw_h;
+
+        if (out_summary != NULL) {
+            memcpy(&out_summary[(size_t)b * (size_t)sum_dim], sum_buf, (size_t)sum_dim * sizeof(float));
+        }
+        if (to_actor_w != NULL && out_actor_res != NULL) {
+            float *ar_b = &out_actor_res[(size_t)b * (size_t)d_model];
+            for (int d = 0; d < d_model; ++d) {
+                const float *w_row = &to_actor_w[(size_t)d * (size_t)sum_dim];
+                ar_b[d] = ts_dot_f32_8(w_row, sum_buf, sum_dim);
+            }
+        }
+    }
 }
 
 #endif /* !TS_CUDA_CORE_ONLY */

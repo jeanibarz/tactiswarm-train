@@ -3689,6 +3689,7 @@ class TactiSwarmAgent(nn.Module):
         return_callout: bool = False,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         forecast_summary: torch.Tensor | None = None,
+        forecast_residual: torch.Tensor | None = None,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         # When JEPA is enabled, detach z_phys into the actor so PPO never leaks policy bias
@@ -3723,19 +3724,22 @@ class TactiSwarmAgent(nn.Module):
             parts.append(mr)
         feat = self.actor_trunk(torch.cat(parts, dim=-1))
         if self.use_horizon_pyramid and self.horizon_pyramid_bottleneck is not None:
-            fc_sum = forecast_summary
-            if fc_sum is None:
-                fc_zm = (
-                    (z_macro if z_macro.dtype == h_t.dtype else z_macro.to(dtype=h_t.dtype))
-                    if (self.use_macro_mingru and z_macro is not None)
-                    else (
-                        h_t.new_zeros((*h_t.shape[:-1], self.macro_dim))
-                        if self.use_macro_mingru
-                        else None
+            if forecast_residual is not None:
+                fc_res = forecast_residual
+            else:
+                fc_sum = forecast_summary
+                if fc_sum is None:
+                    fc_zm = (
+                        (z_macro if z_macro.dtype == h_t.dtype else z_macro.to(dtype=h_t.dtype))
+                        if (self.use_macro_mingru and z_macro is not None)
+                        else (
+                            h_t.new_zeros((*h_t.shape[:-1], self.macro_dim))
+                            if self.use_macro_mingru
+                            else None
+                        )
                     )
-                )
-                fc_sum = self.horizon_pyramid_bottleneck(h_t, z_opp, z_team, fc_zm)["summary"]
-            fc_res = self.horizon_pyramid_bottleneck.actor_residual(fc_sum)
+                    fc_sum = self.horizon_pyramid_bottleneck(h_t, z_opp, z_team, fc_zm)["summary"]
+                fc_res = self.horizon_pyramid_bottleneck.actor_residual(fc_sum)
             if fc_res.dtype != feat.dtype:
                 fc_res = fc_res.to(dtype=feat.dtype)
             feat = feat + fc_res
@@ -4036,7 +4040,11 @@ class TactiSwarmAgent(nn.Module):
                 if (self.use_macro_mingru and z_macro is not None)
                 else (h_t.new_zeros((bsz, self.macro_dim)) if self.use_macro_mingru else None)
             )
-            fc_out = self.horizon_pyramid_bottleneck(h_t, z_opp, z_team, fc_zm)
+            fc_out = self.horizon_pyramid_bottleneck.forward_fast_cpu(
+                h_t, z_opp, z_team, fc_zm, need_summary=False, need_actor_res=True
+            )
+            if fc_out is None:
+                fc_out = self.horizon_pyramid_bottleneck(h_t, z_opp, z_team, fc_zm)
 
         # Phase R4b: D4-equivariant 8x8x4 spatial grid memory step write
         next_h_spatial_mem: torch.Tensor | None = None
@@ -4372,7 +4380,8 @@ class TactiSwarmAgent(nn.Module):
                 raw_callout_logits=raw_callout_logits,
                 return_callout=True,
                 env_dims=env_dims,
-                forecast_summary=(fc_out["summary"] if fc_out is not None else None),
+                forecast_summary=(fc_out.get("summary") if fc_out is not None else None),
+                forecast_residual=(fc_out.get("actor_residual") if fc_out is not None else None),
             )
         else:
             move_logits, aim_logits, stance_logits = self.actor_logits(
@@ -4400,7 +4409,8 @@ class TactiSwarmAgent(nn.Module):
                 ),
                 ammo_cqb=ammo_cqb,
                 env_dims=env_dims,
-                forecast_summary=(fc_out["summary"] if fc_out is not None else None),
+                forecast_summary=(fc_out.get("summary") if fc_out is not None else None),
+                forecast_residual=(fc_out.get("actor_residual") if fc_out is not None else None),
             )
 
         out: dict[str, Any] = {

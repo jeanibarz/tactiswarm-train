@@ -1307,6 +1307,62 @@ void ts_spatial_mem_step_write_cpu_scaled(
     const float *env_dims
 );
 
+#ifndef TS_CUDA_CORE_ONLY
+void ts_spatial_mem_read_actor_cpu(
+    const float *grid_bhwc,
+    int bsz,
+    int h_sz,
+    int w_sz,
+    int c_sz,
+    const float *self_obs,
+    int so_stride,
+    const float *fwd_flat,
+    const float *lat_flat,
+    int n_pts,
+    const float *env_dims,
+    int read_in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    float *out_actor
+);
+
+void ts_horizon_pyramid_bottleneck_cpu(
+    int bsz,
+    const float *h_t,
+    int h_dim,
+    const float *z_opp,
+    int opp_dim,
+    const float *z_team,
+    int team_dim,
+    const float *z_macro,
+    int macro_dim,
+    int in_dim,
+    int hidden_dim,
+    int pyr_dim,
+    const float *enc0_w,
+    const float *enc0_b,
+    const float *enc2_w,
+    const float *enc2_b,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *heads_w,
+    const float *heads_b,
+    const float *to_actor_w,
+    int d_model,
+    float *out_z_lat,
+    float *out_entropies,
+    float *out_summary,
+    float *out_actor_res
+);
+#endif
+
 /* #269 Items 5 + 6: Lowest unoccluded height z_min at (x1, y1) seen from (x0, y0, z0) over LOW_COVER.
  * Optional out_hit_t receives distance to occluding/shadowing sandbag; out_occluded receives 1 iff
  * the 3D segment to (x1, y1, z_top) dips below LOW_COVER. */
