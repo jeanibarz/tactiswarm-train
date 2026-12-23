@@ -1748,6 +1748,8 @@ class GameAdapter(nn.Module):
                 from src.horizon_pyramid import (
                     CF_LATENT_DIM,
                     CF_Q_BINS,
+                    CF_Q_VMAX,
+                    CF_Q_VMIN,
                     CF_ROLLOUT_STEPS,
                     CounterfactualMacroPlanner,
                     HorizonPyramidBottleneck,
@@ -1780,6 +1782,8 @@ class GameAdapter(nn.Module):
                         planner_dim=int(ec.get("cf_planner_dim", CF_LATENT_DIM)),
                         num_options=8,
                         q_bins=int(ec.get("cf_q_bins", CF_Q_BINS)),
+                        q_vmin=float(ec.get("cf_q_vmin", CF_Q_VMIN)),
+                        q_vmax=float(ec.get("cf_q_vmax", CF_Q_VMAX)),
                         rollout_steps=int(ec.get("cf_rollout_steps", CF_ROLLOUT_STEPS)),
                         use_to_macro=bool(ec.get("use_macro_manager", False)),
                     )
@@ -2034,6 +2038,8 @@ class MultiGameWorldModel(nn.Module):
                 "cf_planner_dim": int(getattr(agent, "cf_planner_dim", 32)),
                 "cf_rollout_steps": int(getattr(agent, "cf_rollout_steps", 3)),
                 "cf_q_bins": int(getattr(agent, "cf_q_bins", 15)),
+                "cf_q_vmin": float(getattr(agent, "cf_q_vmin", -3.0)),
+                "cf_q_vmax": float(getattr(agent, "cf_q_vmax", 3.0)),
                 "strip_cf_decoders": True,
             },
         )
@@ -2189,6 +2195,8 @@ class MultiGameWorldModel(nn.Module):
             cf_planner_dim=int(ec.get("cf_planner_dim", 32)),
             cf_rollout_steps=int(ec.get("cf_rollout_steps", 3)),
             cf_q_bins=int(ec.get("cf_q_bins", 15)),
+            cf_q_vmin=float(ec.get("cf_q_vmin", -3.0)),
+            cf_q_vmax=float(ec.get("cf_q_vmax", 3.0)),
             strip_cf_decoders=bool(ec.get("strip_cf_decoders", True)),
         )
         if ref_param is not None:

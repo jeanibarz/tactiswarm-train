@@ -148,6 +148,10 @@ from src.phase_timer import PHASE_TIMING_MODES, PhaseTimer
 from src.horizon_pyramid import (
     CF_LATENT_DIM,
     CF_Q_BINS,
+    CF_Q_DEFAULT_VMAX,
+    CF_Q_DEFAULT_VMIN,
+    CF_Q_VMAX,
+    CF_Q_VMIN,
     CF_ROLLOUT_STEPS,
     HorizonPyramidTargets,
     PYRAMID_FIXED_HORIZONS,
@@ -5780,7 +5784,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cf-minibatch-size",
         type=int,
         default=128,
-        help="Target minibatch size for CounterfactualMacroDecoders updates, balanced without 1-sample tails (default: 128)",
+        help="Target minibatch size for CounterfactualMacroDecoders updates, balanced without 1-sample tails and capped at <= 8 minibatches/epoch (default: 128)",
     )
     p.add_argument(
         "--pyr-to-actor-lr-mult",
@@ -5795,6 +5799,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="LR multiplier (with eps=1e-8, capped at 1e-3, tracking unbraked r4_lr) for zero-init macro_cf_planner.to_macro (default: 4.0)",
     )
     p.add_argument(
+        "--cf-lr-mult",
+        type=float,
+        default=4.0,
+        help="LR multiplier (with eps=1e-8, capped at 1e-3, tracking cur_lr) for macro_cf_planner (excl. to_macro) and macro_cf_decoders incl. Kendall log_vars (default: 4.0)",
+    )
+    p.add_argument(
+        "--smdp-lr-mult",
+        type=float,
+        default=4.0,
+        help="LR multiplier (with eps=1e-8, capped at 1e-3, tracking cur_lr) for macro_manager.policy_net (default: 4.0)",
+    )
+    p.add_argument(
+        "--smdp-epochs",
+        type=int,
+        default=None,
+        help="Shuffled minibatch PPO epochs per update for SMDP MacroManager (default: 4 when --use-macro-counterfactual is active, else 1)",
+    )
+    p.add_argument(
+        "--smdp-minibatch-size",
+        type=int,
+        default=128,
+        help="Target minibatch size for multi-epoch SMDP MacroManager PPO updates, capped at <= 8 minibatches/epoch (default: 128)",
+    )
+    p.add_argument(
+        "--smdp-diversity-coef",
+        type=float,
+        default=0.0,
+        help="Optional marginal-entropy diversity hinge weight for SMDP MacroManager (default: 0.0)",
+    )
+    p.add_argument(
+        "--unbrake-r4-aux-lr",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep r4_lr and aux_lr at cur_lr instead of bc_actor_lr_cap * cur_lr under --init-from (default: auto-ON when Pyramid or CF is active)",
+    )
+    p.add_argument(
         "--cf-planner-dim",
         type=int,
         default=CF_LATENT_DIM,
@@ -5805,6 +5845,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=CF_Q_BINS,
         help="Number of HL-Gauss return bins per macro option in Q^M_dist(s, o) (default: 15)",
+    )
+    p.add_argument(
+        "--cf-q-vmin",
+        type=float,
+        default=None,
+        help="Lower bound of HL-Gauss Q^M_dist support for newly created planners (default: -1.5; legacy checkpoints preserve -3.0)",
+    )
+    p.add_argument(
+        "--cf-q-vmax",
+        type=float,
+        default=None,
+        help="Upper bound of HL-Gauss Q^M_dist support for newly created planners (default: 1.5; legacy checkpoints preserve 3.0)",
     )
     p.add_argument(
         "--use-macro-manager",
@@ -8043,8 +8095,32 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         cf_minibatch_size = int(getattr(args, "cf_minibatch_size", 128))
         pyr_to_actor_lr_mult = float(getattr(args, "pyr_to_actor_lr_mult", 4.0))
         cf_to_macro_lr_mult = float(getattr(args, "cf_to_macro_lr_mult", 4.0))
+        cf_lr_mult = float(getattr(args, "cf_lr_mult", 4.0))
+        smdp_lr_mult = float(getattr(args, "smdp_lr_mult", 4.0))
+        raw_smdp_epochs = getattr(args, "smdp_epochs", None)
+        smdp_minibatch_size = int(getattr(args, "smdp_minibatch_size", 128))
+        smdp_diversity_coef = float(getattr(args, "smdp_diversity_coef", 0.0))
+        raw_unbrake_r4_aux_lr = getattr(args, "unbrake_r4_aux_lr", None)
         cf_planner_dim_arg = int(getattr(args, "cf_planner_dim", CF_LATENT_DIM))
         cf_q_bins_arg = int(getattr(args, "cf_q_bins", CF_Q_BINS))
+        raw_cf_q_vmin = getattr(args, "cf_q_vmin", None)
+        raw_cf_q_vmax = getattr(args, "cf_q_vmax", None)
+        if (raw_cf_q_vmin is None) != (raw_cf_q_vmax is None):
+            raise ValueError("--cf-q-vmin and --cf-q-vmax must both be provided or both omitted")
+        cf_q_vmin_arg = CF_Q_DEFAULT_VMIN if raw_cf_q_vmin is None else float(raw_cf_q_vmin)
+        cf_q_vmax_arg = CF_Q_DEFAULT_VMAX if raw_cf_q_vmax is None else float(raw_cf_q_vmax)
+        if not (math.isfinite(cf_q_vmin_arg) and math.isfinite(cf_q_vmax_arg)) or cf_q_vmax_arg <= cf_q_vmin_arg:
+            raise ValueError(f"--cf-q-vmin/--cf-q-vmax must be finite with vmax > vmin, got ({cf_q_vmin_arg}, {cf_q_vmax_arg})")
+        if not math.isfinite(cf_lr_mult) or cf_lr_mult <= 0.0:
+            raise ValueError(f"--cf-lr-mult must be finite and > 0, got {cf_lr_mult}")
+        if not math.isfinite(smdp_lr_mult) or smdp_lr_mult <= 0.0:
+            raise ValueError(f"--smdp-lr-mult must be finite and > 0, got {smdp_lr_mult}")
+        if raw_smdp_epochs is not None and int(raw_smdp_epochs) < 1:
+            raise ValueError(f"--smdp-epochs must be >= 1, got {raw_smdp_epochs}")
+        if smdp_minibatch_size < 8:
+            raise ValueError(f"--smdp-minibatch-size must be >= 8, got {smdp_minibatch_size}")
+        if not math.isfinite(smdp_diversity_coef) or smdp_diversity_coef < 0.0:
+            raise ValueError(f"--smdp-diversity-coef must be finite and >= 0, got {smdp_diversity_coef}")
         if not math.isfinite(pyramid_aux_coef) or pyramid_aux_coef < 0.0:
             raise ValueError(f"--pyramid-aux-coef must be finite and >= 0, got {pyramid_aux_coef}")
         if not math.isfinite(pyramid_grad_scale) or not (0.0 <= pyramid_grad_scale <= 1.0):
@@ -8276,6 +8352,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "cf_q_bins": int(getattr(agent, "cf_q_bins", cf_q_bins_arg))
                     if bool(getattr(agent, "use_macro_counterfactual", False))
                     else int(cf_q_bins_arg),
+                    "cf_q_vmin": (
+                        float(raw_cf_q_vmin)
+                        if raw_cf_q_vmin is not None
+                        else (
+                            float(getattr(agent, "cf_q_vmin", CF_Q_VMIN))
+                            if bool(getattr(agent, "use_macro_counterfactual", False))
+                            else cf_q_vmin_arg
+                        )
+                    ),
+                    "cf_q_vmax": (
+                        float(raw_cf_q_vmax)
+                        if raw_cf_q_vmax is not None
+                        else (
+                            float(getattr(agent, "cf_q_vmax", CF_Q_VMAX))
+                            if bool(getattr(agent, "use_macro_counterfactual", False))
+                            else cf_q_vmax_arg
+                        )
+                    ),
                 }
                 upg_res = upgrade_agent_checkpoint(agent, upg_target, device=device, return_report=True)
                 assert isinstance(upg_res, tuple)
@@ -8586,6 +8680,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "cf_q_bins": int(getattr(agent, "cf_q_bins", cf_q_bins_arg))
                     if bool(getattr(agent, "use_macro_counterfactual", False))
                     else int(cf_q_bins_arg),
+                    "cf_q_vmin": (
+                        float(raw_cf_q_vmin)
+                        if raw_cf_q_vmin is not None
+                        else (
+                            float(getattr(agent, "cf_q_vmin", CF_Q_VMIN))
+                            if bool(getattr(agent, "use_macro_counterfactual", False))
+                            else cf_q_vmin_arg
+                        )
+                    ),
+                    "cf_q_vmax": (
+                        float(raw_cf_q_vmax)
+                        if raw_cf_q_vmax is not None
+                        else (
+                            float(getattr(agent, "cf_q_vmax", CF_Q_VMAX))
+                            if bool(getattr(agent, "use_macro_counterfactual", False))
+                            else cf_q_vmax_arg
+                        )
+                    ),
                 }
                 upg_res = upgrade_agent_checkpoint(agent, upg_target, device=device, return_report=True)
                 assert isinstance(upg_res, tuple)
@@ -8763,6 +8875,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 cf_planner_dim=cf_planner_dim_arg,
                 cf_rollout_steps=cf_rollout_steps_arg,
                 cf_q_bins=cf_q_bins_arg,
+                cf_q_vmin=cf_q_vmin_arg,
+                cf_q_vmax=cf_q_vmax_arg,
             ).to(device)
             use_critic_macro_active, target_critic_macro_dim = _compute_critic_macro_dim(agent)
             critic = CTDECritic(
@@ -10128,6 +10242,52 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["cf_to_macro_lr_mult_resolved"] = float(cf_to_macro_lr_mult) if cf_to_macro_ids else None
         save_config["cf_epochs_resolved"] = int(cf_epochs) if use_macro_cf_active else None
         save_config["cf_minibatch_size_resolved"] = int(cf_minibatch_size) if use_macro_cf_active else None
+        unbrake_r4_aux_lr_active = (
+            bool(use_horizon_pyramid_active or use_macro_cf_active)
+            if raw_unbrake_r4_aux_lr is None
+            else bool(raw_unbrake_r4_aux_lr)
+        )
+        smdp_epochs_active = (
+            (4 if use_macro_cf_active else 1)
+            if raw_smdp_epochs is None
+            else int(raw_smdp_epochs)
+        )
+        _cf_dec_mod = getattr(agent, "macro_cf_decoders", None)
+        cf_opt_params: list[nn.Parameter] = []
+        if use_macro_cf_active:
+            _seen_cf_opt: set[int] = set()
+            if _cf_mod is not None:
+                for p in _cf_mod.parameters():
+                    pid = id(p)
+                    if pid not in cf_to_macro_ids and pid not in _seen_cf_opt:
+                        _seen_cf_opt.add(pid)
+                        cf_opt_params.append(p)
+            if _cf_dec_mod is not None:
+                for p in _cf_dec_mod.parameters():
+                    pid = id(p)
+                    if pid not in _seen_cf_opt:
+                        _seen_cf_opt.add(pid)
+                        cf_opt_params.append(p)
+        cf_opt_ids = {id(p) for p in cf_opt_params}
+        _mm_mod = getattr(agent, "macro_manager", None)
+        smdp_policy_params: list[nn.Parameter] = (
+            list(_mm_mod.policy_net.parameters())
+            if (
+                _mm_mod is not None
+                and getattr(_mm_mod, "policy_net", None) is not None
+                and (use_macro_cf_active or smdp_lr_mult != 1.0)
+            )
+            else []
+        )
+        smdp_policy_ids = {id(p) for p in smdp_policy_params}
+        save_config["unbrake_r4_aux_lr_resolved"] = bool(unbrake_r4_aux_lr_active)
+        save_config["cf_lr_mult_resolved"] = float(cf_lr_mult) if cf_opt_ids else None
+        save_config["smdp_lr_mult_resolved"] = float(smdp_lr_mult) if smdp_policy_ids else None
+        save_config["smdp_epochs_resolved"] = int(smdp_epochs_active) if use_macro_manager_active else None
+        save_config["smdp_minibatch_size_resolved"] = int(smdp_minibatch_size) if use_macro_manager_active else None
+        save_config["smdp_diversity_coef_resolved"] = float(smdp_diversity_coef) if use_macro_manager_active else None
+        save_config["cf_q_vmin_resolved"] = float(getattr(agent, "cf_q_vmin", CF_Q_VMIN)) if use_macro_cf_active else None
+        save_config["cf_q_vmax_resolved"] = float(getattr(agent, "cf_q_vmax", CF_Q_VMAX)) if use_macro_cf_active else None
         opt_groups: list[dict[str, Any]] = [
             {
                 "params": [
@@ -10139,19 +10299,35 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             {"params": [p for p in critic_params if id(p) not in arn_ids and id(p) not in hlg_ids], "lr": args.lr},
         ]
         idx_opt_aux = -1
-        has_aux_opt_group = len(aux_opt_params) > 0
+        aux_group_params = [p for p in aux_opt_params if id(p) not in cf_opt_ids]
+        has_aux_opt_group = len(aux_group_params) > 0
         if has_aux_opt_group:
             idx_opt_aux = len(opt_groups)
-            opt_groups.append({"params": aux_opt_params, "lr": args.lr})
+            opt_groups.append({"params": aux_group_params, "lr": args.lr})
         idx_opt_phys = -1
         if decouple_phys_opt and phys_params:
             idx_opt_phys = len(opt_groups)
             opt_groups.append({"params": phys_params, "lr": args.lr})
         idx_opt_r4 = -1
-        r4_opt_params = [p for p in r4_params if id(p) not in cf_to_macro_ids]
+        r4_opt_params = [
+            p for p in r4_params
+            if id(p) not in cf_to_macro_ids and id(p) not in cf_opt_ids and id(p) not in smdp_policy_ids
+        ]
         if r4_opt_params:
             idx_opt_r4 = len(opt_groups)
             opt_groups.append({"params": r4_opt_params, "lr": args.lr})
+        idx_opt_cf = -1
+        if cf_opt_params:
+            idx_opt_cf = len(opt_groups)
+            opt_groups.append(
+                {"params": cf_opt_params, "lr": min(1e-3, cf_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
+        idx_opt_smdp = -1
+        if smdp_policy_params:
+            idx_opt_smdp = len(opt_groups)
+            opt_groups.append(
+                {"params": smdp_policy_params, "lr": min(1e-3, smdp_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
         idx_opt_pyr_to_actor = -1
         if pyr_to_actor_params:
             idx_opt_pyr_to_actor = len(opt_groups)
@@ -10205,6 +10381,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("horizon_pyramid_bottleneck.to_actor must sit in exactly one optimizer group")
         if cf_to_macro_ids and (n_opt_params != n_opt_unique or not cf_to_macro_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("macro_cf_planner.to_macro must sit in exactly one optimizer group")
+        if cf_opt_ids and (n_opt_params != n_opt_unique or not cf_opt_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("macro_cf_planner/macro_cf_decoders must sit in exactly one optimizer group")
+        if smdp_policy_ids and (n_opt_params != n_opt_unique or not smdp_policy_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("macro_manager.policy_net must sit in exactly one optimizer group")
         optimizer = torch.optim.Adam(
             opt_groups,
             lr=args.lr,
@@ -14278,7 +14458,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if has_aux_opt_group and idx_opt_aux >= 0:
                 if critic_only_warmup:
                     aux_lr = 0.0
-                elif kl_adaptive_lr:
+                elif kl_adaptive_lr or unbrake_r4_aux_lr_active:
                     aux_lr = cur_lr
                 else:
                     aux_lr = agent_lr
@@ -14301,11 +14481,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 elif in_resume_upgrade_warmup:
                     upg_r4_scale = 0.1 + 0.9 * ((update - warmup_u - 1) / 9.0)
                     r4_lr_val = cur_lr * upg_r4_scale
-                elif kl_adaptive_lr:
+                elif kl_adaptive_lr or unbrake_r4_aux_lr_active:
                     r4_lr_val = cur_lr
                 else:
                     r4_lr_val = max(agent_lr, cur_lr if in_bc_actor_warmup else agent_lr)
                 optimizer.param_groups[idx_opt_r4]["lr"] = r4_lr_val
+            cf_lr_val: float | None = None
+            if idx_opt_cf >= 0:
+                cf_base_lr = 0.0 if critic_only_warmup else (
+                    cur_lr * (0.1 + 0.9 * ((update - warmup_u - 1) / 9.0))
+                    if in_resume_upgrade_warmup
+                    else (cur_lr if (kl_adaptive_lr or unbrake_r4_aux_lr_active) else (r4_lr_val if r4_lr_val is not None else cur_lr))
+                )
+                cf_lr_val = min(1e-3, cf_lr_mult * cf_base_lr)
+                optimizer.param_groups[idx_opt_cf]["lr"] = cf_lr_val
+            smdp_lr_val: float | None = None
+            if idx_opt_smdp >= 0:
+                smdp_base_lr = 0.0 if critic_only_warmup else (
+                    cur_lr * (0.1 + 0.9 * ((update - warmup_u - 1) / 9.0))
+                    if in_resume_upgrade_warmup
+                    else (cur_lr if (kl_adaptive_lr or unbrake_r4_aux_lr_active) else (r4_lr_val if r4_lr_val is not None else cur_lr))
+                )
+                smdp_lr_val = min(1e-3, smdp_lr_mult * smdp_base_lr)
+                optimizer.param_groups[idx_opt_smdp]["lr"] = smdp_lr_val
             if idx_opt_pyr_to_actor >= 0:
                 # KL-braked via agent_lr (zero during critic_only_warmup, ramped on upgrade warmup).
                 optimizer.param_groups[idx_opt_pyr_to_actor]["lr"] = min(1e-3, pyr_to_actor_lr_mult * agent_lr)
@@ -18045,33 +18243,130 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     and getattr(agent, "macro_cf_decoders", None) is not None
                     and cf_aux_coef > 0.0
                 )
-                smdp_loss, smdp_stats = gpu_macro_buffer.compute_smdp_ppo_loss(
-                    active_smdp_mgr,
-                    device,
-                    macro_mingru=smdp_macro_mingru,
-                    macro_mingru_grad_scale=macro_mingru_grad_scale,
-                    cf_planner=active_cf_planner if use_macro_cf_active else None,
-                    cf_grad_scale=cf_grad_scale,
-                    clip_eps=float(args.clip_coef),
-                    vtrace_c=1.0,
-                    ent_coef=max(float(ent_coef), 0.005),
-                    diversity_coef=0.0,
-                    min_batch_size=4,
-                    clear=(not run_cf_aux),
-                )
-                if smdp_stats["n_macro_steps"] > 0.0:
-                    smdp_total = pg_scale_t * float(smdp_ppo_coef_active) * smdp_loss
-                    optimizer.zero_grad(set_to_none=True)
-                    if scaler.is_enabled():
-                        scaler.scale(smdp_total).backward()
-                        scaler.unscale_(optimizer)
-                        clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
-                        scaler.step(optimizer)
-                        scaler.update()
+                if smdp_epochs_active <= 1:
+                    smdp_loss, smdp_stats = gpu_macro_buffer.compute_smdp_ppo_loss(
+                        active_smdp_mgr,
+                        device,
+                        macro_mingru=smdp_macro_mingru,
+                        macro_mingru_grad_scale=macro_mingru_grad_scale,
+                        cf_planner=active_cf_planner if use_macro_cf_active else None,
+                        cf_grad_scale=cf_grad_scale,
+                        clip_eps=float(args.clip_coef),
+                        vtrace_c=1.0,
+                        ent_coef=max(float(ent_coef), 0.005),
+                        diversity_coef=smdp_diversity_coef,
+                        min_batch_size=4,
+                        clear=(not run_cf_aux),
+                    )
+                    if smdp_stats["n_macro_steps"] > 0.0:
+                        smdp_total = pg_scale_t * float(smdp_ppo_coef_active) * smdp_loss
+                        optimizer.zero_grad(set_to_none=True)
+                        if scaler.is_enabled():
+                            scaler.scale(smdp_total).backward()
+                            scaler.unscale_(optimizer)
+                            clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                            scaler.step(optimizer)
+                            scaler.update()
+                        else:
+                            smdp_total.backward()
+                            clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                            optimizer.step()
+                        smdp_stats["smdp_steps"] = 1.0
                     else:
-                        smdp_total.backward()
-                        clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
-                        optimizer.step()
+                        smdp_stats["smdp_steps"] = 0.0
+                else:
+                    n_smdp, adv_full, adv_std_full = gpu_macro_buffer.compute_smdp_advantages(
+                        device, min_batch_size=4
+                    )
+                    if adv_full is None or n_smdp < 4:
+                        smdp_stats = {
+                            "n_macro_steps": 0.0,
+                            "macro_ent": 0.0,
+                            "macro_pg_loss": 0.0,
+                            "macro_marg_ent": 0.0,
+                            "macro_eff_regions": 0.0,
+                            "macro_active_regions": 0.0,
+                            "macro_adv_std": 0.0,
+                            "macro_approx_kl": 0.0,
+                            "smdp_steps": 0.0,
+                        }
+                        # Match single-epoch early-return: keep <4 decisions buffered until next update.
+                    else:
+                        n_smdp_mb = (
+                            1
+                            if n_smdp < 32
+                            else min(8, max(1, math.ceil(n_smdp / smdp_minibatch_size)), n_smdp // 16)
+                        )
+                        smdp_steps_taken = 0
+                        smdp_seen = 0.0
+                        smdp_wsum: dict[str, float] = {}
+                        last_ep_kl = 0.0
+                        for _smdp_ep in range(smdp_epochs_active):
+                            smdp_perm = torch.randperm(n_smdp, device=device)
+                            ep_kl_wsum = 0.0
+                            ep_kl_seen = 0.0
+                            for mb_idx in torch.tensor_split(smdp_perm, n_smdp_mb):
+                                mb_n = int(mb_idx.numel())
+                                if mb_n == 0:
+                                    continue
+                                mb_loss, mb_stats = gpu_macro_buffer.compute_smdp_ppo_loss(
+                                    active_smdp_mgr,
+                                    device,
+                                    macro_mingru=smdp_macro_mingru,
+                                    macro_mingru_grad_scale=macro_mingru_grad_scale,
+                                    cf_planner=active_cf_planner if use_macro_cf_active else None,
+                                    cf_grad_scale=cf_grad_scale,
+                                    clip_eps=float(args.clip_coef),
+                                    vtrace_c=1.0,
+                                    ent_coef=max(float(ent_coef), 0.005),
+                                    diversity_coef=smdp_diversity_coef,
+                                    min_batch_size=4,
+                                    indices=mb_idx,
+                                    adv_precomputed=adv_full,
+                                    use_ppo_clip=True,
+                                    clear=False,
+                                )
+                                smdp_total = pg_scale_t * float(smdp_ppo_coef_active) * mb_loss
+                                optimizer.zero_grad(set_to_none=True)
+                                if scaler.is_enabled():
+                                    scaler.scale(smdp_total).backward()
+                                    scaler.unscale_(optimizer)
+                                    clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                                    scaler.step(optimizer)
+                                    scaler.update()
+                                else:
+                                    smdp_total.backward()
+                                    clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                                    optimizer.step()
+                                smdp_steps_taken += 1
+                                smdp_seen += float(mb_n)
+                                ep_kl_seen += float(mb_n)
+                                ep_kl_wsum += float(mb_stats["macro_approx_kl"]) * float(mb_n)
+                                for sk in (
+                                    "macro_ent",
+                                    "macro_pg_loss",
+                                    "macro_marg_ent",
+                                    "macro_eff_regions",
+                                    "macro_active_regions",
+                                ):
+                                    smdp_wsum[sk] = smdp_wsum.get(sk, 0.0) + float(mb_stats[sk]) * float(mb_n)
+                            last_ep_kl = ep_kl_wsum / max(ep_kl_seen, 1.0)
+                            if last_ep_kl > 0.05:
+                                break
+                        denom_s = max(smdp_seen, 1.0)
+                        smdp_stats = {
+                            "n_macro_steps": float(n_smdp),
+                            "macro_ent": smdp_wsum.get("macro_ent", 0.0) / denom_s,
+                            "macro_pg_loss": smdp_wsum.get("macro_pg_loss", 0.0) / denom_s,
+                            "macro_marg_ent": smdp_wsum.get("macro_marg_ent", 0.0) / denom_s,
+                            "macro_eff_regions": smdp_wsum.get("macro_eff_regions", 0.0) / denom_s,
+                            "macro_active_regions": smdp_wsum.get("macro_active_regions", 0.0) / denom_s,
+                            "macro_adv_std": float(adv_std_full),
+                            "macro_approx_kl": float(last_ep_kl),
+                            "smdp_steps": float(smdp_steps_taken),
+                        }
+                        if not run_cf_aux:
+                            gpu_macro_buffer.clear_completed()
                 if run_cf_aux and smdp_stats["n_macro_steps"] > 0.0:
                     cf_batch = gpu_macro_buffer.sample_counterfactual_batch(device, clear=True)
                     if cf_batch is not None and agent.macro_cf_decoders is not None and agent.macro_cf_planner is not None:
@@ -18830,19 +19125,30 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     record["dpo_margin"] = round(float(m_dpo_margin_sum / dpo_count), 5)
                     record["dpo_pref_acc"] = round(float(m_dpo_pref_sum / dpo_count), 4)
             if smdp_active:
+                has_ms = smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0
                 record["macro_n_steps"] = (
                     int(smdp_stats["n_macro_steps"]) if smdp_stats is not None else 0
                 )
                 record["macro_ent"] = (
-                    round(float(smdp_stats["macro_ent"]), 4)
-                    if (smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0)
-                    else None
+                    round(float(smdp_stats["macro_ent"]), 4) if has_ms else None
                 )
                 record["macro_pg_loss"] = (
-                    round(float(smdp_stats["macro_pg_loss"]), 5)
-                    if (smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0)
-                    else None
+                    round(float(smdp_stats["macro_pg_loss"]), 5) if has_ms else None
                 )
+                record["macro_approx_kl"] = (
+                    round(float(smdp_stats.get("macro_approx_kl", 0.0)), 5) if has_ms else None
+                )
+                record["macro_adv_std"] = (
+                    round(float(smdp_stats.get("macro_adv_std", 0.0)), 5) if has_ms else None
+                )
+                record["macro_eff_regions"] = (
+                    round(float(smdp_stats.get("macro_eff_regions", 0.0)), 4) if has_ms else None
+                )
+                record["smdp_steps"] = (
+                    int(smdp_stats.get("smdp_steps", 0.0)) if smdp_stats is not None else 0
+                )
+                record["smdp_lr"] = smdp_lr_val
+                record["cf_lr"] = cf_lr_val
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
             if life_value_deaths_t is not None:

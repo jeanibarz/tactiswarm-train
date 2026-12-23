@@ -169,6 +169,8 @@ from src.gpu_lock import gpu_lock
 from src.horizon_pyramid import (
     CF_LATENT_DIM,
     CF_Q_BINS,
+    CF_Q_VMAX,
+    CF_Q_VMIN,
     PYRAMID_GRID_SIZE,
     PYRAMID_LATENT_DIM,
     horizon_pyramid_bottleneck_param_count,
@@ -7633,6 +7635,11 @@ def critic_eval(
             last_alive_h: torch.Tensor | None = None
             last_alive_self: torch.Tensor | None = None
             last_alive_z_social: torch.Tensor | None = None
+            last_alive_macro_ctx: torch.Tensor | None = None
+            critic_macro_dim = int(getattr(critic, "macro_ctx_dim", 0))
+            agent_use_mm = bool(getattr(agent, "use_macro_mingru", False))
+            agent_use_mgr = bool(getattr(agent, "use_macro_manager", False))
+            agent_macro_dim = int(getattr(agent, "macro_dim", 0))
 
             preds_list: list[np.ndarray] = []
             rews_list: list[np.ndarray] = []
@@ -7712,6 +7719,32 @@ def critic_eval(
                     last_alive_self = torch.where(al_m, so_now, last_alive_self)
                     last_alive_z_social = torch.where(al_m, z_soc_now, last_alive_z_social)
 
+                if critic_macro_dim > 0:
+                    m_parts: list[torch.Tensor] = []
+                    if agent_use_mm:
+                        zm_raw = out.get("z_macro")
+                        m_parts.append(
+                            zm_raw.detach().float().view(n_ep, ts, -1)
+                            if zm_raw is not None
+                            else torch.zeros((n_ep, ts, agent_macro_dim), dtype=torch.float32, device=device)
+                        )
+                    if agent_use_mgr:
+                        mo_raw = out.get("macro_option")
+                        m_parts.append(
+                            F.one_hot(mo_raw.long().clamp(0, MACRO_NUM_OPTIONS - 1), MACRO_NUM_OPTIONS)
+                            .to(torch.float32)
+                            .view(n_ep, ts, MACRO_NUM_OPTIONS)
+                            if mo_raw is not None
+                            else torch.zeros((n_ep, ts, MACRO_NUM_OPTIONS), dtype=torch.float32, device=device)
+                        )
+                    if m_parts:
+                        mc_now = m_parts[0] if len(m_parts) == 1 else torch.cat(m_parts, dim=-1)
+                        if mc_now.shape[-1] == critic_macro_dim:
+                            if last_alive_macro_ctx is None:
+                                last_alive_macro_ctx = mc_now.clone()
+                            else:
+                                last_alive_macro_ctx = torch.where(al_m, mc_now, last_alive_macro_ctx)
+
                 gs_t = torch.from_numpy(np.ascontiguousarray(obs.global_state)).to(device).unsqueeze(1).expand(n_ep, ts, -1)
                 rc_t = rc.view(n_ep, ts, -1)
                 cm_t = (
@@ -7735,6 +7768,7 @@ def critic_eval(
                         if (bool(getattr(critic, "armed_relative_nav", False)) and nav_t is not None)
                         else None
                     ),
+                    macro_ctx=last_alive_macro_ctx,
                 ).float()
 
                 om, oa, os_ = opp.act_batch(obs, team=opp_team, team_size=ts)
@@ -11809,6 +11843,8 @@ def nano_audit(
             "strip_cf_decoders": bool(getattr(cpu_agent, "strip_cf_decoders", False)),
             "cf_planner_dim": int(getattr(cpu_agent, "cf_planner_dim", CF_LATENT_DIM)),
             "cf_q_bins": int(getattr(cpu_agent, "cf_q_bins", CF_Q_BINS)),
+            "cf_q_vmin": float(getattr(cpu_agent, "cf_q_vmin", CF_Q_VMIN)),
+            "cf_q_vmax": float(getattr(cpu_agent, "cf_q_vmax", CF_Q_VMAX)),
             "voice_film_active_bench": bool(vf is not None),
             # CT-4 stems timed inside ``act`` (synthetic sensor tensors), and the pixel stagger.
             "audio_stem_timed": bool(audio_obs is not None),

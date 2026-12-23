@@ -114,6 +114,8 @@ from src.macro import (
 from src.horizon_pyramid import (
     CF_LATENT_DIM,
     CF_Q_BINS,
+    CF_Q_VMAX,
+    CF_Q_VMIN,
     CF_ROLLOUT_STEPS,
     CounterfactualMacroDecoders,
     CounterfactualMacroPlanner,
@@ -2420,6 +2422,8 @@ class TactiSwarmAgent(nn.Module):
         cf_planner_dim: int = CF_LATENT_DIM,
         cf_rollout_steps: int = CF_ROLLOUT_STEPS,
         cf_q_bins: int = CF_Q_BINS,
+        cf_q_vmin: float | None = None,
+        cf_q_vmax: float | None = None,
         strip_cf_decoders: bool = False,
     ) -> None:
         super().__init__()
@@ -2523,10 +2527,22 @@ class TactiSwarmAgent(nn.Module):
             raise ValueError(f"cf_rollout_steps must be in [2, 4], got {cf_rollout_steps}")
         if int(cf_q_bins) < 3:
             raise ValueError(f"cf_q_bins must be >= 3, got {cf_q_bins}")
+        if (cf_q_vmin is None) != (cf_q_vmax is None):
+            raise ValueError("cf_q_vmin and cf_q_vmax must both be provided or both omitted")
+        resolved_cf_q_vmin = float(CF_Q_VMIN if cf_q_vmin is None else cf_q_vmin)
+        resolved_cf_q_vmax = float(CF_Q_VMAX if cf_q_vmax is None else cf_q_vmax)
+        if not (math.isfinite(resolved_cf_q_vmin) and math.isfinite(resolved_cf_q_vmax)):
+            raise ValueError(f"cf_q_vmin/cf_q_vmax must be finite, got ({resolved_cf_q_vmin}, {resolved_cf_q_vmax})")
+        if resolved_cf_q_vmax <= resolved_cf_q_vmin:
+            raise ValueError(
+                f"cf_q_vmax ({resolved_cf_q_vmax}) must exceed cf_q_vmin ({resolved_cf_q_vmin})"
+            )
         self.use_macro_counterfactual = bool(use_macro_counterfactual)
         self.cf_planner_dim = int(cf_planner_dim)
         self.cf_rollout_steps = int(cf_rollout_steps)
         self.cf_q_bins = int(cf_q_bins)
+        self.cf_q_vmin = resolved_cf_q_vmin
+        self.cf_q_vmax = resolved_cf_q_vmax
         self.strip_cf_decoders = bool(strip_cf_decoders)
         # Whether the env this agent plays in runs TS_RULE_DYNAMIC_MOVEMENT (bit 24). No observation carries
         # that bit (``rule_card`` encodes bits 0..7 only), so whoever builds the env sets it here; every stance
@@ -2923,6 +2939,8 @@ class TactiSwarmAgent(nn.Module):
                 planner_dim=self.cf_planner_dim,
                 num_options=MACRO_NUM_OPTIONS,
                 q_bins=self.cf_q_bins,
+                q_vmin=self.cf_q_vmin,
+                q_vmax=self.cf_q_vmax,
                 rollout_steps=self.cf_rollout_steps,
                 use_to_macro=self.use_macro_manager,
             )
@@ -5271,6 +5289,8 @@ class TactiSwarmAgent(nn.Module):
             "cf_planner_dim": int(self.cf_planner_dim),
             "cf_rollout_steps": int(self.cf_rollout_steps),
             "cf_q_bins": int(self.cf_q_bins),
+            "cf_q_vmin": float(self.cf_q_vmin),
+            "cf_q_vmax": float(self.cf_q_vmax),
             "strip_cf_decoders": bool(self.strip_cf_decoders),
         }
 
@@ -6188,6 +6208,8 @@ def upgrade_agent_checkpoint(
     if dst_cfg["use_pixel_stem"]:
         dst_cfg["use_visual_cross_attn"] = True
     dst_cfg["clock_ratio"] = float(dst_cfg["clock_ratio"])
+    dst_cfg["cf_q_vmin"] = float(dst_cfg["cf_q_vmin"])
+    dst_cfg["cf_q_vmax"] = float(dst_cfg["cf_q_vmax"])
 
     if bool(src_cfg["use_world_core"]) != bool(dst_cfg["use_world_core"]):
         raise ValueError(
@@ -6335,6 +6357,12 @@ def upgrade_agent_checkpoint(
     if src_cfg["use_macro_counterfactual"] and dst_cfg["use_macro_counterfactual"]:
         for ck in ("cf_planner_dim", "cf_rollout_steps", "cf_q_bins"):
             if dst_cfg[ck] != src_cfg[ck]:
+                raise ValueError(
+                    f"Cannot change {ck} on an agent with existing macro_cf_planner weights "
+                    f"(src={src_cfg[ck]}, target={dst_cfg[ck]})"
+                )
+        for ck in ("cf_q_vmin", "cf_q_vmax"):
+            if abs(float(dst_cfg[ck]) - float(src_cfg[ck])) > 1e-6:
                 raise ValueError(
                     f"Cannot change {ck} on an agent with existing macro_cf_planner weights "
                     f"(src={src_cfg[ck]}, target={dst_cfg[ck]})"
@@ -6917,6 +6945,8 @@ def build_agent_from_payload(
         "cf_planner_dim",
         "cf_rollout_steps",
         "cf_q_bins",
+        "cf_q_vmin",
+        "cf_q_vmax",
         "strip_cf_decoders",
     }
     filtered = {k: v for k, v in cfg.items() if k in valid_keys}

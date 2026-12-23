@@ -1325,6 +1325,32 @@ class GPUEpisodeMacroBuffer:
             self.clear_completed()
         return batch
 
+    @torch.no_grad()
+    def compute_smdp_advantages(
+        self,
+        device: torch.device | str | None = None,
+        *,
+        min_batch_size: int = 4,
+    ) -> tuple[int, torch.Tensor | None, float]:
+        """Compute global z-scored advantages across all completed SMDP decisions without clearing."""
+        dev = self.device if device is None else torch.device(device)
+        n_comp = int(self.comp_count.item())
+        if n_comp < max(2, int(min_batch_size)):
+            return n_comp, None, 0.0
+        idx = (
+            self.comp_write_ptr - n_comp + torch.arange(n_comp, dtype=torch.long, device=self.device)
+        ) % self.completed_cap
+        val_base = self.comp_value_base.index_select(0, idx).to(dev)
+        rets = self.comp_return.index_select(0, idx).to(dev)
+        raw_adv = rets - val_base
+        adv_std = raw_adv.std(unbiased=False)
+        adv = torch.where(
+            adv_std > 1e-4,
+            (raw_adv - raw_adv.mean()) / adv_std.clamp_min(1e-4),
+            torch.zeros_like(raw_adv),
+        )
+        return n_comp, adv, float(adv_std.detach().item())
+
     def compute_smdp_ppo_loss(
         self,
         manager: nn.Module,
@@ -1340,6 +1366,9 @@ class GPUEpisodeMacroBuffer:
         diversity_coef: float = 0.0,
         min_eff_regions: float = 4.0,
         min_batch_size: int = 4,
+        indices: torch.Tensor | None = None,
+        adv_precomputed: torch.Tensor | None = None,
+        use_ppo_clip: bool = False,
         clear: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute PPO-clipped + V-trace-guarded SMDP loss with critic baseline & optional diversity hinge."""
@@ -1355,27 +1384,49 @@ class GPUEpisodeMacroBuffer:
                 "macro_eff_regions": 0.0,
                 "macro_active_regions": 0.0,
                 "macro_adv_std": 0.0,
+                "macro_approx_kl": 0.0,
             }
 
         idx = (
             self.comp_write_ptr - n_comp + torch.arange(n_comp, dtype=torch.long, device=self.device)
         ) % self.completed_cap
+        if indices is not None:
+            sel_local = indices.to(device=self.device, dtype=torch.long)
+            if sel_local.numel() == 0:
+                return torch.zeros((), device=dev), {
+                    "n_macro_steps": 0.0,
+                    "macro_ent": 0.0,
+                    "macro_pg_loss": 0.0,
+                    "macro_marg_ent": 0.0,
+                    "macro_eff_regions": 0.0,
+                    "macro_active_regions": 0.0,
+                    "macro_adv_std": 0.0,
+                    "macro_approx_kl": 0.0,
+                }
+            idx_sel = idx.index_select(0, sel_local)
+        else:
+            sel_local = None
+            idx_sel = idx
 
-        feats = self.comp_feat.index_select(0, idx).to(dev)
-        actions = self.comp_action.index_select(0, idx).to(dev)
-        is_red = self.comp_is_red.index_select(0, idx).to(dev)
-        valid_mask = self.comp_valid_mask.index_select(0, idx).to(dev)
-        old_lp = self.comp_old_logp.index_select(0, idx).to(dev)
-        val_base = self.comp_value_base.index_select(0, idx).to(dev)
-        rets = self.comp_return.index_select(0, idx).to(dev)
+        feats = self.comp_feat.index_select(0, idx_sel).to(dev)
+        actions = self.comp_action.index_select(0, idx_sel).to(dev)
+        is_red = self.comp_is_red.index_select(0, idx_sel).to(dev)
+        valid_mask = self.comp_valid_mask.index_select(0, idx_sel).to(dev)
+        old_lp = self.comp_old_logp.index_select(0, idx_sel).to(dev)
+        val_base = self.comp_value_base.index_select(0, idx_sel).to(dev)
+        rets = self.comp_return.index_select(0, idx_sel).to(dev)
 
         raw_adv = rets - val_base
         adv_std = raw_adv.std(unbiased=False)
-        adv = torch.where(
-            adv_std > 1e-4,
-            (raw_adv - raw_adv.mean()) / adv_std.clamp_min(1e-4),
-            torch.zeros_like(raw_adv),
-        )
+        if adv_precomputed is not None:
+            adv_src = adv_precomputed.to(dev)
+            adv = adv_src.index_select(0, sel_local.to(dev)) if sel_local is not None else adv_src
+        else:
+            adv = torch.where(
+                adv_std > 1e-4,
+                (raw_adv - raw_adv.mean()) / adv_std.clamp_min(1e-4),
+                torch.zeros_like(raw_adv),
+            )
 
         # Optional bounded PPO gradient flow into macro_mingru without keeping 700-tick rollout graphs
         gs = float(macro_mingru_grad_scale)
@@ -1386,8 +1437,8 @@ class GPUEpisodeMacroBuffer:
             and self.comp_h_det is not None
             and self.comp_h_macro_prev is not None
         ):
-            h_det = self.comp_h_det.index_select(0, idx).to(dev)
-            h_macro_prev = self.comp_h_macro_prev.index_select(0, idx).to(dev)
+            h_det = self.comp_h_det.index_select(0, idx_sel).to(dev)
+            h_macro_prev = self.comp_h_macro_prev.index_select(0, idx_sel).to(dev)
             z_macro_live, _ = macro_mingru.step(h_det, h_macro_prev)
             z_live_f = z_macro_live.float()
             z_macro_in = z_live_f * gs + z_live_f.detach() * (1.0 - gs)
@@ -1406,7 +1457,7 @@ class GPUEpisodeMacroBuffer:
             and self.comp_cf_in is not None
             and self.cf_in_dim > 0
         ):
-            cf_in_b = self.comp_cf_in.index_select(0, idx).to(dev)
+            cf_in_b = self.comp_cf_in.index_select(0, idx_sel).to(dev)
             # Detach cf_summary before to_macro so SMDP policy gradients train to_macro
             # without pulling HL-Gauss calibrated Q^M_dist / win_gemm / M off calibration.
             # grad_scale=1.0 because cf_in is detached and detach_summary=True blocks PG
@@ -1426,24 +1477,30 @@ class GPUEpisodeMacroBuffer:
         eff_regions = marg_ent.exp()
         active_regions = (marg_p > 0.02).to(torch.float32).sum()
 
-        ratio = (new_lp - old_lp).clamp(-10.0, 10.0).exp()
-        rho_bar = ratio.detach().clamp(max=float(vtrace_c))
+        log_ratio = (new_lp - old_lp).clamp(-10.0, 10.0)
+        ratio = log_ratio.exp()
+        approx_kl = ((ratio - 1.0) - log_ratio).mean()
         surr1 = ratio * adv
         surr2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
-        pg_loss = -(torch.minimum(surr1, surr2) * (rho_bar / ratio.detach().clamp_min(1e-6))).mean()
+        if use_ppo_clip:
+            pg_loss = -torch.minimum(surr1, surr2).mean()
+        else:
+            rho_bar = ratio.detach().clamp(max=float(vtrace_c))
+            pg_loss = -(torch.minimum(surr1, surr2) * (rho_bar / ratio.detach().clamp_min(1e-6))).mean()
         loss = pg_loss - float(ent_coef) * entropy
         if float(diversity_coef) > 0.0:
             target_h = math.log(max(2.5, float(min_eff_regions)))
             loss = loss + float(diversity_coef) * F.relu(target_h - marg_ent).pow(2)
 
         stats = {
-            "n_macro_steps": float(n_comp),
+            "n_macro_steps": float(idx_sel.numel()),
             "macro_ent": float(entropy.detach().item()),
             "macro_pg_loss": float(pg_loss.detach().item()),
             "macro_marg_ent": float(marg_ent.detach().item()),
             "macro_eff_regions": float(eff_regions.detach().item()),
             "macro_active_regions": float(active_regions.detach().item()),
             "macro_adv_std": float(adv_std.detach().item()),
+            "macro_approx_kl": float(approx_kl.detach().item()),
         }
         if clear:
             self.clear_completed()
