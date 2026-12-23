@@ -2136,6 +2136,7 @@ _SLEW_BLUR_MAX_CUT = 0.65
 _SMOKE_INTERIOR_VIS_RANGE = 2.5
 _BLIND_VIS_RANGE = 3.0
 _BLIND_RECOVER_TICKS = 12.0
+_BLIND_RECOVER_MAX_VR = 26.0
 _ROLE_FOV_BONUS = (0.0, 0.0, 20.0)
 
 
@@ -2145,10 +2146,11 @@ def _blind_vision_range(blind_ticks: float, base_vr: float, rule_flags: int = 0)
         return float(base_vr)
     if (int(rule_flags) & int(RULE_LEGACY_FLASH)) != 0 or blind_ticks >= _BLIND_RECOVER_TICKS:
         return _BLIND_VIS_RANGE
-    if base_vr <= _BLIND_VIS_RANGE:
-        return float(base_vr)
+    cap_vr = min(float(base_vr), _BLIND_RECOVER_MAX_VR)
+    if cap_vr <= _BLIND_VIS_RANGE:
+        return cap_vr
     t = (_BLIND_RECOVER_TICKS - blind_ticks) / _BLIND_RECOVER_TICKS
-    return _BLIND_VIS_RANGE + (float(base_vr) - _BLIND_VIS_RANGE) * (t * t)
+    return _BLIND_VIS_RANGE + (cap_vr - _BLIND_VIS_RANGE) * (t * t)
 
 
 def _agent_eff_vision_range(

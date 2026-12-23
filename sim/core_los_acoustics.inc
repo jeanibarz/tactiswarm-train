@@ -941,6 +941,10 @@ TS_HD static inline float ts_target_spot_range(
     return eff_vr;
 }
 
+/* Pre-Era-5 tactical sight ceiling for quadratic flash recovery so lifting open-air vision_range
+ * to TS_DEFAULT_VISION_RANGE (200 m) does not make flashes clear to 52-168 m inside the last 0.60 s. */
+#define TS_BLIND_RECOVER_MAX_VR 26.0f
+
 /* Quadratic blind vision recovery over the final 12 ticks (0.60 s) when realistic flash is active. */
 TS_HD static inline float ts_blind_vision_range(const TSEnv *env, const TSAgent *a) {
     if (a->blind_ticks == 0u) return env->spec.vision_range;
@@ -949,6 +953,7 @@ TS_HD static inline float ts_blind_vision_range(const TSEnv *env, const TSAgent 
     }
     float t = (float)(TS_BLIND_RECOVER_TICKS - a->blind_ticks) * (1.0f / (float)TS_BLIND_RECOVER_TICKS);
     float base_vr = env->spec.vision_range;
+    if (base_vr > TS_BLIND_RECOVER_MAX_VR) base_vr = TS_BLIND_RECOVER_MAX_VR;
     if (base_vr <= TS_BLIND_VISION_RANGE) return base_vr;
     return TS_BLIND_VISION_RANGE + (base_vr - TS_BLIND_VISION_RANGE) * (t * t);
 }
