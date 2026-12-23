@@ -4066,92 +4066,98 @@ class TactiSwarmAgent(nn.Module):
                 and not torch.compiler.is_compiling()
             ):
                 sm_mod = self.spatial_mem
-                g_sz = sm_mod.grid_size
-                d_md = sm_mod.mem_dim
-                so_np = self_obs.numpy() if self_obs.dtype == torch.float32 else self_obs.float().numpy()
-                prev_np = prev_sm.numpy() if prev_sm.dtype == torch.float32 else prev_sm.float().numpy()
-                wn_out = sm_mod.write_net(h_t).float().numpy()
-                d_logit_np = sm_mod.decay_logit.detach().float().numpy()
-                gamma_np = (1.0 / (1.0 + np.exp(-np.clip(d_logit_np, -80.0, 80.0)))).astype(np.float32)
-                if rho_sm != 1.0:
-                    gamma_np = np.power(gamma_np, np.float32(rho_sm)).astype(np.float32)
-                dims_np = _normalize_env_dims_np(env_dims, (bsz,))
-                from src.macro import _get_c99_fast_lib
-                _c99_lib = _get_c99_fast_lib()
-                if (
-                    dims_np is not None
-                    and _c99_lib is not None
-                    and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu_scaled")
-                ):
-                    import ctypes
-                    prev_c = np.ascontiguousarray(prev_np, dtype=np.float32)
-                    wn_c = np.ascontiguousarray(wn_out, dtype=np.float32)
-                    g_c = np.ascontiguousarray(gamma_np, dtype=np.float32)
-                    so_c = np.ascontiguousarray(so_np, dtype=np.float32)
-                    dims_c = np.ascontiguousarray(dims_np, dtype=np.float32)
-                    out_sm = np.empty_like(prev_c)
-                    _c99_lib.ts_spatial_mem_step_write_cpu_scaled(
-                        prev_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        wn_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        int(so_c.shape[1]),
-                        int(bsz),
-                        int(g_sz),
-                        int(d_md),
-                        float(rho_sm),
-                        out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        dims_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    )
-                    next_h_spatial_mem = torch.from_numpy(out_sm)
-                elif (
-                    dims_np is None
-                    and _c99_lib is not None
-                    and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu")
-                ):
-                    import ctypes
-                    prev_c = np.ascontiguousarray(prev_np, dtype=np.float32)
-                    wn_c = np.ascontiguousarray(wn_out, dtype=np.float32)
-                    g_c = np.ascontiguousarray(gamma_np, dtype=np.float32)
-                    so_c = np.ascontiguousarray(so_np, dtype=np.float32)
-                    out_sm = np.empty_like(prev_c)
-                    _c99_lib.ts_spatial_mem_step_write_cpu(
-                        prev_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        wn_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        int(so_c.shape[1]),
-                        int(bsz),
-                        int(g_sz),
-                        int(d_md),
-                        float(rho_sm),
-                        out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    )
-                    next_h_spatial_mem = torch.from_numpy(out_sm)
+                fast_sm = sm_mod.step_write_fast_cpu(
+                    h_t, self_obs, prev_sm, clock_ratio=rho_sm, env_dims=env_dims
+                )
+                if fast_sm is not None:
+                    next_h_spatial_mem = fast_sm
                 else:
-                    g_logit = wn_out[:, :d_md]
-                    v_raw = wn_out[:, d_md:]
-                    g_t = (1.0 / (1.0 + np.exp(-np.clip(g_logit, -80.0, 80.0)))).astype(np.float32)
+                    g_sz = sm_mod.grid_size
+                    d_md = sm_mod.mem_dim
+                    so_np = self_obs.numpy() if self_obs.dtype == torch.float32 else self_obs.float().numpy()
+                    prev_np = prev_sm.numpy() if prev_sm.dtype == torch.float32 else prev_sm.float().numpy()
+                    wn_out = sm_mod.write_net(h_t).float().numpy()
+                    d_logit_np = sm_mod.decay_logit.detach().float().numpy()
+                    gamma_np = (1.0 / (1.0 + np.exp(-np.clip(d_logit_np, -80.0, 80.0)))).astype(np.float32)
                     if rho_sm != 1.0:
-                        g_t = (-np.expm1(np.float32(rho_sm) * np.log1p(-np.clip(g_t, 0.0, 1.0 - 1e-7)))).astype(np.float32)
-                    v_t = np.tanh(v_raw).astype(np.float32)
-
-                    if dims_np is not None:
-                        scale_pg = np.float32(OBS_POS_SCALE * g_sz)
-                        ex = np.clip(np.floor((so_np[:, 0] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
-                        ey = np.clip(np.floor((so_np[:, 1] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                        gamma_np = np.power(gamma_np, np.float32(rho_sm)).astype(np.float32)
+                    dims_np = _normalize_env_dims_np(env_dims, (bsz,))
+                    from src.macro import _get_c99_fast_lib
+                    _c99_lib = _get_c99_fast_lib()
+                    if (
+                        dims_np is not None
+                        and _c99_lib is not None
+                        and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu_scaled")
+                    ):
+                        import ctypes
+                        prev_c = np.ascontiguousarray(prev_np, dtype=np.float32)
+                        wn_c = np.ascontiguousarray(wn_out, dtype=np.float32)
+                        g_c = np.ascontiguousarray(gamma_np, dtype=np.float32)
+                        so_c = np.ascontiguousarray(so_np, dtype=np.float32)
+                        dims_c = np.ascontiguousarray(dims_np, dtype=np.float32)
+                        out_sm = np.empty_like(prev_c)
+                        _c99_lib.ts_spatial_mem_step_write_cpu_scaled(
+                            prev_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            wn_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            int(so_c.shape[1]),
+                            int(bsz),
+                            int(g_sz),
+                            int(d_md),
+                            float(rho_sm),
+                            out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            dims_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        )
+                        next_h_spatial_mem = torch.from_numpy(out_sm)
+                    elif (
+                        dims_np is None
+                        and _c99_lib is not None
+                        and hasattr(_c99_lib, "ts_spatial_mem_step_write_cpu")
+                    ):
+                        import ctypes
+                        prev_c = np.ascontiguousarray(prev_np, dtype=np.float32)
+                        wn_c = np.ascontiguousarray(wn_out, dtype=np.float32)
+                        g_c = np.ascontiguousarray(gamma_np, dtype=np.float32)
+                        so_c = np.ascontiguousarray(so_np, dtype=np.float32)
+                        out_sm = np.empty_like(prev_c)
+                        _c99_lib.ts_spatial_mem_step_write_cpu(
+                            prev_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            wn_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            g_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            int(so_c.shape[1]),
+                            int(bsz),
+                            int(g_sz),
+                            int(d_md),
+                            float(rho_sm),
+                            out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        )
+                        next_h_spatial_mem = torch.from_numpy(out_sm)
                     else:
-                        ex = np.clip(np.floor(so_np[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
-                        ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
-                    c_t = ey * g_sz + ex
-                    alive_np = so_np[:, 8] > np.float32(0.5)
+                        g_logit = wn_out[:, :d_md]
+                        v_raw = wn_out[:, d_md:]
+                        g_t = (1.0 / (1.0 + np.exp(-np.clip(g_logit, -80.0, 80.0)))).astype(np.float32)
+                        if rho_sm != 1.0:
+                            g_t = (-np.expm1(np.float32(rho_sm) * np.log1p(-np.clip(g_t, 0.0, 1.0 - 1e-7)))).astype(np.float32)
+                        v_t = np.tanh(v_raw).astype(np.float32)
 
-                    out_sm = prev_np * gamma_np[None, None, :]
-                    b_ar = np.arange(bsz, dtype=np.int64)
-                    out_sm[b_ar, c_t, :] = (np.float32(1.0) - g_t) * prev_np[b_ar, c_t, :] + g_t * v_t
-                    if not bool(alive_np.all()):
-                        out_sm[~alive_np] = np.float32(0.0)
-                    next_h_spatial_mem = torch.from_numpy(out_sm)
+                        if dims_np is not None:
+                            scale_pg = np.float32(OBS_POS_SCALE * g_sz)
+                            ex = np.clip(np.floor((so_np[:, 0] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                            ey = np.clip(np.floor((so_np[:, 1] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                        else:
+                            ex = np.clip(np.floor(so_np[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                            ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                        c_t = ey * g_sz + ex
+                        alive_np = so_np[:, 8] > np.float32(0.5)
+
+                        out_sm = prev_np * gamma_np[None, None, :]
+                        b_ar = np.arange(bsz, dtype=np.int64)
+                        out_sm[b_ar, c_t, :] = (np.float32(1.0) - g_t) * prev_np[b_ar, c_t, :] + g_t * v_t
+                        if not bool(alive_np.all()):
+                            out_sm[~alive_np] = np.float32(0.0)
+                        next_h_spatial_mem = torch.from_numpy(out_sm)
             else:
                 next_h_spatial_mem = self.spatial_mem.step_write(
                     h_t, self_obs, prev_sm, clock_ratio=rho_sm, env_dims=env_dims

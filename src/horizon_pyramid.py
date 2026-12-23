@@ -1870,10 +1870,15 @@ class HorizonPyramidBottleneck(nn.Module):
         return st
 
     def _has_submodule_hooks(self) -> bool:
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return True
         if self._forward_hooks or self._forward_pre_hooks:
             return True
         enc = self.encoder
         if enc._forward_hooks or enc._forward_pre_hooks:
+            return True
+        if type(enc) is not nn.Sequential:
             return True
         for m in enc:
             if m._forward_hooks or m._forward_pre_hooks:
@@ -1894,37 +1899,60 @@ class HorizonPyramidBottleneck(nn.Module):
         enc = self.encoder
         cached = self._c99_cache
         if cached is not None:
-            e0_w, e0_b = enc[0].weight, enc[0].bias
-            e2_w, e2_b = enc[2].weight, enc[2].bias
-            ln_w, ln_b = enc[3].weight, enc[3].bias
-            sm_w, sm_b = self.site_maj_5s_head.weight, self.site_maj_5s_head.bias
-            ei_w, ei_b = self.enemy_intent_head.weight, self.enemy_intent_head.bias
-            tc_w, tc_b = self.tte_contact_head.weight, self.tte_contact_head.bias
-            tw_w, tw_b = self.terminal_win_head.weight, self.terminal_win_head.bias
-            ta_w = self.to_actor.weight
-            if (
-                e0_b is not None
-                and e2_b is not None
-                and ln_w is not None
-                and ln_b is not None
-                and sm_b is not None
-                and ei_b is not None
-                and tc_b is not None
-                and tw_b is not None
-                and cached[0]
-                == (
-                    id(self),
-                    e0_w.data_ptr(), e0_w._version, e0_b.data_ptr(), e0_b._version,
-                    e2_w.data_ptr(), e2_w._version, e2_b.data_ptr(), e2_b._version,
-                    ln_w.data_ptr(), ln_w._version, ln_b.data_ptr(), ln_b._version,
-                    sm_w.data_ptr(), sm_w._version, sm_b.data_ptr(), sm_b._version,
-                    ei_w.data_ptr(), ei_w._version, ei_b.data_ptr(), ei_b._version,
-                    tc_w.data_ptr(), tc_w._version, tc_b.data_ptr(), tc_b._version,
-                    tw_w.data_ptr(), tw_w._version, tw_b.data_ptr(), tw_b._version,
-                    ta_w.data_ptr(), ta_w._version,
-                )
-            ):
-                return cached[1]
+            try:
+                if (
+                    type(enc) is nn.Sequential
+                    and len(enc) == 5
+                    and type(enc[0]) is nn.Linear
+                    and type(enc[1]) is nn.SiLU
+                    and type(enc[2]) is nn.Linear
+                    and type(enc[3]) is nn.LayerNorm
+                    and type(enc[4]) is nn.SiLU
+                    and type(self.site_maj_5s_head) is nn.Linear
+                    and type(self.enemy_intent_head) is nn.Linear
+                    and type(self.tte_contact_head) is nn.Linear
+                    and type(self.terminal_win_head) is nn.Linear
+                    and type(self.to_actor) is nn.Linear
+                    and self.to_actor.bias is None
+                ):
+                    e0_w, e0_b = enc[0].weight, enc[0].bias
+                    e2_w, e2_b = enc[2].weight, enc[2].bias
+                    ln_w, ln_b = enc[3].weight, enc[3].bias
+                    sm_w, sm_b = self.site_maj_5s_head.weight, self.site_maj_5s_head.bias
+                    ei_w, ei_b = self.enemy_intent_head.weight, self.enemy_intent_head.bias
+                    tc_w, tc_b = self.tte_contact_head.weight, self.tte_contact_head.bias
+                    tw_w, tw_b = self.terminal_win_head.weight, self.terminal_win_head.bias
+                    ta_w = self.to_actor.weight
+                    if (
+                        e0_b is not None
+                        and e2_b is not None
+                        and ln_w is not None
+                        and ln_b is not None
+                        and sm_b is not None
+                        and ei_b is not None
+                        and tc_b is not None
+                        and tw_b is not None
+                        and cached[0]
+                        == (
+                            id(self),
+                            id(enc),
+                            id(enc[0]), id(enc[1]), id(enc[2]), id(enc[3]), id(enc[4]),
+                            id(self.site_maj_5s_head), id(self.enemy_intent_head),
+                            id(self.tte_contact_head), id(self.terminal_win_head), id(self.to_actor),
+                            e0_w.data_ptr(), e0_w._version, e0_b.data_ptr(), e0_b._version,
+                            e2_w.data_ptr(), e2_w._version, e2_b.data_ptr(), e2_b._version,
+                            ln_w.data_ptr(), ln_w._version, ln_b.data_ptr(), ln_b._version,
+                            sm_w.data_ptr(), sm_w._version, sm_b.data_ptr(), sm_b._version,
+                            ei_w.data_ptr(), ei_w._version, ei_b.data_ptr(), ei_b._version,
+                            tc_w.data_ptr(), tc_w._version, tc_b.data_ptr(), tc_b._version,
+                            tw_w.data_ptr(), tw_w._version, tw_b.data_ptr(), tw_b._version,
+                            ta_w.data_ptr(), ta_w._version,
+                        )
+                    ):
+                        return cached[1]
+            except (AttributeError, IndexError, TypeError):
+                self._c99_cache = None
+                return None
 
         rt = _get_c99_pyr_rt()
         if rt is None:
@@ -1932,17 +1960,18 @@ class HorizonPyramidBottleneck(nn.Module):
         _lib, np, _ctypes, c_float_p, _null_f32, _dummy_arr, _dummy_ptr = rt
 
         if (
-            len(enc) != 5
-            or not isinstance(enc[0], nn.Linear)
-            or not isinstance(enc[1], nn.SiLU)
-            or not isinstance(enc[2], nn.Linear)
-            or not isinstance(enc[3], nn.LayerNorm)
-            or not isinstance(enc[4], nn.SiLU)
-            or not isinstance(self.site_maj_5s_head, nn.Linear)
-            or not isinstance(self.enemy_intent_head, nn.Linear)
-            or not isinstance(self.tte_contact_head, nn.Linear)
-            or not isinstance(self.terminal_win_head, nn.Linear)
-            or not isinstance(self.to_actor, nn.Linear)
+            type(enc) is not nn.Sequential
+            or len(enc) != 5
+            or type(enc[0]) is not nn.Linear
+            or type(enc[1]) is not nn.SiLU
+            or type(enc[2]) is not nn.Linear
+            or type(enc[3]) is not nn.LayerNorm
+            or type(enc[4]) is not nn.SiLU
+            or type(self.site_maj_5s_head) is not nn.Linear
+            or type(self.enemy_intent_head) is not nn.Linear
+            or type(self.tte_contact_head) is not nn.Linear
+            or type(self.terminal_win_head) is not nn.Linear
+            or type(self.to_actor) is not nn.Linear
             or self.to_actor.bias is not None
         ):
             self._c99_cache = None
@@ -2006,6 +2035,10 @@ class HorizonPyramidBottleneck(nn.Module):
 
         key = (
             id(self),
+            id(enc),
+            id(enc[0]), id(enc[1]), id(enc[2]), id(enc[3]), id(enc[4]),
+            id(self.site_maj_5s_head), id(self.enemy_intent_head),
+            id(self.tte_contact_head), id(self.terminal_win_head), id(self.to_actor),
             e0_w.data_ptr(), e0_w._version, e0_b.data_ptr(), e0_b._version,
             e2_w.data_ptr(), e2_w._version, e2_b.data_ptr(), e2_b._version,
             ln_w.data_ptr(), ln_w._version, ln_b.data_ptr(), ln_b._version,
@@ -2044,31 +2077,15 @@ class HorizonPyramidBottleneck(nn.Module):
         e2_b_np = e2_b.detach().numpy()
         ln_w_np = ln_w.detach().numpy()
         ln_b_np = ln_b.detach().numpy()
+        sm_w_np = sm_w.detach().numpy()
+        sm_b_np = sm_b.detach().numpy()
+        ei_w_np = ei_w.detach().numpy()
+        ei_b_np = ei_b.detach().numpy()
+        tc_w_np = tc_w.detach().numpy()
+        tc_b_np = tc_b.detach().numpy()
+        tw_w_np = tw_w.detach().numpy()
+        tw_b_np = tw_b.detach().numpy()
         ta_w_np = ta_w.detach().numpy()
-        heads_w_np = np.ascontiguousarray(
-            np.concatenate(
-                [
-                    sm_w.detach().numpy(),
-                    ei_w.detach().numpy(),
-                    tc_w.detach().numpy(),
-                    tw_w.detach().numpy(),
-                ],
-                axis=0,
-            ),
-            dtype=np.float32,
-        )
-        heads_b_np = np.ascontiguousarray(
-            np.concatenate(
-                [
-                    sm_b.detach().numpy(),
-                    ei_b.detach().numpy(),
-                    tc_b.detach().numpy(),
-                    tw_b.detach().numpy(),
-                ],
-                axis=0,
-            ),
-            dtype=np.float32,
-        )
         kept_refs = (
             e0_w_np,
             e0_b_np,
@@ -2076,8 +2093,14 @@ class HorizonPyramidBottleneck(nn.Module):
             e2_b_np,
             ln_w_np,
             ln_b_np,
-            heads_w_np,
-            heads_b_np,
+            sm_w_np,
+            sm_b_np,
+            ei_w_np,
+            ei_b_np,
+            tc_w_np,
+            tc_b_np,
+            tw_w_np,
+            tw_b_np,
             ta_w_np,
         )
         ptrs = (
@@ -2087,8 +2110,14 @@ class HorizonPyramidBottleneck(nn.Module):
             int(e2_b_np.ctypes.data),
             int(ln_w_np.ctypes.data),
             int(ln_b_np.ctypes.data),
-            int(heads_w_np.ctypes.data),
-            int(heads_b_np.ctypes.data),
+            int(sm_w_np.ctypes.data),
+            int(sm_b_np.ctypes.data),
+            int(ei_w_np.ctypes.data),
+            int(ei_b_np.ctypes.data),
+            int(tc_w_np.ctypes.data),
+            int(tc_b_np.ctypes.data),
+            int(tw_w_np.ctypes.data),
+            int(tw_b_np.ctypes.data),
             int(ta_w_np.ctypes.data),
         )
         self._c99_cache = (key, ptrs, kept_refs)
@@ -2141,23 +2170,36 @@ class HorizonPyramidBottleneck(nn.Module):
         if (
             h_t.device.type != "cpu"
             or h_t.dtype != torch.float32
-            or not h_t.is_contiguous()
+            or h_t.stride(1) != 1
+            or h_t.stride(0) < 0
+            or (bsz > 1 and h_t.stride(0) < h_dim)
             or z_opp.device.type != "cpu"
             or z_opp.dtype != torch.float32
-            or not z_opp.is_contiguous()
+            or z_opp.stride(1) != 1
+            or z_opp.stride(0) < 0
+            or (bsz > 1 and opp_dim > 0 and z_opp.stride(0) < opp_dim)
             or z_team.device.type != "cpu"
             or z_team.dtype != torch.float32
-            or not z_team.is_contiguous()
+            or z_team.stride(1) != 1
+            or z_team.stride(0) < 0
+            or (bsz > 1 and team_dim > 0 and z_team.stride(0) < team_dim)
             or (
                 z_macro is not None
                 and (
                     z_macro.device.type != "cpu"
                     or z_macro.dtype != torch.float32
-                    or not z_macro.is_contiguous()
+                    or z_macro.stride(1) != 1
+                    or z_macro.stride(0) < 0
+                    or (bsz > 1 and macro_dim > 0 and z_macro.stride(0) < macro_dim)
                 )
             )
         ):
             return None
+
+        h_stride = 0 if bsz == 1 else int(h_t.stride(0))
+        opp_stride = 0 if (bsz == 1 or opp_dim == 0) else int(z_opp.stride(0))
+        team_stride = 0 if (bsz == 1 or team_dim == 0) else int(z_team.stride(0))
+        macro_stride = 0 if (z_macro is None or bsz == 1 or macro_dim == 0) else int(z_macro.stride(0))
 
         rt = _get_c99_pyr_rt()
         if rt is None:
@@ -2173,8 +2215,14 @@ class HorizonPyramidBottleneck(nn.Module):
             e2_b_ptr,
             ln_w_ptr,
             ln_b_ptr,
-            heads_w_ptr,
-            heads_b_ptr,
+            sm_w_ptr,
+            sm_b_ptr,
+            ei_w_ptr,
+            ei_b_ptr,
+            tc_w_ptr,
+            tc_b_ptr,
+            tw_w_ptr,
+            tw_b_ptr,
             ta_w_ptr,
         ) = ptrs
 
@@ -2203,16 +2251,20 @@ class HorizonPyramidBottleneck(nn.Module):
             out_actor_res_ptr = 0
             use_ta_w_ptr = 0
 
-        lib.ts_horizon_pyramid_bottleneck_cpu(
+        rc = lib.ts_horizon_pyramid_bottleneck_cpu(
             bsz,
             h_t.data_ptr(),
             h_dim,
+            h_stride,
             opp_ptr,
             opp_dim,
+            opp_stride,
             team_ptr,
             team_dim,
+            team_stride,
             macro_ptr,
             macro_dim,
+            macro_stride,
             self.in_dim,
             self.hidden_dim,
             self.pyramid_dim,
@@ -2223,8 +2275,14 @@ class HorizonPyramidBottleneck(nn.Module):
             ln_w_ptr,
             ln_b_ptr,
             float(self.encoder[3].eps),
-            heads_w_ptr,
-            heads_b_ptr,
+            sm_w_ptr,
+            sm_b_ptr,
+            ei_w_ptr,
+            ei_b_ptr,
+            tc_w_ptr,
+            tc_b_ptr,
+            tw_w_ptr,
+            tw_b_ptr,
             use_ta_w_ptr,
             self.d_model,
             z_lat_t.data_ptr(),
@@ -2232,6 +2290,8 @@ class HorizonPyramidBottleneck(nn.Module):
             out_summary_ptr,
             out_actor_res_ptr,
         )
+        if rc != 0:
+            return None
 
         res: dict[str, Any] = {
             "z_lat": z_lat_t,

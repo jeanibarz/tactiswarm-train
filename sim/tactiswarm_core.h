@@ -1308,7 +1308,7 @@ void ts_spatial_mem_step_write_cpu_scaled(
 );
 
 #ifndef TS_CUDA_CORE_ONLY
-void ts_spatial_mem_read_actor_cpu(
+int ts_spatial_mem_read_actor_cpu(
     const float *grid_bhwc,
     int bsz,
     int h_sz,
@@ -1332,16 +1332,44 @@ void ts_spatial_mem_read_actor_cpu(
     float *out_actor
 );
 
-void ts_horizon_pyramid_bottleneck_cpu(
+int ts_spatial_mem_write_actor_cpu(
+    const float *prev_mem,
+    const float *h_t,
+    int h_dim,
+    int h_stride,
+    const float *self_obs,
+    int so_stride,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    int hid_dim,
+    float rho,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    const float *b1,
+    const float *decay_logit,
+    const float *env_dims,
+    float *out_mem
+);
+
+int ts_horizon_pyramid_bottleneck_cpu(
     int bsz,
     const float *h_t,
     int h_dim,
+    int h_stride,
     const float *z_opp,
     int opp_dim,
+    int opp_stride,
     const float *z_team,
     int team_dim,
+    int team_stride,
     const float *z_macro,
     int macro_dim,
+    int macro_stride,
     int in_dim,
     int hidden_dim,
     int pyr_dim,
@@ -1352,8 +1380,14 @@ void ts_horizon_pyramid_bottleneck_cpu(
     const float *ln_w,
     const float *ln_b,
     float ln_eps,
-    const float *heads_w,
-    const float *heads_b,
+    const float *sm_w,
+    const float *sm_b,
+    const float *ei_w,
+    const float *ei_b,
+    const float *tc_w,
+    const float *tc_b,
+    const float *tw_w,
+    const float *tw_b,
     const float *to_actor_w,
     int d_model,
     float *out_z_lat,

@@ -806,7 +806,7 @@ static inline void ts_bilinear_stencil_sample_one(
     float dim_b,
     float *dst
 ) {
-    const int hw = h_sz * w_sz;
+    const size_t hw = (size_t)h_sz * (size_t)w_sz;
     const float inv_hw = 1.0f / (float)hw;
     const float ego_x_m = so[0] * 64.0f;
     const float ego_y_m = so[1] * 64.0f;
@@ -864,8 +864,8 @@ static inline void ts_bilinear_stencil_sample_one(
         mean_dst[c] = 0.0f;
         if (max_dst) max_dst[c] = g[c];
     }
-    for (int i = 0; i < hw; ++i) {
-        const float *gc = &g[(size_t)i * (size_t)c_sz];
+    for (size_t i = 0; i < hw; ++i) {
+        const float *gc = &g[i * (size_t)c_sz];
         for (int c = 0; c < c_sz; ++c) {
             const float v = gc[c];
             mean_dst[c] += v;
@@ -1242,7 +1242,7 @@ static inline float ts_dot_f32_8(const float *a, const float *b, int n) {
     return acc;
 }
 
-void ts_spatial_mem_read_actor_cpu(
+int ts_spatial_mem_read_actor_cpu(
     const float *grid_bhwc,
     int bsz,
     int h_sz,
@@ -1267,15 +1267,15 @@ void ts_spatial_mem_read_actor_cpu(
 ) {
     if (!grid_bhwc || !self_obs || !fwd_flat || !lat_flat
         || !w0 || !b0 || !ln_w || !ln_b || !w1 || !out_actor) {
-        return;
+        return -1;
     }
     if (bsz <= 0 || h_sz <= 0 || w_sz <= 0 || c_sz <= 0 || n_pts <= 0
         || so_stride < 6 || read_in_dim <= 0 || read_in_dim > 512
         || hid_dim <= 0 || hid_dim > 128 || d_model <= 0) {
-        return;
+        return -1;
     }
     if (n_pts > 510 || c_sz > 512 / (n_pts + 2) || read_in_dim != c_sz * (n_pts + 2)) {
-        return;
+        return -1;
     }
 
     const size_t hw = (size_t)h_sz * (size_t)w_sz;
@@ -1307,18 +1307,133 @@ void ts_spatial_mem_read_actor_cpu(
             out_b[d] = ts_dot_f32_8(w_row, norm_buf, hid_dim);
         }
     }
+    return 0;
 }
 
-void ts_horizon_pyramid_bottleneck_cpu(
+int ts_spatial_mem_write_actor_cpu(
+    const float *prev_mem,
+    const float *h_t,
+    int h_dim,
+    int h_stride,
+    const float *self_obs,
+    int so_stride,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    int hid_dim,
+    float rho,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    const float *b1,
+    const float *decay_logit,
+    const float *env_dims,
+    float *out_mem
+) {
+    if (!prev_mem || !h_t || !self_obs || !w0 || !b0 || !ln_w || !ln_b
+        || !w1 || !b1 || !decay_logit || !out_mem) {
+        return -1;
+    }
+    if (bsz <= 0 || grid_size <= 0 || grid_size > 64 || mem_dim <= 0 || mem_dim > 32
+        || h_dim <= 0 || h_dim > 512 || (bsz > 1 && h_stride < h_dim) || h_stride < 0
+        || hid_dim <= 0 || hid_dim > 128 || so_stride < 9
+        || !isfinite(rho) || rho <= 0.0f) {
+        return -1;
+    }
+
+    const size_t n_cells = (size_t)grid_size * (size_t)grid_size;
+    const size_t stride_b = n_cells * (size_t)mem_dim;
+    const float scale_pg = 64.0f * (float)grid_size;
+    const int wn_dim = 2 * mem_dim;
+
+    float gamma_buf[32];
+    for (int d = 0; d < mem_dim; ++d) {
+        float dl = decay_logit[d];
+        if (dl > 80.0f) dl = 80.0f; else if (dl < -80.0f) dl = -80.0f;
+        float gm = 1.0f / (1.0f + expf(-dl));
+        if (rho != 1.0f) gm = powf(gm, rho);
+        gamma_buf[d] = gm;
+    }
+
+    float hid_buf[128];
+    float norm_buf[128];
+    float wn_buf[64];
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        float *dst = &out_mem[(size_t)b * stride_b];
+        if (!(so[8] > 0.5f)) {
+            memset(dst, 0, stride_b * sizeof(float));
+            continue;
+        }
+        const float *ht_b = &h_t[(size_t)b * (size_t)h_stride];
+        for (int o = 0; o < hid_dim; ++o) {
+            const float *w_row = &w0[(size_t)o * (size_t)h_dim];
+            hid_buf[o] = b0[o] + ts_dot_f32_8(w_row, ht_b, h_dim);
+        }
+        ts_layernorm_f32(hid_buf, ln_w, ln_b, hid_dim, ln_eps, norm_buf);
+        for (int o = 0; o < hid_dim; ++o) norm_buf[o] = ts_silu_f32(norm_buf[o]);
+        for (int k = 0; k < wn_dim; ++k) {
+            const float *w_row = &w1[(size_t)k * (size_t)hid_dim];
+            wn_buf[k] = b1[k] + ts_dot_f32_8(w_row, norm_buf, hid_dim);
+        }
+
+        const float *src = &prev_mem[(size_t)b * stride_b];
+        for (size_t c = 0; c < n_cells; ++c) {
+            const float *sc = &src[c * (size_t)mem_dim];
+            float *dc = &dst[c * (size_t)mem_dim];
+            for (int d = 0; d < mem_dim; ++d) {
+                dc[d] = sc[d] * gamma_buf[d];
+            }
+        }
+        int ex;
+        int ey;
+        if (env_dims != NULL) {
+            const float raw_dim = env_dims[b];
+            const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
+            ex = (int)floorf((so[0] * scale_pg) / dim_b);
+            ey = (int)floorf((so[1] * scale_pg) / dim_b);
+        } else {
+            ex = (int)floorf(so[0] * (float)grid_size);
+            ey = (int)floorf(so[1] * (float)grid_size);
+        }
+        if (ex < 0) ex = 0; else if (ex >= grid_size) ex = grid_size - 1;
+        if (ey < 0) ey = 0; else if (ey >= grid_size) ey = grid_size - 1;
+        const size_t cell = (size_t)ey * (size_t)grid_size + (size_t)ex;
+        const float *sc = &src[cell * (size_t)mem_dim];
+        float *dc = &dst[cell * (size_t)mem_dim];
+        for (int d = 0; d < mem_dim; ++d) {
+            float gl = wn_buf[d];
+            if (gl > 80.0f) gl = 80.0f; else if (gl < -80.0f) gl = -80.0f;
+            float gt = 1.0f / (1.0f + expf(-gl));
+            if (rho != 1.0f) {
+                float gc = (gt > 1.0f - 1e-7f) ? (1.0f - 1e-7f) : gt;
+                gt = -expm1f(rho * log1pf(-gc));
+            }
+            const float vt = tanhf(wn_buf[mem_dim + d]);
+            dc[d] = (1.0f - gt) * sc[d] + gt * vt;
+        }
+    }
+    return 0;
+}
+
+int ts_horizon_pyramid_bottleneck_cpu(
     int bsz,
     const float *h_t,
     int h_dim,
+    int h_stride,
     const float *z_opp,
     int opp_dim,
+    int opp_stride,
     const float *z_team,
     int team_dim,
+    int team_stride,
     const float *z_macro,
     int macro_dim,
+    int macro_stride,
     int in_dim,
     int hidden_dim,
     int pyr_dim,
@@ -1329,8 +1444,14 @@ void ts_horizon_pyramid_bottleneck_cpu(
     const float *ln_w,
     const float *ln_b,
     float ln_eps,
-    const float *heads_w,
-    const float *heads_b,
+    const float *sm_w,
+    const float *sm_b,
+    const float *ei_w,
+    const float *ei_b,
+    const float *tc_w,
+    const float *tc_b,
+    const float *tw_w,
+    const float *tw_b,
     const float *to_actor_w,
     int d_model,
     float *out_z_lat,
@@ -1339,19 +1460,29 @@ void ts_horizon_pyramid_bottleneck_cpu(
     float *out_actor_res
 ) {
     if (!h_t || !z_opp || !z_team || !enc0_w || !enc0_b || !enc2_w || !enc2_b
-        || !ln_w || !ln_b || !heads_w || !heads_b || !out_z_lat || !out_entropies) {
-        return;
+        || !ln_w || !ln_b || !sm_w || !sm_b || !ei_w || !ei_b
+        || !tc_w || !tc_b || !tw_w || !tw_b || !out_z_lat || !out_entropies) {
+        return -1;
     }
     if (bsz <= 0 || h_dim <= 0 || opp_dim < 0 || team_dim < 0 || macro_dim < 0
         || hidden_dim <= 0 || hidden_dim > 256 || pyr_dim <= 0 || pyr_dim > 128) {
-        return;
+        return -1;
     }
-    if (macro_dim > 0 && !z_macro) return;
+    if (h_stride < 0 || opp_stride < 0 || team_stride < 0 || macro_stride < 0) {
+        return -1;
+    }
+    if (bsz > 1) {
+        if (h_stride < h_dim) return -1;
+        if (opp_dim > 0 && opp_stride < opp_dim) return -1;
+        if (team_dim > 0 && team_stride < team_dim) return -1;
+        if (macro_dim > 0 && macro_stride < macro_dim) return -1;
+    }
+    if (macro_dim > 0 && !z_macro) return -1;
     if ((int64_t)h_dim + (int64_t)opp_dim + (int64_t)team_dim + (int64_t)macro_dim != (int64_t)in_dim) {
-        return;
+        return -1;
     }
     if (to_actor_w != NULL && (d_model <= 0 || out_actor_res == NULL)) {
-        return;
+        return -1;
     }
 
     const int off_opp = h_dim;
@@ -1365,16 +1496,20 @@ void ts_horizon_pyramid_bottleneck_cpu(
     float logits[18];
 
     for (int b = 0; b < bsz; ++b) {
-        const float *ht_b = &h_t[(size_t)b * (size_t)h_dim];
-        const float *zo_b = &z_opp[(size_t)b * (size_t)opp_dim];
-        const float *zt_b = &z_team[(size_t)b * (size_t)team_dim];
-        const float *zm_b = (macro_dim > 0) ? &z_macro[(size_t)b * (size_t)macro_dim] : NULL;
+        const float *ht_b = &h_t[(size_t)b * (size_t)h_stride];
+        const float *zo_b = (opp_dim > 0) ? &z_opp[(size_t)b * (size_t)opp_stride] : NULL;
+        const float *zt_b = (team_dim > 0) ? &z_team[(size_t)b * (size_t)team_stride] : NULL;
+        const float *zm_b = (macro_dim > 0) ? &z_macro[(size_t)b * (size_t)macro_stride] : NULL;
 
         for (int o = 0; o < hidden_dim; ++o) {
             const float *w_row = &enc0_w[(size_t)o * (size_t)in_dim];
             float acc = enc0_b[o] + ts_dot_f32_8(w_row, ht_b, h_dim);
-            acc += ts_dot_f32_8(w_row + off_opp, zo_b, opp_dim);
-            acc += ts_dot_f32_8(w_row + off_team, zt_b, team_dim);
+            if (opp_dim > 0) {
+                acc += ts_dot_f32_8(w_row + off_opp, zo_b, opp_dim);
+            }
+            if (team_dim > 0) {
+                acc += ts_dot_f32_8(w_row + off_team, zt_b, team_dim);
+            }
             if (macro_dim > 0) {
                 acc += ts_dot_f32_8(w_row + off_macro, zm_b, macro_dim);
             }
@@ -1389,10 +1524,16 @@ void ts_horizon_pyramid_bottleneck_cpu(
         for (int o = 0; o < pyr_dim; ++o) z_buf[o] = ts_silu_f32(z_buf[o]);
         memcpy(&out_z_lat[(size_t)b * (size_t)pyr_dim], z_buf, (size_t)pyr_dim * sizeof(float));
 
-        for (int k = 0; k < 18; ++k) {
-            const float *w_row = &heads_w[(size_t)k * (size_t)pyr_dim];
-            logits[k] = heads_b[k] + ts_dot_f32_8(w_row, z_buf, pyr_dim);
+        for (int k = 0; k < 3; ++k) {
+            logits[k] = sm_b[k] + ts_dot_f32_8(&sm_w[(size_t)k * (size_t)pyr_dim], z_buf, pyr_dim);
         }
+        for (int k = 0; k < 7; ++k) {
+            logits[3 + k] = ei_b[k] + ts_dot_f32_8(&ei_w[(size_t)k * (size_t)pyr_dim], z_buf, pyr_dim);
+        }
+        for (int k = 0; k < 7; ++k) {
+            logits[10 + k] = tc_b[k] + ts_dot_f32_8(&tc_w[(size_t)k * (size_t)pyr_dim], z_buf, pyr_dim);
+        }
+        logits[17] = tw_b[0] + ts_dot_f32_8(tw_w, z_buf, pyr_dim);
 
         memcpy(sum_buf, z_buf, (size_t)pyr_dim * sizeof(float));
         float *p_cur = sum_buf + pyr_dim;
@@ -1427,6 +1568,7 @@ void ts_horizon_pyramid_bottleneck_cpu(
             }
         }
     }
+    return 0;
 }
 
 #endif /* !TS_CUDA_CORE_ONLY */
