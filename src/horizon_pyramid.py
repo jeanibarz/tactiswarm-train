@@ -2525,15 +2525,47 @@ class CounterfactualMacroDecoders(nn.Module):
         fut_site_maj_valid: torch.Tensor,
         *,
         grad_scale: float = 0.25,
+        macro_mingru: nn.Module | None = None,
+        h_det: torch.Tensor | None = None,
+        h_macro_prev: torch.Tensor | None = None,
+        z_macro_offset: int = 0,
         return_metrics: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
-        """Compute Kendall-weighted distributional counterfactual & rollout loss in fp32."""
+        """Compute Kendall-weighted distributional counterfactual & rollout loss in fp32.
+
+        When ``macro_mingru``, ``h_det``, and ``h_macro_prev`` are supplied with
+        ``grad_scale > 0``, recomputes ``z_macro`` live from the captain's detached
+        ``(h_det, h_macro_prev)`` snapshot and splices it into ``cf_in`` at
+        ``[z_macro_offset : z_macro_offset + hidden_dim]`` so ``planner(..., grad_scale)``
+        propagates a bounded auxiliary gradient (scaled exactly by ``grad_scale``, never
+        ``grad_scale**2``) back into ``macro_mingru``. ``fut_in`` stays detached.
+        """
         bsz = cf_in.shape[0]
         if bsz == 0:
             zero = cf_in.new_zeros((), dtype=torch.float32)
             return (zero, {}) if return_metrics else zero
 
-        out = planner(cf_in, is_red, grad_scale=grad_scale)
+        gs = float(grad_scale)
+        if (
+            macro_mingru is not None
+            and gs > 0.0
+            and h_det is not None
+            and h_macro_prev is not None
+            and int(getattr(macro_mingru, "hidden_dim", 0)) > 0
+        ):
+            z_live, _ = macro_mingru.step(h_det, h_macro_prev)
+            s = int(z_macro_offset)
+            e = s + int(z_live.shape[-1])
+            if 0 <= s and e <= cf_in.shape[-1]:
+                parts: list[torch.Tensor] = []
+                if s > 0:
+                    parts.append(cf_in[:, :s].detach())
+                parts.append(z_live.to(dtype=cf_in.dtype))
+                if e < cf_in.shape[-1]:
+                    parts.append(cf_in[:, e:].detach())
+                cf_in = torch.cat(parts, dim=-1)
+
+        out = planner(cf_in, is_red, grad_scale=gs)
         opt_idx = taken_opt.long().clamp(0, planner.num_options - 1)
         b_ar = torch.arange(bsz, device=cf_in.device, dtype=torch.long)
 
@@ -2619,6 +2651,9 @@ class CounterfactualMacroDecoders(nn.Module):
             metrics["cf_active_terms"] = float(len(term_losses))
             metrics["cf_q_entropy"] = float(out["q_entropy"].detach().mean().item())
             metrics["cf_n"] = float(bsz)
+            sr_f = smdp_return.detach().float()
+            oob = (sr_f < planner.q_vmin) | (sr_f > planner.q_vmax)
+            metrics["cf_q_oob_frac"] = float(oob.float().mean().item())
             return total, metrics
         return total
 

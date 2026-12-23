@@ -151,6 +151,7 @@ from src.horizon_pyramid import (
     CF_ROLLOUT_STEPS,
     HorizonPyramidTargets,
     PYRAMID_FIXED_HORIZONS,
+    PYRAMID_GAMMAS,
     PYRAMID_GRID_SIZE,
     PYRAMID_LATENT_DIM,
     assemble_post_step_global_state,
@@ -5767,7 +5768,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cf-grad-scale",
         type=float,
         default=0.25,
-        help="Gradient scale on non-detached cf_in passed to CounterfactualMacroPlanner (default: 0.25; buffered SMDP cf_in is detached)",
+        help="Gradient scale on live spliced z_macro in CounterfactualMacroDecoders auxiliary loss (default: 0.25; h_t/z_opp/z_team/z_lat remain detached and SMDP detach_summary=True isolates Q/win/M)",
+    )
+    p.add_argument(
+        "--cf-epochs",
+        type=int,
+        default=3,
+        help="Number of shuffled minibatch epochs per PPO update for CounterfactualMacroDecoders (default: 3)",
+    )
+    p.add_argument(
+        "--cf-minibatch-size",
+        type=int,
+        default=128,
+        help="Target minibatch size for CounterfactualMacroDecoders updates, balanced without 1-sample tails (default: 128)",
+    )
+    p.add_argument(
+        "--pyr-to-actor-lr-mult",
+        type=float,
+        default=4.0,
+        help="LR multiplier (with eps=1e-8, capped at 1e-3, tracking KL-braked agent_lr) for zero-init horizon_pyramid_bottleneck.to_actor (default: 4.0)",
+    )
+    p.add_argument(
+        "--cf-to-macro-lr-mult",
+        type=float,
+        default=4.0,
+        help="LR multiplier (with eps=1e-8, capped at 1e-3, tracking unbraked r4_lr) for zero-init macro_cf_planner.to_macro (default: 4.0)",
     )
     p.add_argument(
         "--cf-planner-dim",
@@ -8014,6 +8039,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         cf_aux_coef = float(getattr(args, "cf_aux_coef", 0.15))
         cf_rollout_steps_arg = int(getattr(args, "cf_rollout_steps", CF_ROLLOUT_STEPS))
         cf_grad_scale = float(getattr(args, "cf_grad_scale", 0.25))
+        cf_epochs = int(getattr(args, "cf_epochs", 3))
+        cf_minibatch_size = int(getattr(args, "cf_minibatch_size", 128))
+        pyr_to_actor_lr_mult = float(getattr(args, "pyr_to_actor_lr_mult", 4.0))
+        cf_to_macro_lr_mult = float(getattr(args, "cf_to_macro_lr_mult", 4.0))
         cf_planner_dim_arg = int(getattr(args, "cf_planner_dim", CF_LATENT_DIM))
         cf_q_bins_arg = int(getattr(args, "cf_q_bins", CF_Q_BINS))
         if not math.isfinite(pyramid_aux_coef) or pyramid_aux_coef < 0.0:
@@ -8028,6 +8057,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"--cf-rollout-steps must be in [2, 4], got {cf_rollout_steps_arg}")
         if not math.isfinite(cf_grad_scale) or not (0.0 <= cf_grad_scale <= 1.0):
             raise ValueError(f"--cf-grad-scale must be in [0, 1], got {cf_grad_scale}")
+        if cf_epochs < 1:
+            raise ValueError(f"--cf-epochs must be >= 1, got {cf_epochs}")
+        if cf_minibatch_size < 8:
+            raise ValueError(f"--cf-minibatch-size must be >= 8, got {cf_minibatch_size}")
+        if not math.isfinite(pyr_to_actor_lr_mult) or pyr_to_actor_lr_mult <= 0.0:
+            raise ValueError(f"--pyr-to-actor-lr-mult must be finite and > 0, got {pyr_to_actor_lr_mult}")
+        if not math.isfinite(cf_to_macro_lr_mult) or cf_to_macro_lr_mult <= 0.0:
+            raise ValueError(f"--cf-to-macro-lr-mult must be finite and > 0, got {cf_to_macro_lr_mult}")
         macro_ppo_coef = float(getattr(args, "macro_ppo_coef", 0.50))
         macro_shape_coef = float(getattr(args, "macro_shape_coef", 0.05))
         macro_switch_cost = float(getattr(args, "macro_switch_cost", MACRO_SWITCH_COST))
@@ -8808,12 +8845,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "Checkpoint has strip_pyramid_decoders=True; pass --pyramid-aux-coef 0.0 or resume from latest.pt/best.pt"
             )
         if use_horizon_pyramid_active and pyramid_aux_coef > 0.0 and int(args.rollout_len) <= max(PYRAMID_FIXED_HORIZONS):
-            censored_h = [h for h in PYRAMID_FIXED_HORIZONS if h >= int(args.rollout_len)]
+            r_len_w = int(args.rollout_len)
+            censored_h = [h for h in PYRAMID_FIXED_HORIZONS if h >= r_len_w]
+            cov_5s = 100.0 * max(0, r_len_w - 100) / max(1, r_len_w)
+            cov_12s = 100.0 * max(0, r_len_w - 240) / max(1, r_len_w)
+            censored_g = [
+                g for g in PYRAMID_GAMMAS
+                if g >= 1.0 or math.ceil(2.0 / (1.0 - g)) > r_len_w
+            ]
+            cov_g988 = 100.0 * max(0, r_len_w - (math.ceil(2.0 / (1.0 - 0.988)) - 1)) / max(1, r_len_w)
             print(
-                f"[HorizonPyramid] warning: --rollout-len {int(args.rollout_len)} <= max fixed horizon "
-                f"{max(PYRAMID_FIXED_HORIZONS)}t; horizons {censored_h} and high-gamma targets stay "
-                "right-censored on chunks without an in-chunk done (terminal_win concentrates on round-ending "
-                "chunks). Use --rollout-len 128+ to supervise site_maj_5s uniformly."
+                f"[HorizonPyramid] warning: --rollout-len {r_len_w} <= max fixed horizon "
+                f"{max(PYRAMID_FIXED_HORIZONS)}t; on chunks without an in-chunk done, horizons {censored_h} "
+                f"and gammas {censored_g} are 0% valid (non-done coverage: site_maj_5s={cov_5s:.1f}%, "
+                f"h=240={cov_12s:.1f}%, gamma=0.988={cov_g988:.1f}%; h=600, gamma>=0.996, and terminal_* "
+                f"require done). Use --rollout-len 256+ for broad 5s/0.988 coverage (128 gives only 21.9% on 5s "
+                f"and 0% on 0.988/240)."
             )
         use_macro_cf_active = bool(
             getattr(agent, "use_macro_counterfactual", False)
@@ -9169,6 +9216,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if (use_macro_cf_active and agent.macro_cf_planner is not None)
             else 0
         )
+        smdp_cf_z_macro_offset = int(agent.d_model + agent.opp_dim + agent.team_dim)
         gpu_macro_buffer: GPUEpisodeMacroBuffer | None = (
             GPUEpisodeMacroBuffer(
                 n_rows=smdp_n_rows,
@@ -9183,6 +9231,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 h_det_dim=int(agent.d_model),
                 cf_in_dim=smdp_cf_in_dim,
                 cf_rollout_steps=smdp_cf_rollout_steps,
+                cf_z_macro_offset=smdp_cf_z_macro_offset,
                 device=device,
             )
             if smdp_active
@@ -10058,8 +10107,35 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if not math.isfinite(armed_nav_lr_mult) or armed_nav_lr_mult <= 0.0:
             raise ValueError(f"--armed-nav-lr-mult must be finite and > 0, got {armed_nav_lr_mult}")
         save_config["armed_nav_lr_mult_resolved"] = float(armed_nav_lr_mult) if arn_ids else None
+        # Zero-init Slice 2/3 residual adapters get dedicated eps=1e-8 optimizer groups while
+        # keeping core_params, r4_params, agent_opt_params, and clip_groups unchanged so existing
+        # partition checks and gradient clipping isolation stay intact.
+        _pb_mod = getattr(agent, "horizon_pyramid_bottleneck", None)
+        pyr_to_actor_params: list[nn.Parameter] = (
+            list(_pb_mod.to_actor.parameters())
+            if (_pb_mod is not None and getattr(_pb_mod, "to_actor", None) is not None)
+            else []
+        )
+        pyr_to_actor_ids = {id(p) for p in pyr_to_actor_params}
+        _cf_mod = getattr(agent, "macro_cf_planner", None)
+        cf_to_macro_params: list[nn.Parameter] = (
+            list(_cf_mod.to_macro.parameters())
+            if (_cf_mod is not None and getattr(_cf_mod, "to_macro", None) is not None)
+            else []
+        )
+        cf_to_macro_ids = {id(p) for p in cf_to_macro_params}
+        save_config["pyr_to_actor_lr_mult_resolved"] = float(pyr_to_actor_lr_mult) if pyr_to_actor_ids else None
+        save_config["cf_to_macro_lr_mult_resolved"] = float(cf_to_macro_lr_mult) if cf_to_macro_ids else None
+        save_config["cf_epochs_resolved"] = int(cf_epochs) if use_macro_cf_active else None
+        save_config["cf_minibatch_size_resolved"] = int(cf_minibatch_size) if use_macro_cf_active else None
         opt_groups: list[dict[str, Any]] = [
-            {"params": [p for p in core_params if id(p) not in arn_ids], "lr": args.lr},
+            {
+                "params": [
+                    p for p in core_params
+                    if id(p) not in arn_ids and id(p) not in pyr_to_actor_ids
+                ],
+                "lr": args.lr,
+            },
             {"params": [p for p in critic_params if id(p) not in arn_ids and id(p) not in hlg_ids], "lr": args.lr},
         ]
         idx_opt_aux = -1
@@ -10072,9 +10148,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             idx_opt_phys = len(opt_groups)
             opt_groups.append({"params": phys_params, "lr": args.lr})
         idx_opt_r4 = -1
-        if r4_params:
+        r4_opt_params = [p for p in r4_params if id(p) not in cf_to_macro_ids]
+        if r4_opt_params:
             idx_opt_r4 = len(opt_groups)
-            opt_groups.append({"params": r4_params, "lr": args.lr})
+            opt_groups.append({"params": r4_opt_params, "lr": args.lr})
+        idx_opt_pyr_to_actor = -1
+        if pyr_to_actor_params:
+            idx_opt_pyr_to_actor = len(opt_groups)
+            opt_groups.append(
+                {"params": pyr_to_actor_params, "lr": min(1e-3, pyr_to_actor_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
+        idx_opt_cf_to_macro = -1
+        if cf_to_macro_params:
+            idx_opt_cf_to_macro = len(opt_groups)
+            opt_groups.append(
+                {"params": cf_to_macro_params, "lr": min(1e-3, cf_to_macro_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
         idx_opt_dir_head = -1
         if dir_head_params:
             idx_opt_dir_head = len(opt_groups)
@@ -10112,6 +10201,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("armed-nav projections must sit in exactly one optimizer group")
         if hlg_ids and (n_opt_params != n_opt_unique or not hlg_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("the HL-Gauss head must sit in exactly one optimizer group")
+        if pyr_to_actor_ids and (n_opt_params != n_opt_unique or not pyr_to_actor_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("horizon_pyramid_bottleneck.to_actor must sit in exactly one optimizer group")
+        if cf_to_macro_ids and (n_opt_params != n_opt_unique or not cf_to_macro_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("macro_cf_planner.to_macro must sit in exactly one optimizer group")
         optimizer = torch.optim.Adam(
             opt_groups,
             lr=args.lr,
@@ -14213,6 +14306,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 else:
                     r4_lr_val = max(agent_lr, cur_lr if in_bc_actor_warmup else agent_lr)
                 optimizer.param_groups[idx_opt_r4]["lr"] = r4_lr_val
+            if idx_opt_pyr_to_actor >= 0:
+                # KL-braked via agent_lr (zero during critic_only_warmup, ramped on upgrade warmup).
+                optimizer.param_groups[idx_opt_pyr_to_actor]["lr"] = min(1e-3, pyr_to_actor_lr_mult * agent_lr)
+            if idx_opt_cf_to_macro >= 0:
+                # Unbraked SMDP residual adapter (zero during critic_only_warmup, ramped on upgrade warmup).
+                cf_tm_base_lr = r4_lr_val if r4_lr_val is not None else (0.0 if critic_only_warmup else cur_lr)
+                optimizer.param_groups[idx_opt_cf_to_macro]["lr"] = min(1e-3, cf_to_macro_lr_mult * cf_tm_base_lr)
             dir_head_lr_val: float | None = None
             if idx_opt_dir_head >= 0:
                 if critic_only_warmup:
@@ -17975,39 +18075,87 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if run_cf_aux and smdp_stats["n_macro_steps"] > 0.0:
                     cf_batch = gpu_macro_buffer.sample_counterfactual_batch(device, clear=True)
                     if cf_batch is not None and agent.macro_cf_decoders is not None and agent.macro_cf_planner is not None:
-                        cf_loss_t, cf_m = agent.macro_cf_decoders.compute_loss(
-                            agent.macro_cf_planner,
-                            cf_batch["cf_in"],
-                            cf_batch["is_red"],
-                            cf_batch["action"],
-                            cf_batch["smdp_return"],
-                            cf_batch["term_win"],
-                            cf_batch["term_win_valid"],
-                            cf_batch["opp_intent"],
-                            cf_batch["opp_intent_valid"],
-                            cf_batch["fut_in"],
-                            cf_batch["fut_opt"],
-                            cf_batch["fut_valid"],
-                            cf_batch["fut_site_maj"],
-                            cf_batch["fut_site_maj_valid"],
-                            grad_scale=cf_grad_scale,
-                            return_metrics=True,
+                        n_cf = int(cf_batch["cf_in"].shape[0])
+                        # Balanced tensor_split prevents 1-sample tail spikes on Kendall log_vars.
+                        n_cf_mb = (
+                            1
+                            if n_cf < 32
+                            else min(8, max(1, math.ceil(n_cf / cf_minibatch_size)), n_cf // 16)
                         )
-                        cf_aux_loss_val = float(cf_loss_t.detach().item())
-                        last_cf_metrics.clear()
-                        last_cf_metrics.update(cf_m)
-                        cf_scaled = float(cf_aux_coef) * cf_loss_t
-                        optimizer.zero_grad(set_to_none=True)
-                        if scaler.is_enabled():
-                            scaler.scale(cf_scaled).backward()
-                            scaler.unscale_(optimizer)
-                            clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
-                            scaler.step(optimizer)
-                            scaler.update()
-                        else:
-                            cf_scaled.backward()
-                            clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
-                            optimizer.step()
+                        cf_loss_wsum = 0.0
+                        cf_m_wsum: dict[str, float] = {}
+                        cf_m_wcnt: dict[str, float] = {}
+                        cf_total_seen = 0.0
+                        cf_steps_taken = 0
+                        for _cf_ep in range(cf_epochs):
+                            cf_perm = torch.randperm(n_cf, device=device)
+                            for mb_idx in torch.tensor_split(cf_perm, n_cf_mb):
+                                mb_n = int(mb_idx.numel())
+                                if mb_n == 0:
+                                    continue
+                                cf_loss_t, cf_m = agent.macro_cf_decoders.compute_loss(
+                                    agent.macro_cf_planner,
+                                    cf_batch["cf_in"].index_select(0, mb_idx),
+                                    cf_batch["is_red"].index_select(0, mb_idx),
+                                    cf_batch["action"].index_select(0, mb_idx),
+                                    cf_batch["smdp_return"].index_select(0, mb_idx),
+                                    cf_batch["term_win"].index_select(0, mb_idx),
+                                    cf_batch["term_win_valid"].index_select(0, mb_idx),
+                                    cf_batch["opp_intent"].index_select(0, mb_idx),
+                                    cf_batch["opp_intent_valid"].index_select(0, mb_idx),
+                                    cf_batch["fut_in"].index_select(0, mb_idx),
+                                    cf_batch["fut_opt"].index_select(0, mb_idx),
+                                    cf_batch["fut_valid"].index_select(0, mb_idx),
+                                    cf_batch["fut_site_maj"].index_select(0, mb_idx),
+                                    cf_batch["fut_site_maj_valid"].index_select(0, mb_idx),
+                                    grad_scale=cf_grad_scale,
+                                    macro_mingru=smdp_macro_mingru,
+                                    h_det=(
+                                        cf_batch["h_det"].index_select(0, mb_idx)
+                                        if "h_det" in cf_batch
+                                        else None
+                                    ),
+                                    h_macro_prev=(
+                                        cf_batch["h_macro_prev"].index_select(0, mb_idx)
+                                        if "h_macro_prev" in cf_batch
+                                        else None
+                                    ),
+                                    z_macro_offset=gpu_macro_buffer.cf_z_macro_offset,
+                                    return_metrics=True,
+                                )
+                                cf_total_seen += float(mb_n)
+                                cf_loss_wsum += float(cf_loss_t.detach().item()) * float(mb_n)
+                                for mk, mv in cf_m.items():
+                                    if mk == "cf_n":
+                                        continue
+                                    cf_m_wsum[mk] = cf_m_wsum.get(mk, 0.0) + float(mv) * float(mb_n)
+                                    cf_m_wcnt[mk] = cf_m_wcnt.get(mk, 0.0) + float(mb_n)
+                                if cf_loss_t.requires_grad:
+                                    cf_scaled = float(cf_aux_coef) * cf_loss_t
+                                    optimizer.zero_grad(set_to_none=True)
+                                    if scaler.is_enabled():
+                                        scaler.scale(cf_scaled).backward()
+                                        scaler.unscale_(optimizer)
+                                        clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                                        scaler.step(optimizer)
+                                        scaler.update()
+                                    else:
+                                        cf_scaled.backward()
+                                        clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                                        optimizer.step()
+                                    cf_steps_taken += 1
+                        if cf_total_seen > 0.0:
+                            cf_aux_loss_val = cf_loss_wsum / cf_total_seen
+                            last_cf_metrics.clear()
+                            for mk, msum in cf_m_wsum.items():
+                                last_cf_metrics[mk] = msum / max(cf_m_wcnt[mk], 1.0)
+                            last_cf_metrics["cf_n"] = float(n_cf)
+                            last_cf_metrics["cf_steps"] = float(cf_steps_taken)
+                            sr_all = cf_batch["smdp_return"].detach().float()
+                            last_cf_metrics["cf_ret_mean"] = float(sr_all.mean().item())
+                            last_cf_metrics["cf_ret_std"] = float(sr_all.std(unbiased=False).item())
+                            last_cf_metrics["cf_ret_min"] = float(sr_all.min().item())
+                            last_cf_metrics["cf_ret_max"] = float(sr_all.max().item())
 
             if critic_only_warmup and update == warmup_u:
                 buf_critic_h = None
@@ -18457,6 +18605,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     else None
                 ),
                 "cf_aux_loss": round(float(cf_aux_loss_val), 5) if (use_macro_cf_active and cf_aux_loss_val is not None) else None,
+                "pyr_to_actor_norm": (
+                    round(float(pyr_to_actor_params[0].detach().float().norm().item()), 6)
+                    if pyr_to_actor_params
+                    else None
+                ),
+                "cf_to_macro_norm": (
+                    round(float(cf_to_macro_params[0].detach().float().norm().item()), 6)
+                    if cf_to_macro_params
+                    else None
+                ),
                 "cf_metrics": (
                     {k: round(float(v), 5) for k, v in last_cf_metrics.items()}
                     if (use_macro_cf_active and last_cf_metrics)

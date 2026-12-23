@@ -839,6 +839,7 @@ class GPUEpisodeMacroBuffer:
         h_det_dim: int = 128,
         cf_in_dim: int = 0,
         cf_rollout_steps: int = 0,
+        cf_z_macro_offset: int = 0,
         device: torch.device | str = "cpu",
     ) -> None:
         self.n_rows = int(n_rows)
@@ -852,6 +853,7 @@ class GPUEpisodeMacroBuffer:
         self.h_det_dim = int(h_det_dim)
         self.cf_in_dim = int(cf_in_dim)
         self.cf_rollout_steps = max(0, int(cf_rollout_steps))
+        self.cf_z_macro_offset = int(cf_z_macro_offset)
         self.device = torch.device(device)
 
         if self.n_rows < 1 or self.max_ep_decisions < 1 or self.completed_cap < 1 or self.num_rew_comps < 1:
@@ -1316,6 +1318,9 @@ class GPUEpisodeMacroBuffer:
             "fut_site_maj": torch.stack(fut_sm_list, dim=1).to(dev),
             "fut_site_maj_valid": torch.stack(fut_smv_list, dim=1).to(dev),
         }
+        if self.macro_dim > 0 and self.comp_h_det is not None and self.comp_h_macro_prev is not None:
+            batch["h_det"] = self.comp_h_det.index_select(0, idx).to(dev)
+            batch["h_macro_prev"] = self.comp_h_macro_prev.index_select(0, idx).to(dev)
         if clear:
             self.clear_completed()
         return batch
@@ -1404,7 +1409,10 @@ class GPUEpisodeMacroBuffer:
             cf_in_b = self.comp_cf_in.index_select(0, idx).to(dev)
             # Detach cf_summary before to_macro so SMDP policy gradients train to_macro
             # without pulling HL-Gauss calibrated Q^M_dist / win_gemm / M off calibration.
-            cf_out = cf_planner(cf_in_b, is_red, grad_scale=float(cf_grad_scale), detach_summary=True)
+            # grad_scale=1.0 because cf_in is detached and detach_summary=True blocks PG
+            # from entering state_enc; cf_grad_scale acts on live z_macro in cf_aux instead.
+            del cf_grad_scale
+            cf_out = cf_planner(cf_in_b, is_red, grad_scale=1.0, detach_summary=True)
             if cf_out.get("macro_logit_bias") is not None:
                 logits = logits + cf_out["macro_logit_bias"].float()
 
