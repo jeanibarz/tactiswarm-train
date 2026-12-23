@@ -4251,6 +4251,9 @@ def _validate_pfsp_seed_agent(
     all_keys = sorted(set(seed_cfg.keys()) | set(learner_cfg.keys()))
     mismatches: list[str] = []
     for k in all_keys:
+        if k == "comms_trained":
+            # Provenance flag only (used by eval_v2 to choose bit 26); no architecture/forward effect.
+            continue
         sv = seed_cfg.get(k, _PFSP_CFG_MISSING)
         lv = learner_cfg.get(k, _PFSP_CFG_MISSING)
         if sv != lv or (isinstance(sv, bool) != isinstance(lv, bool)):
