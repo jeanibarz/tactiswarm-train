@@ -11678,6 +11678,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         ent_coef_t = torch.zeros((), dtype=torch.float32, device=device)
         util_bc_coef_t = torch.zeros((), dtype=torch.float32, device=device)
         callout_bc_coef_t = torch.zeros((), dtype=torch.float32, device=device)
+        pyr_grad_scale_t = torch.zeros((), dtype=torch.float32, device=device)
         magnet_w_t = torch.zeros((), dtype=torch.float32, device=device)
         teacher_kl_w_t = torch.zeros((), dtype=torch.float32, device=device)
         teacher_lat_w_t = torch.zeros((), dtype=torch.float32, device=device)
@@ -12184,7 +12185,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_callout_bc_tgt: torch.Tensor | None = None,
                 cur_callout_bc_coef: torch.Tensor | None = None,
                 mb_pyr_targets: HorizonPyramidTargets | None = None,
-                mb_pyr_grad_scale: float = 0.0,
+                mb_pyr_grad_scale: float | torch.Tensor = 0.0,
                 mb_foveal_targets: tuple[torch.Tensor, torch.Tensor] | None = None,
                 mb_pyr_return_metrics: bool = False,
             ) -> tuple[torch.Tensor, ...]:
@@ -12383,7 +12384,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             z_opp_seq,
                             z_team_seq,
                             fc_mb_zm,
-                            grad_scale=float(mb_pyr_grad_scale),
+                            grad_scale=mb_pyr_grad_scale,
                         )
                     c_logits: torch.Tensor | None = None
                     if use_callout_head_active and mb_callout is not None:
@@ -13040,7 +13041,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         ema_chunk_fn: Any = None
         ema_n_chunks = 1
         if ema_agent is not None:
-            ema_stream_cap = max(1, (240 * 64) // max(1, t_len))
+            ema_stream_cap = max(1, min(240, (240 * 64) // max(1, t_len)))
             min_ema_chunks = min(n_squads, max(2, math.ceil(n_streams / ema_stream_cap)))
             ema_n_chunks = min_ema_chunks
             for cand_c in range(min_ema_chunks, n_squads + 1):
@@ -13243,7 +13244,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         teacher_released = False
         teacher_chunk_stages: TeacherChunkStages | None = None
         if teacher_agent is not None:
-            t_stream_cap = max(1, (240 * 64) // max(1, t_len))
+            t_stream_cap = max(1, min(240, (240 * 64) // max(1, t_len)))
             min_t_chunks = min(n_squads, max(2, math.ceil(n_streams / t_stream_cap)))
             teacher_n_chunks = min_t_chunks
             for cand_c in range(min_t_chunks, n_squads + 1):
@@ -17742,6 +17743,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ent_coef_t.fill_(ent_coef)
             util_bc_coef_t.fill_(0.0 if critic_only_warmup else util_bc_coef_cur)
             callout_bc_coef_t.fill_(0.0 if critic_only_warmup else callout_bc_coef_cur)
+            pyr_grad_scale_t.fill_(pyr_grad_scale_cur)
             magnet_w_t.fill_(kl_anchor_w if pg_scale > 0.0 else 0.0)
             teacher_kl_w_t.fill_(teacher_kl_w if pg_scale > 0.0 else 0.0)
             teacher_lat_w_t.fill_(teacher_lat_w if pg_scale > 0.0 else 0.0)
@@ -18192,7 +18194,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         buf_callout_bc_tgt[:, mb_idx_t] if (use_callout_bc_static and buf_callout_bc_tgt is not None) else None,
                         callout_bc_coef_t if use_callout_bc_static else None,
                         None if use_pyr_outside_static else mb_pyr_targets,
-                        pyr_grad_scale_cur,
+                        pyr_grad_scale_t,
                         None if use_pyr_outside_static else mb_foveal_targets,
                         False if use_pyr_outside_static else (_epoch == args.ppo_epochs - 1 and mb_i == len(mb_iter) - 1),
                     )

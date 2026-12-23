@@ -1786,7 +1786,25 @@ def _norm_entropy_bin(logit_f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return p, ent.clamp(0.0, 1.0)
 
 
-def _scale_grad(x: torch.Tensor, grad_scale: float) -> torch.Tensor:
+class _TensorGradScale(torch.autograd.Function):
+    """Branchless, NaN-safe gradient scaling by a 0-D tensor without Dynamo recompiles."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(s)
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        (s,) = ctx.saved_tensors
+        s_g = s.to(device=grad_output.device, dtype=grad_output.dtype)
+        return torch.where(s_g > 0.0, grad_output * s_g, torch.zeros_like(grad_output)), None
+
+
+def _scale_grad(x: torch.Tensor, grad_scale: float | torch.Tensor) -> torch.Tensor:
+    if isinstance(grad_scale, torch.Tensor):
+        s = grad_scale.detach().to(device=x.device, dtype=x.dtype).reshape(()).clamp(0.0, 1.0)
+        return _TensorGradScale.apply(x, s)
     s = float(grad_scale)
     if s >= 1.0:
         return x
@@ -2137,7 +2155,7 @@ class HorizonPyramidBottleneck(nn.Module):
         z_team: torch.Tensor,
         z_macro: torch.Tensor | None = None,
         *,
-        grad_scale: float = 1.0,
+        grad_scale: float | torch.Tensor = 1.0,
         need_summary: bool = False,
         need_actor_res: bool = False,
     ) -> dict[str, Any] | None:
@@ -2146,6 +2164,7 @@ class HorizonPyramidBottleneck(nn.Module):
             self.training
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
+            or isinstance(grad_scale, torch.Tensor)
             or float(grad_scale) != 1.0
             or self._has_submodule_hooks()
         ):
@@ -2322,7 +2341,7 @@ class HorizonPyramidBottleneck(nn.Module):
         z_team: torch.Tensor,
         z_macro: torch.Tensor | None = None,
         *,
-        grad_scale: float = 1.0,
+        grad_scale: float | torch.Tensor = 1.0,
     ) -> dict[str, Any]:
         parts = [h_t, z_opp, z_team]
         if z_macro is not None:
@@ -2411,8 +2430,7 @@ def _masked_soft_ce_per_slice(
         ce = -(tg_safe * log_p).sum(dim=-1)
         ce_safe = torch.where(ms, ce, torch.zeros_like(ce))
         slice_losses.append(ce_safe.sum() / n_s.float().clamp_min(1.0))
-        if return_count or slice_flags is not None:
-            tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
+        tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
     if not slice_losses:
         return None, 0.0
     if return_count:
@@ -2457,8 +2475,7 @@ def _masked_hard_ce_per_slice(
         ce = F.cross_entropy(lg_s.reshape(-1, lg_s.shape[-1]), tg_s.reshape(-1), reduction="none").reshape_as(ms)
         ce_safe = torch.where(ms, ce, torch.zeros_like(ce))
         slice_losses.append(ce_safe.sum() / n_s.float().clamp_min(1.0))
-        if return_count or slice_flags is not None:
-            tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
+        tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
     if not slice_losses:
         return None, 0.0
     if return_count:
@@ -2651,8 +2668,7 @@ class MultiHorizonPyramidDecoders(nn.Module):
             ce_safe = torch.where(ms, ce, torch.zeros_like(ce))
             n_s = ms.sum()
             slice_losses.append(ce_safe.sum() / n_s.float().clamp_min(1.0))
-            if return_count or slice_flags is not None:
-                tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
+            tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
         if not slice_losses:
             return None, 0.0
         if return_count:
@@ -2915,7 +2931,8 @@ class MultiHorizonPyramidDecoders(nn.Module):
             if return_metrics and l is not None and fl_tw:
                 wp = torch.sigmoid(summary_logits["terminal_win"].detach().float())
                 wt = _exp_e(targets.terminal_win).float()
-                tw_brier_t = (((wp - wt) ** 2) * m_tw.float()).sum() / m_tw.sum().float().clamp_min(1.0)
+                tw_sq = torch.where(m_tw, (wp - wt) ** 2, torch.zeros_like(wp))
+                tw_brier_t = tw_sq.sum() / m_tw.sum().float().clamp_min(1.0)
         if m_tr is not None and targets.terminal_reason is not None:
             l, n = _masked_ce(
                 dec["terminal_reason"], _exp_e(targets.terminal_reason), _exp_e(targets.terminal_reason_valid),
