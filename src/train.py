@@ -9012,9 +9012,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "[CounterfactualMacro] warning: --use-macro-counterfactual requires --use-macro-manager "
                 "to populate the episode-atomic SMDP buffer; planner weights stay unused in training."
             )
-        # use_callout_head_active is wired through _rollout_step_unified and _ppo_fwd_loss_impl
-        # with pure tensor ops; keep only multimodal stems & pyramid/counterfactual paths blocked from compile.
-        use_compile_blocked = bool(use_multimodal_active or use_horizon_pyramid_active or use_macro_cf_active)
+        # use_callout_head_active, use_horizon_pyramid_active, and use_macro_cf_active
+        # run pure tensor ops on compiled paths (pyramid decoder loss is lifted eager
+        # outside _ppo_fwd_loss_impl); keep only multimodal stems blocked from compile.
+        use_compile_blocked = bool(use_multimodal_active)
         if use_callout_head_active:
             env.enable_callout_mask(True)
         if use_multimodal_active:
@@ -11660,8 +11661,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             red_squad_perm = None
             ag_offsets_t = None
 
+        use_pyr_outside_static = bool(
+            use_horizon_pyramid_active
+            and getattr(agent, "horizon_pyramid_decoders", None) is not None
+            and pyramid_aux_coef > 0.0
+        )
         uniform_mb = (n_streams % n_mb == 0) and (not use_squad_grouped_mb or (n_squads % n_mb == 0))
-        ppo_compile_mode = ("default" if use_spatial_mem_active else compile_mode) if uniform_mb else "default"
+        ppo_compile_mode = (
+            ("default" if (use_spatial_mem_active or use_pyr_outside_static) else compile_mode)
+            if uniform_mb
+            else "default"
+        )
 
         # Preallocated 0-D GPU schedule tensors so Dynamo never recompiles across updates.
         pg_scale_t = torch.zeros((), dtype=torch.float32, device=device)
@@ -11987,6 +11997,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         out["macro_feat"].float(),
                     ]
                 )
+                if use_macro_cf_active:
+                    res.append(out["cf_in"].float())
             if use_macro_radio_active:
                 assert macro_radio_mask is not None and should_latch_mr is not None and adv_mbus is not None
                 res.extend(
@@ -12880,30 +12892,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             mr_tx_mb["z_e"], mr_tx_mb["z_q_hard"], mr_tx_mb["code_ids"], grounded_targets=mr_gt
                         ).float()
 
+                    # Pyramid decoder loss runs eagerly outside _ppo_fwd_loss_impl (no Dynamo graph breaks
+                    # from mask-validity .tolist() / metrics dict mutation); z_lat + summary_logits are returned
+                    # so autograd still flows end-to-end into encode_obs / GRUs / bottleneck.
                     pyramid_aux_loss = zero_f
-                    if (
-                        use_horizon_pyramid_active
-                        and fc_mb_out is not None
-                        and agent.horizon_pyramid_decoders is not None
-                        and mb_pyr_targets is not None
-                        and pyramid_aux_coef > 0.0
-                    ):
-                        pyr_res = agent.horizon_pyramid_decoders.compute_loss(
-                            fc_mb_out["z_lat"],
-                            fc_mb_out["summary_logits"],
-                            mb_pyr_targets,
-                            alive_mask=mb_alive,
-                            team_size=team_size,
-                            foveal_targets=mb_foveal_targets,
-                            return_metrics=bool(mb_pyr_return_metrics),
-                        )
-                        if mb_pyr_return_metrics:
-                            pyr_res_l, pyr_m = pyr_res
-                            pyramid_aux_loss = pyr_res_l.float()
-                            last_pyr_metrics.clear()
-                            last_pyr_metrics.update(pyr_m)
-                        else:
-                            pyramid_aux_loss = pyr_res.float()
 
                     ent_reg_term = compute_ent_reg_term(
                         cur_ent_coef,
@@ -12984,10 +12976,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         pyramid_aux_loss.detach().float(),
                     ]
                 )
+                ret_items: list[torch.Tensor] = [loss, metrics_vec]
                 if use_vq_radio_active:
                     assert tx_out is not None
-                    return loss, metrics_vec, tx_out["z_e"].detach().float()
-                return loss, metrics_vec
+                    ret_items.append(tx_out["z_e"].detach().float())
+                if use_pyr_outside_static:
+                    assert fc_mb_out is not None
+                    sm_logits = fc_mb_out["summary_logits"]
+                    ret_items.extend(
+                        [
+                            fc_mb_out["z_lat"],
+                            sm_logits["site_maj_5s"],
+                            sm_logits["enemy_intent"],
+                            sm_logits["tte_contact"],
+                            sm_logits["terminal_win"],
+                        ]
+                    )
+                return tuple(ret_items)
 
             return (
                 torch.compile(_ppo_fwd_loss_impl, mode=ppo_compile_mode)
@@ -13035,7 +13040,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         ema_chunk_fn: Any = None
         ema_n_chunks = 1
         if ema_agent is not None:
-            min_ema_chunks = min(n_squads, max(2, math.ceil(n_streams / 240)))
+            ema_stream_cap = max(1, (240 * 64) // max(1, t_len))
+            min_ema_chunks = min(n_squads, max(2, math.ceil(n_streams / ema_stream_cap)))
             ema_n_chunks = min_ema_chunks
             for cand_c in range(min_ema_chunks, n_squads + 1):
                 if n_squads % cand_c == 0:
@@ -13237,7 +13243,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         teacher_released = False
         teacher_chunk_stages: TeacherChunkStages | None = None
         if teacher_agent is not None:
-            min_t_chunks = min(n_squads, max(2, math.ceil(n_streams / 240)))
+            t_stream_cap = max(1, (240 * 64) // max(1, t_len))
+            min_t_chunks = min(n_squads, max(2, math.ceil(n_streams / t_stream_cap)))
             teacher_n_chunks = min_t_chunks
             for cand_c in range(min_t_chunks, n_squads + 1):
                 if n_squads % cand_c == 0:
@@ -15188,6 +15195,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             cur_macro_trig_t = step_out[s_i].clone(); s_i += 1
                             cur_macro_sw_t = step_out[s_i].clone(); s_i += 1
                             cur_macro_feat_t = step_out[s_i].clone(); s_i += 1
+                            if use_macro_cf_active:
+                                cur_cf_in_t = step_out[s_i].clone(); s_i += 1
                             if buf_macro_opt is not None:
                                 buf_macro_opt[t].copy_(m_opt_all_t)
                             cur_macro_opt_sq_t = m_opt_all_t.view(n_squads, team_size)[:, 0].clone()
@@ -18182,16 +18191,58 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         util_bc_coef_t if use_util_bc_static else None,
                         buf_callout_bc_tgt[:, mb_idx_t] if (use_callout_bc_static and buf_callout_bc_tgt is not None) else None,
                         callout_bc_coef_t if use_callout_bc_static else None,
-                        mb_pyr_targets,
+                        None if use_pyr_outside_static else mb_pyr_targets,
                         pyr_grad_scale_cur,
-                        mb_foveal_targets,
-                        (_epoch == args.ppo_epochs - 1 and mb_i == len(mb_iter) - 1),
+                        None if use_pyr_outside_static else mb_foveal_targets,
+                        False if use_pyr_outside_static else (_epoch == args.ppo_epochs - 1 and mb_i == len(mb_iter) - 1),
                     )
+                    out_i = 0
+                    loss = fwd_out[out_i]; out_i += 1
+                    metrics_vec = fwd_out[out_i]; out_i += 1
                     if use_vq_radio_active:
-                        loss, metrics_vec, tx_z_e = fwd_out
+                        tx_z_e = fwd_out[out_i]; out_i += 1
                     else:
-                        loss, metrics_vec = fwd_out
                         tx_z_e = None
+                    if use_pyr_outside_static:
+                        pyr_z_lat = fwd_out[out_i]; out_i += 1
+                        pyr_sm_logits = {
+                            "site_maj_5s": fwd_out[out_i],
+                            "enemy_intent": fwd_out[out_i + 1],
+                            "tte_contact": fwd_out[out_i + 2],
+                            "terminal_win": fwd_out[out_i + 3],
+                        }
+                        out_i += 4
+                    else:
+                        pyr_z_lat = None
+                        pyr_sm_logits = None
+
+                    if (
+                        use_pyr_outside_static
+                        and pyr_z_lat is not None
+                        and pyr_sm_logits is not None
+                        and agent.horizon_pyramid_decoders is not None
+                        and mb_pyr_targets is not None
+                    ):
+                        pyr_ret_m = bool(_epoch == args.ppo_epochs - 1 and mb_i == len(mb_iter) - 1)
+                        with amp_ctx:
+                            pyr_res = agent.horizon_pyramid_decoders.compute_loss(
+                                pyr_z_lat,
+                                pyr_sm_logits,
+                                mb_pyr_targets,
+                                alive_mask=mb_alive,
+                                team_size=team_size,
+                                foveal_targets=mb_foveal_targets,
+                                return_metrics=pyr_ret_m,
+                            )
+                        if pyr_ret_m:
+                            pyr_res_l, pyr_m = pyr_res
+                            pyr_loss_eager = pyr_res_l.float()
+                            last_pyr_metrics.clear()
+                            last_pyr_metrics.update(pyr_m)
+                        else:
+                            pyr_loss_eager = pyr_res.float()
+                        loss = loss + pg_scale_t * pyramid_aux_coef * pyr_loss_eager
+                        acc_metrics[34].add_(pyr_loss_eager.detach().float())
 
                     # Copy tx_z_e out of potential CUDA-graph storage before next replay.
                     if (

@@ -95,6 +95,7 @@ from sim.contract import (
     NUM_REW_COMPS,
     NUM_STANCE_ACTS,
     NUM_STANCE_ACTS_CQB,
+    NUM_STANCE_ACTS_DYN,
     POSTURE_CROUCH,
     POSTURE_PRONE,
     POSTURE_STAND,
@@ -2977,30 +2978,86 @@ def _mask_ally_tokens_per_env(
     obs: BatchObs,
     learner_team: np.ndarray,
     team_size: int,
+    *,
+    out_tokens: np.ndarray | None = None,
+    out_token_mask: np.ndarray | None = None,
 ) -> BatchObs:
-    """Mask TS_TOK_ALLY tokens on each env's learner side (0=Blue, 1=Red) without mutating obs."""
-    tokens = np.asarray(obs.tokens).copy()
-    token_mask = np.asarray(obs.token_mask).copy()
+    """Mask TS_TOK_ALLY tokens on each env's learner side (0=Blue, 1=Red) without mutating obs.
+
+    Only the learner team's agent slots are guaranteed to be populated in the returned ``tokens`` /
+    ``token_mask`` when reusable ``out_tokens`` / ``out_token_mask`` buffers are supplied (callers
+    passing those buffers read only the learner slots, matching ``SquadPolicyWrapper``).
+    """
+    src_tk = np.asarray(obs.tokens)
+    src_tm = np.asarray(obs.token_mask)
     ts = int(team_size)
     n_act = 2 * ts
-    blue_envs = learner_team == 0
-    red_envs = ~blue_envs
-    if bool(blue_envs.any()):
-        ally_b = (token_mask[blue_envs, :ts] > 0) & (tokens[blue_envs, :ts, :, 0] > 0.5)
-        tm_b = token_mask[blue_envs, :ts]
+    n_envs = int(learner_team.shape[0])
+    reuse = out_tokens is not None and out_token_mask is not None
+    tokens = out_tokens if reuse else src_tk.copy()
+    token_mask = out_token_mask if reuse else src_tm.copy()
+
+    # Fast path for uniform or sorted [0..0, 1..1] team layouts (avoids full-array fancy-index copies).
+    if n_envs > 0 and int(learner_team[0]) == 0 and int(learner_team[-1]) == 0 and bool(np.all(learner_team == 0)):
+        if reuse:
+            np.copyto(tokens[:, :ts], src_tk[:, :ts])
+            np.copyto(token_mask[:, :ts], src_tm[:, :ts])
+        tk_b = tokens[:, :ts]
+        tm_b = token_mask[:, :ts]
+        ally_b = (tm_b > 0) & (tk_b[:, :, :, 0] > 0.5)
         tm_b[ally_b] = 0
-        token_mask[blue_envs, :ts] = tm_b
-        tk_b = tokens[blue_envs, :ts]
         tk_b[ally_b] = 0.0
-        tokens[blue_envs, :ts] = tk_b
-    if bool(red_envs.any()):
-        ally_r = (token_mask[red_envs, ts:n_act] > 0) & (tokens[red_envs, ts:n_act, :, 0] > 0.5)
-        tm_r = token_mask[red_envs, ts:n_act]
+    elif n_envs > 0 and int(learner_team[0]) == 1 and int(learner_team[-1]) == 1 and bool(np.all(learner_team == 1)):
+        if reuse:
+            np.copyto(tokens[:, ts:n_act], src_tk[:, ts:n_act])
+            np.copyto(token_mask[:, ts:n_act], src_tm[:, ts:n_act])
+        tk_r = tokens[:, ts:n_act]
+        tm_r = token_mask[:, ts:n_act]
+        ally_r = (tm_r > 0) & (tk_r[:, :, :, 0] > 0.5)
         tm_r[ally_r] = 0
-        token_mask[red_envs, ts:n_act] = tm_r
-        tk_r = tokens[red_envs, ts:n_act]
         tk_r[ally_r] = 0.0
-        tokens[red_envs, ts:n_act] = tk_r
+    elif n_envs > 0 and int(learner_team[0]) == 0 and int(learner_team[-1]) == 1 and bool(
+        np.all(learner_team[: int(np.searchsorted(learner_team, 1))] == 0)
+        and np.all(learner_team[int(np.searchsorted(learner_team, 1)) :] == 1)
+    ):
+        split_n = int(np.searchsorted(learner_team, 1))
+        if reuse:
+            np.copyto(tokens[:split_n, :ts], src_tk[:split_n, :ts])
+            np.copyto(token_mask[:split_n, :ts], src_tm[:split_n, :ts])
+            np.copyto(tokens[split_n:, ts:n_act], src_tk[split_n:, ts:n_act])
+            np.copyto(token_mask[split_n:, ts:n_act], src_tm[split_n:, ts:n_act])
+        tk_b = tokens[:split_n, :ts]
+        tm_b = token_mask[:split_n, :ts]
+        ally_b = (tm_b > 0) & (tk_b[:, :, :, 0] > 0.5)
+        tm_b[ally_b] = 0
+        tk_b[ally_b] = 0.0
+        tk_r = tokens[split_n:, ts:n_act]
+        tm_r = token_mask[split_n:, ts:n_act]
+        ally_r = (tm_r > 0) & (tk_r[:, :, :, 0] > 0.5)
+        tm_r[ally_r] = 0
+        tk_r[ally_r] = 0.0
+    else:
+        if reuse:
+            np.copyto(tokens, src_tk)
+            np.copyto(token_mask, src_tm)
+        blue_envs = learner_team == 0
+        red_envs = ~blue_envs
+        if bool(blue_envs.any()):
+            ally_b = (token_mask[blue_envs, :ts] > 0) & (tokens[blue_envs, :ts, :, 0] > 0.5)
+            tm_b = token_mask[blue_envs, :ts]
+            tm_b[ally_b] = 0
+            token_mask[blue_envs, :ts] = tm_b
+            tk_b = tokens[blue_envs, :ts]
+            tk_b[ally_b] = 0.0
+            tokens[blue_envs, :ts] = tk_b
+        if bool(red_envs.any()):
+            ally_r = (token_mask[red_envs, ts:n_act] > 0) & (tokens[red_envs, ts:n_act, :, 0] > 0.5)
+            tm_r = token_mask[red_envs, ts:n_act]
+            tm_r[ally_r] = 0
+            token_mask[red_envs, ts:n_act] = tm_r
+            tk_r = tokens[red_envs, ts:n_act]
+            tk_r[ally_r] = 0.0
+            tokens[red_envs, ts:n_act] = tk_r
     return replace(
         obs,
         tokens=tokens,
@@ -4067,6 +4124,8 @@ def play_batched_matchups(
 
         blue_bucket_envs = learner_team_arr == 0
         red_bucket_envs = ~blue_bucket_envs
+        mask_tk_buf = np.empty_like(obs.tokens) if mask_learner_allies else None
+        mask_tm_buf = np.empty_like(obs.token_mask) if mask_learner_allies else None
 
         for t in range(max_ticks):
             if t % spread_stride == 0:
@@ -4081,7 +4140,13 @@ def play_batched_matchups(
                 r_cnt += (rv & live)
 
             obs_learner = (
-                _mask_ally_tokens_per_env(obs, learner_team_arr, ts)
+                _mask_ally_tokens_per_env(
+                    obs,
+                    learner_team_arr,
+                    ts,
+                    out_tokens=mask_tk_buf,
+                    out_token_mask=mask_tm_buf,
+                )
                 if mask_learner_allies
                 else obs
             )
@@ -7597,7 +7662,9 @@ def critic_eval(
             specs.append(sp)
             played_map_ids.add(int(sp.map_id))
         use_nav = _needs_nav_obs(agent)
+        use_slam = bool(getattr(agent, "use_slam_obs", False))
         use_aud, use_vis = _multimodal_obs_flags([agent])
+        any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
         use_critic_v3 = int(getattr(critic, "critic_version", 1)) >= 3
         opp = make_bot(str(opponent), seed=side_seed + 1)
         env = TactiSwarmVecEnv(
@@ -7609,6 +7676,9 @@ def critic_eval(
             include_nav_obs=bool(use_nav or _bot_needs_nav_obs(opp)),
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
+            include_slam_obs=use_slam,
+            include_callout_mask=any_comms_active,
+            vis_refresh_stride=_shared_vis_refresh_stride([agent]),
         )
         try:
             ts = env.team_size
@@ -7633,6 +7703,9 @@ def critic_eval(
             move = np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8)
             aim = np.full((n_ep, MAX_AGENTS), 3, dtype=np.uint8)
             act = np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8)
+            call_all: np.ndarray | None = (
+                np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+            )
 
             last_alive_h: torch.Tensor | None = None
             last_alive_self: torch.Tensor | None = None
@@ -7681,14 +7754,39 @@ def critic_eval(
                     if ed_raw_c is not None
                     else None
                 )
+                slam_raw_c = getattr(obs, "slam_obs", None)
+                slam_t = (
+                    torch.from_numpy(np.array(slam_raw_c[:, sl], dtype=np.float32, copy=True))
+                    .to(device)
+                    .reshape(n_ep * ts, *slam_raw_c.shape[2:])
+                    if (use_slam and slam_raw_c is not None)
+                    else None
+                )
+                cm_raw_c = getattr(obs, "callout_mask", None)
+                cm_act_t = (
+                    torch.from_numpy(np.ascontiguousarray(np.asarray(cm_raw_c)[:, sl] != 0))
+                    .to(device=device, dtype=torch.bool)
+                    .reshape(n_ep * ts, -1)
+                    if (
+                        any_comms_active
+                        and cm_raw_c is not None
+                        and bool(getattr(agent, "use_callout_head", False))
+                    )
+                    else None
+                )
+                act_extra_c: dict[str, Any] = {}
+                if cm_act_t is not None:
+                    act_extra_c["callout_mask"] = cm_act_t
                 out = agent.act(
                     so, ro, tk, tm, rc,
                     state=state, deterministic=False, return_beliefs=False,
                     radio_prev_emb=radio_prev_emb, radio_mask=radio_mask,
                     nav_obs=nav_t,
+                    slam_obs=slam_t,
                     team_size=ts,
                     env_dims=ed_ag_c,
                     **_learner_modal_obs(obs, agent, sl, device),
+                    **act_extra_c,
                 )
                 state = out["state"]
                 if (
@@ -7739,13 +7837,24 @@ def critic_eval(
                             if mo_raw is not None
                             else torch.zeros((n_ep, ts, MACRO_NUM_OPTIONS), dtype=torch.float32, device=device)
                         )
-                    if m_parts:
-                        mc_now = m_parts[0] if len(m_parts) == 1 else torch.cat(m_parts, dim=-1)
-                        if mc_now.shape[-1] == critic_macro_dim:
-                            if last_alive_macro_ctx is None:
-                                last_alive_macro_ctx = mc_now.clone()
-                            else:
-                                last_alive_macro_ctx = torch.where(al_m, mc_now, last_alive_macro_ctx)
+                    mc_now = (
+                        torch.zeros((n_ep, ts, 0), dtype=torch.float32, device=device)
+                        if not m_parts
+                        else (m_parts[0] if len(m_parts) == 1 else torch.cat(m_parts, dim=-1))
+                    )
+                    mc_dim = int(mc_now.shape[-1])
+                    if mc_dim != critic_macro_dim:
+                        # Match src/free_defuse_probe.py: zero-pad only the removed 22-dim subgoal tail.
+                        if critic_macro_dim - mc_dim == 22:
+                            mc_now = F.pad(mc_now, (0, 22))
+                        else:
+                            raise RuntimeError(
+                                f"macro_ctx width {mc_dim} != critic macro_ctx_dim {critic_macro_dim}"
+                            )
+                    if last_alive_macro_ctx is None:
+                        last_alive_macro_ctx = mc_now.clone()
+                    else:
+                        last_alive_macro_ctx = torch.where(al_m, mc_now, last_alive_macro_ctx)
 
                 gs_t = torch.from_numpy(np.ascontiguousarray(obs.global_state)).to(device).unsqueeze(1).expand(n_ep, ts, -1)
                 rc_t = rc.view(n_ep, ts, -1)
@@ -7780,7 +7889,17 @@ def critic_eval(
                 move[:, opp_sl], aim[:, opp_sl], act[:, opp_sl] = om, oa, os_
 
                 active_now = (~done).copy()
-                obs, rew, d = env.step(move, aim, act, auto_reset=False)
+                if call_all is not None:
+                    call_all.fill(0)
+                    lc = out.get("callout_act")
+                    if lc is not None:
+                        call_all[:, sl] = lc.view(n_ep, ts).cpu().numpy().astype(np.uint8, copy=False)
+                    oc = getattr(opp, "last_callouts", None)
+                    if oc is not None:
+                        call_all[:, opp_sl] = oc
+                    obs, rew, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+                else:
+                    obs, rew, d = env.step(move, aim, act, auto_reset=False)
                 preds_list.append(v_pred.cpu().numpy())
                 rews_list.append(np.ascontiguousarray(rew[:, sl, :], dtype=np.float32))
                 active_list.append(active_now)
@@ -12035,16 +12154,88 @@ def paired_nano_ab_bench(
             gc.enable()
 
 
-def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mode: str) -> BatchObs:
-    """Apply an RFC §6.10 listening-mask ablation strictly to ``team``'s observation slice."""
+_VALID_COMMS_ABLATION_MODES = frozenset(
+    {
+        "baseline",
+        "no_k2_contacts",
+        "no_k3_status",
+        "no_k6_site_know",
+        "no_rx_calls",
+        "shuffle_call_kind",
+    }
+)
+
+
+def _shuffle_call_kind_slice(
+    tk_team: np.ndarray,
+    tm_team: np.ndarray,
+    alive_mask: np.ndarray | None = None,
+) -> None:
+    """Permute all call-kind-correlated fields (``f12..f15``, ``t[16..22]``) on received voice calls.
+
+    When >=2 distinct call kinds appear in live episodes of the slice, each ``(env_i, orig_kind)``
+    group swaps its full ``t[12:23]`` metadata tuple with a donor call of a strictly different kind,
+    keeping metadata internally consistent and teammates in the same env aligned while breaking both
+    anchor-to-kind and metadata-to-kind shortcuts. When only one kind is present, remaps ``f12``
+    via the fixed-point-free 19-cycle ``((k + 6) % 19) + 1`` and zeroes ``t[13:23]``.
+    """
+    is_call = (
+        (tm_team > 0)
+        & (tk_team[..., 5] > 0.5)
+        & (tk_team[..., 11] > 0.25)
+        & (tk_team[..., 11] < 0.75)
+    )
+    if alive_mask is not None:
+        is_call &= np.asarray(alive_mask, dtype=bool)[:, None, None]
+    if not np.any(is_call):
+        return
+    env_idx, ag_idx, tok_idx = np.nonzero(is_call)
+    orig_meta = tk_team[env_idx, ag_idx, tok_idx, 12:23].copy()
+    kinds = np.clip(np.rint(orig_meta[:, 0] * 19.0).astype(np.int32), 1, 19)
+    unique_kinds = sorted({int(kv) for kv in kinds.tolist()})
+    if len(unique_kinds) < 2:
+        shuffled = ((kinds + 6) % 19) + 1
+        tk_team[env_idx, ag_idx, tok_idx, 12] = shuffled.astype(np.float32) / 19.0
+        tk_team[env_idx, ag_idx, tok_idx, 13:23] = 0.0
+        return
+    by_kind: dict[int, list[int]] = {kv: [] for kv in unique_kinds}
+    for pos, kv in enumerate(kinds.tolist()):
+        by_kind[int(kv)].append(pos)
+    donor_map: dict[tuple[int, int], int] = {}
+    for pos in range(env_idx.size):
+        ei = int(env_idx[pos])
+        kv = int(kinds[pos])
+        key = (ei, kv)
+        donor_pos = donor_map.get(key)
+        if donor_pos is None:
+            others = [ok for ok in unique_kinds if ok != kv]
+            dk = others[(ei * 7 + kv * 3) % len(others)]
+            cand = by_kind[dk]
+            donor_pos = cand[(ei * 5 + kv) % len(cand)]
+            donor_map[key] = donor_pos
+        tk_team[env_idx[pos], ag_idx[pos], tok_idx[pos], 12:23] = orig_meta[donor_pos]
+
+
+def _apply_comms_ablation_inplace(
+    so: np.ndarray,
+    tk: np.ndarray,
+    tm: np.ndarray,
+    nav: np.ndarray | None,
+    team: int,
+    team_size: int,
+    mode: str,
+    *,
+    alive_mask: np.ndarray | None = None,
+) -> None:
+    """Apply an RFC §6.10 listening-mask ablation in-place to ``team``'s slice."""
+    if mode not in _VALID_COMMS_ABLATION_MODES:
+        raise ValueError(
+            f"Unknown comms ablation mode: {mode!r}; valid: {sorted(_VALID_COMMS_ABLATION_MODES)}"
+        )
     if mode == "baseline":
-        return obs
+        return
     lo = 0 if team == 0 else team_size
     hi = lo + team_size
-    so = obs.self_obs.copy()
-    tk = obs.tokens.copy()
-    tm = obs.token_mask.copy()
-    nav = obs.nav_obs.copy() if obs.nav_obs is not None else None
     if mode == "no_k2_contacts":
         # Mask out teammate-shared ENEMY_MEM tokens (slot 2, f13 > 0.5 per sim/core_obs.inc:194-199;
         # f16 is enemy speed, not shared source).
@@ -12076,18 +12267,18 @@ def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mo
         tk[:, lo:hi][is_call] = 0.0
         tm[:, lo:hi][is_call] = 0
     elif mode == "shuffle_call_kind":
-        # Deterministically permute call kind f12 on received voice call tokens
-        is_call = (
-            (tm[:, lo:hi] > 0)
-            & (tk[:, lo:hi, :, 5] > 0.5)
-            & (tk[:, lo:hi, :, 11] > 0.25)
-            & (tk[:, lo:hi, :, 11] < 0.75)
-        )
-        if np.any(is_call):
-            sub_f12 = tk[:, lo:hi, :, 12]
-            kinds = np.clip(np.rint(sub_f12 * 19.0).astype(np.int32), 1, 19)
-            shuffled = ((kinds * 7 + 3) % 19) + 1
-            tk[:, lo:hi, :, 12] = np.where(is_call, shuffled.astype(np.float32) / 19.0, sub_f12)
+        _shuffle_call_kind_slice(tk[:, lo:hi], tm[:, lo:hi], alive_mask=alive_mask)
+
+
+def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mode: str) -> BatchObs:
+    """Apply an RFC §6.10 listening-mask ablation strictly to ``team``'s observation slice."""
+    if mode == "baseline":
+        return obs
+    so = obs.self_obs.copy()
+    tk = obs.tokens.copy()
+    tm = obs.token_mask.copy()
+    nav = obs.nav_obs.copy() if obs.nav_obs is not None else None
+    _apply_comms_ablation_inplace(so, tk, tm, nav, team, team_size, mode)
     return BatchObs(
         self_obs=so,
         ray_obs=obs.ray_obs,
@@ -12104,6 +12295,80 @@ def _apply_comms_listening_ablation(obs: BatchObs, team: int, team_size: int, mo
     )
 
 
+def _sample_paired_crn_from_logits(
+    last_out: dict[str, Any],
+    agent: TactiSwarmAgent,
+    *,
+    n_modes: int,
+    k_ep: int,
+    team_size: int,
+    temperature: float,
+    gen: torch.Generator,
+    active_idx: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, torch.Tensor]:
+    """Re-sample factored actions with paired Gumbel-Max noise shared across ``n_modes``.
+
+    Assumes full batch layout ``(2 seats, n_modes, k_ep, team_size)`` so exponential draws of shape
+    ``(2, 1, k_ep, team_size, A)`` broadcast identically across every ablation mode per
+    ``(seat, episode, agent, tick)``. When ``active_idx`` compacts finished envs, slices the
+    pre-expanded noise by ``active_idx`` so surviving episodes still share exact paired draws.
+    """
+    inv_t = 1.0 / max(float(temperature), 1e-3)
+    m_raw = last_out["move_logits"].float()
+    a_raw = last_out["aim_logits"].float()
+    s_raw = last_out["stance_logits"].float()
+    c_raw = last_out.get("callout_logits")
+    dev = m_raw.device
+    active_idx_t = (
+        torch.from_numpy(active_idx).to(device=dev, dtype=torch.long)
+        if active_idx is not None
+        else None
+    )
+    n_rows = int(active_idx.size) if active_idx is not None else (2 * n_modes * k_ep)
+
+    def _gumbel_argmax(logits_f: torch.Tensor, *, masked: bool) -> torch.Tensor:
+        width = int(logits_f.shape[-1])
+        q = torch.empty((2, 1, k_ep, team_size, width), device=dev, dtype=torch.float32).exponential_(
+            generator=gen
+        )
+        if active_idx_t is not None:
+            q_exp = (
+                q.expand(2, n_modes, k_ep, team_size, width)
+                .reshape(2 * n_modes * k_ep, team_size, width)[active_idx_t]
+                .reshape(-1, width)
+            )
+        else:
+            q_exp = q.expand(2, n_modes, k_ep, team_size, width).reshape(-1, width)
+        scaled = (
+            torch.where(logits_f <= -5000.0, torch.full_like(logits_f, float("-inf")), logits_f * inv_t)
+            if masked
+            else logits_f * inv_t
+        )
+        return (scaled - q_exp.clamp_min(1e-30).log()).argmax(dim=-1)
+
+    move = _gumbel_argmax(m_raw, masked=True)
+    aim = _gumbel_argmax(a_raw, masked=False)
+    stance = _gumbel_argmax(s_raw, masked=True)
+    callout = _gumbel_argmax(c_raw.float(), masked=True) if c_raw is not None else None
+
+    s_fb = torch.where(stance == NUM_STANCE_ACTS_DYN - 1, torch.ones_like(stance), stance)
+    prev_act = encode_factored_action(
+        move, aim, s_fb, dtype=torch.float32, num_aim_deltas=int(agent.num_aim_deltas)
+    )
+    sim_move = (
+        torch.where(move > 0, move | MOVE_EGO_FLAG, move)
+        if bool(getattr(agent, "ego_move_frame", False))
+        else move
+    )
+    if callout is not None:
+        packed = torch.stack([sim_move, aim, stance, callout], dim=-1).to(torch.uint8)
+        packed_np = packed.reshape(n_rows, team_size, 4).cpu().numpy()
+        return packed_np[..., 0], packed_np[..., 1], packed_np[..., 2], packed_np[..., 3], prev_act
+    packed = torch.stack([sim_move, aim, stance], dim=-1).to(torch.uint8)
+    packed_np = packed.reshape(n_rows, team_size, 3).cpu().numpy()
+    return packed_np[..., 0], packed_np[..., 1], packed_np[..., 2], None, prev_act
+
+
 def eval_team_comms_study(
     agent: TactiSwarmAgent,
     device: torch.device,
@@ -12116,7 +12381,8 @@ def eval_team_comms_study(
     rule_flags_or: int = 0,
     rule_flags_clear: int = 0,
     temperature: float = 1.0,
-    max_ticks: int = 2000,
+    max_ticks: int | None = None,
+    max_batch_envs: int = 512,
     ablation_modes: tuple[str, ...] = (
         "baseline",
         "no_k2_contacts",
@@ -12126,96 +12392,305 @@ def eval_team_comms_study(
         "shuffle_call_kind",
     ),
 ) -> dict[str, Any]:
-    """RFC Team Communication v7 §6.10 study: voice-net telemetry + paired listening-mask ablations."""
-    eff_flags_or = int(rule_flags_or) | int(RULE_TEAM_COMMS)
+    """RFC Team Communication v7 §6.10 study: voice-net telemetry + paired listening-mask ablations.
+
+    Batches ``(seat, mode, episode)`` into one ``TactiSwarmVecEnv`` per chunk (up to
+    ``max_batch_envs`` envs) with a single learner forward pass per tick and paired CRN sampling.
+    """
+    eff_flags_or = (int(rule_flags_or) | int(RULE_TEAM_COMMS)) & ~int(rule_flags_clear)
     n_ep = max(2, int(n_episodes))
-    batch_sz = min(n_ep, 16)
-    use_nav = _needs_nav_obs(agent)
-    pol = SquadPolicyWrapper(agent, device=device, deterministic=(temperature <= 0.0), temperature=temperature)
+    m_cap = max(2, int(max_batch_envs))
+    run_modes = tuple(dict.fromkeys(("baseline", *ablation_modes)))
+    unknown_modes = [m for m in run_modes if m not in _VALID_COMMS_ABLATION_MODES]
+    if unknown_modes:
+        raise ValueError(
+            f"Unknown comms ablation mode(s): {unknown_modes}; valid: {sorted(_VALID_COMMS_ABLATION_MODES)}"
+        )
+    use_nav_learner = _needs_nav_obs(agent)
+    use_slam = bool(getattr(agent, "use_slam_obs", False))
+    use_aud, use_vis = _multimodal_obs_flags([agent])
+    vis_stride = _shared_vis_refresh_stride([agent])
+    use_amp = device.type == "cuda"
     pool_maps = MAP_POOLS.get(map_pool, (0,)) if map_id is None else (int(map_id),)
+    max_ticks_i = int(max_ticks) if (max_ticks is not None and int(max_ticks) > 0) else 0
     base_specs = []
     for i in range(n_ep):
         mid = int(pool_maps[i % len(pool_maps)])
         sp = preset_mutator(0, map_seed=int(seed + i), map_id=mid)
         _apply_rule_flags(sp, eff_flags_or, rule_flags_clear)
+        if max_ticks_i > 0 and max_ticks_i < int(sp.max_ticks):
+            sp.max_ticks = max_ticks_i
         base_specs.append(sp)
 
-    def _run_mode(mode: str) -> dict[str, Any]:
-        wins_list: list[float] = []
-        tot_ticks = 0
-        agg = {
-            "calls_requested": 0,
-            "calls_delivered": 0,
-            "calls_direct": 0,
-            "calls_covered": 0,
-            "calls_expired": 0,
-            "calls_replaced": 0,
-            "calls_mask_failed": 0,
-            "collisions_lost": 0,
-            "net_busy_ticks": 0,
-            "voice_sound_drops": 0,
-            "token_drops": 0,
-            "k2_token_drops": 0,
-            "flank_kills": 0,
-            "total_kills": 0,
-            "calls_during_duel": 0,
-            "calls_in_clutch": 0,
-        }
-        kind_counts: dict[str, int] = {}
-        req_total = 0
-        req_followed = 0
-        # Run paired Blue (team=0) and Red (team=1) learner seats
-        for seat in (0, 1):
-            opp_team = 1 - seat
-            for off in range(0, n_ep, batch_sz):
-                chunk_specs = base_specs[off : off + batch_sz]
-                k = len(chunk_specs)
-                seeds_arr = np.array([seed + 10_000 * seat + off + j for j in range(k)], dtype=np.uint64)
-                opp_bot = make_bot(bot_name, seed=seed + 777 + seat * 100 + off)
-                with TactiSwarmVecEnv(
-                    n_envs=k,
-                    specs=chunk_specs,
-                    auto_reset=False,
-                    include_nav_obs=bool(use_nav or _bot_needs_nav_obs(opp_bot)),
-                    include_callout_mask=True,
-                ) as env:
-                    obs = env.reset(seeds=seeds_arr)
-                    ts = env.team_size
-                    pol.reset(n_envs=k, team_size=ts)
+    # When temperature > 0 and macro_manager is inactive, run agent deterministically and apply
+    # paired Gumbel-Max noise shared across modes in one batched pass. If macro_manager is active
+    # (which samples internally), fall back to one mode per batched (seat, ep) group with re-seeding.
+    use_paired_gumbel = (float(temperature) > 0.0) and not bool(
+        getattr(agent, "use_macro_manager", False)
+    )
+    if float(temperature) > 0.0 and bool(getattr(agent, "use_macro_manager", False)):
+        mode_groups: list[tuple[str, ...]] = [(m,) for m in run_modes]
+    else:
+        max_modes_per_group = max(1, m_cap // 2)
+        mode_groups = [
+            run_modes[i : i + max_modes_per_group]
+            for i in range(0, len(run_modes), max_modes_per_group)
+        ]
+
+    wins_by_mode: dict[str, np.ndarray] = {m: np.zeros((2, n_ep), dtype=np.float64) for m in run_modes}
+    tot_ticks = 0
+    agg = {
+        "calls_requested": 0,
+        "calls_delivered": 0,
+        "calls_direct": 0,
+        "calls_covered": 0,
+        "calls_expired": 0,
+        "calls_replaced": 0,
+        "calls_mask_failed": 0,
+        "collisions_lost": 0,
+        "net_busy_ticks": 0,
+        "voice_sound_drops": 0,
+        "token_drops": 0,
+        "k2_token_drops": 0,
+        "flank_kills": 0,
+        "total_kills": 0,
+        "calls_during_duel": 0,
+        "calls_in_clutch": 0,
+    }
+    kind_counts: dict[str, int] = {}
+    req_total = 0
+    req_followed = 0
+    request_kinds = (12, 13, 14, 15, 17)
+
+    ep_chunk_max = max(1, m_cap // (2 * max(len(g) for g in mode_groups)))
+    pol = SquadPolicyWrapper(
+        agent,
+        device=device,
+        deterministic=(float(temperature) <= 0.0 or use_paired_gumbel),
+        use_amp=use_amp,
+        temperature=temperature,
+    )
+    pol.capture_last_out = use_paired_gumbel
+
+    for off in range(0, n_ep, ep_chunk_max):
+        chunk_specs_base = base_specs[off : off + ep_chunk_max]
+        k = len(chunk_specs_base)
+        chunk_seed = int(seed) + 100_003 * int(off)
+        for m_group in mode_groups:
+            g_modes = len(m_group)
+            n_tot = 2 * g_modes * k
+            # Lay out buckets as (seat=0, mode=0..g-1), (seat=1, mode=0..g-1) so SquadPolicyWrapper
+            # hits its sorted use_split fast path and Gumbel draws broadcast as (2, g_modes, k, ts, A).
+            specs_all: list[Any] = []
+            seeds_all = np.empty((n_tot,), dtype=np.uint64)
+            learner_team_arr = np.empty((n_tot,), dtype=np.int64)
+            bots_inst: list[tuple[Any, slice, int]] = []
+            any_bot_nav = False
+            for seat in (0, 1):
+                opp_team = 1 - seat
+                seat_seeds = np.array(
+                    [seed + 10_000 * seat + off + j for j in range(k)], dtype=np.uint64
+                )
+                bot_seed = seed + 777 + seat * 100 + off
+                for m_idx in range(g_modes):
+                    b_idx = seat * g_modes + m_idx
+                    sl = slice(b_idx * k, (b_idx + 1) * k)
+                    specs_all.extend(chunk_specs_base)
+                    seeds_all[sl] = seat_seeds
+                    learner_team_arr[sl] = seat
+                    opp_bot = make_bot(bot_name, seed=bot_seed)
+                    if _bot_needs_nav_obs(opp_bot):
+                        any_bot_nav = True
+                    bots_inst.append((opp_bot, sl, opp_team))
+
+            loop_ticks = round_loop_ticks(chunk_specs_base)
+            has_ablation = any(m != "baseline" for m in m_group)
+            base_m_idx = m_group.index("baseline") if "baseline" in m_group else None
+            use_nav = bool(use_nav_learner or any_bot_nav)
+            with TactiSwarmVecEnv(
+                n_envs=n_tot,
+                specs=specs_all,
+                auto_reset=False,
+                include_nav_obs=use_nav,
+                include_audio_obs=use_aud,
+                include_vis_obs=use_vis,
+                include_slam_obs=use_slam,
+                include_callout_mask=True,
+                vis_refresh_stride=vis_stride,
+            ) as env:
+                obs = env.reset(seeds=seeds_all)
+                ts = env.team_size
+                n_act = 2 * ts
+                pol.reset(n_envs=n_tot, team_size=ts)
+                for opp_bot, _, _ in bots_inst:
                     opp_bot.reset(k, ts)
-                    alive_env = np.ones((k,), dtype=bool)
-                    move_all = np.zeros((k, MAX_AGENTS), dtype=np.uint8)
-                    aim_all = np.full((k, MAX_AGENTS), AIM_IDX_ZERO, dtype=np.uint8)
-                    act_all = np.zeros((k, MAX_AGENTS), dtype=np.uint8)
-                    call_all = np.zeros((k, MAX_AGENTS), dtype=np.uint8)
-                    # Track delivered request anchors per (env, addressee) to measure 3s follow rate
-                    active_reqs: dict[tuple[int, int], tuple[int, float, float, float]] = {}
-                    l_lo = 0 if seat == 0 else ts
-                    l_hi = l_lo + ts
-                    o_lo = 0 if opp_team == 0 else ts
-                    o_hi = o_lo + ts
-                    for step_i in range(max_ticks):
-                        if not np.any(alive_env):
-                            break
-                        obs_l = _apply_comms_listening_ablation(obs, seat, ts, mode)
-                        lm, la, ls, lc = pol.act_batch(obs_l, team=seat, team_size=ts, return_callout=True)
-                        om, oa, os_ = opp_bot.act_batch(obs, team=opp_team, team_size=ts)
-                        move_all[:, l_lo:l_hi] = lm
-                        aim_all[:, l_lo:l_hi] = la
-                        act_all[:, l_lo:l_hi] = ls
-                        call_all[:, l_lo:l_hi] = lc
-                        move_all[:, o_lo:o_hi] = om
-                        aim_all[:, o_lo:o_hi] = oa
-                        act_all[:, o_lo:o_hi] = os_
-                        call_all[:, o_lo:o_hi] = (
-                            opp_bot.last_callouts if opp_bot.last_callouts is not None else 0
+                _seed_everything(chunk_seed)
+                gumbel_gen = (
+                    torch.Generator(device=device).manual_seed(chunk_seed)
+                    if use_paired_gumbel
+                    else None
+                )
+                alive_env = np.ones((n_tot,), dtype=bool)
+                move_all = np.zeros((n_tot, MAX_AGENTS), dtype=np.uint8)
+                aim_all = np.full((n_tot, MAX_AGENTS), AIM_IDX_ZERO, dtype=np.uint8)
+                act_all = np.zeros((n_tot, MAX_AGENTS), dtype=np.uint8)
+                call_all = np.zeros((n_tot, MAX_AGENTS), dtype=np.uint8)
+                active_reqs: dict[tuple[int, int], tuple[int, float, float, float]] = {}
+                half = g_modes * k
+                so_buf = np.empty_like(obs.self_obs) if has_ablation else None
+                tk_buf = np.empty_like(obs.tokens) if has_ablation else None
+                tm_buf = np.empty_like(obs.token_mask) if has_ablation else None
+                nav_buf = (
+                    np.empty_like(obs.nav_obs)
+                    if (has_ablation and obs.nav_obs is not None)
+                    else None
+                )
+                can_compact = (float(temperature) <= 0.0) or use_paired_gumbel
+
+                for step_i in range(loop_ticks):
+                    n_live = int(alive_env.sum())
+                    if n_live == 0:
+                        break
+                    active_idx = (
+                        np.flatnonzero(alive_env)
+                        if (can_compact and n_live < n_tot and n_live <= (n_tot * 45) // 100)
+                        else None
+                    )
+                    if has_ablation and so_buf is not None and tk_buf is not None and tm_buf is not None:
+                        # Copy only learner-team slots into reusable buffers (avoids ~30 ms/t full-batch malloc+memcpy).
+                        np.copyto(so_buf[:half, :ts], obs.self_obs[:half, :ts])
+                        np.copyto(so_buf[half:, ts:n_act], obs.self_obs[half:, ts:n_act])
+                        np.copyto(tk_buf[:half, :ts], obs.tokens[:half, :ts])
+                        np.copyto(tk_buf[half:, ts:n_act], obs.tokens[half:, ts:n_act])
+                        np.copyto(tm_buf[:half, :ts], obs.token_mask[:half, :ts])
+                        np.copyto(tm_buf[half:, ts:n_act], obs.token_mask[half:, ts:n_act])
+                        if nav_buf is not None and obs.nav_obs is not None:
+                            np.copyto(nav_buf[:half, :ts], obs.nav_obs[:half, :ts])
+                            np.copyto(nav_buf[half:, ts:n_act], obs.nav_obs[half:, ts:n_act])
+                        for seat in (0, 1):
+                            for m_idx, mode in enumerate(m_group):
+                                if mode == "baseline":
+                                    continue
+                                b_idx = seat * g_modes + m_idx
+                                sl = slice(b_idx * k, (b_idx + 1) * k)
+                                _apply_comms_ablation_inplace(
+                                    so_buf[sl],
+                                    tk_buf[sl],
+                                    tm_buf[sl],
+                                    nav_buf[sl] if nav_buf is not None else None,
+                                    seat,
+                                    ts,
+                                    mode,
+                                    alive_mask=alive_env[sl],
+                                )
+                        obs_l = BatchObs(
+                            self_obs=so_buf,
+                            ray_obs=obs.ray_obs,
+                            tokens=tk_buf,
+                            token_mask=tm_buf,
+                            rule_card=obs.rule_card,
+                            global_state=obs.global_state,
+                            nav_obs=nav_buf,
+                            audio_obs=obs.audio_obs,
+                            vis_obs=obs.vis_obs,
+                            slam_obs=obs.slam_obs,
+                            callout_mask=obs.callout_mask,
+                            env_dims=obs.env_dims,
                         )
-                        obs, _rew, dones = env.step(
-                            move_all, aim_all, act_all, callouts=call_all, auto_reset=False
+                    else:
+                        obs_l = obs
+
+                    pending = pol.act_batch_async(
+                        obs_l,
+                        team=learner_team_arr,
+                        team_size=ts,
+                        env_indices=active_idx,
+                    )
+                    call_all.fill(0)
+                    for opp_bot, sl, opp_team in bots_inst:
+                        if not np.any(alive_env[sl]):
+                            continue
+                        om, oa, os_ = opp_bot.act_batch(
+                            _slice_batch_obs(obs, sl), team=opp_team, team_size=ts
                         )
-                        if mode == "baseline":
-                            cevs, ccnts = env.get_comms_events()
-                            for e_i in range(k):
+                        o_lo = 0 if opp_team == 0 else ts
+                        o_hi = o_lo + ts
+                        move_all[sl, o_lo:o_hi] = om
+                        aim_all[sl, o_lo:o_hi] = oa
+                        act_all[sl, o_lo:o_hi] = os_
+                        oc = getattr(opp_bot, "last_callouts", None)
+                        if oc is not None:
+                            call_all[sl, o_lo:o_hi] = oc
+
+                    lm, la, ls = pol.finish_batch_async(pending)
+                    lc = getattr(pol, "last_callouts", None)
+                    if use_paired_gumbel and gumbel_gen is not None and pol.last_out is not None:
+                        lm, la, ls, lc_s, prev_act = _sample_paired_crn_from_logits(
+                            pol.last_out,
+                            agent,
+                            n_modes=g_modes,
+                            k_ep=k,
+                            team_size=ts,
+                            temperature=temperature,
+                            gen=gumbel_gen,
+                            active_idx=active_idx,
+                        )
+                        if lc_s is not None:
+                            lc = lc_s
+                        if pol.state is not None:
+                            if active_idx is not None:
+                                env_idx_t = torch.from_numpy(active_idx).to(
+                                    device=pol.state.prev_act.device, dtype=torch.long
+                                )
+                                stream_idx_t = (
+                                    env_idx_t[:, None] * ts
+                                    + torch.arange(ts, device=pol.state.prev_act.device, dtype=torch.long)[None, :]
+                                ).reshape(-1)
+                                pol.state.prev_act[stream_idx_t] = prev_act.to(pol.state.prev_act.dtype)
+                            else:
+                                pol.state = replace(
+                                    pol.state, prev_act=prev_act.to(pol.state.prev_act.dtype)
+                                )
+
+                    if active_idx is not None:
+                        act_blue = active_idx < half
+                        if bool(act_blue.any()):
+                            b_rows = active_idx[act_blue]
+                            move_all[b_rows, :ts] = lm[act_blue]
+                            aim_all[b_rows, :ts] = la[act_blue]
+                            act_all[b_rows, :ts] = ls[act_blue]
+                            if lc is not None:
+                                call_all[b_rows, :ts] = lc[act_blue]
+                        act_red = ~act_blue
+                        if bool(act_red.any()):
+                            r_rows = active_idx[act_red]
+                            move_all[r_rows, ts:n_act] = lm[act_red]
+                            aim_all[r_rows, ts:n_act] = la[act_red]
+                            act_all[r_rows, ts:n_act] = ls[act_red]
+                            if lc is not None:
+                                call_all[r_rows, ts:n_act] = lc[act_red]
+                    else:
+                        move_all[:half, :ts] = lm[:half]
+                        aim_all[:half, :ts] = la[:half]
+                        act_all[:half, :ts] = ls[:half]
+                        move_all[half:, ts:n_act] = lm[half:]
+                        aim_all[half:, ts:n_act] = la[half:]
+                        act_all[half:, ts:n_act] = ls[half:]
+                        if lc is not None:
+                            call_all[:half, :ts] = lc[:half]
+                            call_all[half:, ts:n_act] = lc[half:]
+
+                    obs, _rew, dones = env.step(
+                        move_all, aim_all, act_all, callouts=call_all, auto_reset=False
+                    )
+                    if base_m_idx is not None:
+                        cevs, ccnts = env.get_comms_events()
+                        for seat in (0, 1):
+                            b_off = (seat * g_modes + base_m_idx) * k
+                            t_lo = 0 if seat == 0 else ts
+                            t_hi = t_lo + ts
+                            for e_j in range(k):
+                                e_i = b_off + e_j
                                 if not alive_env[e_i]:
                                     continue
                                 tot_ticks += 1
@@ -12223,9 +12698,9 @@ def eval_team_comms_study(
                                     ev = cevs[e_i, ci]
                                     if int(ev["team"]) != seat:
                                         continue
-                                    oc = int(ev["outcome"])
+                                    oc_ev = int(ev["outcome"])
                                     kd = int(ev["kind"])
-                                    if oc in (COMMS_EV_DELIVERED, COMMS_EV_DIRECT):
+                                    if oc_ev in (COMMS_EV_DELIVERED, COMMS_EV_DIRECT):
                                         kname = (
                                             CALLOUT_NAMES[kd]
                                             if 0 <= kd < len(CALLOUT_NAMES)
@@ -12233,17 +12708,27 @@ def eval_team_comms_study(
                                         )
                                         kind_counts[kname] = kind_counts.get(kname, 0) + 1
                                         adr = int(ev["addressee"])
-                                        if adr < 2 * ts and kd in (12, 13, 14, 15, 17):
+                                        if (
+                                            t_lo <= adr < t_hi
+                                            and kd in request_kinds
+                                            and float(obs.self_obs[e_i, adr, 8]) > 0.5
+                                        ):
                                             ax, ay = float(ev["anchor_x"]), float(ev["anchor_y"])
                                             cur_x = float(obs.self_obs[e_i, adr, 0]) * float(OBS_POS_SCALE)
                                             cur_y = float(obs.self_obs[e_i, adr, 1]) * float(OBS_POS_SCALE)
                                             d0 = math.hypot(ax - cur_x, ay - cur_y)
-                                            active_reqs[(e_i, adr)] = (step_i, ax, ay, d0)
-                                            req_total += 1
+                                            if d0 > 2.0:
+                                                if (e_i, adr) not in active_reqs:
+                                                    req_total += 1
+                                                active_reqs[(e_i, adr)] = (step_i, ax, ay, d0)
                                 # Evaluate active request follow progress (moved >= 2m closer within 60 ticks)
                                 done_keys = []
                                 for (re_i, adr), (t0, ax, ay, d0) in active_reqs.items():
                                     if re_i != e_i:
+                                        continue
+                                    if float(obs.self_obs[e_i, adr, 8]) <= 0.5:
+                                        req_total -= 1
+                                        done_keys.append((re_i, adr))
                                         continue
                                     cur_x = float(obs.self_obs[e_i, adr, 0]) * float(OBS_POS_SCALE)
                                     cur_y = float(obs.self_obs[e_i, adr, 1]) * float(OBS_POS_SCALE)
@@ -12255,60 +12740,61 @@ def eval_team_comms_study(
                                         done_keys.append((re_i, adr))
                                 for dk in done_keys:
                                     active_reqs.pop(dk, None)
-                        alive_env &= ~dones.astype(bool)
-                    cstats = env.get_comms_stats()
-                    for e_i in range(k):
-                        w = int(env.get_stats(e_i).winner)
-                        wins_list.append(1.0 if w == seat else (0.5 if w == -1 else 0.0))
-                        if mode == "baseline":
-                            cs = cstats[e_i]
-                            for fld in agg:
-                                agg[fld] += int(getattr(cs, fld)[seat])
-        arr = np.asarray(wins_list, dtype=np.float64)
-        wr = float(arr.mean()) if arr.size else 0.0
-        res: dict[str, Any] = {"win_rate": wr, "n_episodes_total": int(arr.size), "_wins": arr}
-        if mode == "baseline":
-            mins = max(1e-6, float(tot_ticks) / 1200.0)
-            req = max(1, agg["calls_requested"])
-            kills = max(1, agg["total_kills"])
-            res["telemetry"] = {
-                "total_ticks": int(tot_ticks),
-                "calls_per_min": float(agg["calls_delivered"]) / mins,
-                "calls_requested_per_min": float(agg["calls_requested"]) / mins,
-                "net_occupancy_pct": 100.0 * float(agg["net_busy_ticks"]) / max(1.0, float(tot_ticks)),
-                "collision_loss_pct": 100.0 * float(agg["collisions_lost"]) / float(req),
-                "duel_call_share": float(agg["calls_during_duel"]) / float(req),
-                "clutch_call_share": float(agg["calls_in_clutch"]) / float(req),
-                "flank_kill_share": float(agg["flank_kills"]) / float(kills),
-                "request_followed_rate": float(req_followed) / max(1, req_total) if req_total > 0 else None,
-                "requests_tracked": int(req_total),
-                "drops_by_cause": {
-                    "expired": int(agg["calls_expired"]),
-                    "covered": int(agg["calls_covered"]),
-                    "replaced": int(agg["calls_replaced"]),
-                    "mask_failed": int(agg["calls_mask_failed"]),
-                    "voice_sound_drops": int(agg["voice_sound_drops"]),
-                    "token_drops": int(agg["token_drops"]),
-                    "k2_token_drops": int(agg["k2_token_drops"]),
-                },
-                "raw_counts": agg,
-                "kind_counts": kind_counts,
-            }
-        return res
+                    alive_env &= ~dones.astype(bool)
 
-    base_res = _run_mode("baseline")
-    base_wins = base_res.pop("_wins")
+                cstats = env.get_comms_stats() if base_m_idx is not None else None
+                for seat in (0, 1):
+                    for m_idx, mode in enumerate(m_group):
+                        b_off = (seat * g_modes + m_idx) * k
+                        for e_j in range(k):
+                            e_i = b_off + e_j
+                            w = int(env.get_stats(e_i).winner)
+                            wins_by_mode[mode][seat, off + e_j] = (
+                                1.0 if w == seat else (0.5 if w == -1 else 0.0)
+                            )
+                            if mode == "baseline" and cstats is not None:
+                                cs = cstats[e_i]
+                                for fld in agg:
+                                    agg[fld] += int(getattr(cs, fld)[seat])
+
+    base_wins = wins_by_mode["baseline"].reshape(-1)
+    base_wr = float(base_wins.mean()) if base_wins.size else 0.0
+    mins = max(1e-6, float(tot_ticks) / 1200.0)
+    req = max(1, agg["calls_requested"])
+    kills = max(1, agg["total_kills"])
+    telemetry = {
+        "total_ticks": int(tot_ticks),
+        "calls_per_min": float(agg["calls_delivered"]) / mins,
+        "calls_requested_per_min": float(agg["calls_requested"]) / mins,
+        "net_occupancy_pct": 100.0 * float(agg["net_busy_ticks"]) / max(1.0, float(tot_ticks)),
+        "collision_loss_pct": 100.0 * float(agg["collisions_lost"]) / float(req),
+        "duel_call_share": float(agg["calls_during_duel"]) / float(req),
+        "clutch_call_share": float(agg["calls_in_clutch"]) / float(req),
+        "flank_kill_share": float(agg["flank_kills"]) / float(kills),
+        "request_followed_rate": float(req_followed) / max(1, req_total) if req_total > 0 else None,
+        "requests_tracked": int(req_total),
+        "drops_by_cause": {
+            "expired": int(agg["calls_expired"]),
+            "covered": int(agg["calls_covered"]),
+            "replaced": int(agg["calls_replaced"]),
+            "mask_failed": int(agg["calls_mask_failed"]),
+            "voice_sound_drops": int(agg["voice_sound_drops"]),
+            "token_drops": int(agg["token_drops"]),
+            "k2_token_drops": int(agg["k2_token_drops"]),
+        },
+        "raw_counts": agg,
+        "kind_counts": kind_counts,
+    }
     ablations: dict[str, Any] = {}
-    for m in ablation_modes:
+    for m in run_modes:
         if m == "baseline":
             continue
-        m_res = _run_mode(m)
-        m_wins = m_res.pop("_wins")
+        m_wins = wins_by_mode[m].reshape(-1)
         diff = base_wins - m_wins
         mean_delta = float(diff.mean()) if diff.size else 0.0
         se = float(diff.std(ddof=1) / math.sqrt(diff.size)) if diff.size > 1 else 0.0
         ablations[m] = {
-            "win_rate": m_res["win_rate"],
+            "win_rate": float(m_wins.mean()) if m_wins.size else 0.0,
             "delta_wr_vs_baseline": mean_delta,
             "se": se,
             "mde_80pct": 2.8 * se,
@@ -12317,9 +12803,9 @@ def eval_team_comms_study(
     return {
         "bot": bot_name,
         "rule_flags_or": int(eff_flags_or),
-        "baseline_win_rate": base_res["win_rate"],
+        "baseline_win_rate": base_wr,
         "n_episodes_per_seat": int(n_ep),
-        "telemetry": base_res["telemetry"],
+        "telemetry": telemetry,
         "ablations": ablations,
     }
 
@@ -12691,7 +13177,7 @@ def evaluate_checkpoint(
             jam_res["paired_wins"] = jam_pw
         report["sensor_jam"] = jam_res
     if "comms" in sections:
-        c_ep = int(comms_episodes) if comms_episodes is not None else min(32, int(n_episodes))
+        c_ep = int(comms_episodes) if comms_episodes is not None else int(n_episodes)
         report["comms_study"] = eval_team_comms_study(
             agent,
             dev,
@@ -13400,6 +13886,29 @@ def format_report(rep: dict[str, Any]) -> str:
                 f"fov={cs.get('out_of_fov', 0)} sw={cs.get('smoke_or_wall', 0)}) "
                 f"bouts/r={lr.get('prone_bouts_per_round', 0.0):.2f}"
             )
+    if "comms_study" in rep and isinstance(rep["comms_study"], dict):
+        cs = rep["comms_study"]
+        tel = cs.get("telemetry") or {}
+        rfr = tel.get("request_followed_rate")
+        rfr_s = f"{rfr*100:.1f}%" if isinstance(rfr, (int, float)) else "n/a"
+        lines.append(
+            f"  comms[{cs.get('bot', '?')}]: WR={cs.get('baseline_win_rate', 0.0)*100:.1f}% "
+            f"calls/m={tel.get('calls_per_min', 0.0):.1f} "
+            f"req/m={tel.get('calls_requested_per_min', 0.0):.1f} "
+            f"occ={tel.get('net_occupancy_pct', 0.0):.1f}% "
+            f"coll={tel.get('collision_loss_pct', 0.0):.1f}% "
+            f"flank={tel.get('flank_kill_share', 0.0)*100:.1f}% "
+            f"req_follow={rfr_s}(n={tel.get('requests_tracked', 0)})"
+        )
+        abl = cs.get("ablations") or {}
+        if abl:
+            parts = [
+                f"{m}={v['delta_wr_vs_baseline']*100:+.1f}±{v.get('se', 0.0)*100:.1f}pp"
+                for m, v in abl.items()
+                if isinstance(v, dict) and "delta_wr_vs_baseline" in v
+            ]
+            if parts:
+                lines.append("    comms_ablations(base-abl): " + " ".join(parts))
     if "nano" in rep:
         n = rep["nano"]
         lines.append(
@@ -13469,7 +13978,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--comms-episodes",
         type=int,
         default=None,
-        help="Episodes per seat for --sections comms (RFC §6.10 study, default: min(32, --episodes))",
+        help="Episodes per seat for --sections comms (RFC §6.10 study, default: --episodes)",
     )
     ap.add_argument(
         "--comms-voice-only",

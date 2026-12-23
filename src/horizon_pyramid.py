@@ -1686,11 +1686,17 @@ class Quadtree16Head(nn.Module):
         valid: torch.Tensor,
         *,
         alive_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, float]:
-        eff_mask = valid.bool()
-        if alive_mask is not None:
-            eff_mask = eff_mask & alive_mask.bool()
-        if not bool(eff_mask.any().item()):
+        eff_mask: torch.Tensor | None = None,
+        has_any: bool | None = None,
+        return_count: bool = True,
+    ) -> tuple[torch.Tensor | None, float | torch.Tensor]:
+        if eff_mask is None:
+            eff_mask = valid.bool()
+            if alive_mask is not None:
+                eff_mask = eff_mask & alive_mask.bool()
+        if has_any is None:
+            has_any = bool(eff_mask.any().item())
+        if not has_any:
             return None, 0.0
         codes = torch.where(eff_mask.unsqueeze(-1), target_codes.long(), torch.zeros_like(target_codes.long()))
         c0, c1, c2 = codes[..., 0], codes[..., 1], codes[..., 2]
@@ -1700,7 +1706,8 @@ class Quadtree16Head(nn.Module):
         e1 = self.emb_c1(c1).to(dtype=feat.dtype)
         l2 = self.head_c2(torch.cat([feat, e0, e1], dim=-1)).float()
 
-        denom = eff_mask.sum().float().clamp_min(1.0)
+        count_t = eff_mask.sum()
+        denom = count_t.float().clamp_min(1.0)
         ce0 = F.cross_entropy(l0.reshape(-1, 16), c0.reshape(-1), reduction="none").reshape_as(eff_mask)
         ce1 = F.cross_entropy(l1.reshape(-1, 16), c1.reshape(-1), reduction="none").reshape_as(eff_mask)
         ce2 = F.cross_entropy(l2.reshape(-1, 16), c2.reshape(-1), reduction="none").reshape_as(eff_mask)
@@ -1709,7 +1716,7 @@ class Quadtree16Head(nn.Module):
             + torch.where(eff_mask, ce1, torch.zeros_like(ce1)).sum()
             + torch.where(eff_mask, ce2, torch.zeros_like(ce2)).sum()
         ) / (3.0 * denom)
-        return loss, float(eff_mask.sum().item())
+        return loss, (float(count_t.item()) if return_count else count_t.detach().float())
 
     @torch.no_grad()
     def decode_topk(self, feat: torch.Tensor, k: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2374,21 +2381,29 @@ def _masked_soft_ce_per_slice(
     *,
     slice_dim: int = 0,
     alive_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor | None, float]:
+    eff_mask: torch.Tensor | None = None,
+    slice_flags: list[bool] | None = None,
+    return_count: bool = True,
+) -> tuple[torch.Tensor | None, float | torch.Tensor]:
     """Compute mean soft cross-entropy balanced equally across valid slices (horizons/gammas)."""
-    eff_mask = valid.bool()
-    if alive_mask is not None:
-        eff_mask = eff_mask & alive_mask.bool().unsqueeze(slice_dim)
-    if not bool(eff_mask.any().item()):
+    if eff_mask is None:
+        eff_mask = valid.bool()
+        if alive_mask is not None:
+            eff_mask = eff_mask & alive_mask.bool().unsqueeze(slice_dim)
+    if slice_flags is None:
+        if not bool(eff_mask.any().item()):
+            return None, 0.0
+    elif not any(slice_flags):
         return None, 0.0
     n_slices = logits.shape[slice_dim]
     slice_losses: list[torch.Tensor] = []
-    tot_n = 0.0
+    tot_n_t: torch.Tensor | None = None
     for si in range(n_slices):
         ms = eff_mask.select(slice_dim, si)
-        n_s = ms.sum()
-        if not bool(ms.any().item()):
+        flag_s = slice_flags[si] if slice_flags is not None else bool(ms.any().item())
+        if not flag_s:
             continue
+        n_s = ms.sum()
         lg_s = logits.select(slice_dim, si).float()
         tg_s = target_probs.select(slice_dim, si).float()
         log_p = F.log_softmax(lg_s, dim=-1)
@@ -2396,10 +2411,15 @@ def _masked_soft_ce_per_slice(
         ce = -(tg_safe * log_p).sum(dim=-1)
         ce_safe = torch.where(ms, ce, torch.zeros_like(ce))
         slice_losses.append(ce_safe.sum() / n_s.float().clamp_min(1.0))
-        tot_n += float(n_s.item())
+        if return_count or slice_flags is not None:
+            tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
     if not slice_losses:
         return None, 0.0
-    return torch.stack(slice_losses).mean(), tot_n
+    if return_count:
+        return torch.stack(slice_losses).mean(), float(tot_n_t.item()) if tot_n_t is not None else 0.0
+    return torch.stack(slice_losses).mean(), (
+        tot_n_t.detach().float() if tot_n_t is not None else logits.new_zeros(())
+    )
 
 
 def _masked_hard_ce_per_slice(
@@ -2409,29 +2429,43 @@ def _masked_hard_ce_per_slice(
     *,
     slice_dim: int = 0,
     alive_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor | None, float]:
-    eff_mask = valid.bool()
-    if alive_mask is not None:
-        eff_mask = eff_mask & alive_mask.bool().unsqueeze(slice_dim)
-    if not bool(eff_mask.any().item()):
+    eff_mask: torch.Tensor | None = None,
+    slice_flags: list[bool] | None = None,
+    return_count: bool = True,
+) -> tuple[torch.Tensor | None, float | torch.Tensor]:
+    if eff_mask is None:
+        eff_mask = valid.bool()
+        if alive_mask is not None:
+            eff_mask = eff_mask & alive_mask.bool().unsqueeze(slice_dim)
+    if slice_flags is None:
+        if not bool(eff_mask.any().item()):
+            return None, 0.0
+    elif not any(slice_flags):
         return None, 0.0
     n_slices = logits.shape[slice_dim]
     slice_losses: list[torch.Tensor] = []
-    tot_n = 0.0
+    tot_n_t: torch.Tensor | None = None
     for si in range(n_slices):
         ms = eff_mask.select(slice_dim, si)
-        n_s = ms.sum()
-        if not bool(ms.any().item()):
+        flag_s = slice_flags[si] if slice_flags is not None else bool(ms.any().item())
+        if not flag_s:
             continue
+        n_s = ms.sum()
         lg_s = logits.select(slice_dim, si).float()
-        tg_s = torch.where(ms, target_idx.select(slice_dim, si).long(), torch.zeros_like(target_idx.select(slice_dim, si).long()))
+        ti_s = target_idx.select(slice_dim, si).long()
+        tg_s = torch.where(ms, ti_s, torch.zeros_like(ti_s))
         ce = F.cross_entropy(lg_s.reshape(-1, lg_s.shape[-1]), tg_s.reshape(-1), reduction="none").reshape_as(ms)
         ce_safe = torch.where(ms, ce, torch.zeros_like(ce))
         slice_losses.append(ce_safe.sum() / n_s.float().clamp_min(1.0))
-        tot_n += float(n_s.item())
+        if return_count or slice_flags is not None:
+            tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
     if not slice_losses:
         return None, 0.0
-    return torch.stack(slice_losses).mean(), tot_n
+    if return_count:
+        return torch.stack(slice_losses).mean(), float(tot_n_t.item()) if tot_n_t is not None else 0.0
+    return torch.stack(slice_losses).mean(), (
+        tot_n_t.detach().float() if tot_n_t is not None else logits.new_zeros(())
+    )
 
 
 def _masked_ce(
@@ -2441,11 +2475,17 @@ def _masked_ce(
     *,
     alive_mask: torch.Tensor | None = None,
     class_weight: torch.Tensor | None = None,
-) -> tuple[torch.Tensor | None, float]:
-    eff_mask = valid.bool()
-    if alive_mask is not None:
-        eff_mask = eff_mask & alive_mask.bool()
-    if not bool(eff_mask.any().item()):
+    eff_mask: torch.Tensor | None = None,
+    has_any: bool | None = None,
+    return_count: bool = True,
+) -> tuple[torch.Tensor | None, float | torch.Tensor]:
+    if eff_mask is None:
+        eff_mask = valid.bool()
+        if alive_mask is not None:
+            eff_mask = eff_mask & alive_mask.bool()
+    if has_any is None:
+        has_any = bool(eff_mask.any().item())
+    if not has_any:
         return None, 0.0
     lg = logits.float()
     tg = torch.where(eff_mask, target_idx.long(), torch.zeros_like(target_idx.long()))
@@ -2455,9 +2495,15 @@ def _masked_ce(
     if w is not None:
         denom = w.index_select(0, tg.reshape(-1)).reshape_as(eff_mask)
         denom = torch.where(eff_mask, denom, torch.zeros_like(denom)).sum().clamp_min(1e-6)
+        count_t = eff_mask.sum() if return_count else None
     else:
-        denom = eff_mask.sum().float().clamp_min(1.0)
-    return ce_safe.sum() / denom, float(eff_mask.sum().item())
+        count_t = eff_mask.sum()
+        denom = count_t.float().clamp_min(1.0)
+    if return_count:
+        return ce_safe.sum() / denom, float(count_t.item()) if count_t is not None else float(eff_mask.sum().item())
+    return ce_safe.sum() / denom, (
+        count_t.detach().float() if count_t is not None else eff_mask.sum().detach().float()
+    )
 
 
 def _masked_bce(
@@ -2466,17 +2512,26 @@ def _masked_bce(
     valid: torch.Tensor,
     *,
     alive_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor | None, float]:
-    eff_mask = valid.bool()
-    if alive_mask is not None:
-        eff_mask = eff_mask & alive_mask.bool()
-    if not bool(eff_mask.any().item()):
+    eff_mask: torch.Tensor | None = None,
+    has_any: bool | None = None,
+    return_count: bool = True,
+) -> tuple[torch.Tensor | None, float | torch.Tensor]:
+    if eff_mask is None:
+        eff_mask = valid.bool()
+        if alive_mask is not None:
+            eff_mask = eff_mask & alive_mask.bool()
+    if has_any is None:
+        has_any = bool(eff_mask.any().item())
+    if not has_any:
         return None, 0.0
     lg = logits.float()
     tg = torch.where(eff_mask, targets.float(), torch.zeros_like(targets.float()))
     bce = F.binary_cross_entropy_with_logits(lg, tg, reduction="none")
     bce_safe = torch.where(eff_mask, bce, torch.zeros_like(bce))
-    return bce_safe.sum() / eff_mask.sum().float().clamp_min(1.0), float(eff_mask.sum().item())
+    count_t = eff_mask.sum()
+    return bce_safe.sum() / count_t.float().clamp_min(1.0), (
+        float(count_t.item()) if return_count else count_t.detach().float()
+    )
 
 
 class MultiHorizonPyramidDecoders(nn.Module):
@@ -2568,15 +2623,24 @@ class MultiHorizonPyramidDecoders(nn.Module):
         valid_succ: torch.Tensor,
         *,
         alive_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, float]:
+        eff_mask: torch.Tensor | None = None,
+        slice_flags: list[bool] | None = None,
+        return_count: bool = True,
+    ) -> tuple[torch.Tensor | None, float | torch.Tensor]:
         """Soft CE across coupled spatio-temporal cone slices with mass-conserving target pooling."""
+        if slice_flags is not None and not any(slice_flags):
+            return None, 0.0
         slice_losses: list[torch.Tensor] = []
-        tot_n = 0.0
+        tot_n_t: torch.Tensor | None = None
         for gi, (lo, hi, cg) in enumerate(self._cone_offsets):
-            ms = valid_succ[gi].bool()
-            if alive_mask is not None:
-                ms = ms & alive_mask.bool()
-            if not bool(ms.any().item()):
+            if eff_mask is not None:
+                ms = eff_mask[gi]
+            else:
+                ms = valid_succ[gi].bool()
+                if alive_mask is not None:
+                    ms = ms & alive_mask.bool()
+            flag_g = slice_flags[gi] if slice_flags is not None else bool(ms.any().item())
+            if not flag_g:
                 continue
             lg = logits_flat[..., lo:hi].float()
             tg_raw = target_succ[gi].float()
@@ -2587,10 +2651,15 @@ class MultiHorizonPyramidDecoders(nn.Module):
             ce_safe = torch.where(ms, ce, torch.zeros_like(ce))
             n_s = ms.sum()
             slice_losses.append(ce_safe.sum() / n_s.float().clamp_min(1.0))
-            tot_n += float(n_s.item())
+            if return_count or slice_flags is not None:
+                tot_n_t = n_s if tot_n_t is None else (tot_n_t + n_s)
         if not slice_losses:
             return None, 0.0
-        return torch.stack(slice_losses).mean(), tot_n
+        if return_count:
+            return torch.stack(slice_losses).mean(), float(tot_n_t.item()) if tot_n_t is not None else 0.0
+        return torch.stack(slice_losses).mean(), (
+            tot_n_t.detach().float() if tot_n_t is not None else logits_flat.new_zeros(())
+        )
 
     def forward_logits(self, z_lat: torch.Tensor) -> dict[str, torch.Tensor]:
         lead = z_lat.shape[:-1]
@@ -2648,107 +2717,233 @@ class MultiHorizonPyramidDecoders(nn.Module):
         enemy_hp_l = dec["enemy_hp"].permute(2, 0, 1, 3)
         team_hp_l = dec["team_hp"].permute(2, 0, 1, 3)
 
+        # Precompute all effective masks & batch every validity flag into ONE D2H read
+        # (replaces ~108 per-slice .item() CUDA stream drains while keeping grad=None skips).
+        alive_slice = alive_b.unsqueeze(0) if alive_b is not None else None
+        m_enemy_occ = _exp_g(targets.enemy_occ_valid).bool()
+        m_ally_occ = _exp_g(targets.ally_occ_valid).bool()
+        m_combat_heat = _exp_g(targets.combat_heat_valid).bool()
+        m_site_maj_all = _exp_g(targets.site_maj_valid).bool()
+        m_alive_delta = _exp_g(targets.alive_delta_valid).bool()
+        m_hp = _exp_g(targets.hp_valid).bool()
+        if alive_slice is not None:
+            m_enemy_occ = m_enemy_occ & alive_slice
+            m_ally_occ = m_ally_occ & alive_slice
+            m_combat_heat = m_combat_heat & alive_slice
+            m_site_maj_all = m_site_maj_all & alive_slice
+            m_alive_delta = m_alive_delta & alive_slice
+            m_hp = m_hp & alive_slice
+
+        has_h5 = 100 in self.horizons
+        h5_idx = self.horizons.index(100) if has_h5 else -1
+        m_sm5 = m_site_maj_all[h5_idx] if has_h5 else None
+
+        m_tte_c = _exp_e(targets.tte_contact_valid).bool()
+        m_tte_k = _exp_e(targets.tte_kill_valid).bool()
+        m_tte_ad = _exp_e(targets.tte_ally_death_valid).bool()
+        m_obj = _exp_e(targets.obj_valid).bool().unsqueeze(-1).expand(-1, -1, 3)
+        m_tte_p = _exp_e(targets.tte_plant_valid).bool()
+        m_ei = _exp_e(targets.enemy_intent_valid).bool()
+        m_tw = _exp_e(targets.terminal_win_valid).bool() if targets.terminal_win is not None else None
+        m_tr = _exp_e(targets.terminal_reason_valid).bool() if targets.terminal_reason is not None else None
+        m_nk = _exp_e(targets.next_kill_q16_valid).bool()
+        m_nc = _exp_e(targets.next_contact_q16_valid).bool()
+        m_np = _exp_e(targets.next_plant_q16_valid).bool()
+        m_fov = (
+            foveal_targets[1].bool().unsqueeze(-1).expand(-1, -1, FOVEAL_NUM_CELLS)
+            if foveal_targets is not None
+            else None
+        )
+        if alive_b is not None:
+            m_tte_c = m_tte_c & alive_b
+            m_tte_k = m_tte_k & alive_b
+            m_tte_ad = m_tte_ad & alive_b
+            m_obj = m_obj & alive_b.unsqueeze(-1)
+            m_tte_p = m_tte_p & alive_b
+            m_ei = m_ei & alive_b
+            if m_tw is not None:
+                m_tw = m_tw & alive_b
+            if m_tr is not None:
+                m_tr = m_tr & alive_b
+            m_nk = m_nk & alive_b
+            m_nc = m_nc & alive_b
+            m_np = m_np & alive_b
+            if m_fov is not None:
+                m_fov = m_fov & alive_b.unsqueeze(-1)
+
+        n_g = len(self.gammas)
+        n_h = len(self.horizons)
+        flag_chunks: list[torch.Tensor] = [
+            m_enemy_occ.flatten(1).any(dim=1),
+            m_ally_occ.flatten(1).any(dim=1),
+            m_combat_heat.flatten(1).any(dim=1),
+            m_site_maj_all.flatten(1).any(dim=1),
+            m_alive_delta.flatten(1).any(dim=1),
+            m_hp.flatten(1).any(dim=1),
+        ]
+        scalar_masks: list[torch.Tensor] = []
+        if m_sm5 is not None:
+            scalar_masks.append(m_sm5.any())
+        scalar_masks.extend([m_tte_c.any(), m_tte_k.any(), m_tte_ad.any(), m_obj.any(), m_tte_p.any(), m_ei.any()])
+        if m_tw is not None:
+            scalar_masks.append(m_tw.any())
+        if m_tr is not None:
+            scalar_masks.append(m_tr.any())
+        scalar_masks.extend([m_nk.any(), m_nc.any(), m_np.any()])
+        if m_fov is not None:
+            scalar_masks.append(m_fov.any())
+        flag_chunks.append(torch.stack(scalar_masks))
+        all_flags = torch.cat(flag_chunks, dim=0).tolist()
+
+        cur = 0
+        fl_enemy_occ = all_flags[cur : cur + n_g]; cur += n_g
+        fl_ally_occ = all_flags[cur : cur + n_g]; cur += n_g
+        fl_combat_heat = all_flags[cur : cur + n_g]; cur += n_g
+        fl_site_maj = all_flags[cur : cur + n_h]; cur += n_h
+        fl_alive_delta = all_flags[cur : cur + n_h]; cur += n_h
+        fl_hp = all_flags[cur : cur + n_h]; cur += n_h
+        fl_sm5 = bool(all_flags[cur]) if m_sm5 is not None else False; cur += (1 if m_sm5 is not None else 0)
+        fl_tte_c = bool(all_flags[cur]); cur += 1
+        fl_tte_k = bool(all_flags[cur]); cur += 1
+        fl_tte_ad = bool(all_flags[cur]); cur += 1
+        fl_obj = bool(all_flags[cur]); cur += 1
+        fl_tte_p = bool(all_flags[cur]); cur += 1
+        fl_ei = bool(all_flags[cur]); cur += 1
+        fl_tw = bool(all_flags[cur]) if m_tw is not None else False; cur += (1 if m_tw is not None else 0)
+        fl_tr = bool(all_flags[cur]) if m_tr is not None else False; cur += (1 if m_tr is not None else 0)
+        fl_nk = bool(all_flags[cur]); cur += 1
+        fl_nc = bool(all_flags[cur]); cur += 1
+        fl_np = bool(all_flags[cur]); cur += 1
+        fl_fov = bool(all_flags[cur]) if m_fov is not None else False
+
         term_losses: list[tuple[int, torch.Tensor]] = []
         metrics: dict[str, float] = {}
+        pending_metrics: list[tuple[str, torch.Tensor, torch.Tensor]] = []
 
-        def _record(idx: int, name: str, loss_val: torch.Tensor | None, n_val: float) -> None:
+        def _record(idx: int, name: str, loss_val: torch.Tensor | None, n_val: float | torch.Tensor) -> None:
             if loss_val is not None:
                 term_losses.append((idx, loss_val))
                 if return_metrics:
-                    metrics[f"{name}_loss"] = float(loss_val.detach().item())
-                    metrics[f"{name}_n"] = n_val
+                    n_t = n_val if isinstance(n_val, torch.Tensor) else loss_val.new_tensor(float(n_val))
+                    pending_metrics.append((name, loss_val.detach().float(), n_t.detach().float()))
 
         # Family 1 (Coupled Spatio-Temporal Cone)
-        l, n = self._masked_cone_soft_ce(dec["enemy_occ_cone"], _exp_g(targets.enemy_occ_succ), _exp_g(targets.enemy_occ_valid), alive_mask=alive_b)
+        l, n = self._masked_cone_soft_ce(
+            dec["enemy_occ_cone"], _exp_g(targets.enemy_occ_succ), _exp_g(targets.enemy_occ_valid),
+            eff_mask=m_enemy_occ, slice_flags=fl_enemy_occ, return_count=False,
+        )
         _record(0, "enemy_occ", l, n)
-        l, n = self._masked_cone_soft_ce(dec["ally_occ_cone"], _exp_g(targets.ally_occ_succ), _exp_g(targets.ally_occ_valid), alive_mask=alive_b)
+        l, n = self._masked_cone_soft_ce(
+            dec["ally_occ_cone"], _exp_g(targets.ally_occ_succ), _exp_g(targets.ally_occ_valid),
+            eff_mask=m_ally_occ, slice_flags=fl_ally_occ, return_count=False,
+        )
         _record(1, "ally_occ", l, n)
-        l, n = self._masked_cone_soft_ce(dec["combat_heat_cone"], _exp_g(targets.combat_heat_succ), _exp_g(targets.combat_heat_valid), alive_mask=alive_b)
+        l, n = self._masked_cone_soft_ce(
+            dec["combat_heat_cone"], _exp_g(targets.combat_heat_succ), _exp_g(targets.combat_heat_valid),
+            eff_mask=m_combat_heat, slice_flags=fl_combat_heat, return_count=False,
+        )
         _record(2, "combat_heat", l, n)
         # Family 1b
-        l, n = _masked_hard_ce_per_slice(site_maj_l, _exp_g(targets.site_maj_fixed), _exp_g(targets.site_maj_valid), alive_mask=alive_b)
+        l, n = _masked_hard_ce_per_slice(
+            site_maj_l, _exp_g(targets.site_maj_fixed), _exp_g(targets.site_maj_valid),
+            eff_mask=m_site_maj_all, slice_flags=fl_site_maj, return_count=False,
+        )
         _record(3, "site_maj_fixed", l, n)
-        if 100 in self.horizons:
-            h5_idx = self.horizons.index(100)
+        if m_sm5 is not None:
             l, n = _masked_ce(
-                summary_logits["site_maj_5s"],
-                _exp_e(targets.site_maj_fixed[h5_idx]),
-                _exp_e(targets.site_maj_valid[h5_idx]),
-                alive_mask=alive_b,
+                summary_logits["site_maj_5s"], _exp_e(targets.site_maj_fixed[h5_idx]), _exp_e(targets.site_maj_valid[h5_idx]),
+                eff_mask=m_sm5, has_any=fl_sm5, return_count=False,
             )
             _record(4, "site_maj_5s", l, n)
         # Family 2
-        l, n = _masked_ce(summary_logits["tte_contact"], _exp_e(targets.tte_contact_bin), _exp_e(targets.tte_contact_valid), alive_mask=alive_b)
+        l, n = _masked_ce(
+            summary_logits["tte_contact"], _exp_e(targets.tte_contact_bin), _exp_e(targets.tte_contact_valid),
+            eff_mask=m_tte_c, has_any=fl_tte_c, return_count=False,
+        )
         _record(5, "tte_contact", l, n)
-        l, n = _masked_ce(dec["tte_kill"], _exp_e(targets.tte_kill_bin), _exp_e(targets.tte_kill_valid), alive_mask=alive_b)
+        l, n = _masked_ce(
+            dec["tte_kill"], _exp_e(targets.tte_kill_bin), _exp_e(targets.tte_kill_valid),
+            eff_mask=m_tte_k, has_any=fl_tte_k, return_count=False,
+        )
         _record(6, "tte_kill", l, n)
-        l, n = _masked_ce(dec["tte_ally_death"], _exp_e(targets.tte_ally_death_bin), _exp_e(targets.tte_ally_death_valid), alive_mask=alive_b)
+        l, n = _masked_ce(
+            dec["tte_ally_death"], _exp_e(targets.tte_ally_death_bin), _exp_e(targets.tte_ally_death_valid),
+            eff_mask=m_tte_ad, has_any=fl_tte_ad, return_count=False,
+        )
         _record(7, "tte_ally_death", l, n)
-        l, n = _masked_hard_ce_per_slice(alive_delta_l, _exp_g(targets.alive_delta_fixed), _exp_g(targets.alive_delta_valid), alive_mask=alive_b)
+        l, n = _masked_hard_ce_per_slice(
+            alive_delta_l, _exp_g(targets.alive_delta_fixed), _exp_g(targets.alive_delta_valid),
+            eff_mask=m_alive_delta, slice_flags=fl_alive_delta, return_count=False,
+        )
         _record(8, "alive_delta", l, n)
-        l, n = _masked_soft_ce_per_slice(enemy_hp_l, _exp_g(targets.enemy_hp_hl), _exp_g(targets.hp_valid), alive_mask=alive_b)
+        l, n = _masked_soft_ce_per_slice(
+            enemy_hp_l, _exp_g(targets.enemy_hp_hl), _exp_g(targets.hp_valid),
+            eff_mask=m_hp, slice_flags=fl_hp, return_count=False,
+        )
         _record(9, "enemy_hp", l, n)
-        l, n = _masked_soft_ce_per_slice(team_hp_l, _exp_g(targets.team_hp_hl), _exp_g(targets.hp_valid), alive_mask=alive_b)
+        l, n = _masked_soft_ce_per_slice(
+            team_hp_l, _exp_g(targets.team_hp_hl), _exp_g(targets.hp_valid),
+            eff_mask=m_hp, slice_flags=fl_hp, return_count=False,
+        )
         _record(10, "team_hp", l, n)
         # Family 3
         obj_tgt = torch.stack([targets.plant_a_future, targets.plant_b_future, targets.defuse_future], dim=-1)
-        obj_v = _exp_e(targets.obj_valid).unsqueeze(-1).expand(-1, -1, 3)
-        obj_alive = alive_b.unsqueeze(-1).expand(-1, -1, 3) if alive_b is not None else None
-        l, n = _masked_bce(dec["obj_future"], _exp_e(obj_tgt), obj_v, alive_mask=obj_alive)
+        l, n = _masked_bce(
+            dec["obj_future"], _exp_e(obj_tgt), m_obj,
+            eff_mask=m_obj, has_any=fl_obj, return_count=False,
+        )
         _record(11, "obj_future", l, n)
-        l, n = _masked_ce(dec["tte_plant"], _exp_e(targets.tte_plant_bin), _exp_e(targets.tte_plant_valid), alive_mask=alive_b)
+        l, n = _masked_ce(
+            dec["tte_plant"], _exp_e(targets.tte_plant_bin), _exp_e(targets.tte_plant_valid),
+            eff_mask=m_tte_p, has_any=fl_tte_p, return_count=False,
+        )
         _record(12, "tte_plant", l, n)
         # Family 4 (weighted CE for rare HOLD_SPLIT / SPLIT_PUSH)
         l, n = _masked_ce(
-            summary_logits["enemy_intent"],
-            _exp_e(targets.enemy_intent),
-            _exp_e(targets.enemy_intent_valid),
-            alive_mask=alive_b,
-            class_weight=self.intent_class_weights,
+            summary_logits["enemy_intent"], _exp_e(targets.enemy_intent), _exp_e(targets.enemy_intent_valid),
+            eff_mask=m_ei, has_any=fl_ei, class_weight=self.intent_class_weights, return_count=False,
         )
         _record(13, "enemy_intent", l, n)
         # Family 5 (independent validity masks for draws vs missing win reasons)
-        if targets.terminal_win is not None:
+        tw_brier_t: torch.Tensor | None = None
+        if m_tw is not None and targets.terminal_win is not None:
             l, n = _masked_bce(
-                summary_logits["terminal_win"],
-                _exp_e(targets.terminal_win),
-                _exp_e(targets.terminal_win_valid),
-                alive_mask=alive_b,
+                summary_logits["terminal_win"], _exp_e(targets.terminal_win), _exp_e(targets.terminal_win_valid),
+                eff_mask=m_tw, has_any=fl_tw, return_count=False,
             )
             _record(14, "terminal_win", l, n)
-            if return_metrics and l is not None:
-                wm = _exp_e(targets.terminal_win_valid) & (alive_b if alive_b is not None else True)
-                if bool(wm.any().item()):
-                    wp = torch.sigmoid(summary_logits["terminal_win"].detach().float())
-                    wt = _exp_e(targets.terminal_win).float()
-                    metrics["terminal_win_brier"] = float((((wp - wt) ** 2)[wm]).mean().item())
-        if targets.terminal_reason is not None:
+            if return_metrics and l is not None and fl_tw:
+                wp = torch.sigmoid(summary_logits["terminal_win"].detach().float())
+                wt = _exp_e(targets.terminal_win).float()
+                tw_brier_t = (((wp - wt) ** 2) * m_tw.float()).sum() / m_tw.sum().float().clamp_min(1.0)
+        if m_tr is not None and targets.terminal_reason is not None:
             l, n = _masked_ce(
-                dec["terminal_reason"],
-                _exp_e(targets.terminal_reason),
-                _exp_e(targets.terminal_reason_valid),
-                alive_mask=alive_b,
+                dec["terminal_reason"], _exp_e(targets.terminal_reason), _exp_e(targets.terminal_reason_valid),
+                eff_mask=m_tr, has_any=fl_tr, return_count=False,
             )
             _record(15, "terminal_reason", l, n)
         # Family 6: Quadtree-16 (4x4 -> 4x4 -> 4x4) conditional point-event heads
         l, n = self.next_kill_q16_head.teacher_forced_loss(
-            u_feat, _exp_e(targets.next_kill_q16), _exp_e(targets.next_kill_q16_valid), alive_mask=alive_b
+            u_feat, _exp_e(targets.next_kill_q16), _exp_e(targets.next_kill_q16_valid),
+            eff_mask=m_nk, has_any=fl_nk, return_count=False,
         )
         _record(16, "next_kill_q16", l, n)
         l, n = self.next_contact_q16_head.teacher_forced_loss(
-            u_feat, _exp_e(targets.next_contact_q16), _exp_e(targets.next_contact_q16_valid), alive_mask=alive_b
+            u_feat, _exp_e(targets.next_contact_q16), _exp_e(targets.next_contact_q16_valid),
+            eff_mask=m_nc, has_any=fl_nc, return_count=False,
         )
         _record(17, "next_contact_q16", l, n)
         l, n = self.next_plant_q16_head.teacher_forced_loss(
-            u_feat, _exp_e(targets.next_plant_q16), _exp_e(targets.next_plant_q16_valid), alive_mask=alive_b
+            u_feat, _exp_e(targets.next_plant_q16), _exp_e(targets.next_plant_q16_valid),
+            eff_mask=m_np, has_any=fl_np, return_count=False,
         )
         _record(18, "next_plant_q16", l, n)
         # Family 7: Unbounded heading-aligned log-polar foveal +1.0s enemy presence (multi-label BCE)
-        if foveal_targets is not None:
-            fov_tgt, fov_val = foveal_targets
-            fov_m = fov_val.bool().unsqueeze(-1).expand(-1, -1, FOVEAL_NUM_CELLS)
-            fov_alive = alive_b.unsqueeze(-1).expand(-1, -1, FOVEAL_NUM_CELLS) if alive_b is not None else None
-            l, n = _masked_bce(dec["enemy_foveal_1s"], fov_tgt, fov_m, alive_mask=fov_alive)
+        if m_fov is not None and foveal_targets is not None:
+            l, n = _masked_bce(
+                dec["enemy_foveal_1s"], foveal_targets[0], m_fov,
+                eff_mask=m_fov, has_any=fl_fov, return_count=False,
+            )
             _record(19, "enemy_foveal_1s", l, n)
 
         if not term_losses:
@@ -2761,9 +2956,25 @@ class MultiHorizonPyramidDecoders(nn.Module):
             weighted.append(torch.exp(-lv_i) * lt + 0.5 * lv_i)
         total = torch.stack(weighted).mean()
         if return_metrics:
-            metrics["total_loss"] = float(total.detach().item())
+            scalars: list[torch.Tensor] = [
+                total.detach().float(),
+                torch.stack([lt.detach().float() for _, lt in term_losses]).mean(),
+            ]
+            if tw_brier_t is not None:
+                scalars.append(tw_brier_t.detach().float())
+            for _, lv_t, nv_t in pending_metrics:
+                scalars.append(lv_t)
+                scalars.append(nv_t)
+            vals = torch.stack(scalars).tolist()
+            pos = 0
+            metrics["total_loss"] = float(vals[pos]); pos += 1
             metrics["active_terms"] = float(len(term_losses))
-            metrics["raw_mean_loss"] = float(torch.stack([lt.detach() for _, lt in term_losses]).mean().item())
+            metrics["raw_mean_loss"] = float(vals[pos]); pos += 1
+            if tw_brier_t is not None:
+                metrics["terminal_win_brier"] = float(vals[pos]); pos += 1
+            for name, _, _ in pending_metrics:
+                metrics[f"{name}_loss"] = float(vals[pos]); pos += 1
+                metrics[f"{name}_n"] = float(vals[pos]); pos += 1
             return total, metrics
         return total
 
