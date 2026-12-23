@@ -1750,6 +1750,25 @@ def prior_stance_log_probs_schedule(
     )
 
 
+def compute_ent_reg_term(
+    cur_ent_coef: torch.Tensor | float,
+    prior_kl_weighted: torch.Tensor,
+    ent_weighted: torch.Tensor,
+    ent_c_mean: torch.Tensor,
+    *,
+    use_prior_kl: bool,
+) -> torch.Tensor:
+    """Compute PPO entropy/prior-KL regularization while preserving callout entropy.
+
+    ``compute_prior_kl_loss`` covers only ``(move, aim, stance)``; when
+    ``use_prior_kl`` is enabled under realism rules, subtract ``cur_ent_coef * ent_c_mean``
+    so spoken callout exploration (``--callout-ent-scale``) is not silently dropped.
+    """
+    if use_prior_kl:
+        return cur_ent_coef * prior_kl_weighted - cur_ent_coef * ent_c_mean
+    return -cur_ent_coef * ent_weighted
+
+
 def compute_prior_kl_loss(
     m_logits: torch.Tensor,
     a_logits: torch.Tensor,
@@ -12886,10 +12905,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         else:
                             pyramid_aux_loss = pyr_res.float()
 
-                    ent_reg_term = (
-                        cur_ent_coef * prior_kl_weighted
-                        if use_prior_kl_static
-                        else (-cur_ent_coef * ent_weighted)
+                    ent_reg_term = compute_ent_reg_term(
+                        cur_ent_coef,
+                        prior_kl_weighted,
+                        ent_weighted,
+                        ent_c_mean,
+                        use_prior_kl=use_prior_kl_static,
                     )
                     loss = (
                         cur_pg_scale
