@@ -1,8 +1,9 @@
-"""Unbounded Hierarchical Multi-Horizon Anticipation Pyramid — Slice 1.
+"""Unbounded Hierarchical Multi-Horizon Anticipation Pyramid — Slices 1–3.
 
-Pure, vectorized PyTorch target builder & calibration harness for TactiSwarm's
-log-spaced + gamma-discounted Successor Feature + ``H = round_end`` forecast
-pyramid (see ``docs/rfc-horizon-pyramid.md``).
+Pure, vectorized PyTorch target builder, calibration harness, spatial-temporal
+pyramid heads, and counterfactual macro planner for TactiSwarm's log-spaced +
+gamma-discounted Successor Feature + ``H = round_end`` forecast pyramid
+(see ``docs/rfc-horizon-pyramid.md``).
 
 Design invariants:
   - Strictly training-only privileged target computation from ``global_state``
@@ -21,9 +22,9 @@ Design invariants:
     sector distributions (default 8x8 = 64 cells) compatible with pure-Linear
     prediction heads and honest-FoW Auto-Camera overlays.
   - Convention: ``global_state[t]`` at ``done[t] == True`` is the **post-step
-    terminal state** (matches recorded battle bundles). Slice 2 PPO rollout
-    callers using pre-step observations must supply the terminal snapshot for
-    the final transition of each round.
+    terminal state** (matches recorded battle bundles). PPO rollout callers
+    using pre-step observations must supply the terminal snapshot for the final
+    transition of each round (see ``assemble_post_step_global_state``).
   - Note on ``TS_RULE_SYMMETRIC_SITES``: win-by-defuse without an armed bomb
     keeps ``defuse_future=0`` because ``def_step`` requires ``armed_any``.
 """
@@ -89,6 +90,26 @@ PYRAMID_LOSS_TERM_NAMES: tuple[str, ...] = (
     "enemy_foveal_1s",
 )
 NUM_PYRAMID_LOSS_TERMS = len(PYRAMID_LOSS_TERM_NAMES)
+
+# Slice 3: Counterfactual 8-branch Q^M_dist(s, o) & abstract macro rollout constants
+CF_NUM_OPTIONS = 8
+CF_NUM_OPP_INTENTS = PYRAMID_ENEMY_INTENT_CLASSES
+CF_LATENT_DIM = 32
+CF_OPT_EMB_DIM = 8
+CF_Q_BINS = 15
+CF_Q_VMIN = -3.0
+CF_Q_VMAX = 3.0
+CF_ROLLOUT_STEPS = 3
+CF_SUMMARY_DIM = CF_NUM_OPTIONS * 3  # [q_exp_norm (8), win_prob (8), q_ent (8)]
+CF_LOSS_TERM_NAMES: tuple[str, ...] = (
+    "q_dist",
+    "win_prob",
+    "opp_intent",
+    "latent_dyn",
+    "fut_site_maj",
+    "fut_win",
+)
+NUM_CF_LOSS_TERMS = len(CF_LOSS_TERM_NAMES)
 
 INTENT_HOLD_SPLIT = 0
 INTENT_EXEC_A = 1
@@ -788,14 +809,17 @@ def build_horizon_pyramid_targets(
     raw_winner_seq: torch.Tensor | None = None,
     raw_reason_seq: torch.Tensor | None = None,
     static_tiles: torch.Tensor | None = None,
+    walkable_mask: torch.Tensor | None = None,
     censored_tail: bool = True,
 ) -> HorizonPyramidTargets:
-    """Build all multi-horizon distributional targets (Families 1-5) from ``global_state``.
+    """Build all multi-horizon distributional targets (Families 1–6) from ``global_state``.
 
     Terminal labels accept either pre-mapped learner-relative ``win_seq`` +
     required ``win_valid_seq`` and mapped ``reason_seq`` (``[0..3]`` or ``-1``),
     OR raw C99 sim codes via ``raw_winner_seq`` (``0=Blue, 1=Red, -1=draw``) and
     ``raw_reason_seq`` (``1,2=elim, 3=detonate, 4=defuse, 5=timeout``).
+    When ``walkable_mask`` (``(E, G*G)`` or ``(T, E, G*G)`` bool) is supplied,
+    geodesic diffusion reuses it directly without pooling ``static_tiles``.
     """
     if win_seq is not None and raw_winner_seq is not None:
         raise ValueError("Pass either win_seq or raw_winner_seq, not both")
@@ -836,29 +860,34 @@ def build_horizon_pyramid_targets(
         signals.combat_grid, d_env, gammas, censored_tail=censored_tail
     )
     # Optional wall-respecting geodesic diffusion (spatial twin of Reverse-EMA).
-    if static_tiles is not None and t_len > 0 and n_envs > 0:
-        # Crop padded tile buffers (e.g. 128x128 simulator arrays) to each env's logical
-        # map size (64/96/112/128) so wall masks align cell-for-cell with occupancy grids.
-        st_dev = static_tiles.to(device=device)
-        if st_dev.ndim == 2:
-            st_dev = st_dev.unsqueeze(0).unsqueeze(0).expand(t_len, n_envs, -1, -1)
-        elif st_dev.ndim == 3:
-            if st_dev.shape[0] == 1 and n_envs > 1:
-                st_dev = st_dev.unsqueeze(0).expand(t_len, n_envs, -1, -1)
-            elif st_dev.shape[0] == n_envs:
-                st_dev = st_dev.unsqueeze(0).expand(t_len, n_envs, -1, -1)
-            elif st_dev.shape[0] == t_len and n_envs == 1:
-                st_dev = st_dev.unsqueeze(1)
-        logical_dims = (
-            (map_size_norm.to(device=device, dtype=torch.float32) * 64.0).round().long()
-            if isinstance(map_size_norm, torch.Tensor)
-            else int(round(float(map_size_norm) * 64.0))
-        )
-        walk_mask = build_walkable_coarse_mask(
-            st_dev,
-            grid_size=grid_size,
-            logical_dims=logical_dims,
-        )
+    if (walkable_mask is not None or static_tiles is not None) and t_len > 0 and n_envs > 0:
+        if walkable_mask is not None:
+            walk_mask = walkable_mask.to(device=device, dtype=torch.bool)
+        else:
+            assert static_tiles is not None
+            # Crop padded tile buffers (e.g. 128x128 simulator arrays) to each env's logical
+            # map size (64/96/112/128) so wall masks align cell-for-cell with occupancy grids.
+            st_dev = static_tiles.to(device=device)
+            if st_dev.ndim == 2:
+                st_dev = st_dev.unsqueeze(0).unsqueeze(0).expand(t_len, n_envs, -1, -1)
+            elif st_dev.ndim == 3:
+                if st_dev.shape[0] == 1 and n_envs > 1:
+                    st_dev = st_dev.unsqueeze(0).expand(t_len, n_envs, -1, -1)
+                elif st_dev.shape[0] == n_envs:
+                    st_dev = st_dev.unsqueeze(0).expand(t_len, n_envs, -1, -1)
+                elif st_dev.shape[0] == t_len and n_envs == 1:
+                    st_dev = st_dev.unsqueeze(1)
+            logical_dims = (
+                (map_size_norm.to(device=device, dtype=torch.float32) * 64.0).round().long()
+                if isinstance(map_size_norm, torch.Tensor)
+                else int(round(float(map_size_norm) * 64.0))
+            )
+            walk_mask = build_episode_walkable_mask(
+                st_dev,
+                d_env,
+                grid_size=grid_size,
+                logical_dims=logical_dims,
+            )
         if walk_mask.ndim == 1:
             walk_mask = walk_mask.view(1, 1, grid_size * grid_size).expand(t_len, n_envs, grid_size * grid_size)
         elif walk_mask.ndim == 2:
@@ -1368,6 +1397,131 @@ def build_walkable_coarse_mask(
     return out
 
 
+def build_episode_walkable_mask(
+    static_tiles: torch.Tensor,
+    done_env: torch.Tensor,
+    grid_size: int = PYRAMID_GRID_SIZE,
+    *,
+    wall_value: int = TILE_WALL_VALUE,
+    logical_dims: int | torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pool ``(T, E, H, W)`` static tiles once per episode segment instead of per tick.
+
+    Avoids allocating a ``(T, E, 128, 128)`` float32 transient at high ``n_envs``
+    by pooling only ``t == 0`` and post-``done`` ticks, then propagating each
+    segment's ``(G*G,)`` bool mask across its episode via ``cummax``.
+    """
+    if static_tiles.ndim != 4:
+        return build_walkable_coarse_mask(
+            static_tiles,
+            grid_size=grid_size,
+            wall_value=wall_value,
+            logical_dims=logical_dims,
+        )
+    t_len, n_envs = int(static_tiles.shape[0]), int(static_tiles.shape[1])
+    g = int(grid_size)
+    device = static_tiles.device
+    if t_len == 0 or n_envs == 0:
+        return torch.zeros((t_len, n_envs, g * g), dtype=torch.bool, device=device)
+
+    d_env = done_env.to(device=device, dtype=torch.bool)
+    if d_env.ndim == 3:
+        d_env = d_env.any(dim=-1)
+    if t_len > 1:
+        seg_start = torch.cat(
+            [torch.ones((1, n_envs), dtype=torch.bool, device=device), d_env[:-1]],
+            dim=0,
+        )
+    else:
+        seg_start = torch.ones((1, n_envs), dtype=torch.bool, device=device)
+
+    st_t, st_e = torch.nonzero(seg_start, as_tuple=True)
+    seg_tiles = static_tiles[st_t, st_e]  # (M, H, W)
+    seg_dims: int | torch.Tensor | None
+    if isinstance(logical_dims, torch.Tensor):
+        ld = logical_dims.to(device=device)
+        if ld.ndim == 0:
+            seg_dims = int(ld.item())
+        elif ld.ndim == 1:
+            seg_dims = ld[st_e]
+        elif ld.ndim == 2:
+            seg_dims = ld[st_t, st_e]
+        else:
+            seg_dims = ld
+    else:
+        seg_dims = logical_dims
+
+    seg_walk = build_walkable_coarse_mask(
+        seg_tiles,
+        grid_size=g,
+        wall_value=wall_value,
+        logical_dims=seg_dims,
+    )  # (M, G*G)
+    seg_id = torch.zeros((t_len, n_envs), dtype=torch.long, device=device)
+    seg_id[st_t, st_e] = torch.arange(seg_walk.shape[0], dtype=torch.long, device=device)
+    if t_len > 1:
+        seg_id = seg_id.cummax(dim=0).values
+    return seg_walk[seg_id]
+
+
+def slice_horizon_pyramid_targets(
+    targets: HorizonPyramidTargets,
+    env_idx: torch.Tensor,
+) -> HorizonPyramidTargets:
+    """Slice precomputed env/squad ``HorizonPyramidTargets`` along dim ``E`` in ``O(1)``."""
+    return HorizonPyramidTargets(
+        horizons=targets.horizons,
+        gammas=targets.gammas,
+        grid_size=targets.grid_size,
+        enemy_occ_succ=targets.enemy_occ_succ.index_select(2, env_idx),
+        enemy_occ_valid=targets.enemy_occ_valid.index_select(2, env_idx),
+        ally_occ_succ=targets.ally_occ_succ.index_select(2, env_idx),
+        ally_occ_valid=targets.ally_occ_valid.index_select(2, env_idx),
+        combat_heat_succ=targets.combat_heat_succ.index_select(2, env_idx),
+        combat_heat_valid=targets.combat_heat_valid.index_select(2, env_idx),
+        site_maj_fixed=targets.site_maj_fixed.index_select(2, env_idx),
+        site_maj_valid=targets.site_maj_valid.index_select(2, env_idx),
+        tte_contact_bin=targets.tte_contact_bin.index_select(1, env_idx),
+        tte_contact_valid=targets.tte_contact_valid.index_select(1, env_idx),
+        tte_kill_bin=targets.tte_kill_bin.index_select(1, env_idx),
+        tte_kill_valid=targets.tte_kill_valid.index_select(1, env_idx),
+        tte_ally_death_bin=targets.tte_ally_death_bin.index_select(1, env_idx),
+        tte_ally_death_valid=targets.tte_ally_death_valid.index_select(1, env_idx),
+        alive_delta_fixed=targets.alive_delta_fixed.index_select(2, env_idx),
+        alive_delta_valid=targets.alive_delta_valid.index_select(2, env_idx),
+        enemy_hp_hl=targets.enemy_hp_hl.index_select(2, env_idx),
+        team_hp_hl=targets.team_hp_hl.index_select(2, env_idx),
+        hp_valid=targets.hp_valid.index_select(2, env_idx),
+        plant_a_future=targets.plant_a_future.index_select(1, env_idx),
+        plant_b_future=targets.plant_b_future.index_select(1, env_idx),
+        defuse_future=targets.defuse_future.index_select(1, env_idx),
+        obj_valid=targets.obj_valid.index_select(1, env_idx),
+        tte_plant_bin=targets.tte_plant_bin.index_select(1, env_idx),
+        tte_plant_valid=targets.tte_plant_valid.index_select(1, env_idx),
+        enemy_intent=targets.enemy_intent.index_select(1, env_idx),
+        enemy_intent_valid=targets.enemy_intent_valid.index_select(1, env_idx),
+        terminal_win=(
+            targets.terminal_win.index_select(1, env_idx)
+            if targets.terminal_win is not None
+            else None
+        ),
+        terminal_win_valid=targets.terminal_win_valid.index_select(1, env_idx),
+        terminal_reason=(
+            targets.terminal_reason.index_select(1, env_idx)
+            if targets.terminal_reason is not None
+            else None
+        ),
+        terminal_reason_valid=targets.terminal_reason_valid.index_select(1, env_idx),
+        terminal_valid=targets.terminal_valid.index_select(1, env_idx),
+        next_kill_q16=targets.next_kill_q16.index_select(1, env_idx),
+        next_kill_q16_valid=targets.next_kill_q16_valid.index_select(1, env_idx),
+        next_contact_q16=targets.next_contact_q16.index_select(1, env_idx),
+        next_contact_q16_valid=targets.next_contact_q16_valid.index_select(1, env_idx),
+        next_plant_q16=targets.next_plant_q16.index_select(1, env_idx),
+        next_plant_q16_valid=targets.next_plant_q16_valid.index_select(1, env_idx),
+    )
+
+
 def diffuse_geodesic_grid(
     heat_flat: torch.Tensor,
     walkable_mask: torch.Tensor,
@@ -1429,6 +1583,7 @@ def compute_foveal_enemy_targets(
     horizon_ticks: int = FOVEAL_HORIZON_TICKS,
     ring_edges_m: tuple[float, ...] = FOVEAL_RING_EDGES_M,
     num_sectors: int = FOVEAL_NUM_SECTORS,
+    post_step_gs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build unbounded heading-aligned log-polar future enemy presence targets (multi-label BCE).
 
@@ -1436,6 +1591,11 @@ def compute_foveal_enemy_targets(
     ``global_state[16+4i]`` so rings ``[0-3m, 3-8m, 8-18m, 18-36m, 36m+inf)``
     remain exact across 64x64, 96x96, and larger maps. Sector 0 is centered on
     the agent's forward heading.
+
+    When ``post_step_gs=True`` (PPO rollout pairing pre-step ``self_obs[t]``
+    with post-step ``global_state[t]``), samples ``global_state[t + H - 1]``
+    so exactly ``H`` ticks elapse instead of ``H + 1``, and allows ``done`` on
+    the target tick itself (whose snapshot is the round's terminal state).
 
     Returns ``(targets (T, E*ts, R*S) float {0,1}, valid (T, E*ts) bool)``.
     """
@@ -1448,19 +1608,22 @@ def compute_foveal_enemy_targets(
     out = torch.zeros((t_len, n_streams, n_cells), dtype=torch.float32, device=device)
     valid = torch.zeros((t_len, n_streams), dtype=torch.bool, device=device)
     hh = int(horizon_ticks)
-    if t_len <= hh or n_envs == 0 or hh < 0:
+    if hh < 0 or n_envs == 0:
+        return out, valid
+    gs_off = max(0, hh - 1) if post_step_gs else hh
+    if t_len <= gs_off:
         return out, valid
 
     teams = _coerce_team_env(team_env, n_envs, device)
     d_env = done_seq.bool()
     if d_env.ndim == 3:
         d_env = d_env.any(dim=-1)
-    n_s = t_len - hh
-    if hh == 0:
+    n_s = t_len - gs_off
+    if gs_off == 0:
         no_done = torch.ones((n_s, n_envs), dtype=torch.bool, device=device)
     else:
         d_cs = F.pad(d_env.to(torch.int32).cumsum(dim=0), (0, 0, 1, 0))
-        no_done = (d_cs[hh : hh + n_s] - d_cs[:n_s]) == 0
+        no_done = (d_cs[gs_off : gs_off + n_s] - d_cs[:n_s]) == 0
 
     so = self_obs_seq[:n_s].float().view(n_s, n_envs, ts, -1)
     self_x = so[..., 0] * 64.0
@@ -1470,7 +1633,7 @@ def compute_foveal_enemy_targets(
     self_alive = so[..., 8] > 0.5
 
     n_act = 2 * ts
-    gs_f = global_state_seq[hh : hh + n_s].float()
+    gs_f = global_state_seq[gs_off : gs_off + n_s].float()
     ag = gs_f[:, :, 16 : 16 + n_act * 4].reshape(n_s, n_envs, n_act, 4)
     en_x = ag[..., 0] * 64.0  # (n_s, E, n_act)
     en_y = ag[..., 1] * 64.0
@@ -1548,11 +1711,16 @@ class Quadtree16Head(nn.Module):
 
     @torch.no_grad()
     def decode_topk(self, feat: torch.Tensor, k: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
-        """Beam-search Top-K exact 64x64 cells for multi-front decoding.
+        """Heuristic beam-search Top-K 64x64 cells for multi-front decoding.
+
+        Note: greedy beam pruning at widths ``k0 = min(k, 16)`` and
+        ``k1 = min(k, k0 * 16)`` is approximate — it is NOT guaranteed to
+        recover the global Top-K across all 4,096 cells when a lower-ranked
+        coarse prefix dominates at finer levels.
 
         Args:
             feat: ``(B, in_dim)`` decoder latent.
-            k: number of hypotheses to return.
+            k: number of beam hypotheses to return.
         Returns:
             ``(codes (B, K, 3) long, log_probs (B, K) float)``.
         """
@@ -1619,13 +1787,13 @@ def _scale_grad(x: torch.Tensor, grad_scale: float) -> torch.Tensor:
 
 
 class HorizonPyramidBottleneck(nn.Module):
-    """Compact deployed ``z_forecast`` bottleneck + zero-init actor/macro residual adapters.
+    """Compact deployed ``z_forecast`` bottleneck + zero-init actor residual adapter.
 
     Reads only honest agent latents ``[h_t, z_opp, z_team, (z_macro)]`` (never
     ``global_state``), emits compressed distributional summary logits + normalized
-    Shannon entropies, and injects zero-initialized bias-free residuals into
-    ``actor_trunk`` output and (optionally) ``MacroManager`` input so step-0
-    logits are bit-identical when attached or upgraded.
+    Shannon entropies, and injects a zero-initialized bias-free residual into
+    ``actor_trunk`` output so step-0 logits are bit-identical when attached or
+    upgraded.
     """
 
     def __init__(
@@ -1832,12 +2000,13 @@ def _masked_bce(
 
 
 class MultiHorizonPyramidDecoders(nn.Module):
-    """Export-strippable pure-Linear supervision decoders for Families 1-5 (0 deployed params).
+    """Export-strippable pure-Linear supervision decoders for Families 1–7 (0 deployed params).
 
     Uses Kendall & Gal homoscedastic uncertainty weighting (clamped ``log_vars`` in
-    ``[-4, 4]``) across 16 distributional loss terms, skipping absent terms so
-    their uncertainty weights never drift, and balancing per-horizon/per-gamma
-    losses equally so fast ``0.2s`` signals cannot drown out ``30s`` / ``round_end``.
+    ``[-4, 4]``) across 20 distributional loss terms (``NUM_PYRAMID_LOSS_TERMS``),
+    skipping absent terms so their uncertainty weights never drift, and balancing
+    per-horizon/per-gamma losses equally so fast ``0.2s`` signals cannot drown out
+    ``30s`` / ``round_end``.
     """
 
     def __init__(
@@ -2115,5 +2284,340 @@ class MultiHorizonPyramidDecoders(nn.Module):
             metrics["total_loss"] = float(total.detach().item())
             metrics["active_terms"] = float(len(term_losses))
             metrics["raw_mean_loss"] = float(torch.stack([lt.detach() for _, lt in term_losses]).mean().item())
+            return total, metrics
+        return total
+
+
+# =============================================================================
+# Slice 3: Counterfactual 8-Branch Q^M_dist(s, o) & Abstract Macro Rollout
+# =============================================================================
+
+
+class CounterfactualMacroPlanner(nn.Module):
+    """Deployed pure-Linear 8-branch counterfactual ``Q^M_dist(s, o)`` + abstract macro rollout.
+
+    Evaluates strictly honest latents ``[h_t, z_opp, z_team, (z_macro), (z_forecast)]``
+    (never ``global_state``) at ``MacroManager`` trigger cadence (0.5–1 Hz):
+      - Projects honest latents to a compact abstract macro state ``z_m0`` (32d).
+      - Estimates calibrated 7-class opponent strategic intent ``o_opp_hat`` from ``z_m``.
+      - Rolls out ``K in [2, 4]`` steps of a bounded residual gated transition model
+        ``z_m' = M(z_m, o_team, o_opp_hat)`` strictly in abstract latent space across
+        all 8 candidate team options in parallel (never rolling ``jepa_dyn`` open-loop).
+      - Evaluates all 8 option return distributions ``Q^M_dist(s, o)`` in ONE pure-Linear
+        GEMM (``q_dist_gemm``) plus a zero-init rollout refinement residual (``q_roll_head``)
+        and one pure-Linear win-probability GEMM (``win_gemm``), zero ``Conv2d``.
+      - Creates zero-init ``to_macro`` residual logit adapter ONLY when ``use_to_macro=True``
+        so no dead weights are ever instantiated when live SMDP gradients are absent.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        *,
+        planner_dim: int = CF_LATENT_DIM,
+        hidden_dim: int = 64,
+        num_options: int = CF_NUM_OPTIONS,
+        num_opp_intents: int = CF_NUM_OPP_INTENTS,
+        opt_emb_dim: int = CF_OPT_EMB_DIM,
+        q_bins: int = CF_Q_BINS,
+        q_vmin: float = CF_Q_VMIN,
+        q_vmax: float = CF_Q_VMAX,
+        rollout_steps: int = CF_ROLLOUT_STEPS,
+        use_to_macro: bool = False,
+    ) -> None:
+        super().__init__()
+        if int(planner_dim) < 8:
+            raise ValueError(f"planner_dim must be >= 8, got {planner_dim}")
+        if int(num_options) < 2:
+            raise ValueError(f"num_options must be >= 2, got {num_options}")
+        if int(q_bins) < 3:
+            raise ValueError(f"q_bins must be >= 3, got {q_bins}")
+        if float(q_vmax) <= float(q_vmin):
+            raise ValueError(f"q_vmax ({q_vmax}) must exceed q_vmin ({q_vmin})")
+        if not (2 <= int(rollout_steps) <= 4):
+            raise ValueError(f"rollout_steps must be in [2, 4], got {rollout_steps}")
+
+        self.in_dim = int(in_dim)
+        self.planner_dim = int(planner_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_options = int(num_options)
+        self.num_opp_intents = int(num_opp_intents)
+        self.opt_emb_dim = int(opt_emb_dim)
+        self.q_bins = int(q_bins)
+        self.q_vmin = float(q_vmin)
+        self.q_vmax = float(q_vmax)
+        self.rollout_steps = int(rollout_steps)
+        self.use_to_macro = bool(use_to_macro)
+        self.summary_dim = self.num_options * 3
+
+        self.state_enc = nn.Sequential(
+            _ortho_linear(self.in_dim, self.hidden_dim),
+            nn.SiLU(),
+            _ortho_linear(self.hidden_dim, self.planner_dim, std=1.0),
+            nn.LayerNorm(self.planner_dim),
+        )
+        self.opp_intent_head = _ortho_linear(self.planner_dim, self.num_opp_intents, std=0.01)
+
+        # Tiny bounded abstract transition model M(z_m, o_team, o_opp_hat)
+        self.team_opt_emb = nn.Embedding(2 * self.num_options, self.opt_emb_dim)
+        nn.init.normal_(self.team_opt_emb.weight, mean=0.0, std=0.05)
+        self.opp_opt_proj = nn.Linear(self.num_opp_intents, self.opt_emb_dim, bias=False)
+        nn.init.orthogonal_(self.opp_opt_proj.weight, gain=0.5)
+        self.trans_proj = _ortho_linear(
+            self.planner_dim + 2 * self.opt_emb_dim,
+            2 * self.planner_dim,
+            std=1.0,
+        )
+        with torch.no_grad():
+            assert self.trans_proj.bias is not None
+            self.trans_proj.bias[: self.planner_dim].fill_(-1.0)
+        self.trans_norm = nn.LayerNorm(self.planner_dim)
+
+        # Single pure-Linear GEMM evaluating all 8 option branches simultaneously (zero Conv2d).
+        self.q_dist_gemm = _ortho_linear(self.planner_dim, self.num_options * self.q_bins, std=0.01)
+        self.q_roll_head = nn.Linear(self.planner_dim, self.q_bins, bias=True)
+        nn.init.zeros_(self.q_roll_head.weight)
+        nn.init.zeros_(self.q_roll_head.bias)
+        self.win_gemm = _ortho_linear(self.planner_dim, self.num_options, std=0.01)
+
+        # Side-specific zero-init logit residual into MacroManager ONLY when live SMDP trains it.
+        if self.use_to_macro:
+            self.to_macro: nn.Linear | None = nn.Linear(self.summary_dim, 2 * self.num_options, bias=False)
+            nn.init.zeros_(self.to_macro.weight)
+        else:
+            self.to_macro = None
+
+        bin_edges = torch.linspace(self.q_vmin, self.q_vmax, self.q_bins + 1, dtype=torch.float32)
+        centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+        self.register_buffer("q_bin_centers", centers, persistent=True)
+
+    def encode_state(self, x_in: torch.Tensor) -> torch.Tensor:
+        if x_in.shape[-1] != self.in_dim:
+            raise ValueError(f"Expected cf input dim {self.in_dim}, got {x_in.shape[-1]}")
+        return self.state_enc(x_in)
+
+    def transition_step(
+        self,
+        z_m: torch.Tensor,
+        o_team: torch.Tensor,
+        o_opp_probs: torch.Tensor,
+        is_red: torch.Tensor,
+    ) -> torch.Tensor:
+        """One mathematically bounded abstract macro step ``z_m' = M(z_m, o_team, o_opp_hat)``."""
+        opt_l = o_team.long().clamp(0, self.num_options - 1)
+        side_off = is_red.long().clamp(0, 1) * self.num_options
+        e_team = self.team_opt_emb(opt_l + side_off).to(dtype=z_m.dtype)
+        e_opp = self.opp_opt_proj(o_opp_probs.to(dtype=z_m.dtype))
+        gate, cand = self.trans_proj(torch.cat([z_m, e_team, e_opp], dim=-1)).chunk(2, dim=-1)
+        # Convex combination with tanh candidate keeps open-loop rollouts bounded and NaN-free.
+        g = torch.sigmoid(gate.float()).to(dtype=z_m.dtype)
+        z_next = (1.0 - g) * z_m + g * torch.tanh(cand)
+        return self.trans_norm(z_next)
+
+    def rollout_all_options(
+        self,
+        z_m0: torch.Tensor,
+        is_red: torch.Tensor,
+        *,
+        steps: int | None = None,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Vectorized parallel abstract rollout across all ``num_options`` candidate plans."""
+        n_steps = self.rollout_steps if steps is None else int(steps)
+        if n_steps < 1:
+            raise ValueError(f"rollout steps must be >= 1, got {n_steps}")
+        lead = z_m0.shape[:-1]
+        z_m = z_m0.unsqueeze(-2).expand(*lead, self.num_options, self.planner_dim)
+        opt_ids = torch.arange(self.num_options, device=z_m0.device, dtype=torch.long)
+        opt_ids = opt_ids.view(*([1] * len(lead)), self.num_options).expand(*lead, self.num_options)
+        is_red_b = is_red.bool().unsqueeze(-1).expand(*lead, self.num_options)
+
+        traj: list[torch.Tensor] = []
+        for _ in range(n_steps):
+            o_opp_hat = F.softmax(self.opp_intent_head(z_m).float(), dim=-1)
+            z_m = self.transition_step(z_m, opt_ids, o_opp_hat, is_red_b)
+            traj.append(z_m)
+        return z_m, traj
+
+    def macro_logit_residual(self, cf_summary: torch.Tensor, is_red: torch.Tensor) -> torch.Tensor:
+        """Compute side-specific option logit residual ``(..., num_options)`` from counterfactual summary."""
+        if self.to_macro is None:
+            return cf_summary.new_zeros((*cf_summary.shape[:-1], self.num_options))
+        raw = self.to_macro(cf_summary.to(dtype=self.to_macro.weight.dtype))
+        blue = raw[..., : self.num_options]
+        red = raw[..., self.num_options :]
+        return torch.where(is_red.bool().unsqueeze(-1), red, blue)
+
+    def forward(
+        self,
+        x_in: torch.Tensor,
+        is_red: torch.Tensor,
+        *,
+        rollout_steps: int | None = None,
+        grad_scale: float = 1.0,
+        detach_summary: bool = False,
+    ) -> dict[str, Any]:
+        lead = x_in.shape[:-1]
+        z_m0 = self.encode_state(_scale_grad(x_in, grad_scale))
+        opp_logits = self.opp_intent_head(z_m0)
+        z_m_final, _ = self.rollout_all_options(z_m0, is_red, steps=rollout_steps)
+
+        q_base = self.q_dist_gemm(z_m0).view(*lead, self.num_options, self.q_bins)
+        q_roll = self.q_roll_head(z_m_final)
+        q_logits = q_base + q_roll
+        q_probs, q_ent = _norm_entropy_cat(q_logits.float())
+        q_exp = (q_probs * self.q_bin_centers.float()).sum(dim=-1)
+
+        win_logits = self.win_gemm(z_m0)
+        win_probs, win_ent = _norm_entropy_bin(win_logits.float())
+
+        q_scale = max(abs(self.q_vmin), abs(self.q_vmax), 1.0)
+        q_exp_norm = (q_exp / q_scale).clamp(-1.0, 1.0)
+        cf_summary = torch.cat([q_exp_norm, win_probs, q_ent.squeeze(-1)], dim=-1).to(dtype=z_m0.dtype)
+        macro_logit_bias = (
+            self.macro_logit_residual(cf_summary.detach() if detach_summary else cf_summary, is_red)
+            if self.to_macro is not None
+            else None
+        )
+        return {
+            "z_m0": z_m0,
+            "z_m_final": z_m_final,
+            "q_logits": q_logits,
+            "q_probs": q_probs,
+            "q_expected": q_exp,
+            "q_entropy": q_ent.squeeze(-1),
+            "win_logits": win_logits,
+            "win_probs": win_probs,
+            "win_entropy": win_ent,
+            "opp_intent_logits": opp_logits,
+            "opp_intent_probs": F.softmax(opp_logits.float(), dim=-1),
+            "cf_summary": cf_summary,
+            "macro_logit_bias": macro_logit_bias,
+        }
+
+
+class CounterfactualMacroDecoders(nn.Module):
+    """Export-strippable anti-collapse supervision decoders for ``CounterfactualMacroPlanner``."""
+
+    def __init__(self, planner_dim: int = CF_LATENT_DIM) -> None:
+        super().__init__()
+        self.planner_dim = int(planner_dim)
+        self.fut_site_maj_head = _ortho_linear(self.planner_dim, PYRAMID_SITE_MAJ_CLASSES, std=0.01)
+        self.fut_win_head = _ortho_linear(self.planner_dim, 1, std=0.01)
+        self.log_vars = nn.ParameterList(
+            [nn.Parameter(torch.zeros((), dtype=torch.float32)) for _ in range(NUM_CF_LOSS_TERMS)]
+        )
+
+    def compute_loss(
+        self,
+        planner: CounterfactualMacroPlanner,
+        cf_in: torch.Tensor,
+        is_red: torch.Tensor,
+        taken_opt: torch.Tensor,
+        smdp_return: torch.Tensor,
+        term_win: torch.Tensor,
+        term_win_valid: torch.Tensor,
+        opp_intent: torch.Tensor,
+        opp_intent_valid: torch.Tensor,
+        fut_in: torch.Tensor,
+        fut_opt: torch.Tensor,
+        fut_valid: torch.Tensor,
+        fut_site_maj: torch.Tensor,
+        fut_site_maj_valid: torch.Tensor,
+        *,
+        grad_scale: float = 0.25,
+        return_metrics: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
+        """Compute Kendall-weighted distributional counterfactual & rollout loss in fp32."""
+        bsz = cf_in.shape[0]
+        if bsz == 0:
+            zero = cf_in.new_zeros((), dtype=torch.float32)
+            return (zero, {}) if return_metrics else zero
+
+        out = planner(cf_in, is_red, grad_scale=grad_scale)
+        opt_idx = taken_opt.long().clamp(0, planner.num_options - 1)
+        b_ar = torch.arange(bsz, device=cf_in.device, dtype=torch.long)
+
+        term_losses: list[tuple[int, torch.Tensor]] = []
+        metrics: dict[str, float] = {}
+
+        def _rec(idx: int, name: str, val: torch.Tensor | None) -> None:
+            if val is not None:
+                term_losses.append((idx, val))
+                if return_metrics:
+                    metrics[f"cf_{name}_loss"] = float(val.detach().item())
+
+        # 0. Q^M_dist(s, o_taken) HL-Gauss cross-entropy against realized SMDP return
+        q_taken_logits = out["q_logits"][b_ar, opt_idx].float()
+        q_tgt = compute_hl_gauss_targets(
+            smdp_return.float(),
+            planner.q_bins,
+            vmin=planner.q_vmin,
+            vmax=planner.q_vmax,
+        )
+        q_log_p = F.log_softmax(q_taken_logits, dim=-1)
+        q_loss = (-(q_tgt * q_log_p).sum(dim=-1)).mean()
+        _rec(0, "q_dist", q_loss)
+
+        # 1. Calibrated win probability BCE (draws masked invalid)
+        win_taken_logits = out["win_logits"][b_ar, opt_idx].float()
+        w_l, _ = _masked_bce(win_taken_logits, term_win, term_win_valid)
+        _rec(1, "win_prob", w_l)
+
+        # 2. Opponent strategic intent posterior CE
+        oi_l, _ = _masked_ce(out["opp_intent_logits"], opp_intent, opp_intent_valid)
+        _rec(2, "opp_intent", oi_l)
+
+        # 3-5. Autoregressive K-step abstract macro rollout consistency & semantic anti-collapse
+        n_steps = min(planner.rollout_steps, int(fut_in.shape[1]))
+        z_pred = out["z_m0"]
+        dyn_steps: list[torch.Tensor] = []
+        sm_steps: list[torch.Tensor] = []
+        fw_steps: list[torch.Tensor] = []
+        for k in range(n_steps):
+            fv_k = fut_valid[:, k].bool()
+            if not bool(fv_k.any().item()):
+                break
+            o_step = opt_idx if k == 0 else fut_opt[:, k - 1].long().clamp(0, planner.num_options - 1)
+            o_opp_k = F.softmax(planner.opp_intent_head(z_pred).float(), dim=-1)
+            z_pred = planner.transition_step(z_pred, o_step, o_opp_k, is_red)
+            with torch.no_grad():
+                z_tgt = planner.encode_state(fut_in[:, k]).detach().float()
+            cos_err = 1.0 - F.cosine_similarity(z_pred.float(), z_tgt, dim=-1)
+            dyn_k = torch.where(fv_k, cos_err, torch.zeros_like(cos_err)).sum() / fv_k.sum().float().clamp_min(1.0)
+            dyn_steps.append(dyn_k)
+
+            sm_l, _ = _masked_ce(
+                self.fut_site_maj_head(z_pred),
+                fut_site_maj[:, k],
+                fv_k & fut_site_maj_valid[:, k].bool(),
+            )
+            if sm_l is not None:
+                sm_steps.append(sm_l)
+            fw_l, _ = _masked_bce(
+                self.fut_win_head(z_pred).squeeze(-1),
+                term_win,
+                fv_k & term_win_valid.bool(),
+            )
+            if fw_l is not None:
+                fw_steps.append(fw_l)
+
+        _rec(3, "latent_dyn", torch.stack(dyn_steps).mean() if dyn_steps else None)
+        _rec(4, "fut_site_maj", torch.stack(sm_steps).mean() if sm_steps else None)
+        _rec(5, "fut_win", torch.stack(fw_steps).mean() if fw_steps else None)
+
+        if not term_losses:
+            zero = cf_in.new_zeros((), dtype=torch.float32)
+            return (zero, metrics) if return_metrics else zero
+
+        weighted = []
+        for idx, lt in term_losses:
+            lv_i = self.log_vars[idx].clamp(-4.0, 4.0)
+            weighted.append(torch.exp(-lv_i) * lt + 0.5 * lv_i)
+        total = torch.stack(weighted).mean()
+        if return_metrics:
+            metrics["cf_total_loss"] = float(total.detach().item())
+            metrics["cf_active_terms"] = float(len(term_losses))
+            metrics["cf_q_entropy"] = float(out["q_entropy"].detach().mean().item())
+            metrics["cf_n"] = float(bsz)
             return total, metrics
         return total

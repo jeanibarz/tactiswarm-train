@@ -112,6 +112,11 @@ from src.macro import (
     compute_macro_triggers,
 )
 from src.horizon_pyramid import (
+    CF_LATENT_DIM,
+    CF_Q_BINS,
+    CF_ROLLOUT_STEPS,
+    CounterfactualMacroDecoders,
+    CounterfactualMacroPlanner,
     HorizonPyramidBottleneck,
     MultiHorizonPyramidDecoders,
     PYRAMID_GRID_SIZE,
@@ -2411,6 +2416,11 @@ class TactiSwarmAgent(nn.Module):
         pyramid_dim: int = PYRAMID_LATENT_DIM,
         pyramid_grid_size: int = PYRAMID_GRID_SIZE,
         strip_pyramid_decoders: bool = False,
+        use_macro_counterfactual: bool = False,
+        cf_planner_dim: int = CF_LATENT_DIM,
+        cf_rollout_steps: int = CF_ROLLOUT_STEPS,
+        cf_q_bins: int = CF_Q_BINS,
+        strip_cf_decoders: bool = False,
     ) -> None:
         super().__init__()
         if bool(armed_relative_nav) and (
@@ -2507,6 +2517,17 @@ class TactiSwarmAgent(nn.Module):
         self.pyramid_dim = int(pyramid_dim)
         self.pyramid_grid_size = int(pyramid_grid_size)
         self.strip_pyramid_decoders = bool(strip_pyramid_decoders)
+        if int(cf_planner_dim) < 8:
+            raise ValueError(f"cf_planner_dim must be >= 8, got {cf_planner_dim}")
+        if not (2 <= int(cf_rollout_steps) <= 4):
+            raise ValueError(f"cf_rollout_steps must be in [2, 4], got {cf_rollout_steps}")
+        if int(cf_q_bins) < 3:
+            raise ValueError(f"cf_q_bins must be >= 3, got {cf_q_bins}")
+        self.use_macro_counterfactual = bool(use_macro_counterfactual)
+        self.cf_planner_dim = int(cf_planner_dim)
+        self.cf_rollout_steps = int(cf_rollout_steps)
+        self.cf_q_bins = int(cf_q_bins)
+        self.strip_cf_decoders = bool(strip_cf_decoders)
         # Whether the env this agent plays in runs TS_RULE_DYNAMIC_MOVEMENT (bit 24). No observation carries
         # that bit (``rule_card`` encodes bits 0..7 only), so whoever builds the env sets it here; every stance
         # mask then masks EVADE when it is False. Runtime-only: not a buffer, not saved in checkpoints. ``None``
@@ -2857,10 +2878,10 @@ class TactiSwarmAgent(nn.Module):
             self.call_kind_emb = None
             self.call_listener_head = None
 
-        # 13. Multi-Horizon Anticipation Pyramid Slice 2 (RFC docs/rfc-horizon-pyramid.md).
+        # 13. Multi-Horizon Anticipation Pyramid (RFC docs/rfc-horizon-pyramid.md).
         # Created strictly last so legacy RNG order is bit-identical when False.
-        # `horizon_pyramid_bottleneck` stays deployed (~23k params, zero-init actor/macro
-        # residuals -> bit-identical step-0 logits); `horizon_pyramid_decoders` is
+        # `horizon_pyramid_bottleneck` stays deployed (~23k params, zero-init actor
+        # residual -> bit-identical step-0 logits); `horizon_pyramid_decoders` is
         # export-strippable (0 deployed params, 0 ms inference).
         if self.use_horizon_pyramid:
             pyr_in_dim = (
@@ -2885,6 +2906,34 @@ class TactiSwarmAgent(nn.Module):
         else:
             self.horizon_pyramid_bottleneck = None
             self.horizon_pyramid_decoders = None
+
+        # 14. Slice 3 Counterfactual 8-branch Q^M_dist(s, o) + abstract macro rollout.
+        # Created strictly after section 13 so RNG order is bit-identical when False.
+        # `to_macro` is instantiated ONLY when use_macro_manager=True (live SMDP trains it).
+        if self.use_macro_counterfactual:
+            cf_in_dim = (
+                self.d_model
+                + self.opp_dim
+                + self.team_dim
+                + (self.macro_dim if self.use_macro_mingru else 0)
+                + (self.pyramid_dim if self.use_horizon_pyramid else 0)
+            )
+            self.macro_cf_planner: CounterfactualMacroPlanner | None = CounterfactualMacroPlanner(
+                in_dim=cf_in_dim,
+                planner_dim=self.cf_planner_dim,
+                num_options=MACRO_NUM_OPTIONS,
+                q_bins=self.cf_q_bins,
+                rollout_steps=self.cf_rollout_steps,
+                use_to_macro=self.use_macro_manager,
+            )
+            self.macro_cf_decoders: CounterfactualMacroDecoders | None = (
+                None
+                if self.strip_cf_decoders
+                else CounterfactualMacroDecoders(planner_dim=self.cf_planner_dim)
+            )
+        else:
+            self.macro_cf_planner = None
+            self.macro_cf_decoders = None
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -3961,7 +4010,7 @@ class TactiSwarmAgent(nn.Module):
         if next_h_macro is not None:
             next_state.h_macro = next_h_macro
 
-        # Multi-Horizon Pyramid Slice 2: deployed z_forecast bottleneck (FoW-safe latents only)
+        # Multi-Horizon Pyramid: deployed z_forecast bottleneck (FoW-safe latents only)
         fc_out: dict[str, Any] | None = None
         if self.use_horizon_pyramid and self.horizon_pyramid_bottleneck is not None:
             fc_zm = (
@@ -4101,6 +4150,8 @@ class TactiSwarmAgent(nn.Module):
         macro_triggered: torch.Tensor | None = None
         macro_switched: torch.Tensor | None = None
         macro_cap_feat: torch.Tensor | None = None
+        cf_cap_in: torch.Tensor | None = None
+        cf_cap_out: dict[str, torch.Tensor] | None = None
         if self.use_macro_manager and self.macro_manager is not None:
             ts = int(team_size) if (team_size is not None and int(team_size) > 0 and bsz % int(team_size) == 0) else bsz
             e_sz = max(1, bsz // max(ts, 1))
@@ -4160,6 +4211,51 @@ class TactiSwarmAgent(nn.Module):
                         )
                     mgr_feat = torch.cat(mgr_parts, dim=-1).view(e_sz, ts, -1)
                     is_red_env = (so_team[..., 9] > 0.5).any(dim=1)
+                    cf_logit_bias: torch.Tensor | None = None
+                    if self.use_macro_counterfactual and self.macro_cf_planner is not None:
+                        cf_parts = [h_t, z_opp, z_team]
+                        if self.use_macro_mingru:
+                            cf_parts.append(
+                                z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
+                            )
+                        if self.use_horizon_pyramid:
+                            cf_parts.append(
+                                fc_out["z_lat"] if fc_out is not None else h_t.new_zeros((bsz, self.pyramid_dim))
+                            )
+                        cf_full = torch.cat(cf_parts, dim=-1).view(e_sz, ts, -1)
+                        slot_ids_cf = torch.arange(ts, device=h_t.device, dtype=torch.long).unsqueeze(0).expand(e_sz, ts)
+                        masked_cf = torch.where(alive_team, slot_ids_cf, torch.full_like(slot_ids_cf, ts))
+                        cap_slot_cf = masked_cf.argmin(dim=1).clamp(0, max(ts - 1, 0))
+                        b_cf = torch.arange(e_sz, device=h_t.device, dtype=torch.long)
+                        cf_cap_in = cf_full[b_cf, cap_slot_cf]
+                        if use_cpu_eager_skip:
+                            trig_idx_cf = torch.nonzero(trig_env, as_tuple=False).squeeze(-1)
+                            cf_sub = self.macro_cf_planner(cf_cap_in[trig_idx_cf], is_red_env[trig_idx_cf])
+                            cf_logit_bias = cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS))
+                            if cf_sub["macro_logit_bias"] is not None:
+                                cf_logit_bias[trig_idx_cf] = cf_sub["macro_logit_bias"].to(dtype=cf_logit_bias.dtype)
+                            cf_cap_out = {
+                                "cf_q_probs": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS, self.cf_q_bins)),
+                                "cf_q_expected": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
+                                "cf_q_entropy": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
+                                "cf_win_probs": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
+                                "cf_opp_intent_probs": cf_cap_in.new_zeros((e_sz, self.macro_cf_planner.num_opp_intents)),
+                            }
+                            cf_cap_out["cf_q_probs"][trig_idx_cf] = cf_sub["q_probs"].to(dtype=cf_cap_in.dtype)
+                            cf_cap_out["cf_q_expected"][trig_idx_cf] = cf_sub["q_expected"].to(dtype=cf_cap_in.dtype)
+                            cf_cap_out["cf_q_entropy"][trig_idx_cf] = cf_sub["q_entropy"].to(dtype=cf_cap_in.dtype)
+                            cf_cap_out["cf_win_probs"][trig_idx_cf] = cf_sub["win_probs"].to(dtype=cf_cap_in.dtype)
+                            cf_cap_out["cf_opp_intent_probs"][trig_idx_cf] = cf_sub["opp_intent_probs"].to(dtype=cf_cap_in.dtype)
+                        else:
+                            cf_sub = self.macro_cf_planner(cf_cap_in, is_red_env)
+                            cf_logit_bias = cf_sub["macro_logit_bias"]
+                            cf_cap_out = {
+                                "cf_q_probs": cf_sub["q_probs"],
+                                "cf_q_expected": cf_sub["q_expected"],
+                                "cf_q_entropy": cf_sub["q_entropy"],
+                                "cf_win_probs": cf_sub["win_probs"],
+                                "cf_opp_intent_probs": cf_sub["opp_intent_probs"],
+                            }
                     opt_env, macro_logp, macro_cap_feat, macro_switched = self.macro_manager.select_team_options(
                         mgr_feat,
                         alive_team,
@@ -4168,6 +4264,7 @@ class TactiSwarmAgent(nn.Module):
                         prev_opt_env,
                         deterministic=deterministic_macro,
                         temperature=macro_temperature,
+                        logit_bias=cf_logit_bias,
                     )
                     # Only count a switch after t == 0 (t == 0 is initial selection, not a mid-episode switch)
                     macro_switched = macro_switched & has_prev_env
@@ -4309,6 +4406,10 @@ class TactiSwarmAgent(nn.Module):
         if fc_out is not None:
             out["z_forecast"] = fc_out["z_lat"]
             out["forecast_entropies"] = fc_out["entropies"]
+        if cf_cap_in is not None:
+            out["cf_in"] = cf_cap_in
+        if cf_cap_out is not None:
+            out.update(cf_cap_out)
         if active_opt is not None:
             out["macro_option"] = active_opt
         if macro_logp is not None:
@@ -5043,6 +5144,35 @@ class TactiSwarmAgent(nn.Module):
             "vis": loss_vis,
         }
 
+    def evaluate_counterfactual_options(
+        self,
+        h_t: torch.Tensor,
+        z_opp: torch.Tensor,
+        z_team: torch.Tensor,
+        is_red: torch.Tensor,
+        *,
+        z_macro: torch.Tensor | None = None,
+        z_forecast: torch.Tensor | None = None,
+        rollout_steps: int | None = None,
+    ) -> dict[str, Any]:
+        """Directly evaluate ``Q^M_dist(s, o)`` & abstract rollout from honest latents (FoW-safe)."""
+        if not self.use_macro_counterfactual or self.macro_cf_planner is None:
+            raise RuntimeError("evaluate_counterfactual_options requires use_macro_counterfactual=True")
+        parts = [h_t, z_opp, z_team]
+        if self.use_macro_mingru:
+            parts.append(
+                z_macro.to(dtype=h_t.dtype)
+                if z_macro is not None
+                else h_t.new_zeros((*h_t.shape[:-1], self.macro_dim))
+            )
+        if self.use_horizon_pyramid:
+            parts.append(
+                z_forecast.to(dtype=h_t.dtype)
+                if z_forecast is not None
+                else h_t.new_zeros((*h_t.shape[:-1], self.pyramid_dim))
+            )
+        return self.macro_cf_planner(torch.cat(parts, dim=-1), is_red, rollout_steps=rollout_steps)
+
     def export_deployed_state_dict(
         self,
         *,
@@ -5068,6 +5198,9 @@ class TactiSwarmAgent(nn.Module):
             if self.use_horizon_pyramid:
                 cfg["strip_pyramid_decoders"] = True
                 sd = {k: v for k, v in sd.items() if not k.startswith("horizon_pyramid_decoders.")}
+            if self.use_macro_counterfactual:
+                cfg["strip_cf_decoders"] = True
+                sd = {k: v for k, v in sd.items() if not k.startswith("macro_cf_decoders.")}
         if strip_belief_ghost:
             cfg["strip_belief_ghost"] = True
             sd = {k: v for k, v in sd.items() if not k.startswith("jepa.belief_ghost_head.")}
@@ -5134,6 +5267,11 @@ class TactiSwarmAgent(nn.Module):
             "pyramid_dim": int(self.pyramid_dim),
             "pyramid_grid_size": int(self.pyramid_grid_size),
             "strip_pyramid_decoders": bool(self.strip_pyramid_decoders),
+            "use_macro_counterfactual": bool(self.use_macro_counterfactual),
+            "cf_planner_dim": int(self.cf_planner_dim),
+            "cf_rollout_steps": int(self.cf_rollout_steps),
+            "cf_q_bins": int(self.cf_q_bins),
+            "strip_cf_decoders": bool(self.strip_cf_decoders),
         }
 
 
@@ -5915,6 +6053,24 @@ def _macro_manager_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
     return blocks
 
 
+def _pyramid_bottleneck_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    blocks: list[tuple[str, int]] = [
+        ("h_t", int(cfg["d_model"])),
+        ("z_opp", int(cfg["opp_dim"])),
+        ("z_team", int(cfg["team_dim"])),
+    ]
+    if bool(cfg.get("use_macro_mingru", False)):
+        blocks.append(("macro_mingru", int(cfg.get("macro_dim", MACRO_MINGRU_DIM))))
+    return blocks
+
+
+def _cf_planner_blocks(cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    blocks = _pyramid_bottleneck_blocks(cfg)
+    if bool(cfg.get("use_horizon_pyramid", False)):
+        blocks.append(("z_forecast", int(cfg.get("pyramid_dim", PYRAMID_LATENT_DIM))))
+    return blocks
+
+
 def upgrade_agent_checkpoint(
     src_agent: TactiSwarmAgent,
     target_config: Mapping[str, Any] | None = None,
@@ -5987,6 +6143,9 @@ def upgrade_agent_checkpoint(
         "num_callout_acts",
         "pyramid_dim",
         "pyramid_grid_size",
+        "cf_planner_dim",
+        "cf_rollout_steps",
+        "cf_q_bins",
     )
     bool_keys = (
         "use_jepa",
@@ -6019,6 +6178,8 @@ def upgrade_agent_checkpoint(
         "comms_trained",
         "use_horizon_pyramid",
         "strip_pyramid_decoders",
+        "use_macro_counterfactual",
+        "strip_cf_decoders",
     )
     for k in int_keys:
         dst_cfg[k] = int(dst_cfg[k])
@@ -6155,6 +6316,11 @@ def upgrade_agent_checkpoint(
             "Cannot restore stripped MultiHorizonPyramidDecoders weights from a deployed checkpoint "
             "(strip_pyramid_decoders=True)"
         )
+    if src_cfg["strip_cf_decoders"] and not dst_cfg["strip_cf_decoders"]:
+        raise ValueError(
+            "Cannot restore stripped CounterfactualMacroDecoders weights from a deployed checkpoint "
+            "(strip_cf_decoders=True)"
+        )
     if src_cfg["use_horizon_pyramid"] and dst_cfg["use_horizon_pyramid"]:
         if dst_cfg["pyramid_dim"] != src_cfg["pyramid_dim"]:
             raise ValueError(
@@ -6166,6 +6332,13 @@ def upgrade_agent_checkpoint(
                 f"Cannot change pyramid_grid_size on an agent with existing horizon_pyramid weights "
                 f"(src={src_cfg['pyramid_grid_size']}, target={dst_cfg['pyramid_grid_size']})"
             )
+    if src_cfg["use_macro_counterfactual"] and dst_cfg["use_macro_counterfactual"]:
+        for ck in ("cf_planner_dim", "cf_rollout_steps", "cf_q_bins"):
+            if dst_cfg[ck] != src_cfg[ck]:
+                raise ValueError(
+                    f"Cannot change {ck} on an agent with existing macro_cf_planner weights "
+                    f"(src={src_cfg[ck]}, target={dst_cfg[ck]})"
+                )
 
     additive_module_flags = (
         "use_nav_obs",
@@ -6185,6 +6358,7 @@ def upgrade_agent_checkpoint(
         "armed_relative_nav",
         "use_callout_head",
         "use_horizon_pyramid",
+        "use_macro_counterfactual",
     )
     for flag in additive_module_flags:
         if bool(src_cfg[flag]) and not bool(dst_cfg[flag]):
@@ -6347,6 +6521,44 @@ def upgrade_agent_checkpoint(
                 {"macro_manager.policy_net.0.weight", "macro_manager.policy_net.0.bias"}
             )
 
+    if src_cfg["use_horizon_pyramid"] and dst_cfg["use_horizon_pyramid"]:
+        if _pyramid_bottleneck_blocks(src_cfg) != _pyramid_bottleneck_blocks(dst_cfg):
+            assert upgraded.horizon_pyramid_bottleneck is not None
+            pb_linear = upgraded.horizon_pyramid_bottleneck.encoder[0]
+            assert isinstance(pb_linear, nn.Linear)
+            spliced_tensors["horizon_pyramid_bottleneck.encoder.0.weight"] = _splice_named_input_blocks(
+                pb_linear,
+                src_sd["horizon_pyramid_bottleneck.encoder.0.weight"],
+                src_sd.get("horizon_pyramid_bottleneck.encoder.0.bias"),
+                _pyramid_bottleneck_blocks(src_cfg),
+                _pyramid_bottleneck_blocks(dst_cfg),
+            )
+            spliced_weight_keys.update(
+                {
+                    "horizon_pyramid_bottleneck.encoder.0.weight",
+                    "horizon_pyramid_bottleneck.encoder.0.bias",
+                }
+            )
+
+    if src_cfg["use_macro_counterfactual"] and dst_cfg["use_macro_counterfactual"]:
+        if _cf_planner_blocks(src_cfg) != _cf_planner_blocks(dst_cfg):
+            assert upgraded.macro_cf_planner is not None
+            cf_linear = upgraded.macro_cf_planner.state_enc[0]
+            assert isinstance(cf_linear, nn.Linear)
+            spliced_tensors["macro_cf_planner.state_enc.0.weight"] = _splice_named_input_blocks(
+                cf_linear,
+                src_sd["macro_cf_planner.state_enc.0.weight"],
+                src_sd.get("macro_cf_planner.state_enc.0.bias"),
+                _cf_planner_blocks(src_cfg),
+                _cf_planner_blocks(dst_cfg),
+            )
+            spliced_weight_keys.update(
+                {
+                    "macro_cf_planner.state_enc.0.weight",
+                    "macro_cf_planner.state_enc.0.bias",
+                }
+            )
+
     if dst_cfg["num_aim_deltas"] > src_cfg["num_aim_deltas"]:
         src_na = int(src_cfg["num_aim_deltas"])
         dst_na = int(dst_cfg["num_aim_deltas"])
@@ -6461,6 +6673,10 @@ def upgrade_agent_checkpoint(
         if (not dst_cfg["use_spatial_wm"] or dst_cfg["strip_jepa_dyn"]) and k.startswith("spatial_wm."):
             continue
         if dst_cfg["strip_belief_ghost"] and not src_cfg["strip_belief_ghost"] and k.startswith("jepa.belief_ghost_head."):
+            continue
+        if dst_cfg["strip_pyramid_decoders"] and not src_cfg["strip_pyramid_decoders"] and k.startswith("horizon_pyramid_decoders."):
+            continue
+        if dst_cfg["strip_cf_decoders"] and not src_cfg["strip_cf_decoders"] and k.startswith("macro_cf_decoders."):
             continue
         if k not in dst_after_splice:
             raise RuntimeError(f"Unexpected source state_dict key during checkpoint upgrade: {k}")
@@ -6697,6 +6913,11 @@ def build_agent_from_payload(
         "pyramid_dim",
         "pyramid_grid_size",
         "strip_pyramid_decoders",
+        "use_macro_counterfactual",
+        "cf_planner_dim",
+        "cf_rollout_steps",
+        "cf_q_bins",
+        "strip_cf_decoders",
     }
     filtered = {k: v for k, v in cfg.items() if k in valid_keys}
     agent = TactiSwarmAgent(**filtered).to(device)

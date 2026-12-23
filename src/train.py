@@ -146,12 +146,19 @@ from src.bot_pool import ScriptedBotPool
 from src.bots import make_bot
 from src.phase_timer import PHASE_TIMING_MODES, PhaseTimer
 from src.horizon_pyramid import (
+    CF_LATENT_DIM,
+    CF_Q_BINS,
+    CF_ROLLOUT_STEPS,
     HorizonPyramidTargets,
+    PYRAMID_FIXED_HORIZONS,
     PYRAMID_GRID_SIZE,
     PYRAMID_LATENT_DIM,
     assemble_post_step_global_state,
+    build_episode_walkable_mask,
     build_horizon_pyramid_targets,
     compute_foveal_enemy_targets,
+    map_sim_winner_to_learner,
+    slice_horizon_pyramid_targets,
 )
 from src.macro import (
     EpisodeMacroBuffer,
@@ -5707,7 +5714,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--use-horizon-pyramid",
         action="store_true",
-        help="Enable Multi-Horizon Anticipation Pyramid Slice 2 (z_forecast bottleneck + export-strippable decoders)",
+        help="Enable Multi-Horizon Anticipation Pyramid (z_forecast bottleneck + export-strippable decoders)",
     )
     p.add_argument(
         "--pyramid-aux-coef",
@@ -5738,6 +5745,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=PYRAMID_GRID_SIZE,
         help="Flat spatial grid size (G x G) for successor heatmap decoders (default: 8)",
+    )
+    p.add_argument(
+        "--use-macro-counterfactual",
+        action="store_true",
+        help="Enable counterfactual 8-branch Q^M_dist(s, o) + 2-4 step abstract macro rollout (0.5-1 Hz)",
+    )
+    p.add_argument(
+        "--cf-aux-coef",
+        type=float,
+        default=0.15,
+        help="Loss weight for CounterfactualMacroDecoders when --use-macro-counterfactual is enabled (default: 0.15)",
+    )
+    p.add_argument(
+        "--cf-rollout-steps",
+        type=int,
+        default=CF_ROLLOUT_STEPS,
+        help="Abstract macro transition rollout steps K in [2, 4] (default: 3)",
+    )
+    p.add_argument(
+        "--cf-grad-scale",
+        type=float,
+        default=0.25,
+        help="Gradient scale on non-detached cf_in passed to CounterfactualMacroPlanner (default: 0.25; buffered SMDP cf_in is detached)",
+    )
+    p.add_argument(
+        "--cf-planner-dim",
+        type=int,
+        default=CF_LATENT_DIM,
+        help="Abstract latent dim for CounterfactualMacroPlanner (default: 32)",
+    )
+    p.add_argument(
+        "--cf-q-bins",
+        type=int,
+        default=CF_Q_BINS,
+        help="Number of HL-Gauss return bins per macro option in Q^M_dist(s, o) (default: 15)",
     )
     p.add_argument(
         "--use-macro-manager",
@@ -7185,23 +7227,40 @@ def _resolve_device(dev_arg: str) -> torch.device:
     return torch.device(dev_arg)
 
 
+def collect_pyramid_decoder_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
+    """Collect export-strippable pyramid & counterfactual supervision decoder parameters."""
+    params: list[nn.Parameter] = []
+    seen: set[int] = set()
+    for mod_name in ("horizon_pyramid_decoders", "macro_cf_decoders"):
+        mod = getattr(agent, mod_name, None)
+        if mod is None:
+            continue
+        for p in mod.parameters():
+            pid = id(p)
+            if pid not in seen:
+                seen.add(pid)
+                params.append(p)
+    return params
+
+
 def split_agent_param_groups(
     agent: TactiSwarmAgent,
 ) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
     """Split ``agent`` parameters into disjoint ``(core_params, jepa_params, radio_params)`` lists.
 
     Clipping each submodule independently prevents auxiliary JEPA or VQ-Radio gradient spikes
-    from crushing shared backbone / actor PPO gradients.
+    from crushing shared backbone / actor PPO gradients. Export-strippable pyramid decoders
+    are excluded from both ``core_params`` and ``jepa_params`` so they clip in their own group
+    via :func:`collect_pyramid_decoder_params`.
     """
     jepa_params = list(agent.jepa.parameters()) if getattr(agent, "jepa", None) is not None else []
     if getattr(agent, "spatial_wm", None) is not None:
         jepa_params = jepa_params + list(agent.spatial_wm.parameters())
-    if getattr(agent, "horizon_pyramid_decoders", None) is not None:
-        jepa_params = jepa_params + list(agent.horizon_pyramid_decoders.parameters())
     radio_params = list(agent.vq_radio.parameters()) if getattr(agent, "vq_radio", None) is not None else []
     if getattr(agent, "macro_radio", None) is not None:
         radio_params = radio_params + list(agent.macro_radio.parameters())
-    aux_ids = {id(p) for p in jepa_params} | {id(p) for p in radio_params}
+    pyr_dec_ids = {id(p) for p in collect_pyramid_decoder_params(agent)}
+    aux_ids = {id(p) for p in jepa_params} | {id(p) for p in radio_params} | pyr_dec_ids
     core_params = [p for p in agent.parameters() if id(p) not in aux_ids]
     return core_params, jepa_params, radio_params
 
@@ -7265,20 +7324,27 @@ def clip_disjoint_grad_norms_(
 def collect_r4_unbraked_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
     """Collect new Phase R4 / macro parameters that must stay unbraked under KL-adaptive LR.
 
-    Includes ``slam_encoder``, ``spatial_mem``, ``macro_manager``, and ``macro_mingru``
-    (including WorldCore's ``world_core.macro_mingru``) so continual fine-tuning from an R3
-    policy trains spatial memory & macro modules briskly without destabilizing the R3 policy trunk.
+    Includes ``slam_encoder``, ``spatial_mem``, ``macro_manager``, ``macro_mingru``
+    (including WorldCore's ``world_core.macro_mingru``), ``macro_cf_planner``, and
+    ``horizon_pyramid_bottleneck`` encoder/summary heads — while keeping
+    ``horizon_pyramid_bottleneck.to_actor`` in ``core_params`` under KL-adaptive LR braking.
     """
     mods: list[nn.Module | None] = [
         getattr(agent, "slam_encoder", None),
         getattr(agent, "spatial_mem", None),
         getattr(agent, "macro_manager", None),
         getattr(agent, "macro_mingru", None),
-        getattr(agent, "horizon_pyramid_bottleneck", None),
+        getattr(agent, "macro_cf_planner", None),
     ]
     wc = getattr(agent, "world_core", None)
     if wc is not None:
         mods.append(getattr(wc, "macro_mingru", None))
+    pb = getattr(agent, "horizon_pyramid_bottleneck", None)
+    pb_actor_ids = (
+        {id(p) for p in pb.to_actor.parameters()}
+        if (pb is not None and getattr(pb, "to_actor", None) is not None)
+        else set()
+    )
     seen: set[int] = set()
     params: list[nn.Parameter] = []
     for mod in mods:
@@ -7287,6 +7353,12 @@ def collect_r4_unbraked_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
         for p in mod.parameters():
             pid = id(p)
             if pid not in seen:
+                seen.add(pid)
+                params.append(p)
+    if pb is not None:
+        for p in pb.parameters():
+            pid = id(p)
+            if pid not in seen and pid not in pb_actor_ids:
                 seen.add(pid)
                 params.append(p)
     return params
@@ -7938,12 +8010,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pyramid_warmup_frac = float(getattr(args, "pyramid_warmup_frac", 0.10))
         pyramid_dim_arg = int(getattr(args, "pyramid_dim", PYRAMID_LATENT_DIM))
         pyramid_grid_size_arg = int(getattr(args, "pyramid_grid_size", PYRAMID_GRID_SIZE))
+        use_macro_cf_arg = bool(getattr(args, "use_macro_counterfactual", False))
+        cf_aux_coef = float(getattr(args, "cf_aux_coef", 0.15))
+        cf_rollout_steps_arg = int(getattr(args, "cf_rollout_steps", CF_ROLLOUT_STEPS))
+        cf_grad_scale = float(getattr(args, "cf_grad_scale", 0.25))
+        cf_planner_dim_arg = int(getattr(args, "cf_planner_dim", CF_LATENT_DIM))
+        cf_q_bins_arg = int(getattr(args, "cf_q_bins", CF_Q_BINS))
         if not math.isfinite(pyramid_aux_coef) or pyramid_aux_coef < 0.0:
             raise ValueError(f"--pyramid-aux-coef must be finite and >= 0, got {pyramid_aux_coef}")
         if not math.isfinite(pyramid_grad_scale) or not (0.0 <= pyramid_grad_scale <= 1.0):
             raise ValueError(f"--pyramid-grad-scale must be in [0, 1], got {pyramid_grad_scale}")
         if not math.isfinite(pyramid_warmup_frac) or not (0.0 <= pyramid_warmup_frac <= 1.0):
             raise ValueError(f"--pyramid-warmup-frac must be in [0, 1], got {pyramid_warmup_frac}")
+        if not math.isfinite(cf_aux_coef) or cf_aux_coef < 0.0:
+            raise ValueError(f"--cf-aux-coef must be finite and >= 0, got {cf_aux_coef}")
+        if not (2 <= cf_rollout_steps_arg <= 4):
+            raise ValueError(f"--cf-rollout-steps must be in [2, 4], got {cf_rollout_steps_arg}")
+        if not math.isfinite(cf_grad_scale) or not (0.0 <= cf_grad_scale <= 1.0):
+            raise ValueError(f"--cf-grad-scale must be in [0, 1], got {cf_grad_scale}")
         macro_ppo_coef = float(getattr(args, "macro_ppo_coef", 0.50))
         macro_shape_coef = float(getattr(args, "macro_shape_coef", 0.05))
         macro_switch_cost = float(getattr(args, "macro_switch_cost", MACRO_SWITCH_COST))
@@ -8143,6 +8227,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "pyramid_grid_size": int(getattr(agent, "pyramid_grid_size", pyramid_grid_size_arg))
                     if bool(getattr(agent, "use_horizon_pyramid", False))
                     else int(pyramid_grid_size_arg),
+                    "use_macro_counterfactual": bool(
+                        getattr(agent, "use_macro_counterfactual", False) or use_macro_cf_arg
+                    ),
+                    "cf_planner_dim": int(getattr(agent, "cf_planner_dim", cf_planner_dim_arg))
+                    if bool(getattr(agent, "use_macro_counterfactual", False))
+                    else int(cf_planner_dim_arg),
+                    "cf_rollout_steps": int(getattr(agent, "cf_rollout_steps", cf_rollout_steps_arg))
+                    if bool(getattr(agent, "use_macro_counterfactual", False))
+                    else int(cf_rollout_steps_arg),
+                    "cf_q_bins": int(getattr(agent, "cf_q_bins", cf_q_bins_arg))
+                    if bool(getattr(agent, "use_macro_counterfactual", False))
+                    else int(cf_q_bins_arg),
                 }
                 upg_res = upgrade_agent_checkpoint(agent, upg_target, device=device, return_report=True)
                 assert isinstance(upg_res, tuple)
@@ -8263,6 +8359,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_horizon_pyramid_arg and not bool(getattr(agent, "use_horizon_pyramid", False)):
                     raise ValueError(
                         "--resume with --use-horizon-pyramid requires a checkpoint with use_horizon_pyramid=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_macro_cf_arg and not bool(getattr(agent, "use_macro_counterfactual", False)):
+                    raise ValueError(
+                        "--resume with --use-macro-counterfactual requires a checkpoint with use_macro_counterfactual=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_voice_film_arg and not agent.use_voice_film:
@@ -8436,6 +8537,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "pyramid_grid_size": int(getattr(agent, "pyramid_grid_size", pyramid_grid_size_arg))
                     if bool(getattr(agent, "use_horizon_pyramid", False))
                     else int(pyramid_grid_size_arg),
+                    "use_macro_counterfactual": bool(
+                        getattr(agent, "use_macro_counterfactual", False) or use_macro_cf_arg
+                    ),
+                    "cf_planner_dim": int(getattr(agent, "cf_planner_dim", cf_planner_dim_arg))
+                    if bool(getattr(agent, "use_macro_counterfactual", False))
+                    else int(cf_planner_dim_arg),
+                    "cf_rollout_steps": int(getattr(agent, "cf_rollout_steps", cf_rollout_steps_arg))
+                    if bool(getattr(agent, "use_macro_counterfactual", False))
+                    else int(cf_rollout_steps_arg),
+                    "cf_q_bins": int(getattr(agent, "cf_q_bins", cf_q_bins_arg))
+                    if bool(getattr(agent, "use_macro_counterfactual", False))
+                    else int(cf_q_bins_arg),
                 }
                 upg_res = upgrade_agent_checkpoint(agent, upg_target, device=device, return_report=True)
                 assert isinstance(upg_res, tuple)
@@ -8557,6 +8670,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-horizon-pyramid requires a checkpoint with use_horizon_pyramid=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_macro_cf_arg and not bool(getattr(agent, "use_macro_counterfactual", False)):
+                    raise ValueError(
+                        "--init-from with --use-macro-counterfactual requires a checkpoint with use_macro_counterfactual=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_voice_film_arg and not agent.use_voice_film:
                     agent = upgrade_agent_for_voice_film(agent, device=device)
                 if use_stance_mask_arg and not bool(getattr(agent, "use_stance_mask", False)):
@@ -8604,6 +8722,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_horizon_pyramid=use_horizon_pyramid_arg,
                 pyramid_dim=pyramid_dim_arg,
                 pyramid_grid_size=pyramid_grid_size_arg,
+                use_macro_counterfactual=use_macro_cf_arg,
+                cf_planner_dim=cf_planner_dim_arg,
+                cf_rollout_steps=cf_rollout_steps_arg,
+                cf_q_bins=cf_q_bins_arg,
             ).to(device)
             use_critic_macro_active, target_critic_macro_dim = _compute_critic_macro_dim(agent)
             critic = CTDECritic(
@@ -8685,9 +8807,34 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(
                 "Checkpoint has strip_pyramid_decoders=True; pass --pyramid-aux-coef 0.0 or resume from latest.pt/best.pt"
             )
+        if use_horizon_pyramid_active and pyramid_aux_coef > 0.0 and int(args.rollout_len) <= max(PYRAMID_FIXED_HORIZONS):
+            censored_h = [h for h in PYRAMID_FIXED_HORIZONS if h >= int(args.rollout_len)]
+            print(
+                f"[HorizonPyramid] warning: --rollout-len {int(args.rollout_len)} <= max fixed horizon "
+                f"{max(PYRAMID_FIXED_HORIZONS)}t; horizons {censored_h} and high-gamma targets stay "
+                "right-censored on chunks without an in-chunk done (terminal_win concentrates on round-ending "
+                "chunks). Use --rollout-len 128+ to supervise site_maj_5s uniformly."
+            )
+        use_macro_cf_active = bool(
+            getattr(agent, "use_macro_counterfactual", False)
+            and getattr(agent, "macro_cf_planner", None) is not None
+        )
+        if (
+            use_macro_cf_active
+            and getattr(agent, "macro_cf_decoders", None) is None
+            and cf_aux_coef > 0.0
+        ):
+            raise ValueError(
+                "Checkpoint has strip_cf_decoders=True; pass --cf-aux-coef 0.0 or resume from latest.pt/best.pt"
+            )
+        if use_macro_cf_active and not use_macro_manager_active:
+            print(
+                "[CounterfactualMacro] warning: --use-macro-counterfactual requires --use-macro-manager "
+                "to populate the episode-atomic SMDP buffer; planner weights stay unused in training."
+            )
         # use_callout_head_active is wired through _rollout_step_unified and _ppo_fwd_loss_impl
-        # with pure tensor ops; keep only multimodal stems & pyramid targets blocked from compile.
-        use_compile_blocked = bool(use_multimodal_active or use_horizon_pyramid_active)
+        # with pure tensor ops; keep only multimodal stems & pyramid/counterfactual paths blocked from compile.
+        use_compile_blocked = bool(use_multimodal_active or use_horizon_pyramid_active or use_macro_cf_active)
         if use_callout_head_active:
             env.enable_callout_mask(True)
         if use_multimodal_active:
@@ -9011,6 +9158,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         smdp_ppo_coef_active = float(macro_ppo_coef)
         active_smdp_mgr: nn.Module | None = agent.macro_manager if use_macro_manager_active else None
+        active_cf_planner: nn.Module | None = agent.macro_cf_planner if use_macro_cf_active else None
+        smdp_cf_in_dim = (
+            int(agent.macro_cf_planner.in_dim)
+            if (use_macro_cf_active and agent.macro_cf_planner is not None)
+            else 0
+        )
+        smdp_cf_rollout_steps = (
+            int(agent.macro_cf_planner.rollout_steps)
+            if (use_macro_cf_active and agent.macro_cf_planner is not None)
+            else 0
+        )
         gpu_macro_buffer: GPUEpisodeMacroBuffer | None = (
             GPUEpisodeMacroBuffer(
                 n_rows=smdp_n_rows,
@@ -9023,6 +9181,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 switch_cost=macro_switch_cost,
                 macro_dim=(int(agent.macro_dim) if use_macro_mingru_active else 0),
                 h_det_dim=int(agent.d_model),
+                cf_in_dim=smdp_cf_in_dim,
+                cf_rollout_steps=smdp_cf_rollout_steps,
                 device=device,
             )
             if smdp_active
@@ -9705,6 +9865,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             else None
         )
         core_params, jepa_params, radio_params = split_agent_param_groups(agent)
+        pyr_dec_params: list[nn.Parameter] = collect_pyramid_decoder_params(agent)
         use_jepa_opt_check = bool(args.use_jepa and getattr(agent, "use_jepa", True))
         phys_lr_floor_resolved: float | None = (
             raw_phys_lr_floor
@@ -9787,7 +9948,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["phys_lr_floor_resolved"] = (
             float(phys_lr_floor_resolved) if decouple_phys_opt and phys_lr_floor_resolved is not None else None
         )
-        aux_opt_params: list[nn.Parameter] = list(jepa_params) + list(radio_params)
+        aux_opt_params: list[nn.Parameter] = list(jepa_params) + list(radio_params) + list(pyr_dec_params)
         if aligner is not None:
             aux_opt_params += list(aligner.parameters())
         if radio_anchor_proj is not None:
@@ -9816,6 +9977,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         idx_dir_head_gn = -1
         idx_fine_aim_gn = -1
         idx_jepa_gn = -1
+        idx_pyr_dec_gn = -1
         idx_radio_gn = -1
         idx_aligner_gn = -1
         if core_params:
@@ -9836,6 +9998,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if jepa_params:
             idx_jepa_gn = len(clip_groups)
             clip_groups.append(jepa_params)
+        if pyr_dec_params:
+            idx_pyr_dec_gn = len(clip_groups)
+            clip_groups.append(pyr_dec_params)
         if radio_params:
             idx_radio_gn = len(clip_groups)
             clip_groups.append(radio_params)
@@ -10075,6 +10240,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             else None
         )
         last_pyr_metrics: dict[str, float] = {}
+        last_cf_metrics: dict[str, float] = {}
         buf_swm_env_dims_env: torch.Tensor | None = (
             torch.full((t_len, n_envs), float(OBS_POS_SCALE), dtype=torch.float32, device=device)
             if need_env_dims_rollout
@@ -14585,6 +14751,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 cur_macro_sw_t: torch.Tensor | None = None
                 cur_macro_lp_t: torch.Tensor | None = None
                 cur_macro_feat_t: torch.Tensor | None = None
+                cur_cf_in_t: torch.Tensor | None = None
 
                 phase_timer.mark("roll_learner_act")
                 with torch.no_grad():
@@ -14927,6 +15094,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 )
                                 cur_macro_lp_t = out.get("macro_log_prob")
                                 cur_macro_feat_t = out.get("macro_feat")
+                                cur_cf_in_t = out.get("cf_in") if use_macro_cf_active else None
                             if (
                                 use_vq_radio_active
                                 and learner_radio_bus is not None
@@ -15114,6 +15282,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 )
                                 cap_h_det = cur_h_det_for_smdp.view(n_squads, team_size, -1)[sq_row_arange_t, cap_slot]
                                 cap_hm_prev = buf_h_macro_in[t].view(n_squads, team_size, -1)[sq_row_arange_t, cap_slot]
+                            cf_sm_t: torch.Tensor | None = None
+                            cf_smv_t: torch.Tensor | None = None
+                            cf_arm_t: torch.Tensor | None = None
+                            if use_macro_cf_active and cur_cf_in_t is not None:
+                                n_act_cf = 2 * team_size
+                                ag_cf = gs_prev_sq[:, 16 : 16 + n_act_cf * 4].reshape(n_squads, n_act_cf, 4)
+                                ag_xy_cf = ag_cf[..., 0:2] * float(OBS_POS_SCALE)
+                                enemy_sign_cf = torch.where(squad_team_t == 0, -1.0, 1.0).view(n_squads, 1)
+                                en_alive_cf = (ag_cf[..., 3] * enemy_sign_cf) > 0.5
+                                da2_cf = ((ag_xy_cf - sa_xy_t.unsqueeze(1)) ** 2).sum(dim=-1)
+                                db2_cf = ((ag_xy_cf - sb_xy_t.unsqueeze(1)) ** 2).sum(dim=-1)
+                                ca_cf = (en_alive_cf & (da2_cf <= db2_cf)).sum(dim=-1)
+                                cb_cf = (en_alive_cf & (db2_cf < da2_cf)).sum(dim=-1)
+                                cf_smv_t = (ca_cf + cb_cf) > 0
+                                cf_sm_t = torch.full((n_squads,), 2, dtype=torch.long, device=device)
+                                cf_sm_t = torch.where(ca_cf > cb_cf, torch.zeros_like(cf_sm_t), cf_sm_t)
+                                cf_sm_t = torch.where(cb_cf > ca_cf, torch.ones_like(cf_sm_t), cf_sm_t)
+                                cf_arm_t = arm_prev_t > 0
                             gpu_macro_buffer.record_decisions_gpu(
                                 cur_macro_trig_t,
                                 cur_macro_feat_t,
@@ -15125,6 +15311,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 value_baseline=v_task_sq,
                                 h_det=cap_h_det,
                                 h_macro_prev=cap_hm_prev,
+                                cf_in=cur_cf_in_t if use_macro_cf_active else None,
+                                cf_site_maj=cf_sm_t,
+                                cf_site_maj_valid=cf_smv_t,
+                                cf_armed=cf_arm_t,
                             )
 
                 if (
@@ -16036,10 +16226,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if buf_raw_site_prog is not None:
                     buf_raw_site_prog[t].copy_(buf_rew[t, :, REW_SITE_PROG])
 
+                pending_smdp_done_t: torch.Tensor | None = None
                 if smdp_active and gpu_macro_buffer is not None and smdp_ep_tick is not None:
                     with torch.no_grad():
-                        # 1. Accumulate RAW task rewards into GPUEpisodeMacroBuffer BEFORE adding PBRS shaping
-                        #    and flush completed episodes on GPU (zero .cpu().numpy() host syncs!).
+                        # 1. Accumulate RAW task rewards into GPUEpisodeMacroBuffer BEFORE adding PBRS shaping;
+                        #    defer finish_episodes_gpu until stats_by_env_t is populated so Slice 3 receives
+                        #    exact round winners with zero extra host syncs.
                         if use_macro_manager_active:
                             done_smdp_t = (
                                 dones_bool_gpu.index_select(0, squad_to_env_t)
@@ -16054,7 +16246,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 raw_rew_sq = buf_rew[t].view(n_squads, team_size, NUM_REW_COMPS).mean(dim=1)
                                 gpu_macro_buffer.add_step_rewards_gpu(raw_rew_sq, tick=smdp_ep_tick)
                                 if np.any(dones_bool):
-                                    gpu_macro_buffer.finish_episodes_gpu(done_smdp_t, cur_rew_weights_t)
+                                    pending_smdp_done_t = done_smdp_t
                             smdp_ep_tick = torch.where(done_smdp_t, torch.zeros_like(smdp_ep_tick), smdp_ep_tick + 1)
 
                             if eff_macro_shape_coef > 0.0:
@@ -16217,6 +16409,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             buf_term_gs_env[t, done_idxs] = torch.from_numpy(
                                 np.asarray(next_obs.global_state[done_idxs], dtype=np.float32)
                             ).to(device=device)
+                    if pending_smdp_done_t is not None and gpu_macro_buffer is not None:
+                        tw_sq_arg: torch.Tensor | None = None
+                        twv_sq_arg: torch.Tensor | None = None
+                        if use_macro_cf_active:
+                            raw_w_env = np.full((n_envs,), -2, dtype=np.int64)
+                            for idx_d in done_idxs:
+                                idx_di = int(idx_d)
+                                raw_w_env[idx_di] = int(stats_by_env_t[idx_di].winner)
+                            raw_w_sq = torch.from_numpy(
+                                raw_w_env[squad_to_env_np] if has_dual_envs else raw_w_env
+                            ).to(device=device)
+                            tw_sq_arg, twv_sq_arg = map_sim_winner_to_learner(raw_w_sq, squad_team_t)
+                        gpu_macro_buffer.finish_episodes_gpu(
+                            pending_smdp_done_t,
+                            cur_rew_weights_t,
+                            term_win=tw_sq_arg,
+                            term_win_valid=twv_sq_arg,
+                        )
                     restore_idxs: list[int] = []
                     retake_mask_dirty = False
                     normal_reset_u8 = dones_u8.copy()
@@ -17109,6 +17319,88 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 buf_raw_winner_gpu.copy_(torch.from_numpy(buf_raw_winner_np), non_blocking=True)
             if buf_raw_reason_gpu is not None and buf_raw_reason_np is not None:
                 buf_raw_reason_gpu.copy_(torch.from_numpy(buf_raw_reason_np), non_blocking=True)
+
+            # Precompute HorizonPyramid targets, episode-segment walkable masks, and foveal targets
+            # ONCE per update instead of rebuilding per minibatch x epoch (eliminates 16x work and
+            # (T, E, 128, 128) float32 transients inside the minibatch loop).
+            upd_pyr_targets_sq: HorizonPyramidTargets | None = None
+            upd_fov_tgt: torch.Tensor | None = None
+            upd_fov_val: torch.Tensor | None = None
+            if (
+                use_horizon_pyramid_active
+                and agent.horizon_pyramid_decoders is not None
+                and pyramid_aux_coef > 0.0
+                and not critic_only_warmup
+            ):
+                all_done_sq = buf_done.view(t_len, n_squads, team_size).any(dim=-1)
+                if has_dual_envs:
+                    all_gs_pre = buf_gs_env[:, squad_to_env_t]
+                    all_last_gs = last_gs_env_t[squad_to_env_t]
+                    all_term_gs = buf_term_gs_env[:, squad_to_env_t] if buf_term_gs_env is not None else None
+                    all_raw_w = buf_raw_winner_gpu[:, squad_to_env_t] if buf_raw_winner_gpu is not None else None
+                    all_raw_r = buf_raw_reason_gpu[:, squad_to_env_t] if buf_raw_reason_gpu is not None else None
+                    all_dims = buf_swm_env_dims_env[:, squad_to_env_t] if buf_swm_env_dims_env is not None else None
+                else:
+                    all_gs_pre = buf_gs_env
+                    all_last_gs = last_gs_env_t
+                    all_term_gs = buf_term_gs_env
+                    all_raw_w = buf_raw_winner_gpu
+                    all_raw_r = buf_raw_reason_gpu
+                    all_dims = buf_swm_env_dims_env
+                all_post_gs = assemble_post_step_global_state(
+                    all_gs_pre, all_last_gs, all_done_sq, all_term_gs
+                )
+                all_ms_norm: float | torch.Tensor = (
+                    (all_dims / float(OBS_POS_SCALE)).clamp_min(1.0) if all_dims is not None else 1.0
+                )
+                if buf_static_tiles_env is not None:
+                    if has_dual_envs:
+                        env_done_for_tiles = torch.zeros((t_len, n_envs), dtype=torch.int32, device=device)
+                        env_done_for_tiles.index_add_(1, squad_to_env_t, all_done_sq.to(torch.int32))
+                        upd_walk_mask_env = build_episode_walkable_mask(
+                            buf_static_tiles_env,
+                            env_done_for_tiles > 0,
+                            grid_size=agent.pyramid_grid_size,
+                            logical_dims=(
+                                buf_swm_env_dims_env.clamp_min(float(OBS_POS_SCALE)).round().long()
+                                if buf_swm_env_dims_env is not None
+                                else int(OBS_POS_SCALE)
+                            ),
+                        )
+                        upd_walk_mask: torch.Tensor | None = upd_walk_mask_env[:, squad_to_env_t]
+                    else:
+                        upd_walk_mask = build_episode_walkable_mask(
+                            buf_static_tiles_env,
+                            all_done_sq,
+                            grid_size=agent.pyramid_grid_size,
+                            logical_dims=(
+                                (all_ms_norm * float(OBS_POS_SCALE)).round().long()
+                                if isinstance(all_ms_norm, torch.Tensor)
+                                else int(round(float(all_ms_norm) * float(OBS_POS_SCALE)))
+                            ),
+                        )
+                else:
+                    upd_walk_mask = None
+                upd_pyr_targets_sq = build_horizon_pyramid_targets(
+                    all_post_gs,
+                    all_done_sq,
+                    squad_team_t,
+                    team_size,
+                    map_size_norm=all_ms_norm,
+                    grid_size=agent.pyramid_grid_size,
+                    raw_winner_seq=all_raw_w,
+                    raw_reason_seq=all_raw_r,
+                    walkable_mask=upd_walk_mask,
+                    censored_tail=True,
+                )
+                upd_fov_tgt, upd_fov_val = compute_foveal_enemy_targets(
+                    all_post_gs,
+                    buf_self[:t_len],
+                    all_done_sq,
+                    squad_team_t,
+                    team_size,
+                    post_step_gs=True,
+                )
             pyr_grad_scale_cur = (
                 0.0
                 if (pyramid_warmup_frac > 0.0 and frac < pyramid_warmup_frac)
@@ -17399,53 +17691,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if ((use_macro_mingru_active or use_horizon_pyramid_active) and mb_envs_t is not None)
                         else None
                     )
-                    mb_pyr_targets: HorizonPyramidTargets | None = None
-                    mb_foveal_targets: tuple[torch.Tensor, torch.Tensor] | None = None
-                    if (
-                        use_horizon_pyramid_active
-                        and agent.horizon_pyramid_decoders is not None
-                        and pyramid_aux_coef > 0.0
-                        and mb_envs_t is not None
-                        and not critic_only_warmup
-                    ):
-                        sq_env_idx = squad_to_env_t[mb_envs_t] if has_dual_envs else mb_envs_t
-                        sq_done = mb_done.view(t_len, mb_envs_t.shape[0], team_size).any(dim=-1)
-                        sq_post_gs = assemble_post_step_global_state(
-                            buf_gs_env[:, sq_env_idx],
-                            last_gs_env_t[sq_env_idx],
-                            sq_done,
-                            buf_term_gs_env[:, sq_env_idx] if buf_term_gs_env is not None else None,
-                        )
-                        sq_ms_norm: float | torch.Tensor = (
-                            (buf_swm_env_dims_env[:, sq_env_idx] / float(OBS_POS_SCALE)).clamp_min(1.0)
-                            if buf_swm_env_dims_env is not None
-                            else 1.0
-                        )
-                        mb_pyr_targets = build_horizon_pyramid_targets(
-                            sq_post_gs,
-                            sq_done,
-                            squad_team_t[mb_envs_t],
-                            team_size,
-                            map_size_norm=sq_ms_norm,
-                            grid_size=agent.pyramid_grid_size,
-                            raw_winner_seq=(
-                                buf_raw_winner_gpu[:, sq_env_idx] if buf_raw_winner_gpu is not None else None
-                            ),
-                            raw_reason_seq=(
-                                buf_raw_reason_gpu[:, sq_env_idx] if buf_raw_reason_gpu is not None else None
-                            ),
-                            static_tiles=(
-                                buf_static_tiles_env[:, sq_env_idx] if buf_static_tiles_env is not None else None
-                            ),
-                            censored_tail=True,
-                        )
-                        mb_foveal_targets = compute_foveal_enemy_targets(
-                            sq_post_gs,
-                            mb_self,
-                            sq_done,
-                            squad_team_t[mb_envs_t],
-                            team_size,
-                        )
+                    mb_pyr_targets: HorizonPyramidTargets | None = (
+                        slice_horizon_pyramid_targets(upd_pyr_targets_sq, mb_envs_t)
+                        if (upd_pyr_targets_sq is not None and mb_envs_t is not None)
+                        else None
+                    )
+                    mb_foveal_targets: tuple[torch.Tensor, torch.Tensor] | None = (
+                        (upd_fov_tgt[:, mb_idx_t], upd_fov_val[:, mb_idx_t])
+                        if (upd_fov_tgt is not None and upd_fov_val is not None)
+                        else None
+                    )
                     mb_rst_h_phys = buf_rst_h_phys[:, mb_idx_t] if buf_rst_h_phys is not None else None
                     mb_rst_h_social = buf_rst_h_social[:, mb_idx_t] if buf_rst_h_social is not None else None
                     mb_rst_prev_h = buf_rst_prev_h[:, mb_idx_t] if buf_rst_prev_h is not None else None
@@ -17678,22 +17933,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
             # Episode-atomic GPU SMDP Macro Manager PPO update (flushed strictly on completed episodes)
             smdp_stats: dict[str, float] | None = None
+            cf_aux_loss_val: float | None = None
             if (
                 record_smdp
                 and gpu_macro_buffer is not None
                 and active_smdp_mgr is not None
             ):
+                run_cf_aux = bool(
+                    use_macro_cf_active
+                    and active_cf_planner is not None
+                    and getattr(agent, "macro_cf_decoders", None) is not None
+                    and cf_aux_coef > 0.0
+                )
                 smdp_loss, smdp_stats = gpu_macro_buffer.compute_smdp_ppo_loss(
                     active_smdp_mgr,
                     device,
                     macro_mingru=smdp_macro_mingru,
                     macro_mingru_grad_scale=macro_mingru_grad_scale,
+                    cf_planner=active_cf_planner if use_macro_cf_active else None,
+                    cf_grad_scale=cf_grad_scale,
                     clip_eps=float(args.clip_coef),
                     vtrace_c=1.0,
                     ent_coef=max(float(ent_coef), 0.005),
                     diversity_coef=0.0,
                     min_batch_size=4,
-                    clear=True,
+                    clear=(not run_cf_aux),
                 )
                 if smdp_stats["n_macro_steps"] > 0.0:
                     smdp_total = pg_scale_t * float(smdp_ppo_coef_active) * smdp_loss
@@ -17708,6 +17972,42 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         smdp_total.backward()
                         clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
                         optimizer.step()
+                if run_cf_aux and smdp_stats["n_macro_steps"] > 0.0:
+                    cf_batch = gpu_macro_buffer.sample_counterfactual_batch(device, clear=True)
+                    if cf_batch is not None and agent.macro_cf_decoders is not None and agent.macro_cf_planner is not None:
+                        cf_loss_t, cf_m = agent.macro_cf_decoders.compute_loss(
+                            agent.macro_cf_planner,
+                            cf_batch["cf_in"],
+                            cf_batch["is_red"],
+                            cf_batch["action"],
+                            cf_batch["smdp_return"],
+                            cf_batch["term_win"],
+                            cf_batch["term_win_valid"],
+                            cf_batch["opp_intent"],
+                            cf_batch["opp_intent_valid"],
+                            cf_batch["fut_in"],
+                            cf_batch["fut_opt"],
+                            cf_batch["fut_valid"],
+                            cf_batch["fut_site_maj"],
+                            cf_batch["fut_site_maj_valid"],
+                            grad_scale=cf_grad_scale,
+                            return_metrics=True,
+                        )
+                        cf_aux_loss_val = float(cf_loss_t.detach().item())
+                        last_cf_metrics.clear()
+                        last_cf_metrics.update(cf_m)
+                        cf_scaled = float(cf_aux_coef) * cf_loss_t
+                        optimizer.zero_grad(set_to_none=True)
+                        if scaler.is_enabled():
+                            scaler.scale(cf_scaled).backward()
+                            scaler.unscale_(optimizer)
+                            clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                            scaler.step(optimizer)
+                            scaler.update()
+                        else:
+                            cf_scaled.backward()
+                            clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
+                            optimizer.step()
 
             if critic_only_warmup and update == warmup_u:
                 buf_critic_h = None
@@ -17859,6 +18159,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             m_dir_head_gn = synced[gn_off + idx_dir_head_gn] * inv_mb if idx_dir_head_gn >= 0 else None
             m_fine_aim_gn = synced[gn_off + idx_fine_aim_gn] * inv_mb if idx_fine_aim_gn >= 0 else None
             m_jepa_gn = synced[gn_off + idx_jepa_gn] * inv_mb if idx_jepa_gn >= 0 else None
+            m_pyr_dec_gn = synced[gn_off + idx_pyr_dec_gn] * inv_mb if idx_pyr_dec_gn >= 0 else None
             m_radio_gn = synced[gn_off + idx_radio_gn] * inv_mb if idx_radio_gn >= 0 else None
             m_aligner_gn = synced[gn_off + idx_aligner_gn] * inv_mb if idx_aligner_gn >= 0 else None
             dpo_off = gn_off + gn_len
@@ -18149,9 +18450,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "swm_vis_loss": round(float(m_swm_vis), 5) if (use_swm_static and run_jepa_this_update) else None,
                 "macro_aux_loss": round(float(m_macro_aux_loss), 5) if use_macro_mingru_active else None,
                 "horizon_pyramid_loss": round(float(m_pyramid_loss), 5) if use_horizon_pyramid_active else None,
+                "pyr_dec_gn": round(float(m_pyr_dec_gn), 5) if m_pyr_dec_gn is not None else None,
                 "horizon_pyramid_metrics": (
                     {k: round(float(v), 5) for k, v in last_pyr_metrics.items()}
                     if (use_horizon_pyramid_active and last_pyr_metrics)
+                    else None
+                ),
+                "cf_aux_loss": round(float(cf_aux_loss_val), 5) if (use_macro_cf_active and cf_aux_loss_val is not None) else None,
+                "cf_metrics": (
+                    {k: round(float(v), 5) for k, v in last_cf_metrics.items()}
+                    if (use_macro_cf_active and last_cf_metrics)
                     else None
                 ),
                 "compile_active": bool(compile_active),
@@ -18587,7 +18895,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"metrics={vf_metrics}"
             )
         final_ckpt_meta = {**preserved_voice_meta, **last_summary} if preserved_voice_meta else last_summary
-        if export_strip_jepa_dyn or use_spatial_wm_active or export_strip_belief_ghost or use_horizon_pyramid_active:
+        if export_strip_jepa_dyn or use_spatial_wm_active or export_strip_belief_ghost or use_horizon_pyramid_active or use_macro_cf_active:
             dep_cfg, dep_sd = agent.export_deployed_state_dict(
                 strip_jepa_dyn=bool(export_strip_jepa_dyn or use_spatial_wm_active),
                 strip_training_heads=True,

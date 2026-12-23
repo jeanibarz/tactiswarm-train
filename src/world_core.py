@@ -1737,6 +1737,53 @@ class GameAdapter(nn.Module):
                 num_rew_comps=spec.critic_num_rew_comps,
             )
 
+        # Preserve deployed horizon pyramid bottleneck & Slice 3 counterfactual planner weights.
+        self.horizon_pyramid_bottleneck: nn.Module | None = None
+        self.macro_cf_planner: nn.Module | None = None
+        if spec.adapter_kind == "tactiswarm":
+            ec = spec.extra_config
+            use_pyr = bool(ec.get("use_horizon_pyramid", False))
+            use_cf = bool(ec.get("use_macro_counterfactual", False))
+            if use_pyr or use_cf:
+                from src.horizon_pyramid import (
+                    CF_LATENT_DIM,
+                    CF_Q_BINS,
+                    CF_ROLLOUT_STEPS,
+                    CounterfactualMacroPlanner,
+                    HorizonPyramidBottleneck,
+                    PYRAMID_LATENT_DIM,
+                )
+
+                pyr_dim = int(ec.get("pyramid_dim", PYRAMID_LATENT_DIM))
+                if use_pyr:
+                    pyr_in_dim = (
+                        d_model
+                        + world_core.opp_dim
+                        + world_core.team_dim
+                        + (world_core.macro_dim if world_core.use_macro_mingru else 0)
+                    )
+                    self.horizon_pyramid_bottleneck = HorizonPyramidBottleneck(
+                        in_dim=pyr_in_dim,
+                        d_model=d_model,
+                        pyramid_dim=pyr_dim,
+                    )
+                if use_cf:
+                    cf_in_dim = (
+                        d_model
+                        + world_core.opp_dim
+                        + world_core.team_dim
+                        + (world_core.macro_dim if world_core.use_macro_mingru else 0)
+                        + (pyr_dim if use_pyr else 0)
+                    )
+                    self.macro_cf_planner = CounterfactualMacroPlanner(
+                        in_dim=cf_in_dim,
+                        planner_dim=int(ec.get("cf_planner_dim", CF_LATENT_DIM)),
+                        num_options=8,
+                        q_bins=int(ec.get("cf_q_bins", CF_Q_BINS)),
+                        rollout_steps=int(ec.get("cf_rollout_steps", CF_ROLLOUT_STEPS)),
+                        use_to_macro=bool(ec.get("use_macro_manager", False)),
+                    )
+
     def encode_obs(
         self,
         obs: Mapping[str, torch.Tensor],
@@ -1979,6 +2026,15 @@ class MultiGameWorldModel(nn.Module):
                 "comms_trained": bool(getattr(agent, "comms_trained", False)),
                 "action_encoder_norm": bool(getattr(agent, "action_encoder_norm", True)),
                 "extra_actor_dim": extra_actor_dim,
+                "use_horizon_pyramid": bool(getattr(agent, "use_horizon_pyramid", False)),
+                "pyramid_dim": int(getattr(agent, "pyramid_dim", 32)),
+                "pyramid_grid_size": int(getattr(agent, "pyramid_grid_size", 8)),
+                "strip_pyramid_decoders": True,
+                "use_macro_counterfactual": bool(getattr(agent, "use_macro_counterfactual", False)),
+                "cf_planner_dim": int(getattr(agent, "cf_planner_dim", 32)),
+                "cf_rollout_steps": int(getattr(agent, "cf_rollout_steps", 3)),
+                "cf_q_bins": int(getattr(agent, "cf_q_bins", 15)),
+                "strip_cf_decoders": True,
             },
         )
         adapter = self.register_game(spec, include_critic=include_critic, overwrite=overwrite)
@@ -1999,6 +2055,20 @@ class MultiGameWorldModel(nn.Module):
                     adapter.spatial_aux_head.load_state_dict(
                         agent.jepa.belief_ghost_head.state_dict(), strict=True
                     )
+            if (
+                adapter.horizon_pyramid_bottleneck is not None
+                and getattr(agent, "horizon_pyramid_bottleneck", None) is not None
+            ):
+                adapter.horizon_pyramid_bottleneck.load_state_dict(
+                    agent.horizon_pyramid_bottleneck.state_dict(), strict=True
+                )
+            if (
+                adapter.macro_cf_planner is not None
+                and getattr(agent, "macro_cf_planner", None) is not None
+            ):
+                adapter.macro_cf_planner.load_state_dict(
+                    agent.macro_cf_planner.state_dict(), strict=True
+                )
         if share_world_core and hasattr(agent, "bind_world_core"):
             agent.bind_world_core(self.world_core)
         return adapter
@@ -2034,6 +2104,20 @@ class MultiGameWorldModel(nn.Module):
             if adapter.spatial_aux_head is not None and getattr(agent.jepa, "belief_ghost_head", None) is not None:
                 agent.jepa.belief_ghost_head.load_state_dict(
                     adapter.spatial_aux_head.state_dict(), strict=True
+                )
+            if (
+                adapter.horizon_pyramid_bottleneck is not None
+                and getattr(agent, "horizon_pyramid_bottleneck", None) is not None
+            ):
+                agent.horizon_pyramid_bottleneck.load_state_dict(
+                    adapter.horizon_pyramid_bottleneck.state_dict(), strict=True
+                )
+            if (
+                adapter.macro_cf_planner is not None
+                and getattr(agent, "macro_cf_planner", None) is not None
+            ):
+                agent.macro_cf_planner.load_state_dict(
+                    adapter.macro_cf_planner.state_dict(), strict=True
                 )
 
     def build_tactiswarm_agent(
@@ -2097,6 +2181,15 @@ class MultiGameWorldModel(nn.Module):
             use_callout_head=bool(ec.get("use_callout_head", "callout" in adapter.spec.action_heads)),
             num_callout_acts=int(ec.get("num_callout_acts", adapter.spec.action_heads.get("callout", 20))),
             comms_trained=bool(ec.get("comms_trained", False)),
+            use_horizon_pyramid=bool(ec.get("use_horizon_pyramid", False)),
+            pyramid_dim=int(ec.get("pyramid_dim", 32)),
+            pyramid_grid_size=int(ec.get("pyramid_grid_size", 8)),
+            strip_pyramid_decoders=bool(ec.get("strip_pyramid_decoders", True)),
+            use_macro_counterfactual=bool(ec.get("use_macro_counterfactual", False)),
+            cf_planner_dim=int(ec.get("cf_planner_dim", 32)),
+            cf_rollout_steps=int(ec.get("cf_rollout_steps", 3)),
+            cf_q_bins=int(ec.get("cf_q_bins", 15)),
+            strip_cf_decoders=bool(ec.get("strip_cf_decoders", True)),
         )
         if ref_param is not None:
             agent = agent.to(device=ref_param.device, dtype=ref_param.dtype)

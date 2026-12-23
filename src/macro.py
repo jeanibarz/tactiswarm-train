@@ -609,6 +609,7 @@ class MacroManager(nn.Module):
         *,
         deterministic: bool = False,
         temperature: float = 1.0,
+        logit_bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Captain-correlated option selection across ``(E, T)`` squad members.
 
@@ -637,6 +638,8 @@ class MacroManager(nn.Module):
             if bool(trig.any()):
                 trig_idx = torch.nonzero(trig, as_tuple=False).squeeze(-1)
                 logits = self.logits_for_side(captain_feat[trig_idx], is_red_env[trig_idx]).float()
+                if logit_bias is not None:
+                    logits = logits + logit_bias[trig_idx].float()
                 if temperature != 1.0:
                     logits = logits * (1.0 / max(float(temperature), 1e-3))
                 if deterministic:
@@ -652,6 +655,8 @@ class MacroManager(nn.Module):
 
         # CUDA or torch.compile path: 100% branchless static-shape (zero host syncs)
         logits = self.logits_for_side(captain_feat, is_red_env).float()
+        if logit_bias is not None:
+            logits = logits + logit_bias.float()
         if temperature != 1.0:
             logits = logits * (1.0 / max(float(temperature), 1e-3))
         if deterministic:
@@ -832,6 +837,8 @@ class GPUEpisodeMacroBuffer:
         switch_gamma: float | None = None,
         macro_dim: int = 0,
         h_det_dim: int = 128,
+        cf_in_dim: int = 0,
+        cf_rollout_steps: int = 0,
         device: torch.device | str = "cpu",
     ) -> None:
         self.n_rows = int(n_rows)
@@ -843,6 +850,8 @@ class GPUEpisodeMacroBuffer:
         self.switch_cost = float(switch_cost)
         self.macro_dim = int(macro_dim)
         self.h_det_dim = int(h_det_dim)
+        self.cf_in_dim = int(cf_in_dim)
+        self.cf_rollout_steps = max(0, int(cf_rollout_steps))
         self.device = torch.device(device)
 
         if self.n_rows < 1 or self.max_ep_decisions < 1 or self.completed_cap < 1 or self.num_rew_comps < 1:
@@ -921,6 +930,37 @@ class GPUEpisodeMacroBuffer:
         self.comp_write_ptr = torch.zeros((), dtype=torch.long, device=self.device)
         self.comp_count = torch.zeros((), dtype=torch.long, device=self.device)
 
+        # Optional Slice 3 counterfactual planner buffers (allocated only when cf_in_dim > 0).
+        # Future step inputs/options are resolved contiguously from comp_* via comp_cf_rem at
+        # sample time (zero dense per-done-tick allocations and zero extra future-step storage).
+        if self.cf_in_dim > 0:
+            self.act_cf_in: torch.Tensor | None = torch.zeros((n, m, self.cf_in_dim), dtype=torch.float32, device=self.device)
+            self.act_cf_site_maj: torch.Tensor | None = torch.zeros((n, m), dtype=torch.long, device=self.device)
+            self.act_cf_site_maj_valid: torch.Tensor | None = torch.zeros((n, m), dtype=torch.bool, device=self.device)
+            self.act_cf_armed: torch.Tensor | None = torch.zeros((n, m), dtype=torch.bool, device=self.device)
+
+            self.comp_cf_in: torch.Tensor | None = torch.zeros((k_cap, self.cf_in_dim), dtype=torch.float32, device=self.device)
+            self.comp_cf_rem: torch.Tensor | None = torch.zeros((k_cap,), dtype=torch.long, device=self.device)
+            self.comp_cf_site_maj: torch.Tensor | None = torch.zeros((k_cap,), dtype=torch.long, device=self.device)
+            self.comp_cf_site_maj_valid: torch.Tensor | None = torch.zeros((k_cap,), dtype=torch.bool, device=self.device)
+            self.comp_cf_term_win: torch.Tensor | None = torch.zeros((k_cap,), dtype=torch.float32, device=self.device)
+            self.comp_cf_term_win_valid: torch.Tensor | None = torch.zeros((k_cap,), dtype=torch.bool, device=self.device)
+            self.comp_cf_opp_intent: torch.Tensor | None = torch.zeros((k_cap,), dtype=torch.long, device=self.device)
+            self.comp_cf_opp_intent_valid: torch.Tensor | None = torch.zeros((k_cap,), dtype=torch.bool, device=self.device)
+        else:
+            self.act_cf_in = None
+            self.act_cf_site_maj = None
+            self.act_cf_site_maj_valid = None
+            self.act_cf_armed = None
+            self.comp_cf_in = None
+            self.comp_cf_rem = None
+            self.comp_cf_site_maj = None
+            self.comp_cf_site_maj_valid = None
+            self.comp_cf_term_win = None
+            self.comp_cf_term_win_valid = None
+            self.comp_cf_opp_intent = None
+            self.comp_cf_opp_intent_valid = None
+
     def reset(self) -> None:
         """Clear both active episode slots and completed ring (zero host syncs)."""
         self.act_count.zero_()
@@ -953,6 +993,10 @@ class GPUEpisodeMacroBuffer:
         value_baseline: torch.Tensor | None = None,
         h_det: torch.Tensor | None = None,
         h_macro_prev: torch.Tensor | None = None,
+        cf_in: torch.Tensor | None = None,
+        cf_site_maj: torch.Tensor | None = None,
+        cf_site_maj_valid: torch.Tensor | None = None,
+        cf_armed: torch.Tensor | None = None,
     ) -> None:
         """Branchlessly record triggered decisions at ``(row_idx, act_count.clamp_max(M-1))`` (zero syncs)."""
         n = self.n_rows
@@ -1013,6 +1057,18 @@ class GPUEpisodeMacroBuffer:
         if self.act_h_macro_prev is not None and h_macro_prev is not None:
             hm_in = h_macro_prev.detach().to(device=self.device, dtype=torch.float32).reshape(n, self.macro_dim)
             self.act_h_macro_prev[row_idx, slot] = torch.where(cw2, hm_in, self.act_h_macro_prev[row_idx, slot])
+        if self.act_cf_in is not None and cf_in is not None:
+            cf_in_t = cf_in.detach().to(device=self.device, dtype=torch.float32).reshape(n, self.cf_in_dim)
+            self.act_cf_in[row_idx, slot] = torch.where(cw2, cf_in_t, self.act_cf_in[row_idx, slot])
+        if self.act_cf_site_maj is not None and cf_site_maj is not None:
+            sm_t = cf_site_maj.detach().to(device=self.device, dtype=torch.long).reshape(n)
+            self.act_cf_site_maj[row_idx, slot] = torch.where(cw1, sm_t, self.act_cf_site_maj[row_idx, slot])
+        if self.act_cf_site_maj_valid is not None and cf_site_maj_valid is not None:
+            smv_t = cf_site_maj_valid.detach().to(device=self.device, dtype=torch.bool).reshape(n)
+            self.act_cf_site_maj_valid[row_idx, slot] = torch.where(cw1, smv_t, self.act_cf_site_maj_valid[row_idx, slot])
+        if self.act_cf_armed is not None and cf_armed is not None:
+            arm_t = cf_armed.detach().to(device=self.device, dtype=torch.bool).reshape(n)
+            self.act_cf_armed[row_idx, slot] = torch.where(cw1, arm_t, self.act_cf_armed[row_idx, slot])
 
         self.act_count = self.act_count + can_write.long()
         self.cur_tick = torch.where(can_write, tick_t, self.cur_tick)
@@ -1062,6 +1118,9 @@ class GPUEpisodeMacroBuffer:
         self,
         done_mask_or_idx: torch.Tensor,
         rew_weights: torch.Tensor | Sequence[float] | None = None,
+        *,
+        term_win: torch.Tensor | None = None,
+        term_win_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute exact multi-gamma backward SMDP returns via O(log M) reverse Hillis-Steele scan (zero syncs).
 
@@ -1136,6 +1195,58 @@ class GPUEpisodeMacroBuffer:
             self.comp_h_det.index_copy_(0, safe_dest, self.act_h_det.reshape(-1, self.h_det_dim))
         if self.comp_h_macro_prev is not None and self.act_h_macro_prev is not None:
             self.comp_h_macro_prev.index_copy_(0, safe_dest, self.act_h_macro_prev.reshape(-1, self.macro_dim))
+        if (
+            self.comp_cf_in is not None
+            and self.act_cf_in is not None
+            and self.comp_cf_rem is not None
+            and self.comp_cf_site_maj is not None
+            and self.comp_cf_site_maj_valid is not None
+            and self.comp_cf_term_win is not None
+            and self.comp_cf_term_win_valid is not None
+            and self.comp_cf_opp_intent is not None
+            and self.comp_cf_opp_intent_valid is not None
+            and self.act_cf_site_maj is not None
+            and self.act_cf_site_maj_valid is not None
+            and self.act_cf_armed is not None
+        ):
+            self.comp_cf_in.index_copy_(0, safe_dest, self.act_cf_in.reshape(-1, self.cf_in_dim))
+            rem_dec = (cnt_col - 1 - slot_idx).clamp_min(0)
+            self.comp_cf_rem.index_copy_(0, safe_dest, rem_dec.reshape(-1))
+            self.comp_cf_site_maj.index_copy_(0, safe_dest, self.act_cf_site_maj.reshape(-1))
+            self.comp_cf_site_maj_valid.index_copy_(0, safe_dest, self.act_cf_site_maj_valid.reshape(-1))
+
+            if term_win is not None and term_win_valid is not None:
+                tw_n = term_win.detach().to(device=self.device, dtype=torch.float32).reshape(n, 1).expand(n, m)
+                twv_n = term_win_valid.detach().to(device=self.device, dtype=torch.bool).reshape(n, 1).expand(n, m)
+            else:
+                tw_n = torch.zeros((n, m), dtype=torch.float32, device=self.device)
+                twv_n = torch.zeros((n, m), dtype=torch.bool, device=self.device)
+            self.comp_cf_term_win.index_copy_(0, safe_dest, tw_n.reshape(-1))
+            self.comp_cf_term_win_valid.index_copy_(0, safe_dest, twv_n.reshape(-1))
+
+            # Derive realized role-aware enemy intent at each decision j from next-decision
+            # (or current if last) site majority & armed state. Emits 5 of the 7 INTENT_* classes
+            # {0=HOLD_SPLIT, 1=EXEC_A, 2=EXEC_B, 5=POST_PLANT_DEF (enemy Blue), 6=RETAKE (enemy Red)};
+            # window-level SPLIT_PUSH (3) and FAKE_OR_ROTATE (4) are supervised by Slice 2 decoders.
+            row_2d = self._row_idx.unsqueeze(1).expand(n, m)
+            nxt1 = (slot_idx + 1).clamp_max(m - 1)
+            use_nxt = has_next
+            sm_fut = torch.where(use_nxt, self.act_cf_site_maj[row_2d, nxt1], self.act_cf_site_maj)
+            smv_fut = torch.where(use_nxt, self.act_cf_site_maj_valid[row_2d, nxt1], self.act_cf_site_maj_valid)
+            arm_fut = torch.where(use_nxt, self.act_cf_armed[row_2d, nxt1], self.act_cf_armed)
+            oi_site = torch.where(
+                sm_fut == 0,
+                torch.ones_like(sm_fut),
+                torch.where(sm_fut == 1, torch.full_like(sm_fut, 2), torch.zeros_like(sm_fut)),
+            )
+            armed_cls = torch.where(
+                self.act_is_red,
+                torch.full_like(sm_fut, 5),  # enemy Blue attacker post-plant defense
+                torch.full_like(sm_fut, 6),  # enemy Red defender retake
+            )
+            oi_all = torch.where(arm_fut, armed_cls, oi_site)
+            self.comp_cf_opp_intent.index_copy_(0, safe_dest, oi_all.reshape(-1))
+            self.comp_cf_opp_intent_valid.index_copy_(0, safe_dest, smv_fut.reshape(-1))
 
         self.comp_write_ptr = (self.comp_write_ptr + n_new) % self.completed_cap
         self.comp_count = (self.comp_count + n_new).clamp_max(self.completed_cap)
@@ -1144,6 +1255,71 @@ class GPUEpisodeMacroBuffer:
         self.cur_tick = torch.where(done_mask, torch.zeros_like(self.cur_tick), self.cur_tick)
         return n_new
 
+    def sample_counterfactual_batch(
+        self,
+        device: torch.device | str | None = None,
+        *,
+        clear: bool = False,
+    ) -> dict[str, torch.Tensor] | None:
+        """Fetch completed SMDP decision batch for Slice 3 counterfactual training."""
+        if self.cf_in_dim <= 0 or self.comp_cf_in is None:
+            return None
+        dev = self.device if device is None else torch.device(device)
+        n_comp = int(self.comp_count.item())
+        if n_comp < 2:
+            if clear:
+                self.clear_completed()
+            return None
+        idx = (
+            self.comp_write_ptr - n_comp + torch.arange(n_comp, dtype=torch.long, device=self.device)
+        ) % self.completed_cap
+        assert (
+            self.comp_cf_rem is not None
+            and self.comp_cf_site_maj is not None
+            and self.comp_cf_site_maj_valid is not None
+            and self.comp_cf_term_win is not None
+            and self.comp_cf_term_win_valid is not None
+            and self.comp_cf_opp_intent is not None
+            and self.comp_cf_opp_intent_valid is not None
+        )
+        r_steps = max(1, self.cf_rollout_steps)
+        pos = torch.arange(n_comp, dtype=torch.long, device=self.device)
+        rem = self.comp_cf_rem.index_select(0, idx)
+        fut_in_list: list[torch.Tensor] = []
+        fut_opt_list: list[torch.Tensor] = []
+        fut_val_list: list[torch.Tensor] = []
+        fut_sm_list: list[torch.Tensor] = []
+        fut_smv_list: list[torch.Tensor] = []
+        for k in range(1, r_steps + 1):
+            ok = (pos + k < n_comp) & (rem >= k)
+            nxt_idx = (idx + k) % self.completed_cap
+            fi_k = self.comp_cf_in.index_select(0, nxt_idx)
+            fut_in_list.append(torch.where(ok.unsqueeze(-1), fi_k, torch.zeros_like(fi_k)))
+            fo_k = self.comp_action.index_select(0, nxt_idx)
+            fut_opt_list.append(torch.where(ok, fo_k, torch.zeros_like(fo_k)))
+            fut_val_list.append(ok)
+            fs_k = self.comp_cf_site_maj.index_select(0, nxt_idx)
+            fut_sm_list.append(torch.where(ok, fs_k, torch.zeros_like(fs_k)))
+            fut_smv_list.append(ok & self.comp_cf_site_maj_valid.index_select(0, nxt_idx))
+        batch = {
+            "cf_in": self.comp_cf_in.index_select(0, idx).to(dev),
+            "is_red": self.comp_is_red.index_select(0, idx).to(dev),
+            "action": self.comp_action.index_select(0, idx).to(dev),
+            "smdp_return": self.comp_return.index_select(0, idx).to(dev),
+            "term_win": self.comp_cf_term_win.index_select(0, idx).to(dev),
+            "term_win_valid": self.comp_cf_term_win_valid.index_select(0, idx).to(dev),
+            "opp_intent": self.comp_cf_opp_intent.index_select(0, idx).to(dev),
+            "opp_intent_valid": self.comp_cf_opp_intent_valid.index_select(0, idx).to(dev),
+            "fut_in": torch.stack(fut_in_list, dim=1).to(dev),
+            "fut_opt": torch.stack(fut_opt_list, dim=1).to(dev),
+            "fut_valid": torch.stack(fut_val_list, dim=1).to(dev),
+            "fut_site_maj": torch.stack(fut_sm_list, dim=1).to(dev),
+            "fut_site_maj_valid": torch.stack(fut_smv_list, dim=1).to(dev),
+        }
+        if clear:
+            self.clear_completed()
+        return batch
+
     def compute_smdp_ppo_loss(
         self,
         manager: nn.Module,
@@ -1151,6 +1327,8 @@ class GPUEpisodeMacroBuffer:
         *,
         macro_mingru: BoundedMacroMinGRUCell | None = None,
         macro_mingru_grad_scale: float = 0.25,
+        cf_planner: nn.Module | None = None,
+        cf_grad_scale: float = 0.25,
         clip_eps: float = 0.2,
         vtrace_c: float = 1.0,
         ent_coef: float = 0.01,
@@ -1217,6 +1395,18 @@ class GPUEpisodeMacroBuffer:
                 feats = torch.cat(parts, dim=-1)
 
         logits = manager.logits_for_side(feats, is_red).float()
+        if (
+            cf_planner is not None
+            and getattr(cf_planner, "to_macro", None) is not None
+            and self.comp_cf_in is not None
+            and self.cf_in_dim > 0
+        ):
+            cf_in_b = self.comp_cf_in.index_select(0, idx).to(dev)
+            # Detach cf_summary before to_macro so SMDP policy gradients train to_macro
+            # without pulling HL-Gauss calibrated Q^M_dist / win_gemm / M off calibration.
+            cf_out = cf_planner(cf_in_b, is_red, grad_scale=float(cf_grad_scale), detach_summary=True)
+            if cf_out.get("macro_logit_bias") is not None:
+                logits = logits + cf_out["macro_logit_bias"].float()
 
         log_probs = F.log_softmax(logits, dim=-1)
         new_lp = log_probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
