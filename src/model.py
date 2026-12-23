@@ -111,6 +111,12 @@ from src.macro import (
     _normalize_env_dims_torch,
     compute_macro_triggers,
 )
+from src.horizon_pyramid import (
+    HorizonPyramidBottleneck,
+    MultiHorizonPyramidDecoders,
+    PYRAMID_GRID_SIZE,
+    PYRAMID_LATENT_DIM,
+)
 from src.voice_to_weights import TACTIC_DIM, VoiceFiLMParams
 from src.vq_radio import (
     RadioBusState,
@@ -2401,6 +2407,10 @@ class TactiSwarmAgent(nn.Module):
         use_callout_head: bool = False,
         num_callout_acts: int = NUM_CALLOUT_ACTS,
         comms_trained: bool = False,
+        use_horizon_pyramid: bool = False,
+        pyramid_dim: int = PYRAMID_LATENT_DIM,
+        pyramid_grid_size: int = PYRAMID_GRID_SIZE,
+        strip_pyramid_decoders: bool = False,
     ) -> None:
         super().__init__()
         if bool(armed_relative_nav) and (
@@ -2489,6 +2499,14 @@ class TactiSwarmAgent(nn.Module):
         self.use_callout_head = bool(use_callout_head)
         self.num_callout_acts = int(num_callout_acts)
         self.comms_trained = bool(comms_trained)
+        if int(pyramid_dim) < 8:
+            raise ValueError(f"pyramid_dim must be >= 8, got {pyramid_dim}")
+        if int(pyramid_grid_size) < 2:
+            raise ValueError(f"pyramid_grid_size must be >= 2, got {pyramid_grid_size}")
+        self.use_horizon_pyramid = bool(use_horizon_pyramid)
+        self.pyramid_dim = int(pyramid_dim)
+        self.pyramid_grid_size = int(pyramid_grid_size)
+        self.strip_pyramid_decoders = bool(strip_pyramid_decoders)
         # Whether the env this agent plays in runs TS_RULE_DYNAMIC_MOVEMENT (bit 24). No observation carries
         # that bit (``rule_card`` encodes bits 0..7 only), so whoever builds the env sets it here; every stance
         # mask then masks EVADE when it is False. Runtime-only: not a buffer, not saved in checkpoints. ``None``
@@ -2838,6 +2856,35 @@ class TactiSwarmAgent(nn.Module):
             self.callout_head = None
             self.call_kind_emb = None
             self.call_listener_head = None
+
+        # 13. Multi-Horizon Anticipation Pyramid Slice 2 (RFC docs/rfc-horizon-pyramid.md).
+        # Created strictly last so legacy RNG order is bit-identical when False.
+        # `horizon_pyramid_bottleneck` stays deployed (~23k params, zero-init actor/macro
+        # residuals -> bit-identical step-0 logits); `horizon_pyramid_decoders` is
+        # export-strippable (0 deployed params, 0 ms inference).
+        if self.use_horizon_pyramid:
+            pyr_in_dim = (
+                self.d_model
+                + self.opp_dim
+                + self.team_dim
+                + (self.macro_dim if self.use_macro_mingru else 0)
+            )
+            self.horizon_pyramid_bottleneck: HorizonPyramidBottleneck | None = HorizonPyramidBottleneck(
+                in_dim=pyr_in_dim,
+                d_model=self.d_model,
+                pyramid_dim=self.pyramid_dim,
+            )
+            self.horizon_pyramid_decoders: MultiHorizonPyramidDecoders | None = (
+                None
+                if self.strip_pyramid_decoders
+                else MultiHorizonPyramidDecoders(
+                    pyramid_dim=self.pyramid_dim,
+                    grid_size=self.pyramid_grid_size,
+                )
+            )
+        else:
+            self.horizon_pyramid_bottleneck = None
+            self.horizon_pyramid_decoders = None
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -3574,6 +3621,7 @@ class TactiSwarmAgent(nn.Module):
         raw_callout_logits: bool = False,
         return_callout: bool = False,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        forecast_summary: torch.Tensor | None = None,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         # When JEPA is enabled, detach z_phys into the actor so PPO never leaks policy bias
@@ -3607,6 +3655,23 @@ class TactiSwarmAgent(nn.Module):
             )
             parts.append(mr)
         feat = self.actor_trunk(torch.cat(parts, dim=-1))
+        if self.use_horizon_pyramid and self.horizon_pyramid_bottleneck is not None:
+            fc_sum = forecast_summary
+            if fc_sum is None:
+                fc_zm = (
+                    (z_macro if z_macro.dtype == h_t.dtype else z_macro.to(dtype=h_t.dtype))
+                    if (self.use_macro_mingru and z_macro is not None)
+                    else (
+                        h_t.new_zeros((*h_t.shape[:-1], self.macro_dim))
+                        if self.use_macro_mingru
+                        else None
+                    )
+                )
+                fc_sum = self.horizon_pyramid_bottleneck(h_t, z_opp, z_team, fc_zm)["summary"]
+            fc_res = self.horizon_pyramid_bottleneck.actor_residual(fc_sum)
+            if fc_res.dtype != feat.dtype:
+                fc_res = fc_res.to(dtype=feat.dtype)
+            feat = feat + fc_res
         if self.use_local_geo_skip and self.local_geo_skip is not None and nav_obs is not None:
             nav_in = self._adapt_nav_obs(nav_obs)
             if nav_in.dtype != feat.dtype:
@@ -3896,6 +3961,16 @@ class TactiSwarmAgent(nn.Module):
         if next_h_macro is not None:
             next_state.h_macro = next_h_macro
 
+        # Multi-Horizon Pyramid Slice 2: deployed z_forecast bottleneck (FoW-safe latents only)
+        fc_out: dict[str, Any] | None = None
+        if self.use_horizon_pyramid and self.horizon_pyramid_bottleneck is not None:
+            fc_zm = (
+                z_macro
+                if (self.use_macro_mingru and z_macro is not None)
+                else (h_t.new_zeros((bsz, self.macro_dim)) if self.use_macro_mingru else None)
+            )
+            fc_out = self.horizon_pyramid_bottleneck(h_t, z_opp, z_team, fc_zm)
+
         # Phase R4b: D4-equivariant 8x8x4 spatial grid memory step write
         next_h_spatial_mem: torch.Tensor | None = None
         if self.use_spatial_mem and self.spatial_mem is not None:
@@ -4182,6 +4257,7 @@ class TactiSwarmAgent(nn.Module):
                 raw_callout_logits=raw_callout_logits,
                 return_callout=True,
                 env_dims=env_dims,
+                forecast_summary=(fc_out["summary"] if fc_out is not None else None),
             )
         else:
             move_logits, aim_logits, stance_logits = self.actor_logits(
@@ -4209,6 +4285,7 @@ class TactiSwarmAgent(nn.Module):
                 ),
                 ammo_cqb=ammo_cqb,
                 env_dims=env_dims,
+                forecast_summary=(fc_out["summary"] if fc_out is not None else None),
             )
 
         out: dict[str, Any] = {
@@ -4229,6 +4306,9 @@ class TactiSwarmAgent(nn.Module):
             out["spatial_mem"] = next_h_spatial_mem
         if z_macro is not None:
             out["z_macro"] = z_macro
+        if fc_out is not None:
+            out["z_forecast"] = fc_out["z_lat"]
+            out["forecast_entropies"] = fc_out["entropies"]
         if active_opt is not None:
             out["macro_option"] = active_opt
         if macro_logp is not None:
@@ -4985,6 +5065,9 @@ class TactiSwarmAgent(nn.Module):
         if strip_training_heads:
             cfg["use_spatial_wm"] = False
             sd = {k: v for k, v in sd.items() if not k.startswith("spatial_wm.")}
+            if self.use_horizon_pyramid:
+                cfg["strip_pyramid_decoders"] = True
+                sd = {k: v for k, v in sd.items() if not k.startswith("horizon_pyramid_decoders.")}
         if strip_belief_ghost:
             cfg["strip_belief_ghost"] = True
             sd = {k: v for k, v in sd.items() if not k.startswith("jepa.belief_ghost_head.")}
@@ -5047,6 +5130,10 @@ class TactiSwarmAgent(nn.Module):
             "use_callout_head": bool(self.use_callout_head),
             "num_callout_acts": int(self.num_callout_acts),
             "comms_trained": bool(self.comms_trained),
+            "use_horizon_pyramid": bool(self.use_horizon_pyramid),
+            "pyramid_dim": int(self.pyramid_dim),
+            "pyramid_grid_size": int(self.pyramid_grid_size),
+            "strip_pyramid_decoders": bool(self.strip_pyramid_decoders),
         }
 
 
@@ -5898,6 +5985,8 @@ def upgrade_agent_checkpoint(
         "num_aim_deltas",
         "num_stance_acts",
         "num_callout_acts",
+        "pyramid_dim",
+        "pyramid_grid_size",
     )
     bool_keys = (
         "use_jepa",
@@ -5928,6 +6017,8 @@ def upgrade_agent_checkpoint(
         "armed_relative_nav",
         "use_callout_head",
         "comms_trained",
+        "use_horizon_pyramid",
+        "strip_pyramid_decoders",
     )
     for k in int_keys:
         dst_cfg[k] = int(dst_cfg[k])
@@ -6059,6 +6150,22 @@ def upgrade_agent_checkpoint(
             f"Cannot change spatial_wm_grid on an agent with existing SpatialWorldModelHead weights "
             f"(src={src_cfg['spatial_wm_grid']}, target={dst_cfg['spatial_wm_grid']})"
         )
+    if src_cfg["strip_pyramid_decoders"] and not dst_cfg["strip_pyramid_decoders"]:
+        raise ValueError(
+            "Cannot restore stripped MultiHorizonPyramidDecoders weights from a deployed checkpoint "
+            "(strip_pyramid_decoders=True)"
+        )
+    if src_cfg["use_horizon_pyramid"] and dst_cfg["use_horizon_pyramid"]:
+        if dst_cfg["pyramid_dim"] != src_cfg["pyramid_dim"]:
+            raise ValueError(
+                f"Cannot change pyramid_dim on an agent with existing horizon_pyramid weights "
+                f"(src={src_cfg['pyramid_dim']}, target={dst_cfg['pyramid_dim']})"
+            )
+        if dst_cfg["pyramid_grid_size"] != src_cfg["pyramid_grid_size"]:
+            raise ValueError(
+                f"Cannot change pyramid_grid_size on an agent with existing horizon_pyramid weights "
+                f"(src={src_cfg['pyramid_grid_size']}, target={dst_cfg['pyramid_grid_size']})"
+            )
 
     additive_module_flags = (
         "use_nav_obs",
@@ -6077,6 +6184,7 @@ def upgrade_agent_checkpoint(
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
+        "use_horizon_pyramid",
     )
     for flag in additive_module_flags:
         if bool(src_cfg[flag]) and not bool(dst_cfg[flag]):
@@ -6585,6 +6693,10 @@ def build_agent_from_payload(
         "use_callout_head",
         "num_callout_acts",
         "comms_trained",
+        "use_horizon_pyramid",
+        "pyramid_dim",
+        "pyramid_grid_size",
+        "strip_pyramid_decoders",
     }
     filtered = {k: v for k, v in cfg.items() if k in valid_keys}
     agent = TactiSwarmAgent(**filtered).to(device)

@@ -145,6 +145,14 @@ from src.replay_bank import (
 from src.bot_pool import ScriptedBotPool
 from src.bots import make_bot
 from src.phase_timer import PHASE_TIMING_MODES, PhaseTimer
+from src.horizon_pyramid import (
+    HorizonPyramidTargets,
+    PYRAMID_GRID_SIZE,
+    PYRAMID_LATENT_DIM,
+    assemble_post_step_global_state,
+    build_horizon_pyramid_targets,
+    compute_foveal_enemy_targets,
+)
 from src.macro import (
     EpisodeMacroBuffer,
     GPUEpisodeMacroBuffer,
@@ -5694,6 +5702,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Loss weight for training-only 5s enemy-site-majority head when --use-macro-mingru is enabled",
     )
     p.add_argument(
+        "--use-horizon-pyramid",
+        action="store_true",
+        help="Enable Multi-Horizon Anticipation Pyramid Slice 2 (z_forecast bottleneck + export-strippable decoders)",
+    )
+    p.add_argument(
+        "--pyramid-aux-coef",
+        type=float,
+        default=0.15,
+        help="Loss weight for MultiHorizonPyramidDecoders when --use-horizon-pyramid is enabled (default: 0.15)",
+    )
+    p.add_argument(
+        "--pyramid-grad-scale",
+        type=float,
+        default=0.25,
+        help="Gradient scale from HorizonPyramidBottleneck back into [h_t, z_opp, z_team, z_macro] after warmup",
+    )
+    p.add_argument(
+        "--pyramid-warmup-frac",
+        type=float,
+        default=0.10,
+        help="Fraction of training updates with stop-grad (grad_scale=0) from pyramid head into backbone",
+    )
+    p.add_argument(
+        "--pyramid-dim",
+        type=int,
+        default=PYRAMID_LATENT_DIM,
+        help="Bottleneck latent dim for z_forecast (default: 32)",
+    )
+    p.add_argument(
+        "--pyramid-grid-size",
+        type=int,
+        default=PYRAMID_GRID_SIZE,
+        help="Flat spatial grid size (G x G) for successor heatmap decoders (default: 8)",
+    )
+    p.add_argument(
         "--use-macro-manager",
         action="store_true",
         help="Enable Phase 4 Slice 4.3a team-correlated SMDP Macro Manager + episode-atomic buffer + switch-safe option shaping",
@@ -7150,6 +7193,8 @@ def split_agent_param_groups(
     jepa_params = list(agent.jepa.parameters()) if getattr(agent, "jepa", None) is not None else []
     if getattr(agent, "spatial_wm", None) is not None:
         jepa_params = jepa_params + list(agent.spatial_wm.parameters())
+    if getattr(agent, "horizon_pyramid_decoders", None) is not None:
+        jepa_params = jepa_params + list(agent.horizon_pyramid_decoders.parameters())
     radio_params = list(agent.vq_radio.parameters()) if getattr(agent, "vq_radio", None) is not None else []
     if getattr(agent, "macro_radio", None) is not None:
         radio_params = radio_params + list(agent.macro_radio.parameters())
@@ -7226,6 +7271,7 @@ def collect_r4_unbraked_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
         getattr(agent, "spatial_mem", None),
         getattr(agent, "macro_manager", None),
         getattr(agent, "macro_mingru", None),
+        getattr(agent, "horizon_pyramid_bottleneck", None),
     ]
     wc = getattr(agent, "world_core", None)
     if wc is not None:
@@ -7883,6 +7929,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         align_sensor_drop_prob = float(getattr(args, "align_sensor_drop_prob", 0.5))
         align_lr = float(getattr(args, "align_lr", 1e-3))
         macro_aux_coef = float(getattr(args, "macro_aux_coef", 0.10))
+        use_horizon_pyramid_arg = bool(getattr(args, "use_horizon_pyramid", False))
+        pyramid_aux_coef = float(getattr(args, "pyramid_aux_coef", 0.15))
+        pyramid_grad_scale = float(getattr(args, "pyramid_grad_scale", 0.25))
+        pyramid_warmup_frac = float(getattr(args, "pyramid_warmup_frac", 0.10))
+        pyramid_dim_arg = int(getattr(args, "pyramid_dim", PYRAMID_LATENT_DIM))
+        pyramid_grid_size_arg = int(getattr(args, "pyramid_grid_size", PYRAMID_GRID_SIZE))
+        if not math.isfinite(pyramid_aux_coef) or pyramid_aux_coef < 0.0:
+            raise ValueError(f"--pyramid-aux-coef must be finite and >= 0, got {pyramid_aux_coef}")
+        if not math.isfinite(pyramid_grad_scale) or not (0.0 <= pyramid_grad_scale <= 1.0):
+            raise ValueError(f"--pyramid-grad-scale must be in [0, 1], got {pyramid_grad_scale}")
+        if not math.isfinite(pyramid_warmup_frac) or not (0.0 <= pyramid_warmup_frac <= 1.0):
+            raise ValueError(f"--pyramid-warmup-frac must be in [0, 1], got {pyramid_warmup_frac}")
         macro_ppo_coef = float(getattr(args, "macro_ppo_coef", 0.50))
         macro_shape_coef = float(getattr(args, "macro_shape_coef", 0.05))
         macro_switch_cost = float(getattr(args, "macro_switch_cost", MACRO_SWITCH_COST))
@@ -8075,6 +8133,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "spatial_wm_grid": int(getattr(agent, "spatial_wm_grid", spatial_wm_grid_arg))
                     if bool(getattr(agent, "use_spatial_wm", False))
                     else int(spatial_wm_grid_arg),
+                    "use_horizon_pyramid": bool(getattr(agent, "use_horizon_pyramid", False) or use_horizon_pyramid_arg),
+                    "pyramid_dim": int(getattr(agent, "pyramid_dim", pyramid_dim_arg))
+                    if bool(getattr(agent, "use_horizon_pyramid", False))
+                    else int(pyramid_dim_arg),
+                    "pyramid_grid_size": int(getattr(agent, "pyramid_grid_size", pyramid_grid_size_arg))
+                    if bool(getattr(agent, "use_horizon_pyramid", False))
+                    else int(pyramid_grid_size_arg),
                 }
                 upg_res = upgrade_agent_checkpoint(agent, upg_target, device=device, return_report=True)
                 assert isinstance(upg_res, tuple)
@@ -8190,6 +8255,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_spatial_wm_arg and not bool(getattr(agent, "use_spatial_wm", False)):
                     raise ValueError(
                         "--resume with --use-spatial-wm requires a checkpoint with use_spatial_wm=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_horizon_pyramid_arg and not bool(getattr(agent, "use_horizon_pyramid", False)):
+                    raise ValueError(
+                        "--resume with --use-horizon-pyramid requires a checkpoint with use_horizon_pyramid=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_voice_film_arg and not agent.use_voice_film:
@@ -8356,6 +8426,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "spatial_wm_grid": int(getattr(agent, "spatial_wm_grid", spatial_wm_grid_arg))
                     if bool(getattr(agent, "use_spatial_wm", False))
                     else int(spatial_wm_grid_arg),
+                    "use_horizon_pyramid": bool(getattr(agent, "use_horizon_pyramid", False) or use_horizon_pyramid_arg),
+                    "pyramid_dim": int(getattr(agent, "pyramid_dim", pyramid_dim_arg))
+                    if bool(getattr(agent, "use_horizon_pyramid", False))
+                    else int(pyramid_dim_arg),
+                    "pyramid_grid_size": int(getattr(agent, "pyramid_grid_size", pyramid_grid_size_arg))
+                    if bool(getattr(agent, "use_horizon_pyramid", False))
+                    else int(pyramid_grid_size_arg),
                 }
                 upg_res = upgrade_agent_checkpoint(agent, upg_target, device=device, return_report=True)
                 assert isinstance(upg_res, tuple)
@@ -8472,6 +8549,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-spatial-wm requires a checkpoint with use_spatial_wm=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_horizon_pyramid_arg and not bool(getattr(agent, "use_horizon_pyramid", False)):
+                    raise ValueError(
+                        "--init-from with --use-horizon-pyramid requires a checkpoint with use_horizon_pyramid=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_voice_film_arg and not agent.use_voice_film:
                     agent = upgrade_agent_for_voice_film(agent, device=device)
                 if use_stance_mask_arg and not bool(getattr(agent, "use_stance_mask", False)):
@@ -8516,6 +8598,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 num_stance_acts=num_stance_acts_arg,
                 use_unit_bearing_enc=use_unit_bearing_enc_arg,
                 use_callout_head=use_callout_head_arg,
+                use_horizon_pyramid=use_horizon_pyramid_arg,
+                pyramid_dim=pyramid_dim_arg,
+                pyramid_grid_size=pyramid_grid_size_arg,
             ).to(device)
             use_critic_macro_active, target_critic_macro_dim = _compute_critic_macro_dim(agent)
             critic = CTDECritic(
@@ -8585,9 +8670,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_multimodal_active = use_audio_stem_active or use_pixel_stem_active
         use_spatial_wm_active = bool(getattr(agent, "use_spatial_wm", False) and getattr(agent, "spatial_wm", None) is not None)
         spatial_wm_grid_active = int(getattr(agent, "spatial_wm_grid", spatial_wm_grid_arg))
+        use_horizon_pyramid_active = bool(
+            getattr(agent, "use_horizon_pyramid", False)
+            and getattr(agent, "horizon_pyramid_bottleneck", None) is not None
+        )
+        if (
+            use_horizon_pyramid_active
+            and getattr(agent, "horizon_pyramid_decoders", None) is None
+            and pyramid_aux_coef > 0.0
+        ):
+            raise ValueError(
+                "Checkpoint has strip_pyramid_decoders=True; pass --pyramid-aux-coef 0.0 or resume from latest.pt/best.pt"
+            )
         # use_callout_head_active is wired through _rollout_step_unified and _ppo_fwd_loss_impl
-        # with pure tensor ops; keep only multimodal stems blocked until CT-4 compile audit.
-        use_compile_blocked = bool(use_multimodal_active)
+        # with pure tensor ops; keep only multimodal stems & pyramid targets blocked from compile.
+        use_compile_blocked = bool(use_multimodal_active or use_horizon_pyramid_active)
         if use_callout_head_active:
             env.enable_callout_mask(True)
         if use_multimodal_active:
@@ -9931,27 +10028,50 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_critic_map_active
             else None
         )
+        need_static_tiles_rollout = bool(use_spatial_wm_active or use_horizon_pyramid_active)
         buf_static_tiles_env: torch.Tensor | None = (
             torch.zeros((t_len, n_envs, MAP_H, MAP_W), dtype=torch.uint8, device=device)
-            if use_spatial_wm_active
+            if need_static_tiles_rollout
             else None
         )
         cur_static_tiles_env: torch.Tensor | None = (
             torch.zeros((n_envs, MAP_H, MAP_W), dtype=torch.uint8, device=device)
-            if use_spatial_wm_active
+            if need_static_tiles_rollout
             else None
         )
         pin_static_tiles: torch.Tensor | None = (
             torch.zeros((n_envs, MAP_H, MAP_W), dtype=torch.uint8, pin_memory=(device.type == "cuda"))
-            if (use_spatial_wm_active and not use_cuda_sim)
+            if (need_static_tiles_rollout and not use_cuda_sim)
             else None
         )
         pin_static_tiles_np: np.ndarray | None = (
             pin_static_tiles.numpy() if pin_static_tiles is not None else None
         )
         need_env_dims_rollout = bool(
-            use_spatial_wm_active or use_slam_obs_active or use_spatial_mem_active
+            use_spatial_wm_active or use_slam_obs_active or use_spatial_mem_active or use_horizon_pyramid_active
         )
+        buf_term_gs_env: torch.Tensor | None = (
+            torch.zeros((t_len, n_envs, GLOBAL_STATE_DIM), dtype=torch.float32, device=device)
+            if use_horizon_pyramid_active
+            else None
+        )
+        buf_raw_winner_np: np.ndarray | None = (
+            np.full((t_len, n_envs), -2, dtype=np.int8) if use_horizon_pyramid_active else None
+        )
+        buf_raw_reason_np: np.ndarray | None = (
+            np.full((t_len, n_envs), -1, dtype=np.int8) if use_horizon_pyramid_active else None
+        )
+        buf_raw_winner_gpu: torch.Tensor | None = (
+            torch.full((t_len, n_envs), -2, dtype=torch.long, device=device)
+            if use_horizon_pyramid_active
+            else None
+        )
+        buf_raw_reason_gpu: torch.Tensor | None = (
+            torch.full((t_len, n_envs), -1, dtype=torch.long, device=device)
+            if use_horizon_pyramid_active
+            else None
+        )
+        last_pyr_metrics: dict[str, float] = {}
         buf_swm_env_dims_env: torch.Tensor | None = (
             torch.full((t_len, n_envs), float(OBS_POS_SCALE), dtype=torch.float32, device=device)
             if need_env_dims_rollout
@@ -11059,7 +11179,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     (t_len, n_streams, critic_macro_dim_active), dtype=torch.float32, device=device
                 )
 
-        use_squad_grouped_mb = bool(use_vq_radio_active or use_macro_mingru_active or use_macro_radio_active)
+        use_squad_grouped_mb = bool(
+            use_vq_radio_active
+            or use_macro_mingru_active
+            or use_macro_radio_active
+            or use_horizon_pyramid_active
+        )
         if use_squad_grouped_mb:
             n_mb = min(args.minibatches, n_squads)
             squad_perm = np.arange(n_squads, dtype=np.int64)
@@ -11118,8 +11243,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         # 22: prior_kl, 23: caps_loss,
         # 24: teacher_kl, 25: teacher_lat_cos, 26: teacher_z_valid_mean, 27: teacher_gate_mean,
         # 28: swm_occ, 29: swm_ego, 30: swm_vis, 31: macro_aux_loss,
-        # 32: util_bc_loss, 33: util_bc_frac
-        acc_metrics = torch.zeros((34,), dtype=torch.float32, device=device)
+        # 32: util_bc_loss, 33: util_bc_frac, 34: pyramid_loss
+        acc_metrics = torch.zeros((35,), dtype=torch.float32, device=device)
         acc_gn = torch.zeros((max(1, n_clip_groups),), dtype=torch.float32, device=device)
         acc_dpo = torch.zeros((2,), dtype=torch.float32, device=device)
         lp_consistency_t = torch.zeros((), dtype=torch.float32, device=device)
@@ -11585,6 +11710,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 cur_util_bc_coef: torch.Tensor | None = None,
                 mb_callout_bc_tgt: torch.Tensor | None = None,
                 cur_callout_bc_coef: torch.Tensor | None = None,
+                mb_pyr_targets: HorizonPyramidTargets | None = None,
+                mb_pyr_grad_scale: float = 0.0,
+                mb_foveal_targets: tuple[torch.Tensor, torch.Tensor] | None = None,
+                mb_pyr_return_metrics: bool = False,
             ) -> tuple[torch.Tensor, ...]:
                 mb_b = mb_self.shape[1]
                 tb = t_len * mb_b
@@ -11762,6 +11891,27 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if (use_move_mask_static and use_nav_obs_active and mb_nav is not None)
                         else None
                     )
+                    fc_mb_out: dict[str, Any] | None = None
+                    if (
+                        use_horizon_pyramid_active
+                        and agent.horizon_pyramid_bottleneck is not None
+                    ):
+                        fc_mb_zm = (
+                            z_macro_seq
+                            if (use_macro_mingru_active and z_macro_seq is not None)
+                            else (
+                                h_seq.new_zeros((t_len, mb_b, agent.macro_dim))
+                                if use_macro_mingru_active
+                                else None
+                            )
+                        )
+                        fc_mb_out = agent.horizon_pyramid_bottleneck(
+                            h_seq,
+                            z_opp_seq,
+                            z_team_seq,
+                            fc_mb_zm,
+                            grad_scale=float(mb_pyr_grad_scale),
+                        )
                     c_logits: torch.Tensor | None = None
                     if use_callout_head_active and mb_callout is not None:
                         m_logits, a_logits, s_logits, c_logits = agent.actor_logits(
@@ -11783,6 +11933,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             callout_mask=mb_callout_mask,
                             return_callout=True,
                             env_dims=mb_swm_env_dims,
+                            forecast_summary=(fc_mb_out["summary"] if fc_mb_out is not None else None),
                         )
                     else:
                         m_logits, a_logits, s_logits = agent.actor_logits(
@@ -11802,6 +11953,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             spatial_mem=spatial_mem_seq,
                             prev_act=mb_prev_act,
                             env_dims=mb_swm_env_dims,
+                            forecast_summary=(fc_mb_out["summary"] if fc_mb_out is not None else None),
                         )
 
                     # Factored fp32 log-prob + per-head entropies (single log_softmax per head).
@@ -12267,6 +12419,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             mr_tx_mb["z_e"], mr_tx_mb["z_q_hard"], mr_tx_mb["code_ids"], grounded_targets=mr_gt
                         ).float()
 
+                    pyramid_aux_loss = zero_f
+                    if (
+                        use_horizon_pyramid_active
+                        and fc_mb_out is not None
+                        and agent.horizon_pyramid_decoders is not None
+                        and mb_pyr_targets is not None
+                        and pyramid_aux_coef > 0.0
+                    ):
+                        pyr_res = agent.horizon_pyramid_decoders.compute_loss(
+                            fc_mb_out["z_lat"],
+                            fc_mb_out["summary_logits"],
+                            mb_pyr_targets,
+                            alive_mask=mb_alive,
+                            team_size=team_size,
+                            foveal_targets=mb_foveal_targets,
+                            return_metrics=bool(mb_pyr_return_metrics),
+                        )
+                        if mb_pyr_return_metrics:
+                            pyr_res_l, pyr_m = pyr_res
+                            pyramid_aux_loss = pyr_res_l.float()
+                            last_pyr_metrics.clear()
+                            last_pyr_metrics.update(pyr_m)
+                        else:
+                            pyramid_aux_loss = pyr_res.float()
+
                     ent_reg_term = (
                         cur_ent_coef * prior_kl_weighted
                         if use_prior_kl_static
@@ -12289,6 +12466,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         + cur_radio_rx_coef * radio_rx_total
                         + cur_pg_scale * (
                             macro_aux_coef * macro_aux_loss
+                            + pyramid_aux_coef * pyramid_aux_loss
                             + macro_radio_coef * macro_radio_loss
                             + call_listener_coef_f * call_listener_loss
                             + (
@@ -12340,6 +12518,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         macro_aux_loss.detach().float(),
                         util_bc_loss.detach().float(),
                         util_bc_frac.detach().float(),
+                        pyramid_aux_loss.detach().float(),
                     ]
                 )
                 if use_vq_radio_active:
@@ -14164,6 +14343,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     buf_rst_h_macro.zero_()
                 if buf_rst_h_spatial_mem is not None:
                     buf_rst_h_spatial_mem.zero_()
+            if buf_raw_winner_np is not None:
+                buf_raw_winner_np.fill(-2)
+            if buf_raw_reason_np is not None:
+                buf_raw_reason_np.fill(-1)
             cur_rew_weights_t = torch.from_numpy(rew_weights_np).to(device=device)
             squad_is_red_t = squad_team_t == 1
             zero_done_sq_t = torch.zeros((n_squads,), dtype=torch.bool, device=device)
@@ -14203,8 +14386,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             env_dims_dirty_rollout = False
                         buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     if (
-                        use_spatial_wm_active
-                        and run_jepa_this_update
+                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active)
                         and buf_static_tiles_env is not None
                         and cur_static_tiles_env is not None
                     ):
@@ -14281,8 +14463,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             env_dims_dirty_rollout = False
                         buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     if (
-                        use_spatial_wm_active
-                        and run_jepa_this_update
+                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active)
                         and buf_static_tiles_env is not None
                         and cur_static_tiles_env is not None
                         and pin_static_tiles is not None
@@ -16023,12 +16204,26 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
                 if has_any_done:
+                    if buf_term_gs_env is not None:
+                        if use_cuda_sim and isinstance(next_obs.global_state, torch.Tensor):
+                            done_idxs_t = torch.from_numpy(done_idxs).to(device=device, dtype=torch.long)
+                            buf_term_gs_env[t].index_copy_(
+                                0, done_idxs_t, next_obs.global_state.index_select(0, done_idxs_t).float()
+                            )
+                        else:
+                            buf_term_gs_env[t, done_idxs] = torch.from_numpy(
+                                np.asarray(next_obs.global_state[done_idxs], dtype=np.float32)
+                            ).to(device=device)
                     restore_idxs: list[int] = []
                     retake_mask_dirty = False
                     normal_reset_u8 = dones_u8.copy()
                     for idx in done_idxs:
                         idx_i = int(idx)
                         st = stats_by_env_t[idx_i]
+                        if buf_raw_winner_np is not None:
+                            buf_raw_winner_np[t, idx_i] = int(st.winner)
+                        if buf_raw_reason_np is not None:
+                            buf_raw_reason_np[t, idx_i] = int(st.win_reason)
                         was_retake = bool(env_is_retake[idx_i])
                         was_mixed = bool(mixed_ctrl is not None and mixed_ctrl.env_is_mixed[idx_i])
                         if was_mixed:
@@ -16907,6 +17102,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
             phase_timer.mark("ppo_setup")
+            if buf_raw_winner_gpu is not None and buf_raw_winner_np is not None:
+                buf_raw_winner_gpu.copy_(torch.from_numpy(buf_raw_winner_np), non_blocking=True)
+            if buf_raw_reason_gpu is not None and buf_raw_reason_np is not None:
+                buf_raw_reason_gpu.copy_(torch.from_numpy(buf_raw_reason_np), non_blocking=True)
+            pyr_grad_scale_cur = (
+                0.0
+                if (pyramid_warmup_frac > 0.0 and frac < pyramid_warmup_frac)
+                else pyramid_grad_scale
+            )
             # ---- 3. MAPPO + CTDE + Mini-JEPA Minibatch Updates (Sequence-Preserving) ----
             if not critic_only_warmup:
                 agent.train()
@@ -17189,9 +17393,56 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     mb_squad_teams = (
                         squad_team_t[mb_envs_t]
-                        if (use_macro_mingru_active and mb_envs_t is not None)
+                        if ((use_macro_mingru_active or use_horizon_pyramid_active) and mb_envs_t is not None)
                         else None
                     )
+                    mb_pyr_targets: HorizonPyramidTargets | None = None
+                    mb_foveal_targets: tuple[torch.Tensor, torch.Tensor] | None = None
+                    if (
+                        use_horizon_pyramid_active
+                        and agent.horizon_pyramid_decoders is not None
+                        and pyramid_aux_coef > 0.0
+                        and mb_envs_t is not None
+                        and not critic_only_warmup
+                    ):
+                        sq_env_idx = squad_to_env_t[mb_envs_t] if has_dual_envs else mb_envs_t
+                        sq_done = mb_done.view(t_len, mb_envs_t.shape[0], team_size).any(dim=-1)
+                        sq_post_gs = assemble_post_step_global_state(
+                            buf_gs_env[:, sq_env_idx],
+                            last_gs_env_t[sq_env_idx],
+                            sq_done,
+                            buf_term_gs_env[:, sq_env_idx] if buf_term_gs_env is not None else None,
+                        )
+                        sq_ms_norm: float | torch.Tensor = (
+                            (buf_swm_env_dims_env[:, sq_env_idx] / float(OBS_POS_SCALE)).clamp_min(1.0)
+                            if buf_swm_env_dims_env is not None
+                            else 1.0
+                        )
+                        mb_pyr_targets = build_horizon_pyramid_targets(
+                            sq_post_gs,
+                            sq_done,
+                            squad_team_t[mb_envs_t],
+                            team_size,
+                            map_size_norm=sq_ms_norm,
+                            grid_size=agent.pyramid_grid_size,
+                            raw_winner_seq=(
+                                buf_raw_winner_gpu[:, sq_env_idx] if buf_raw_winner_gpu is not None else None
+                            ),
+                            raw_reason_seq=(
+                                buf_raw_reason_gpu[:, sq_env_idx] if buf_raw_reason_gpu is not None else None
+                            ),
+                            static_tiles=(
+                                buf_static_tiles_env[:, sq_env_idx] if buf_static_tiles_env is not None else None
+                            ),
+                            censored_tail=True,
+                        )
+                        mb_foveal_targets = compute_foveal_enemy_targets(
+                            sq_post_gs,
+                            mb_self,
+                            sq_done,
+                            squad_team_t[mb_envs_t],
+                            team_size,
+                        )
                     mb_rst_h_phys = buf_rst_h_phys[:, mb_idx_t] if buf_rst_h_phys is not None else None
                     mb_rst_h_social = buf_rst_h_social[:, mb_idx_t] if buf_rst_h_social is not None else None
                     mb_rst_prev_h = buf_rst_prev_h[:, mb_idx_t] if buf_rst_prev_h is not None else None
@@ -17354,6 +17605,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         util_bc_coef_t if use_util_bc_static else None,
                         buf_callout_bc_tgt[:, mb_idx_t] if (use_callout_bc_static and buf_callout_bc_tgt is not None) else None,
                         callout_bc_coef_t if use_callout_bc_static else None,
+                        mb_pyr_targets,
+                        pyr_grad_scale_cur,
+                        mb_foveal_targets,
+                        (_epoch == args.ppo_epochs - 1 and mb_i == len(mb_iter) - 1),
                     )
                     if use_vq_radio_active:
                         loss, metrics_vec, tx_z_e = fwd_out
@@ -17591,6 +17846,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             m_macro_aux_loss = synced[31] * inv_mb
             m_util_bc_loss = synced[32] * inv_mb
             m_util_bc_frac = synced[33] * inv_mb
+            m_pyramid_loss = synced[34] * inv_mb
 
             gn_off = int(acc_metrics.numel())
             gn_len = max(1, n_clip_groups)
@@ -17889,6 +18145,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "swm_ego_loss": round(float(m_swm_ego), 5) if (use_swm_static and run_jepa_this_update) else None,
                 "swm_vis_loss": round(float(m_swm_vis), 5) if (use_swm_static and run_jepa_this_update) else None,
                 "macro_aux_loss": round(float(m_macro_aux_loss), 5) if use_macro_mingru_active else None,
+                "horizon_pyramid_loss": round(float(m_pyramid_loss), 5) if use_horizon_pyramid_active else None,
+                "horizon_pyramid_metrics": (
+                    {k: round(float(v), 5) for k, v in last_pyr_metrics.items()}
+                    if (use_horizon_pyramid_active and last_pyr_metrics)
+                    else None
+                ),
                 "compile_active": bool(compile_active),
                 "pg_loss": round(float(m_pg), 5),
                 "v_loss": round(float(m_v), 5),
@@ -18322,7 +18584,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"metrics={vf_metrics}"
             )
         final_ckpt_meta = {**preserved_voice_meta, **last_summary} if preserved_voice_meta else last_summary
-        if export_strip_jepa_dyn or use_spatial_wm_active or export_strip_belief_ghost:
+        if export_strip_jepa_dyn or use_spatial_wm_active or export_strip_belief_ghost or use_horizon_pyramid_active:
             dep_cfg, dep_sd = agent.export_deployed_state_dict(
                 strip_jepa_dyn=bool(export_strip_jepa_dyn or use_spatial_wm_active),
                 strip_training_heads=True,
