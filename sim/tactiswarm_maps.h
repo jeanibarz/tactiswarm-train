@@ -648,15 +648,15 @@ TS_HD TS_NOINLINE static void generate_map_2_bazaar(TSEnv *env, TSMapSpawns *sp)
     ts_carve_rect(tiles, 25, 26, 25, 29);
     ts_low_vline(tiles, 25, 26, 29);            /* 4m vaultable Watchtower Window */
     ts_wall_rect(tiles, 18, 24, 18, 32);
-    ts_place_v_door(tiles, 18, 27);
+    ts_place_v_door(tiles, 18, 30);             /* Shifted 3m S to block post-breach SpLOS (#830) */
 
     /* Crooked Mid Market Courtyard (shifted east-south for asymmetric lanes!) */
     ts_carve_rect(tiles, 26, 22, 46, 37);
     /* Solid T-Mid archway divider (split N/S, zero E<->W SpLOS!) */
     ts_carve_rect(tiles, 46, 20, 52, 25);
     ts_carve_rect(tiles, 46, 32, 52, 37);
-    /* Off-center Market Pillar */
-    ts_wall_rect(tiles, 36, 26, 39, 30);
+    /* Off-center Market Pillar (expanded NW 1m to block post-breach Watchtower SpLOS, #830) */
+    ts_wall_rect(tiles, 35, 25, 39, 30);
 
     /* North Lane: Long winding B-Apartments -> Site B (East) */
     ts_carve_rect(tiles, 41, 6, 56, 15);      /* T-Apts high corner */
