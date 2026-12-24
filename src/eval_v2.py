@@ -1346,14 +1346,52 @@ def _has_vertical_los(
     return True
 
 
+def _two_pass_target_los(
+    tiles: np.ndarray,
+    *,
+    vx: float,
+    vy: float,
+    z_v: float,
+    tx: float,
+    ty: float,
+    z_t_base: float,
+    target_posture: int,
+    smoke_xyr: Sequence[tuple[float, float, float]],
+    smoke_cqb_los: bool = False,
+    target_muzzle_reveal: int = 0,
+    rule_flags: int = 0,
+) -> tuple[bool, bool, bool, bool]:
+    """Two-pass mirror of C99 ``can_see_agent_fast`` LOS checks (after wall, range, and FOV).
+
+    Pass 1 checks ``LOW_COVER`` at base posture height before smoke, so the B4 smoke
+    muzzle-reveal override only applies when Pass 1 cleared ``LOW_COVER``. Pass 2
+    (1.05 m prone muzzle-flash reveal) has no B4 smoke override, so smoke blocks a
+    prone shooter behind ``LOW_COVER`` even while firing.
+
+    Returns ``(visible, smoke_blk, b4_rev, prone_rev)``.
+    """
+    smoke_blk = _smoke_blocks_segment(smoke_xyr, vx, vy, tx, ty, smoke_cqb_los=smoke_cqb_los)
+    b4_rev = ((int(rule_flags) & int(RULE_TACTICAL_REALISM)) != 0) and (int(target_muzzle_reveal) > 0)
+    base_low = _low_cover_occludes_z(tiles, vx, vy, z_v, tx, ty, z_t_base)
+    pass1_vis = (not base_low) and ((not smoke_blk) or b4_rev)
+    prone_rev = (int(target_posture) & _POSTURE_BIT_PRONE_REVEALED) != 0 and z_t_base < _PRONE_MUZZLE_FLASH_Z
+    low_105 = (
+        _low_cover_occludes_z(tiles, vx, vy, z_v, tx, ty, _PRONE_MUZZLE_FLASH_Z)
+        if (prone_rev and not pass1_vis and not smoke_blk)
+        else base_low
+    )
+    pass2_vis = prone_rev and (not smoke_blk) and (not low_105)
+    return (pass1_vis or pass2_vis), smoke_blk, b4_rev, prone_rev
+
+
 def _env_los_truth_views(
     env: Any,
     n_total: int,
     n_act: int,
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Build zero-copy ``(smoke_active, turn_bloom)`` views over contiguous C99 ``TSEnv`` structs."""
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Build zero-copy ``(smoke_active, turn_bloom, shield_raise_cd)`` views over C99 ``TSEnv`` structs."""
     if n_total <= 0 or not hasattr(env, "_env_ptr"):
-        return None, None
+        return None, None, None
     raw_buf = (ctypes.c_uint8 * (n_total * _TS_ENV_STRIDE)).from_address(env._env_ptr(0).value)
     env_bytes = np.ctypeslib.as_array(raw_buf).reshape(n_total, _TS_ENV_STRIDE)
     sm_base = int(_TSEnvRaw.smokes.offset)
@@ -1374,7 +1412,14 @@ def _env_los_truth_views(
         offset=ag_base + int(_TSAgent.turn_bloom.offset),
         strides=(_TS_ENV_STRIDE, ag_stride),
     )
-    return smoke_active_v, turn_bloom_v
+    shield_raise_cd_v = np.ndarray(
+        shape=(n_total, n_act),
+        dtype=np.uint8,
+        buffer=env_bytes,
+        offset=ag_base + int(_TSAgent.shield_raise_cd.offset),
+        strides=(_TS_ENV_STRIDE, ag_stride),
+    )
+    return smoke_active_v, turn_bloom_v, shield_raise_cd_v
 
 
 def _read_active_env_smokes(
@@ -1413,6 +1458,7 @@ def _enemy_has_los_to_ego(
     en_in_smoke: bool | None = None,
     en_x: float | None = None,
     en_y: float | None = None,
+    ego_muzzle_reveal: int = 0,
     rule_flags: int = 0,
 ) -> bool:
     """Return True iff an enemy has unobstructed 3D LOS to ego within spotting range (ignoring FOV).
@@ -1423,8 +1469,10 @@ def _enemy_has_los_to_ego(
     - ``0.45x`` spotting range when ego holds a stationary non-firing prone silhouette (bit 6)
       and ``base_vr < DEFAULT_VISION_RANGE``, enemy is blinded, or enemy is inside smoke under
       ``RULE_TACTICAL_REALISM``;
-    - vertical ``LOW_COVER`` (0.90 m) occlusion from enemy eye height to ego target sight height,
-      lifting ego to 1.05 m while ``prone_revealed`` (bit 5);
+    - two-pass ``LOW_COVER`` (0.90 m) and smoke LOS matching ``sim/core_los_acoustics.inc:1153-1164``:
+      Pass 1 checks base posture height with the B4 ``ego_muzzle_reveal`` smoke override (under
+      ``RULE_TACTICAL_REALISM``) only when Pass 1 cleared ``LOW_COVER``; Pass 2 lifts a
+      ``prone_revealed`` (bit 5) shooter to 1.05 m without the B4 smoke override;
     - ``SMOKE_CQB_LOS`` (> 2.20 m chord) vs legacy binary smoke occlusion.
     """
     eff_rf = int(rule_flags)
@@ -1466,24 +1514,34 @@ def _enemy_has_los_to_ego(
         if cap_prone and _is_prone_concealed_posture(ego_posture)
         else eff_vr
     )
-    d_en = math.hypot(ego_eye_x - en_eye_x, ego_eye_y - en_eye_y)
+    dx = ego_eye_x - en_eye_x
+    dy = ego_eye_y - en_eye_y
+    d_en = math.hypot(dx, dy)
     if d_en > spot_vr:
         return False
     if d_en < 1e-4:
         return True
+    inv_d = 1.0 / d_en
+    t_w = _raycast_tile_dist(tiles, en_eye_x, en_eye_y, dx * inv_d, dy * inv_d, d_en, pierce_thin=False)
+    if t_w < d_en - 1e-3:
+        return False
     z_en = _sight_z_from_posture(en_posture, vaulting=en_vault)
-    z_ego = _target_sight_z_from_posture(ego_posture, vaulting=ego_vault)
-    return _has_vertical_los(
+    z_ego_base = _sight_z_from_posture(ego_posture, vaulting=ego_vault)
+    vis, _, _, _ = _two_pass_target_los(
         tiles,
-        en_eye_x,
-        en_eye_y,
-        z_en,
-        ego_eye_x,
-        ego_eye_y,
-        z_ego,
-        smoke_xyr,
+        vx=en_eye_x,
+        vy=en_eye_y,
+        z_v=z_en,
+        tx=ego_eye_x,
+        ty=ego_eye_y,
+        z_t_base=z_ego_base,
+        target_posture=ego_posture,
+        smoke_xyr=smoke_xyr,
         smoke_cqb_los=eff_smoke_cqb,
+        target_muzzle_reveal=ego_muzzle_reveal,
+        rule_flags=eff_rf,
     )
+    return vis
 
 
 def _target_eff_hit_radius(
@@ -2411,25 +2469,21 @@ def _classify_prone_hidden_kill(
         return "smoke_or_wall"
 
     smoke_cqb = bool(int(rule_flags) & int(RULE_SMOKE_CQB_LOS))
-    smoke_blk = _smoke_blocks_segment(smoke_xyr, v_ex, v_ey, k_ex, k_ey, smoke_cqb_los=smoke_cqb)
-    b4_rev = ((int(rule_flags) & int(RULE_TACTICAL_REALISM)) != 0) and (int(k_muzzle_reveal) > 0)
-
-    # Exact two-pass mirror of C99 `can_see_agent_fast` (tactiswarm_core.c:1841-1855):
-    # Pass 1 checks LOW_COVER at base posture height before smoke, so B4 smoke muzzle-reveal
-    # only applies when Pass 1 cleared LOW_COVER. Pass 2 (1.05 m prone flash reveal) has no
-    # B4 smoke override, so smoke blocks a prone shooter behind LOW_COVER even while firing.
-    z_v = _sight_z_from_posture(v_posture, vaulting=v_vault)
-    z_k_base = _sight_z_from_posture(k_posture, vaulting=k_vault)
-    base_low = _low_cover_occludes_z(tiles, v_ex, v_ey, z_v, k_ex, k_ey, z_k_base)
-    pass1_vis = (not base_low) and ((not smoke_blk) or b4_rev)
-    prone_rev = (k_posture & _POSTURE_BIT_PRONE_REVEALED) != 0 and z_k_base < _PRONE_MUZZLE_FLASH_Z
-    low_105 = (
-        _low_cover_occludes_z(tiles, v_ex, v_ey, z_v, k_ex, k_ey, _PRONE_MUZZLE_FLASH_Z)
-        if prone_rev
-        else base_low
+    vis, smoke_blk, b4_rev, prone_rev = _two_pass_target_los(
+        tiles,
+        vx=v_ex,
+        vy=v_ey,
+        z_v=_sight_z_from_posture(v_posture, vaulting=v_vault),
+        tx=k_ex,
+        ty=k_ey,
+        z_t_base=_sight_z_from_posture(k_posture, vaulting=k_vault),
+        target_posture=k_posture,
+        smoke_xyr=smoke_xyr,
+        smoke_cqb_los=smoke_cqb,
+        target_muzzle_reveal=k_muzzle_reveal,
+        rule_flags=rule_flags,
     )
-    pass2_vis = prone_rev and (not smoke_blk) and (not low_105)
-    if not (pass1_vis or pass2_vis):
+    if not vis:
         if smoke_blk and ((not b4_rev) or prone_rev):
             return "smoke_or_wall"
         return "low_cover"
@@ -10351,7 +10405,7 @@ def _run_spatial_rollout(
         blue_sl = slice(0, n_ep)
         red_sl = slice(n_ep, 2 * n_ep)
         has_posture_api = hasattr(env, "get_agent_posture")
-        env_smoke_active_v, env_turn_bloom_v = _env_los_truth_views(env, n_total, n_act)
+        env_smoke_active_v, env_turn_bloom_v, env_shield_raise_cd_v = _env_los_truth_views(env, n_total, n_act)
 
         def _extract_tracked_view(arr: np.ndarray) -> np.ndarray:
             """Extract (n_total, n_tracked, ...) view matching tracked agent slots."""
@@ -10778,7 +10832,13 @@ def _run_spatial_rollout(
                                 if is_onv:
                                     occ_topk_viol["on_vis"] += 1
 
-                            # Visibility / enemy-LOS ground truth (vertical LOS + prone reveal/concealment + smoke CQB)
+                            # Visibility / enemy-LOS ground truth (vertical LOS + prone/B4 reveal + concealment + smoke CQB)
+                            ego_idx = (0 if l_team == 0 else ts) + a_i
+                            ego_muzzle_rev = (
+                                (int(env_shield_raise_cd_v[e_i, ego_idx]) >> 4) & 0x0F
+                                if env_shield_raise_cd_v is not None
+                                else 0
+                            )
                             in_los_gt = False
                             for j_en in np.flatnonzero(en_alive):
                                 en_idx = en_base + int(j_en)
@@ -10814,6 +10874,7 @@ def _run_spatial_rollout(
                                     ),
                                     en_x=ex_w,
                                     en_y=ey_w,
+                                    ego_muzzle_reveal=ego_muzzle_rev,
                                     rule_flags=rf_e,
                                 ):
                                     in_los_gt = True
@@ -11722,7 +11783,7 @@ def eval_memory_wipe(
 
             tiles_all = np.stack([env.get_map_tiles(e) for e in range(n_total)], axis=0)
             has_posture_api = hasattr(env, "get_agent_posture")
-            env_smoke_active_v, env_turn_bloom_v = _env_los_truth_views(env, n_total, n_act)
+            env_smoke_active_v, env_turn_bloom_v, env_shield_raise_cd_v = _env_los_truth_views(env, n_total, n_act)
 
             occ_grid_g = int(getattr(agent, "spatial_wm_grid", 16)) if has_swm else 16
             occ_n_cells = occ_grid_g * occ_grid_g
@@ -11996,6 +12057,12 @@ def eval_memory_wipe(
                             post_cfov_cnt += 1
 
                             if not do_wipe and vis_pz_np is not None:
+                                ego_idx = (0 if l_team == 0 else ts) + a_i
+                                ego_muzzle_rev = (
+                                    (int(env_shield_raise_cd_v[e_i, ego_idx]) >> 4) & 0x0F
+                                    if env_shield_raise_cd_v is not None
+                                    else 0
+                                )
                                 in_los_gt = False
                                 for j_en in np.flatnonzero(en_alive):
                                     en_idx = en_base + int(j_en)
@@ -12031,6 +12098,7 @@ def eval_memory_wipe(
                                         ),
                                         en_x=ex_w,
                                         en_y=ey_w,
+                                        ego_muzzle_reveal=ego_muzzle_rev,
                                         rule_flags=rf_e,
                                     ):
                                         in_los_gt = True
