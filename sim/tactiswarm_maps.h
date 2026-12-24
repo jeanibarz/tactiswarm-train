@@ -726,6 +726,8 @@ TS_HD TS_NOINLINE static void generate_map_3_old_town(TSEnv *env, TSMapSpawns *s
     ts_carve_rect(tiles, 6, 48, 21, 58);       /* Second Mid entry */
     ts_carve_rect(tiles, 18, 42, 28, 52);      /* Apartments west room */
     ts_carve_rect(tiles, 22, 52, 29, 59);      /* Lower Apt balcony -> A (SW!) */
+    ts_carve_rect(tiles, 30, 52, 30, 56);      /* Balcony vestibule flush with Site A west wall (x=31) */
+    ts_place_v_door(tiles, 31, 54);            /* Framed SW balcony breach door -> Site A (#993) */
     ts_wall_rect(tiles, 21, 42, 21, 52);
     ts_place_v_door(tiles, 21, 46);
     ts_carve_rect(tiles, 21, 42, 21, 44);      /* Open bypass north */
