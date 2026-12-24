@@ -1346,6 +1346,54 @@ def _has_vertical_los(
     return True
 
 
+def _env_los_truth_views(
+    env: Any,
+    n_total: int,
+    n_act: int,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Build zero-copy ``(smoke_active, turn_bloom)`` views over contiguous C99 ``TSEnv`` structs."""
+    if n_total <= 0 or not hasattr(env, "_env_ptr"):
+        return None, None
+    raw_buf = (ctypes.c_uint8 * (n_total * _TS_ENV_STRIDE)).from_address(env._env_ptr(0).value)
+    env_bytes = np.ctypeslib.as_array(raw_buf).reshape(n_total, _TS_ENV_STRIDE)
+    sm_base = int(_TSEnvRaw.smokes.offset)
+    sm_stride = int(ctypes.sizeof(_TSSmoke))
+    smoke_active_v = np.ndarray(
+        shape=(n_total, MAX_SMOKES),
+        dtype=np.uint8,
+        buffer=env_bytes,
+        offset=sm_base + int(_TSSmoke.active.offset),
+        strides=(_TS_ENV_STRIDE, sm_stride),
+    )
+    ag_base = int(_TSEnvRaw.agents.offset)
+    ag_stride = int(ctypes.sizeof(_TSAgent))
+    turn_bloom_v = np.ndarray(
+        shape=(n_total, n_act),
+        dtype=np.float32,
+        buffer=env_bytes,
+        offset=ag_base + int(_TSAgent.turn_bloom.offset),
+        strides=(_TS_ENV_STRIDE, ag_stride),
+    )
+    return smoke_active_v, turn_bloom_v
+
+
+def _read_active_env_smokes(
+    env: Any,
+    smoke_active_view: np.ndarray | None,
+    env_idx: int,
+) -> list[tuple[float, float, float]]:
+    """Return active ``(x, y, radius)`` smoke clouds directly from live C99 env state."""
+    if smoke_active_view is None or not bool((smoke_active_view[env_idx] != 0).any()):
+        return []
+    raw = _TSEnvRaw.from_address(env._env_ptr(env_idx).value)
+    out: list[tuple[float, float, float]] = []
+    for si in range(MAX_SMOKES):
+        sm = raw.smokes[si]
+        if sm.active:
+            out.append((float(sm.x), float(sm.y), float(sm.radius)))
+    return out
+
+
 def _enemy_has_los_to_ego(
     tiles: np.ndarray,
     *,
@@ -1361,6 +1409,7 @@ def _enemy_has_los_to_ego(
     smoke_xyr: Sequence[tuple[float, float, float]],
     smoke_cqb_los: bool = False,
     en_blind_ticks: int = 0,
+    en_turn_bloom: float = 0.0,
     en_in_smoke: bool | None = None,
     en_x: float | None = None,
     en_y: float | None = None,
@@ -1369,8 +1418,8 @@ def _enemy_has_los_to_ego(
     """Return True iff an enemy has unobstructed 3D LOS to ego within spotting range (ignoring FOV).
 
     Mirrors ``can_see_agent_fast(env, enemy, ego)`` without the FOV-cone check:
-    - effective enemy vision range clamped by inside-smoke fog (under ``RULE_TACTICAL_REALISM``)
-      and flash blindness recovery (``_blind_vision_range``);
+    - effective enemy vision range scaled by slew-blur ``en_turn_bloom`` and clamped by inside-smoke
+      fog (under ``RULE_TACTICAL_REALISM``) and flash blindness recovery (``_blind_vision_range``);
     - ``0.45x`` spotting range when ego holds a stationary non-firing prone silhouette (bit 6)
       and ``base_vr < DEFAULT_VISION_RANGE``, enemy is blinded, or enemy is inside smoke under
       ``RULE_TACTICAL_REALISM``;
@@ -1393,10 +1442,16 @@ def _enemy_has_los_to_ego(
         viewer_in_smoke = bool(en_in_smoke)
     blind_n = int(en_blind_ticks)
     eff_vr = float(base_vr)
-    if realism_on and viewer_in_smoke:
-        smk_cap = _SMOKE_CQB_VIS_RANGE if eff_smoke_cqb else _SMOKE_INTERIOR_VIS_RANGE
-        if eff_vr > smk_cap:
-            eff_vr = smk_cap
+    if realism_on:
+        excess = max(
+            0.0,
+            min(1.0, (float(en_turn_bloom) - _SLEW_BLUR_START_RAD) / _SLEW_BLUR_SPAN_RAD),
+        )
+        eff_vr *= 1.0 - _SLEW_BLUR_MAX_CUT * excess
+        if viewer_in_smoke:
+            smk_cap = _SMOKE_CQB_VIS_RANGE if eff_smoke_cqb else _SMOKE_INTERIOR_VIS_RANGE
+            if eff_vr > smk_cap:
+                eff_vr = smk_cap
     if blind_n > 0:
         b_vr = _blind_vision_range(float(blind_n), float(base_vr), eff_rf)
         if eff_vr > b_vr:
@@ -10296,6 +10351,7 @@ def _run_spatial_rollout(
         blue_sl = slice(0, n_ep)
         red_sl = slice(n_ep, 2 * n_ep)
         has_posture_api = hasattr(env, "get_agent_posture")
+        env_smoke_active_v, env_turn_bloom_v = _env_los_truth_views(env, n_total, n_act)
 
         def _extract_tracked_view(arr: np.ndarray) -> np.ndarray:
             """Extract (n_total, n_tracked, ...) view matching tracked agent slots."""
@@ -10562,6 +10618,11 @@ def _run_spatial_rollout(
                     is_realism_e = bool(rf_e & RULE_TACTICAL_REALISM)
                     smoke_cqb_e = bool(rf_e & int(RULE_SMOKE_CQB_LOS))
                     solid_e = solid_g_all[e_i] if (solid_g_all is not None) else None
+                    env_smoke_xyr = (
+                        _read_active_env_smokes(env, env_smoke_active_v, e_i)
+                        if (need_occ_now and vis_los_prob_np is not None)
+                        else []
+                    )
 
                     for a_i in range(ts):
                         if not bool(pre_alive_tr[e_i, a_i]):
@@ -10743,9 +10804,14 @@ def _run_spatial_rollout(
                                     en_posture=en_p,
                                     en_vault=en_vault,
                                     base_vr=base_vr,
-                                    smoke_xyr=smoke_xyr,
+                                    smoke_xyr=env_smoke_xyr,
                                     smoke_cqb_los=smoke_cqb_e,
                                     en_blind_ticks=int(round(float(pre_so_all[e_i, en_idx, 40]) * 40.0)),
+                                    en_turn_bloom=(
+                                        float(env_turn_bloom_v[e_i, en_idx])
+                                        if env_turn_bloom_v is not None
+                                        else 0.0
+                                    ),
                                     en_x=ex_w,
                                     en_y=ey_w,
                                     rule_flags=rf_e,
@@ -11656,6 +11722,7 @@ def eval_memory_wipe(
 
             tiles_all = np.stack([env.get_map_tiles(e) for e in range(n_total)], axis=0)
             has_posture_api = hasattr(env, "get_agent_posture")
+            env_smoke_active_v, env_turn_bloom_v = _env_los_truth_views(env, n_total, n_act)
 
             occ_grid_g = int(getattr(agent, "spatial_wm_grid", 16)) if has_swm else 16
             occ_n_cells = occ_grid_g * occ_grid_g
@@ -11877,6 +11944,11 @@ def eval_memory_wipe(
                         rf_e = int(specs[e_i].rule_flags)
                         smoke_cqb_e = bool(rf_e & int(RULE_SMOKE_CQB_LOS))
                         solid_e = solid_g_all[e_i]
+                        env_smoke_xyr = (
+                            _read_active_env_smokes(env, env_smoke_active_v, e_i)
+                            if (not do_wipe and vis_pz_np is not None)
+                            else []
+                        )
 
                         for a_i in range(ts):
                             if not bool(pre_alive_tr[e_i, a_i]):
@@ -11949,9 +12021,14 @@ def eval_memory_wipe(
                                         en_posture=en_p,
                                         en_vault=en_vault,
                                         base_vr=base_vr,
-                                        smoke_xyr=smoke_xyr,
+                                        smoke_xyr=env_smoke_xyr,
                                         smoke_cqb_los=smoke_cqb_e,
                                         en_blind_ticks=int(round(float(pre_so_all[e_i, en_idx, 40]) * 40.0)),
+                                        en_turn_bloom=(
+                                            float(env_turn_bloom_v[e_i, en_idx])
+                                            if env_turn_bloom_v is not None
+                                            else 0.0
+                                        ),
                                         en_x=ex_w,
                                         en_y=ey_w,
                                         rule_flags=rf_e,
