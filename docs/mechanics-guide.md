@@ -186,7 +186,7 @@ Every `TS_RULE_*` bit in `sim/tactiswarm_core.h`. **Default** says what a match 
 | `15` | `TS_RULE_LIVE_SWEPT_NAV` | ON | `nav_obs` clearance uses the swept `0.65 m` body and doors the agent can see. |
 | `16` | `TS_RULE_SHOTGUN_SHELL_RELOAD` | Opt-in | Pump shotgun reloads shell by shell and firing interrupts it (section 4). |
 | `17` | `TS_RULE_LEGACY_DEFUSE` | Opt-out | Restores the old `12 s` fuse and uncapped `3 s` defuse (section 1). |
-| `18` | `TS_RULE_SMOOTH_NAV` | ON | Distance fields treat `LOW_COVER` as blocking with corner-safe gradients, and collisions slide along corners; together with `TS_RULE_LIVE_SWEPT_NAV`, the `nav_obs` clearance also counts allies' bodies. |
+| `18` | `TS_RULE_SMOOTH_NAV` | ON | Distance fields treat `LOW_COVER` as blocking, block 1-tile corridors and staggered 1-tile corner pinches (`< 1.30 m`), and use corner-safe gradients, while collisions slide along corners; together with `TS_RULE_LIVE_SWEPT_NAV`, the `nav_obs` clearance also counts allies' bodies. |
 | `19` | `TS_RULE_FINE_AIM` | ON | Adds 4 fine aim bins `{-2.0°, -0.5°, +0.5°, +2.0°}` (section 5). |
 | `20` | `TS_RULE_HUMAN_CONT_AIM` | Opt-in | A Human Drop-In seat aims in `0.5°` steps (codes `64..244`). |
 | `21` | `TS_RULE_SMOKE_CQB_LOS` | ON | Optical-depth smoke line of sight and a tactile bump cue (section 4). |

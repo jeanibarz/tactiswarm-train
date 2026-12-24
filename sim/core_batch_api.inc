@@ -1018,6 +1018,7 @@ static void compute_single_site_bfs_with_q(
             int nidx = ny * TS_MAP_W + nx;
             if (out_dist[nidx] != TS_BFS_UNREACHABLE) continue;
             if (tile_blocks_bfs_doors_open(tiles[nidx])) continue;
+            if (smooth_nav && bfs_edge_pinched_idx(tiles, cur, nidx, nx - cx)) continue;
             out_dist[nidx] = nd;
             bfs_q[qt++] = (uint16_t)nidx;
         }

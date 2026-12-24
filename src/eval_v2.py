@@ -1360,19 +1360,56 @@ def _enemy_has_los_to_ego(
     base_vr: float,
     smoke_xyr: Sequence[tuple[float, float, float]],
     smoke_cqb_los: bool = False,
+    en_blind_ticks: int = 0,
+    en_in_smoke: bool | None = None,
+    en_x: float | None = None,
+    en_y: float | None = None,
+    rule_flags: int = 0,
 ) -> bool:
     """Return True iff an enemy has unobstructed 3D LOS to ego within spotting range (ignoring FOV).
 
     Mirrors ``can_see_agent_fast(env, enemy, ego)`` without the FOV-cone check:
-    - ``0.45x`` spotting range when ego holds a stationary non-firing prone silhouette (bit 6);
+    - effective enemy vision range clamped by inside-smoke fog (under ``RULE_TACTICAL_REALISM``)
+      and flash blindness recovery (``_blind_vision_range``);
+    - ``0.45x`` spotting range when ego holds a stationary non-firing prone silhouette (bit 6)
+      and ``base_vr < DEFAULT_VISION_RANGE``, enemy is blinded, or enemy is inside smoke under
+      ``RULE_TACTICAL_REALISM``;
     - vertical ``LOW_COVER`` (0.90 m) occlusion from enemy eye height to ego target sight height,
       lifting ego to 1.05 m while ``prone_revealed`` (bit 5);
     - ``SMOKE_CQB_LOS`` (> 2.20 m chord) vs legacy binary smoke occlusion.
     """
+    eff_rf = int(rule_flags)
+    eff_smoke_cqb = bool(smoke_cqb_los or ((eff_rf & int(RULE_SMOKE_CQB_LOS)) != 0))
+    realism_on = (eff_rf & int(RULE_TACTICAL_REALISM)) != 0
+    if not realism_on:
+        viewer_in_smoke = False
+    elif en_in_smoke is None:
+        pt_x = en_eye_x if en_x is None else en_x
+        pt_y = en_eye_y if en_y is None else en_y
+        viewer_in_smoke = bool(smoke_xyr) and any(
+            (pt_x - sx) ** 2 + (pt_y - sy) ** 2 <= sr * sr for sx, sy, sr in smoke_xyr
+        )
+    else:
+        viewer_in_smoke = bool(en_in_smoke)
+    blind_n = int(en_blind_ticks)
+    eff_vr = float(base_vr)
+    if realism_on and viewer_in_smoke:
+        smk_cap = _SMOKE_CQB_VIS_RANGE if eff_smoke_cqb else _SMOKE_INTERIOR_VIS_RANGE
+        if eff_vr > smk_cap:
+            eff_vr = smk_cap
+    if blind_n > 0:
+        b_vr = _blind_vision_range(float(blind_n), float(base_vr), eff_rf)
+        if eff_vr > b_vr:
+            eff_vr = b_vr
+    cap_prone = (
+        base_vr < DEFAULT_VISION_RANGE
+        or blind_n > 0
+        or (realism_on and viewer_in_smoke)
+    )
     spot_vr = (
-        base_vr * _PRONE_CONCEAL_RANGE_MULT
-        if base_vr < DEFAULT_VISION_RANGE and _is_prone_concealed_posture(ego_posture)
-        else base_vr
+        eff_vr * _PRONE_CONCEAL_RANGE_MULT
+        if cap_prone and _is_prone_concealed_posture(ego_posture)
+        else eff_vr
     )
     d_en = math.hypot(ego_eye_x - en_eye_x, ego_eye_y - en_eye_y)
     if d_en > spot_vr:
@@ -1390,7 +1427,7 @@ def _enemy_has_los_to_ego(
         ego_eye_y,
         z_ego,
         smoke_xyr,
-        smoke_cqb_los=smoke_cqb_los,
+        smoke_cqb_los=eff_smoke_cqb,
     )
 
 
@@ -10708,6 +10745,10 @@ def _run_spatial_rollout(
                                     base_vr=base_vr,
                                     smoke_xyr=smoke_xyr,
                                     smoke_cqb_los=smoke_cqb_e,
+                                    en_blind_ticks=int(round(float(pre_so_all[e_i, en_idx, 40]) * 40.0)),
+                                    en_x=ex_w,
+                                    en_y=ey_w,
+                                    rule_flags=rf_e,
                                 ):
                                     in_los_gt = True
                                     break
@@ -11910,6 +11951,10 @@ def eval_memory_wipe(
                                         base_vr=base_vr,
                                         smoke_xyr=smoke_xyr,
                                         smoke_cqb_los=smoke_cqb_e,
+                                        en_blind_ticks=int(round(float(pre_so_all[e_i, en_idx, 40]) * 40.0)),
+                                        en_x=ex_w,
+                                        en_y=ey_w,
+                                        rule_flags=rf_e,
                                     ):
                                         in_los_gt = True
                                         break

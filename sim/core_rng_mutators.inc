@@ -75,6 +75,27 @@ TS_HD static inline int tile_blocks_bfs_doors_open(uint8_t t) {
     return (t == TS_TILE_WALL || t == TS_TILE_THIN_COVER || t == TS_TILE_LOW_COVER);
 }
 
+/* Clearance-aware cardinal edge test for TS_AGENT_RADIUS = 0.65m (diameter 1.30m > 1.0m tile).
+ * Blocks both 1-tile-wide corridors and staggered 1-tile corner pinches (e.g. diagonal walls
+ * separated by a 1.0m offset gap). Callers must guarantee both idx and nidx are strictly interior
+ * (1 <= x, y <= dim - 2 <= TS_MAP_W - 2) so +/-1 and +/-TS_MAP_W stay in bounds. Symmetric. */
+TS_HD static inline int bfs_edge_pinched_idx(
+    const uint8_t *tiles, int idx, int nidx, int dx
+) {
+    if (dx != 0) {
+        int blk_n = tile_blocks_bfs_doors_open(tiles[idx - TS_MAP_W]) ||
+                    tile_blocks_bfs_doors_open(tiles[nidx - TS_MAP_W]);
+        int blk_s = tile_blocks_bfs_doors_open(tiles[idx + TS_MAP_W]) ||
+                    tile_blocks_bfs_doors_open(tiles[nidx + TS_MAP_W]);
+        return blk_n && blk_s;
+    }
+    int blk_w = tile_blocks_bfs_doors_open(tiles[idx - 1]) ||
+                tile_blocks_bfs_doors_open(tiles[nidx - 1]);
+    int blk_e = tile_blocks_bfs_doors_open(tiles[idx + 1]) ||
+                tile_blocks_bfs_doors_open(tiles[nidx + 1]);
+    return blk_w && blk_e;
+}
+
 /* ============================================================================
  * Mutator Defaults & Presets
  * ============================================================================ */

@@ -439,7 +439,7 @@ void ts_batch_compute_rollout_extras(
                     }
                 }
                 float gx_a = 0.0f, gy_a = 0.0f;
-                compute_bfs_descent_grad(a, bfs_a, da, smooth_nav, &gx_a, &gy_a);
+                compute_bfs_descent_grad(a, bfs_a, da, st, smooth_nav, &gx_a, &gy_a);
                 nav[16] = da_n;
                 nav[17] = gx_a;
                 nav[18] = gy_a;
@@ -447,7 +447,7 @@ void ts_batch_compute_rollout_extras(
                 nav[20] = -gx_a * sa + gy_a * ca;
 
                 float gx_b = 0.0f, gy_b = 0.0f;
-                compute_bfs_descent_grad(a, bfs_b, db, smooth_nav, &gx_b, &gy_b);
+                compute_bfs_descent_grad(a, bfs_b, db, st, smooth_nav, &gx_b, &gy_b);
                 nav[21] = db_n;
                 nav[22] = gx_b;
                 nav[23] = gy_b;
@@ -691,6 +691,7 @@ static uint8_t compute_single_region_bfs_with_q(
             int nidx = ny * TS_MAP_W + nx;
             if (out_dist[nidx] != TS_BFS_UNREACHABLE) continue;
             if (tile_blocks_bfs_doors_open(tiles[nidx])) continue;
+            if (smooth_nav && bfs_edge_pinched_idx(tiles, cur, nidx, nx - cx)) continue;
             out_dist[nidx] = nd;
             bfs_q[qt++] = (uint16_t)nidx;
         }

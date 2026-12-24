@@ -363,7 +363,8 @@ TS_HD static inline uint32_t compute_honest_ally_nav_mask(
 }
 
 TS_HD static void compute_bfs_descent_grad(
-    const TSAgent *a, const uint8_t *bfs_map, uint8_t d_self, int smooth_nav, float *out_gx, float *out_gy
+    const TSAgent *a, const uint8_t *bfs_map, uint8_t d_self,
+    const uint8_t *bfs_tiles, int smooth_nav, float *out_gx, float *out_gy
 ) {
     *out_gx = 0.0f;
     *out_gy = 0.0f;
@@ -377,6 +378,11 @@ TS_HD static void compute_bfs_descent_grad(
         ty = (int)floorf(a->vault_end_y);
         if ((unsigned)tx >= TS_MAP_W || (unsigned)ty >= TS_MAP_H) return;
     }
+
+    const int cur_idx = ty * TS_MAP_W + tx;
+    const int cur_interior = (tx >= 1 && tx < TS_MAP_W - 1 && ty >= 1 && ty < TS_MAP_H - 1);
+    const int check_pinch = (smooth_nav && bfs_tiles != NULL && cur_interior &&
+                             !tile_blocks_bfs_doors_open(bfs_tiles[cur_idx]));
 
     TS_LOCAL_CONST int k_dx[8] = { 1, -1, 0, 0,  1,  1, -1, -1 };
     TS_LOCAL_CONST int k_dy[8] = { 0,  0, 1, -1, 1, -1,  1, -1 };
@@ -396,7 +402,22 @@ TS_HD static void compute_bfs_descent_grad(
              bfs_map[ny * TS_MAP_W + tx] == TS_BFS_UNREACHABLE)) {
             continue;
         }
-        uint8_t nd = bfs_map[ny * TS_MAP_W + nx];
+        int nidx = ny * TS_MAP_W + nx;
+        if (check_pinch && nx >= 1 && nx < TS_MAP_W - 1 && ny >= 1 && ny < TS_MAP_H - 1) {
+            if (k < 4) {
+                if (bfs_edge_pinched_idx(bfs_tiles, cur_idx, nidx, k_dx[k])) continue;
+            } else {
+                int fx_idx = ty * TS_MAP_W + nx;
+                int fy_idx = ny * TS_MAP_W + tx;
+                if (bfs_edge_pinched_idx(bfs_tiles, cur_idx, fx_idx, k_dx[k]) ||
+                    bfs_edge_pinched_idx(bfs_tiles, cur_idx, fy_idx, 0) ||
+                    bfs_edge_pinched_idx(bfs_tiles, fx_idx, nidx, 0) ||
+                    bfs_edge_pinched_idx(bfs_tiles, fy_idx, nidx, k_dx[k])) {
+                    continue;
+                }
+            }
+        }
+        uint8_t nd = bfs_map[nidx];
         if (nd < d_self) {
             float gain = (float)(d_self - nd) * k_inv[k];
             gx += (float)k_dx[k] * gain;

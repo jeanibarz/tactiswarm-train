@@ -1079,10 +1079,10 @@ __device__ static void compute_single_site_bfs_block(
             int y = idx >> 7;
             if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
             if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-            if (s_dist[idx + 1] == cur_d ||
-                s_dist[idx - 1] == cur_d ||
-                s_dist[idx + TS_MAP_W] == cur_d ||
-                s_dist[idx - TS_MAP_W] == cur_d) {
+            if ((s_dist[idx + 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
+                (s_dist[idx - 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
+                (s_dist[idx + TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
+                (s_dist[idx - TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
                 s_dist[idx] = nxt_d;
                 local_changed = 1;
             }
@@ -1116,10 +1116,10 @@ __device__ static void compute_single_site_bfs_block(
                     int y = idx >> 7;
                     if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
                     if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                    if (s_dist[idx + 1] == 254u ||
-                        s_dist[idx - 1] == 254u ||
-                        s_dist[idx + TS_MAP_W] == 254u ||
-                        s_dist[idx - TS_MAP_W] == 254u) {
+                    if ((s_dist[idx + 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
+                        (s_dist[idx - 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
+                        (s_dist[idx + TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
+                        (s_dist[idx - TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
                         mark_mask[w] |= (1u << bit);
                     }
                 }
@@ -1408,7 +1408,7 @@ __global__ void k_batch_compute_rollout_extras(
 
                 float *nav = &env_nav[(size_t)i * TS_NAV_OBS_DIM];
                 float gx_a = 0.0f, gy_a = 0.0f;
-                compute_bfs_descent_grad(a, bfs_a, da, smooth_nav, &gx_a, &gy_a);
+                compute_bfs_descent_grad(a, bfs_a, da, s_st, smooth_nav, &gx_a, &gy_a);
                 nav[16] = da_n;
                 nav[17] = gx_a;
                 nav[18] = gy_a;
@@ -1416,7 +1416,7 @@ __global__ void k_batch_compute_rollout_extras(
                 nav[20] = -gx_a * sa + gy_a * ca;
 
                 float gx_b = 0.0f, gy_b = 0.0f;
-                compute_bfs_descent_grad(a, bfs_b, db, smooth_nav, &gx_b, &gy_b);
+                compute_bfs_descent_grad(a, bfs_b, db, s_st, smooth_nav, &gx_b, &gy_b);
                 nav[21] = db_n;
                 nav[22] = gx_b;
                 nav[23] = gy_b;
@@ -1890,10 +1890,10 @@ __global__ void k_batch_compute_region_bfs(
                 int y = idx >> 7;
                 if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
                 if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                if (s_dist[idx + 1] == cur_d ||
-                    s_dist[idx - 1] == cur_d ||
-                    s_dist[idx + TS_MAP_W] == cur_d ||
-                    s_dist[idx - TS_MAP_W] == cur_d) {
+                if ((s_dist[idx + 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
+                    (s_dist[idx - 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
+                    (s_dist[idx + TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
+                    (s_dist[idx - TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
                     s_dist[idx] = nxt_d;
                     local_changed = 1;
                 }
@@ -1925,10 +1925,10 @@ __global__ void k_batch_compute_region_bfs(
                         int y = idx >> 7;
                         if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
                         if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                        if (s_dist[idx + 1] == 254u ||
-                            s_dist[idx - 1] == 254u ||
-                            s_dist[idx + TS_MAP_W] == 254u ||
-                            s_dist[idx - TS_MAP_W] == 254u) {
+                        if ((s_dist[idx + 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
+                            (s_dist[idx - 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
+                            (s_dist[idx + TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
+                            (s_dist[idx - TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
                             mark_mask[w] |= (1u << bit);
                         }
                     }
