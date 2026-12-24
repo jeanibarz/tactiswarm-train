@@ -3224,6 +3224,7 @@ def run_fine_aim_alignment(
     rollout_chunk_len: int = 32,
     minibatch_size: int = 2048,
     rule_flags_or: int = 0,
+    rule_flags_clear: int = 0,
 ) -> dict[str, Any]:
     """Optional pre-PPO surgical Stage-0 fine-aim alignment (RFC #128 Slice C1b).
 
@@ -3356,10 +3357,11 @@ def run_fine_aim_alignment(
         )
 
     try:
+        eff_align_rf = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
         opp_bot = make_bot(
             "tactical",
             seed=int(seed) + 4129,
-            ammo_cqb=bool(int(rule_flags_or) & int(RULE_AMMO_CQB)),
+            ammo_cqb=bool(eff_align_rf & int(RULE_AMMO_CQB)),
         )
         opp_bot.reset(n_envs=n_e, team_size=ts)
         obs = env.reset()
@@ -4573,7 +4575,7 @@ class _CompiledEvalRunner:
         team_size: int,
         device: torch.device,
         use_amp: bool,
-        compile_mode: str = "reduce-overhead",
+        compile_mode: str = "default",
     ) -> None:
         self.agent = agent
         self.n_eval_envs = int(n_eval_envs)
@@ -5675,7 +5677,8 @@ def compute_callout_bc_loss(
         callout_bc_tgt.long().reshape(-1),
         reduction="none",
     ).reshape(alive_f.shape)
-    return (ce * active_f).sum() / alive_denom
+    active_denom = active_f.sum().clamp_min(1.0)
+    return (ce * active_f).sum() / active_denom
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -5970,9 +5973,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--compile-mode",
         type=str,
-        default="reduce-overhead",
+        default="default",
         choices=("reduce-overhead", "default"),
-        help="torch.compile mode for compiled rollout/PPO kernels",
+        help="torch.compile mode for compiled rollout/PPO kernels (default: 'default' avoids CUDAGraph overhead across dynamic rollout/PFSP graphs)",
     )
     p.add_argument(
         "--phase-timing",
@@ -6456,8 +6459,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--critic-version",
         type=int,
         choices=[1, 2, 3],
-        default=2,
-        help="CTDECritic architecture version (1=legacy v1, 2=v2 with self_obs/z_social/alive_now, 3=v3 with v2 + static corridor map features)",
+        default=None,
+        help="CTDECritic architecture version (1=legacy v1, 2=v2 with self_obs/z_social/alive_now, 3=v3 with v2 + static corridor map features; default: inherit loaded critic on --resume, else 2)",
     )
     p.add_argument(
         "--armed-relative-nav",
@@ -8203,9 +8206,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if retake_max_deficit is not None and retake_max_deficit < 0:
             raise ValueError(f"--retake-max-deficit must be >= 0 or None, got {retake_max_deficit}")
         retake_stratify_sites = bool(getattr(args, "retake_stratify_sites", False))
-        target_critic_version = int(getattr(args, "critic_version", 2))
+        raw_critic_version = getattr(args, "critic_version", None)
+        critic_version_explicit = raw_critic_version is not None
+        target_critic_version = int(raw_critic_version) if critic_version_explicit else 2
         target_armed_geo_agg = bool(getattr(args, "critic_armed_geo_agg", False))
-        if target_armed_geo_agg and target_critic_version != 3:
+        if target_armed_geo_agg and target_critic_version != 3 and (critic_version_explicit or not args.resume):
             raise ValueError("--critic-armed-geo-agg requires --critic-version 3")
         target_use_value_norm = (
             (target_critic_version >= 2)
@@ -8525,6 +8530,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             use_critic_macro_active, target_critic_macro_dim = _compute_critic_macro_dim(agent)
             loaded_critic = ckpt["critic"]
             loaded_cv = int(getattr(loaded_critic, "critic_version", 1)) if loaded_critic is not None else None
+            if not critic_version_explicit and loaded_cv is not None:
+                target_critic_version = loaded_cv
+                target_use_value_norm = (
+                    (target_critic_version >= 2)
+                    if getattr(args, "value_norm", None) is None
+                    else bool(args.value_norm)
+                )
+            if target_armed_geo_agg and target_critic_version != 3:
+                raise ValueError("--critic-armed-geo-agg requires --critic-version 3")
             loaded_vn = bool(getattr(loaded_critic, "use_value_norm", False)) if loaded_critic is not None else None
             loaded_c_so = (
                 int(getattr(loaded_critic, "self_obs_dim", SELF_OBS_DIM))
@@ -9223,6 +9237,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"rx_coef={radio_rx_coef:.2f} rx_bias_reg={radio_rx_bias_reg_coef:.2f} "
                 f"ally_drop={radio_ally_dropout_prob:.2f}(warmup={radio_ally_dropout_warmup_frac:.2f})"
             )
+            if bool(int(resolved_rule_flags) & int(RULE_TEAM_COMMS)) and (
+                radio_rx_coef > 0.0 or radio_ally_dropout_prob > 0.0
+            ):
+                print(
+                    "[VQ-Radio] WARNING: TS_RULE_TEAM_COMMS is active (VQ-Radio is muted by "
+                    "gate_vq_radio_by_team_comms); consider passing --radio-rx-coef 0.0 "
+                    "--radio-ally-dropout-prob 0.0 to avoid ghost RX aux losses and blind ally dropout "
+                    "(hard gating tracked in #889)."
+                )
 
         # Phase 3 Slice 3A: Pre-RL TacticalBot BC+DAgger warmstart & BC-aware hparam resolution
         bc_warmstart_steps = max(0, int(getattr(args, "bc_warmstart_steps", 0) or 0))
@@ -9483,6 +9506,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["critic_macro_dim_resolved"] = int(critic_macro_dim_active)
         save_config["realism_rules_resolved"] = bool(realism_rules_active)
         save_config["rule_flags_or_resolved"] = int(rule_flags_or)
+        save_config["resolved_rule_flags"] = int(resolved_rule_flags)
         if base_rule_flags_clear:
             save_config["rule_flags_clear_resolved"] = int(base_rule_flags_clear)
         save_config["he_grenades"] = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
@@ -9735,6 +9759,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 device=device,
                 seed=args.seed,
                 rule_flags_or=base_rule_flags,
+                rule_flags_clear=base_rule_flags_clear,
             )
             print(
                 f"[FineAimAlign] steps={fine_aim_align_summary['fine_aim_align_steps']:,} "
@@ -10178,6 +10203,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if fine_aim_params:
             idx_fine_aim_gn = len(clip_groups)
             clip_groups.append(fine_aim_params)
+        if callout_params:
+            clip_groups.append(callout_params)
         if jepa_params:
             idx_jepa_gn = len(clip_groups)
             clip_groups.append(jepa_params)
@@ -10424,9 +10451,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
         compile_arg = getattr(args, "compile", None)
         use_compile = bool(device.type == "cuda") if compile_arg is None else bool(compile_arg and device.type == "cuda")
-        compile_mode = str(getattr(args, "compile_mode", "reduce-overhead"))
+        compile_mode = str(getattr(args, "compile_mode", "default"))
         compile_active = bool(use_compile and not use_compile_blocked)
         save_config["compile_active"] = compile_active
+        save_config["compile_mode_resolved"] = compile_mode
 
         # GPU-resident rollout buffers (T+1 on self/tok/tmask for zero-cat GPU shaping & bootstrap).
         t_len = int(args.rollout_len)
@@ -11672,6 +11700,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if uniform_mb
             else "default"
         )
+        save_config["ppo_compile_mode_resolved"] = ppo_compile_mode
 
         # Preallocated 0-D GPU schedule tensors so Dynamo never recompiles across updates.
         pg_scale_t = torch.zeros((), dtype=torch.float32, device=device)
