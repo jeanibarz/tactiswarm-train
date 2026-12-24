@@ -324,14 +324,22 @@ _FM05 = np.float32(-0.5)
 _FM1 = np.float32(-1.0)
 _HE_SOUND_ATTR14_MIN = np.float32(5.25)        # TS_SOUND_HE_WARN (5.5) & TS_SOUND_HE_BLAST (6.0)
 _HE_WARN_ATTR14_MAX = np.float32(5.75)         # TS_SOUND_HE_WARN (5.5) upper bound
-_RAY_SCALE_FROM_26 = float(26.0 / float(DEFAULT_VISION_RANGE))
-_HE_MIN_WALL_CLEAR_NORM = np.float32(float(HE_MIN_WALL_CLEAR_M) / float(DEFAULT_VISION_RANGE))
+_DEFAULT_VR_F = float(DEFAULT_VISION_RANGE)
+_RAY_SCALE_FROM_26 = float(26.0 / _DEFAULT_VR_F)
+_HE_MIN_WALL_CLEAR_NORM = np.float32(float(HE_MIN_WALL_CLEAR_M) / _DEFAULT_VR_F)
 _DOOR_AHEAD_NORM = np.float32(0.16 * _RAY_SCALE_FROM_26)
 _SHORT_OBS_NORM = np.float32(0.12 * _RAY_SCALE_FROM_26)
 _WALL_IN_FACE_NORM = np.float32(0.11 * _RAY_SCALE_FROM_26)
 _RAY_CLEAR_DIFF_THRESH = np.float32(0.03 * _RAY_SCALE_FROM_26)
 _AVOID_DIST_DEFAULT = float(0.24 * _RAY_SCALE_FROM_26)
 _AVOID_DIST_NAV = float(0.09 * _RAY_SCALE_FROM_26)
+
+
+def _effective_vision_range(vision_range: float = DEFAULT_VISION_RANGE) -> float:
+    """Clamp vision range to match C99 ``fmaxf(1.0f, env->spec.vision_range)``."""
+    return max(1.0, float(vision_range))
+
+
 _HE_SCOUT_RAY_SCALE = np.float32(23.0 / np.deg2rad(120.0))
 _F001 = np.float32(0.01)
 _F002 = np.float32(0.02)
@@ -1659,6 +1667,7 @@ def _scout_utility_mask(
     no_nearby_smoke: np.ndarray | None = None,
     allow_emergency_smoke: bool = True,
     block_smoke_while_channeling: bool = False,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> np.ndarray:
     """Unified Scout utility helper keyed strictly on ``OBS_UTIL_TYPE`` (``so[46]``).
 
@@ -1825,6 +1834,12 @@ def _scout_utility_mask(
         return em_smoke
 
     # Wall clearance along post_aim_rad >= 5.0m (prevents ricochet back into thrower's face)
+    eff_vr = _effective_vision_range(vision_range)
+    he_min_wall_clear = (
+        _HE_MIN_WALL_CLEAR_NORM
+        if eff_vr == _DEFAULT_VR_F
+        else np.float32(float(HE_MIN_WALL_CLEAR_M) / eff_vr)
+    )
     d_aim = _wrap_angle(post_aim_rad - aim_rad)
     r_pos = np.float32(11.5) + d_aim * _HE_SCOUT_RAY_SCALE
     r_lo = np.clip(np.floor(r_pos).astype(np.intp), 0, NUM_RAYS - 2)
@@ -1833,8 +1848,8 @@ def _scout_utility_mask(
     ht_lo = np.take_along_axis(ray_obs[..., 1], r_lo[..., None], axis=-1)[..., 0]
     d_hi = np.take_along_axis(ray_obs[..., 0], r_hi[..., None], axis=-1)[..., 0]
     ht_hi = np.take_along_axis(ray_obs[..., 1], r_hi[..., None], axis=-1)[..., 0]
-    wall_blocked = ((ht_lo < _F055) & (d_lo < _HE_MIN_WALL_CLEAR_NORM)) | (
-        (ht_hi < _F055) & (d_hi < _HE_MIN_WALL_CLEAR_NORM)
+    wall_blocked = ((ht_lo < _F055) & (d_lo < he_min_wall_clear)) | (
+        (ht_hi < _F055) & (d_hi < he_min_wall_clear)
     )
     want_he = want_he & (~wall_blocked)
     return em_smoke | want_he
@@ -2162,6 +2177,8 @@ def _breacher_door_breach_mask(
     ray_obs: np.ndarray,
     tok_idx: _TokenIndex,
     extra_stalled: np.ndarray,
+    *,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> np.ndarray:
     """Return ``[N, T]`` bool mask where Shotgun Breachers blast wooden doors blocking their path."""
     if enemy_vis.all_found or not has_shotgun.any():
@@ -2177,17 +2194,25 @@ def _breacher_door_breach_mask(
     )
     if not cand.any():
         return cand
+    eff_vr = _effective_vision_range(vision_range)
+    if eff_vr == _DEFAULT_VR_F:
+        door_ahead_norm = _DOOR_AHEAD_NORM
+        short_obs_norm = _SHORT_OBS_NORM
+    else:
+        ray_scale = float(26.0 / eff_vr)
+        door_ahead_norm = np.float32(0.16 * ray_scale)
+        short_obs_norm = np.float32(0.12 * ray_scale)
     center_d = ray_obs[..., _HALF_RAYS - 2 : _HALF_RAYS + 2, 0]
     center_ht = ray_obs[..., _HALF_RAYS - 2 : _HALF_RAYS + 2, 1]
-    # Door / thin destructible obstacle directly ahead (~4.2m):
-    # in tactiswarm_core.c, DOOR rays stop short (d < 0.16) with hit_type 0.0 (or 0.3..0.5),
+    # Door / thin destructible obstacle directly ahead (~4.16m):
+    # in tactiswarm_core.c, DOOR rays stop short (d < 0.16 * 26 / vision_range) with hit_type 0.0 (or 0.3..0.5),
     # whereas open space has d == 1.0 and solid WALL has hit_type == 0.2.
     door_ahead = (
-        (center_d < _DOOR_AHEAD_NORM)
+        (center_d < door_ahead_norm)
         & ((center_ht < _F005) | ((center_ht > _F025) & (center_ht < _F055)))
     ).any(axis=-1)
     if extra_stalled.any():
-        short_obstacle = extra_stalled & ((center_ht < _F055) & (center_d < _SHORT_OBS_NORM)).any(axis=-1)
+        short_obstacle = extra_stalled & ((center_ht < _F055) & (center_d < short_obs_norm)).any(axis=-1)
         want_breach = cand & (door_ahead | short_obstacle)
     else:
         want_breach = cand & door_ahead
@@ -2545,6 +2570,8 @@ def _smoker_suppressive_burst_mask(
     ray_obs: np.ndarray,
     tok_idx: _TokenIndex,
     post_aim_err: np.ndarray,
+    *,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> np.ndarray:
     """Return ``[N, T]`` bool mask where Carbine Smokers lay suppressive bursts on recent memory."""
     if not enemy_mem.any_found or enemy_vis.all_found:
@@ -2562,10 +2589,16 @@ def _smoker_suppressive_burst_mask(
     )
     if not recent_mem.any():
         return recent_mem
-    # Do not shoot point-blank into an adjacent solid wall/cover (< ~2.8m straight ahead)
+    # Do not shoot point-blank into an adjacent solid wall/cover (< ~2.86m straight ahead)
+    eff_vr = _effective_vision_range(vision_range)
+    wall_in_face_norm = (
+        _WALL_IN_FACE_NORM
+        if eff_vr == _DEFAULT_VR_F
+        else np.float32(0.11 * float(26.0 / eff_vr))
+    )
     center_d = ray_obs[..., _HALF_RAYS - 2 : _HALF_RAYS + 2, 0]
     center_ht = ray_obs[..., _HALF_RAYS - 2 : _HALF_RAYS + 2, 1]
-    wall_in_face = ((center_ht < _F055) & (center_d < _WALL_IN_FACE_NORM)).any(axis=-1)
+    wall_in_face = ((center_ht < _F055) & (center_d < wall_in_face_norm)).any(axis=-1)
     ally_blocking_mem = tok_idx.ally_in_line_of_fire(recent_mem, enemy_mem.dist)
     return recent_mem & (~wall_in_face) & (~ally_blocking_mem) & (np.abs(post_aim_err) <= _DEG_10)
 
@@ -2582,9 +2615,10 @@ def _reactive_wall_avoidance(
     slide_bias: np.ndarray | None = None,
     extra_stalled: np.ndarray | None = None,
     nav_obs: np.ndarray | None = None,
-    avoid_dist: float = _AVOID_DIST_DEFAULT,
+    avoid_dist: float | None = None,
     repulse_gain: float = 2.8,
     slide_gain: float = 1.45,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Smooth 24-ray (+ optional 360-deg 8-dir ``nav_obs``) reactive obstacle-avoidance & corner-sliding field.
 
@@ -2628,26 +2662,38 @@ def _reactive_wall_avoidance(
         steer_y = np.where(stalled, gy + gx * turn_sign * _F1_35, gy)
         return steer_x, steer_y
 
+    eff_vr = _effective_vision_range(vision_range)
+    if eff_vr == _DEFAULT_VR_F:
+        avoid_dist_default = _AVOID_DIST_DEFAULT
+        avoid_dist_nav = _AVOID_DIST_NAV
+        clear_diff_thresh = _RAY_CLEAR_DIFF_THRESH
+    else:
+        ray_scale = float(26.0 / eff_vr)
+        avoid_dist_default = float(0.24 * ray_scale)
+        avoid_dist_nav = float(0.09 * ray_scale)
+        clear_diff_thresh = np.float32(0.03 * ray_scale)
+    eff_avoid_dist = avoid_dist_default if avoid_dist is None else float(avoid_dist)
+
     steer_x = gx
     steer_y = gy
     if nav_obs is not None:
         # When 360-deg swept-disk nav_obs + C99 geodesic BFS are active, tighten the
-        # forward 24-ray repulsion radius (2.16m vs 5.76m) so tight indoor corridors
+        # forward 24-ray repulsion radius (2.34m vs 6.24m) so tight indoor corridors
         # do not ping-pong against the geodesic path.
-        avoid_dist = min(avoid_dist, _AVOID_DIST_NAV)
+        eff_avoid_dist = min(eff_avoid_dist, avoid_dist_nav)
         repulse_gain = repulse_gain * 0.32
         slide_gain = slide_gain * 0.50
     if has_not_passable:
         eff_d = np.where(not_passable, ray_d, _F1)
 
-        # Smooth quadratic barrier for any solid/cover ray closer than avoid_dist
-        avoid_f = np.float32(avoid_dist)
+        # Smooth quadratic barrier for any solid/cover ray closer than eff_avoid_dist
+        avoid_f = np.float32(eff_avoid_dist)
         pen = np.maximum(_F0, avoid_f - eff_d)
-        if avoid_dist > 1.0:
+        if eff_avoid_dist > 1.0:
             pen *= not_passable
 
         if pen.any():
-            pen *= np.float32(1.0 / max(avoid_dist, 1e-4))
+            pen *= np.float32(1.0 / max(eff_avoid_dist, 1e-4))
             pen *= pen
             # Ego-frame repulsive sum rotated once by aim_rad (2D matmul against precomputed (24, 2))
             w = (pen.reshape(-1, NUM_RAYS) @ _RAY_PROJ).reshape(n, t, 2)
@@ -2662,7 +2708,7 @@ def _reactive_wall_avoidance(
         clear_diff = clr[..., 0]
         center_clear = clr[..., 1]
 
-        front_lim = np.float32(avoid_dist * 1.35)
+        front_lim = np.float32(eff_avoid_dist * 1.35)
         front_blocked = np.maximum(_F0, front_lim - center_clear) * np.float32(
             1.0 / max(float(front_lim), 1e-4)
         )
@@ -2675,7 +2721,7 @@ def _reactive_wall_avoidance(
     if (has_front or (has_extra and nav_obs is None)):
         if slide_bias is not None:
             turn_sign = np.where(
-                np.abs(clear_diff) > _RAY_CLEAR_DIFF_THRESH,
+                np.abs(clear_diff) > clear_diff_thresh,
                 np.where(clear_diff >= _F0, _F1, _FM1),
                 slide_bias,
             )
@@ -2785,11 +2831,13 @@ class ScriptedSquadBot:
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = False,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         self.seed = int(seed)
         self.use_nav_obs_avoid = bool(use_nav_obs_avoid)
         self.fine_aim = bool(fine_aim)
         self.ammo_cqb = bool(ammo_cqb)
+        self.vision_range = _effective_vision_range(vision_range)
         # RFC #188 M2: emit TS_ACT_EVADE only when the env runs RULE_DYNAMIC_MOVEMENT (the sim maps 7 -> 0 otherwise,
         # which would cancel an HE escape sprint).
         self.dynamic_movement = False
@@ -5240,6 +5288,7 @@ class RushBot(ScriptedSquadBot):
             slide_bias=slide_bias,
             extra_stalled=extra_stalled,
             nav_obs=nav_obs_t,
+            vision_range=self.vision_range,
         )
         if nav_obs_t is not None:
             esc_active = (~in_site) & (~healing_pause) & (~he_dodge) & (~enemy_vis.found) & (~blinded)
@@ -5338,6 +5387,7 @@ class RushBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             post_aim_err,
+            vision_range=self.vision_range,
         )
         door_breach_fire = _breacher_door_breach_mask(
             has_shotgun,
@@ -5350,6 +5400,7 @@ class RushBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             extra_stalled,
+            vision_range=self.vision_range,
         )
         if smoker_suppress_fire.any():
             can_fire = can_fire | smoker_suppress_fire
@@ -5400,6 +5451,7 @@ class RushBot(ScriptedSquadBot):
             tok_idx,
             enemy_vis_raw=enemy_vis_raw,
             allow_emergency_smoke=False,
+            vision_range=self.vision_range,
         )
         shield_lead = _breacher_shield_lead_mask(
             is_breacher,
@@ -5839,6 +5891,7 @@ class SiteHoldBot(ScriptedSquadBot):
             slide_bias=hold_slide_bias,
             extra_stalled=extra_stalled,
             nav_obs=nav_obs_t,
+            vision_range=self.vision_range,
         )
         if nav_obs_t is not None:
             esc_active = (~at_anchor) & (~channeling) & (~healing_pause) & (~he_dodge) & (~enemy_vis.found) & (~blinded)
@@ -5952,6 +6005,7 @@ class SiteHoldBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             post_aim_err,
+            vision_range=self.vision_range,
         )
         door_breach_fire = _breacher_door_breach_mask(
             has_shotgun,
@@ -5964,6 +6018,7 @@ class SiteHoldBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             extra_stalled,
+            vision_range=self.vision_range,
         )
         if smoker_suppress_fire.any():
             can_fire = can_fire | smoker_suppress_fire
@@ -6079,6 +6134,7 @@ class SiteHoldBot(ScriptedSquadBot):
                 no_nearby_smoke=no_nearby_smoke,
                 allow_emergency_smoke=True,
                 block_smoke_while_channeling=True,
+                vision_range=self.vision_range,
             )
             hold_smoke = hold_smoker_smoke | hold_scout_util
         else:
@@ -6686,6 +6742,7 @@ class TacticalFlankBot(ScriptedSquadBot):
             slide_bias=tac_slide_bias,
             extra_stalled=extra_stalled,
             nav_obs=nav_obs_t,
+            vision_range=self.vision_range,
         )
         if nav_obs_t is not None:
             esc_active = (~channeling) & (~holding_anchor) & (~healing_pause) & (~he_dodge) & (~enemy_vis.found) & (~blinded)
@@ -6847,6 +6904,7 @@ class TacticalFlankBot(ScriptedSquadBot):
                 no_nearby_smoke=no_nearby_smoke,
                 allow_emergency_smoke=True,
                 block_smoke_while_channeling=False,
+                vision_range=self.vision_range,
             )
 
             breacher_flash = _breacher_flashbang_mask(
@@ -6956,6 +7014,7 @@ class TacticalFlankBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             post_aim_err,
+            vision_range=self.vision_range,
         )
         door_breach_fire = _breacher_door_breach_mask(
             has_shotgun,
@@ -6968,6 +7027,7 @@ class TacticalFlankBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             extra_stalled,
+            vision_range=self.vision_range,
         )
         if smoker_suppress_fire.any():
             can_fire = can_fire | smoker_suppress_fire
@@ -7195,12 +7255,14 @@ class AdaptiveCounterBot(ScriptedSquadBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = False,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
         self._plan: np.ndarray | None = None
         self._contact_site: np.ndarray | None = None
@@ -7805,6 +7867,7 @@ class AdaptiveCounterBot(ScriptedSquadBot):
             slide_bias=tac_slide_bias,
             extra_stalled=extra_stalled,
             nav_obs=nav_obs_t,
+            vision_range=self.vision_range,
         )
         if nav_obs_t is not None:
             esc_active = (~channeling) & (~holding_anchor) & (~healing_pause) & (~he_dodge) & (~enemy_vis.found) & (~blinded)
@@ -7955,6 +8018,7 @@ class AdaptiveCounterBot(ScriptedSquadBot):
                 no_nearby_smoke=no_nearby_smoke,
                 allow_emergency_smoke=True,
                 block_smoke_while_channeling=False,
+                vision_range=self.vision_range,
             )
 
             breacher_flash = _breacher_flashbang_mask(
@@ -8052,6 +8116,7 @@ class AdaptiveCounterBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             post_aim_err,
+            vision_range=self.vision_range,
         )
         door_breach_fire = _breacher_door_breach_mask(
             has_shotgun,
@@ -8064,6 +8129,7 @@ class AdaptiveCounterBot(ScriptedSquadBot):
             ray_obs,
             tok_idx,
             extra_stalled,
+            vision_range=self.vision_range,
         )
         if smoker_suppress_fire.any():
             can_fire = can_fire | smoker_suppress_fire
@@ -8328,12 +8394,14 @@ class ReactiveTacticalBot(AdaptiveCounterBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = False,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
         self._react_site: np.ndarray | None = None
         self._react_ttl: np.ndarray | None = None
@@ -8514,12 +8582,14 @@ class AdaptiveStackBot(AdaptiveCounterBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = False,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
         self._stack_arm: np.ndarray | None = None          # [N] uint8: 0=stack_a, 1=stack_b
         self._stack_prob: np.ndarray | None = None         # [N] float32: P(arm chosen)
@@ -8852,12 +8922,14 @@ class RushFineBot(RushBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = True,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -8872,12 +8944,14 @@ class SiteHoldFineBot(SiteHoldBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = True,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -8892,12 +8966,14 @@ class TacticalFlankFineBot(TacticalFlankBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = True,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -8912,12 +8988,14 @@ class RushCQBBot(RushBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = False,
         ammo_cqb: bool = True,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -8932,12 +9010,14 @@ class SiteHoldCQBBot(SiteHoldBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = False,
         ammo_cqb: bool = True,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -8952,12 +9032,14 @@ class TacticalFlankCQBBot(TacticalFlankBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = False,
         ammo_cqb: bool = True,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -8972,12 +9054,14 @@ class TacticalFlankDynBot(TacticalFlankBot):
         use_nav_obs_avoid: bool = True,
         fine_aim: bool = False,
         ammo_cqb: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
         self.dynamic_movement = True
 
@@ -8993,12 +9077,14 @@ class AdaptiveCounterCQBBot(AdaptiveCounterBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = True,
         ammo_cqb: bool = True,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -9013,12 +9099,14 @@ class ReactiveTacticalCQBBot(ReactiveTacticalBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = True,
         ammo_cqb: bool = True,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -9033,12 +9121,14 @@ class AdaptiveStackCQBBot(AdaptiveStackBot):
         use_nav_obs_avoid: bool = False,
         fine_aim: bool = True,
         ammo_cqb: bool = True,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         super().__init__(
             seed=seed,
             use_nav_obs_avoid=use_nav_obs_avoid,
             fine_aim=fine_aim,
             ammo_cqb=ammo_cqb,
+            vision_range=vision_range,
         )
 
 
@@ -9093,6 +9183,7 @@ def make_bot(
     use_nav_obs_avoid: bool = False,
     fine_aim: bool = False,
     ammo_cqb: bool = False,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> ScriptedSquadBot:
     """Instantiate a registered scripted tactical squad bot by name."""
     key = name.strip().lower()
@@ -9108,4 +9199,5 @@ def make_bot(
         use_nav_obs_avoid=eff_nav_avoid,
         fine_aim=eff_fine_aim,
         ammo_cqb=eff_ammo_cqb,
+        vision_range=vision_range,
     )

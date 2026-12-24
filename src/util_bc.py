@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from sim.contract import DEFAULT_VISION_RANGE
 from src.bots import (
     BLIND_EVADE_THRESH,
     HE_MIN_ROUND_TIME,
@@ -81,6 +82,7 @@ def _safe_util_mask_for_team(
     *,
     team: int,
     flash_safety: float,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> np.ndarray:
     """Evaluate Breacher flash and Scout HE safety masks for a single team ``(M,)``."""
     m = int(self_obs.shape[0])
@@ -189,6 +191,7 @@ def _safe_util_mask_for_team(
             tok_idx,
             enemy_vis_raw=enemy_vis,
             allow_emergency_smoke=False,
+            vision_range=vision_range,
         )
     return out[:, 0]
 
@@ -201,6 +204,7 @@ def compute_safe_util_bc_mask(
     *,
     flash_safety: float = 0.5,
     out: np.ndarray | None = None,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> np.ndarray:
     """Compute flat ``(N,)`` bool mask of safe Breacher-flash / Scout-HE ticks.
 
@@ -247,6 +251,7 @@ def compute_safe_util_bc_mask(
             token_mask[b_idx],
             team=0,
             flash_safety=flash_safety,
+            vision_range=vision_range,
         )
     r_idx = np.flatnonzero(ready & is_red)
     if r_idx.size > 0:
@@ -257,6 +262,7 @@ def compute_safe_util_bc_mask(
             token_mask[r_idx],
             team=1,
             flash_safety=flash_safety,
+            vision_range=vision_range,
         )
     return result
 
