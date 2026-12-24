@@ -217,6 +217,7 @@ from src.vq_radio import (
     RadioChannel,
     RadioRxAuxHeads,
     RadioSemanticAnchorProjector,
+    SemanticallyAnchoredVQRadio,
     build_radio_anchor_embeddings,
     compute_rx_bias_reg,
     extract_heard_teammate_summary_targets,
@@ -645,6 +646,105 @@ def radio_ally_dropout_schedule(
         return p_tgt
     t = min(max((float(frac) - float(delay_frac)) / float(warmup_frac), 0.0), 1.0)
     return float(p_tgt * t)
+
+
+def compute_vq_radio_aux_losses(
+    vq_radio: SemanticallyAnchoredVQRadio,
+    tx_out: dict[str, torch.Tensor],
+    r_seq_4d: torch.Tensor | None,
+    mb_self: torch.Tensor,
+    mb_alive: torch.Tensor,
+    *,
+    anchor_projector: RadioSemanticAnchorProjector | None = None,
+    anchor_embeddings: torch.Tensor | None = None,
+    ground_targets: torch.Tensor | None = None,
+    ground_mask: torch.Tensor | None = None,
+    sem_weight: float = 0.15,
+    ent_weight: float = 0.05,
+    ground_weight: float = 0.15,
+    radio_rx_heads: RadioRxAuxHeads | None = None,
+    rx_sum_targets: torch.Tensor | None = None,
+    rx_sum_valid: torch.Tensor | None = None,
+    radio_mask: torch.Tensor | None = None,
+    rx_bias_reg_coef: float = 0.0,
+    codebag_weight: float = 0.5,
+) -> dict[str, torch.Tensor]:
+    """Compute VQ-Radio and RX auxiliary losses with hard tensor-level TS_RULE_TEAM_COMMS gating.
+
+    Masks out agents whose ``self_obs[..., 66] > 0.5`` (active ``TS_RULE_TEAM_COMMS``) across
+    ``r_seq_4d``, ``vq_radio.compute_losses`` (including codebook ``loss_sem``),
+    ``radio_rx_heads.compute_loss`` (via ``summary_valid``), and ``compute_rx_bias_reg``.
+    Branchless and zero-host-sync for ``torch.compile`` safety.
+    """
+    zero_f = tx_out["z_e"].new_zeros((), dtype=torch.float32)
+    t_len, mb_b = mb_alive.shape
+    alive_b = mb_alive.bool()
+    if mb_self.shape[-1] > 66:
+        comms_off = (mb_self[..., 66] <= 0.5).reshape(t_len, mb_b)
+    else:
+        comms_off = torch.ones((t_len, mb_b), device=mb_alive.device, dtype=torch.bool)
+    radio_alive = alive_b & comms_off
+    has_radio_active = radio_alive.any()
+
+    vq_losses = vq_radio.compute_losses(
+        tx_out,
+        alive_mask=radio_alive,
+        anchor_projector=anchor_projector,
+        anchor_embeddings=anchor_embeddings,
+        ground_targets=ground_targets,
+        ground_mask=ground_mask,
+        sem_weight=sem_weight,
+        ent_weight=ent_weight,
+        ground_weight=ground_weight,
+    )
+    radio_total = torch.where(has_radio_active, vq_losses["loss_total"].float(), zero_f)
+    radio_perp = vq_losses["perplexity"].detach().float()
+    radio_active = (vq_losses["active_grounded"] + vq_losses["active_emergent"]).detach().float()
+
+    if (
+        radio_rx_heads is not None
+        and r_seq_4d is not None
+        and rx_sum_targets is not None
+        and rx_sum_valid is not None
+        and radio_mask is not None
+    ):
+        n_radio, team_sz = r_seq_4d.shape[1], r_seq_4d.shape[2]
+        mb_self_4d = mb_self.view(t_len, n_radio, team_sz, mb_self.shape[-1])
+        r_seq_gated = gate_vq_radio_by_team_comms(r_seq_4d, mb_self_4d)
+        assert r_seq_gated is not None
+        rx_comms_off = comms_off.view(t_len, n_radio, team_sz)[1:]
+        rx_sum_val_eff = rx_sum_valid.bool() & rx_comms_off
+        rx_losses = radio_rx_heads.compute_loss(
+            r_seq_gated,
+            rx_sum_targets,
+            rx_sum_val_eff,
+            tx_out["code_ids"].view(t_len, n_radio, team_sz),
+            radio_mask,
+            codebag_weight=codebag_weight,
+        )
+        radio_rx_sum_l = rx_losses["loss_summary"].float()
+        radio_rx_cb_l = rx_losses["loss_codebag"].float()
+        radio_rx_total = rx_losses["loss_total"].float()
+        if rx_bias_reg_coef > 0.0:
+            radio_rx_total = radio_rx_total + torch.where(
+                has_radio_active,
+                float(rx_bias_reg_coef) * compute_rx_bias_reg(vq_radio),
+                zero_f,
+            )
+    else:
+        radio_rx_sum_l = zero_f
+        radio_rx_cb_l = zero_f
+        radio_rx_total = zero_f
+
+    return {
+        "radio_total": radio_total,
+        "radio_perp": radio_perp,
+        "radio_active": radio_active,
+        "radio_rx_sum_l": radio_rx_sum_l,
+        "radio_rx_cb_l": radio_rx_cb_l,
+        "radio_rx_total": radio_rx_total,
+        "radio_alive": radio_alive,
+    }
 
 
 def resolve_bc_rl_hparams(
@@ -9202,6 +9302,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_vq_radio_active = bool(agent.use_vq_radio and agent.vq_radio is not None)
         if radio_ally_dropout_prob > 0.0 and not use_vq_radio_active:
             raise ValueError("--radio-ally-dropout-prob > 0 requires --use-vq-radio")
+        team_comms_active = bool(int(resolved_rule_flags) & int(RULE_TEAM_COMMS))
+        eff_radio_coef = 0.0 if team_comms_active else radio_coef
+        eff_radio_rx_coef = 0.0 if team_comms_active else radio_rx_coef
+        eff_radio_rx_bias_reg_coef = 0.0 if team_comms_active else radio_rx_bias_reg_coef
+        eff_radio_ally_dropout_prob = 0.0 if team_comms_active else radio_ally_dropout_prob
         radio_anchor_embs: torch.Tensor | None = None
         radio_anchor_proj: RadioSemanticAnchorProjector | None = None
         radio_rx_heads: RadioRxAuxHeads | None = None
@@ -9230,21 +9335,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if (not args.resume and not init_from_arg) or newly_added_vq_radio:
                 agent.vq_radio.init_from_anchors(radio_anchor_embs)
             radio_anchor_proj = RadioSemanticAnchorProjector().to(device)
-            if radio_rx_coef > 0.0:
+            if eff_radio_rx_coef > 0.0:
                 radio_rx_heads = RadioRxAuxHeads().to(device)
             print(
                 f"[VQ-Radio] 32 codes (24 grounded + 8 emergent), anchors={radio_anchor_resolved} "
-                f"rx_coef={radio_rx_coef:.2f} rx_bias_reg={radio_rx_bias_reg_coef:.2f} "
-                f"ally_drop={radio_ally_dropout_prob:.2f}(warmup={radio_ally_dropout_warmup_frac:.2f})"
+                f"rx_coef={eff_radio_rx_coef:.2f} rx_bias_reg={eff_radio_rx_bias_reg_coef:.2f} "
+                f"ally_drop={eff_radio_ally_dropout_prob:.2f}(warmup={radio_ally_dropout_warmup_frac:.2f})"
             )
-            if bool(int(resolved_rule_flags) & int(RULE_TEAM_COMMS)) and (
-                radio_rx_coef > 0.0 or radio_ally_dropout_prob > 0.0
+            if team_comms_active and (
+                radio_coef > 0.0
+                or radio_rx_coef > 0.0
+                or radio_rx_bias_reg_coef > 0.0
+                or radio_ally_dropout_prob > 0.0
             ):
                 print(
-                    "[VQ-Radio] WARNING: TS_RULE_TEAM_COMMS is active (VQ-Radio is muted by "
-                    "gate_vq_radio_by_team_comms); consider passing --radio-rx-coef 0.0 "
-                    "--radio-ally-dropout-prob 0.0 to avoid ghost RX aux losses and blind ally dropout "
-                    "(hard gating tracked in #889)."
+                    "[VQ-Radio] TS_RULE_TEAM_COMMS is active (VQ-Radio is muted by "
+                    "gate_vq_radio_by_team_comms): hard-gating radio_coef, radio_rx_coef, "
+                    "radio_rx_bias_reg, and radio_ally_dropout_prob to 0.0."
                 )
 
         # Phase 3 Slice 3A: Pre-RL TacticalBot BC+DAgger warmstart & BC-aware hparam resolution
@@ -11713,19 +11820,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         teacher_lat_w_t = torch.zeros((), dtype=torch.float32, device=device)
         sem_coef_t = torch.zeros((), dtype=torch.float32, device=device)
         jepa_coef_t = torch.tensor(float(args.jepa_coef), dtype=torch.float32, device=device)
-        radio_coef_t = torch.tensor(float(radio_coef), dtype=torch.float32, device=device)
-        radio_rx_coef_t = torch.tensor(float(radio_rx_coef), dtype=torch.float32, device=device)
-        radio_rx_bias_reg_coef_f = float(radio_rx_bias_reg_coef)
+        radio_coef_t = torch.tensor(float(eff_radio_coef), dtype=torch.float32, device=device)
+        radio_rx_coef_t = torch.tensor(float(eff_radio_rx_coef), dtype=torch.float32, device=device)
+        radio_rx_bias_reg_coef_f = float(eff_radio_rx_bias_reg_coef)
 
         # Episode-atomic learner-only TS_TOK_ALLY dropout state (0.0 during critic warmup).
         env_ally_drop = np.zeros((n_envs,), dtype=bool)
         if (
             use_vq_radio_active
-            and radio_ally_dropout_prob > 0.0
+            and eff_radio_ally_dropout_prob > 0.0
             and warmup_u == 0
             and radio_ally_dropout_warmup_frac <= 0.0
         ):
-            env_ally_drop[:] = rng.random(n_envs) < radio_ally_dropout_prob
+            env_ally_drop[:] = rng.random(n_envs) < eff_radio_ally_dropout_prob
         drop_stream_idx = np.flatnonzero(env_ally_drop[stream_to_env_np])
         drop_stream_idx_t: torch.Tensor | None = (
             torch.from_numpy(drop_stream_idx).to(device=device, dtype=torch.long)
@@ -12300,8 +12407,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         # auxiliary gradients back into encode_obs (core_params), while preserving full
                         # end-to-end STE gradients r_seq -> rx_* -> live_prev -> codebook/tx_proj.
                         r_seq_4d = agent.vq_radio.receive(h_4d.detach(), live_prev, mb_r_mask)
+                        r_seq_4d = gate_vq_radio_by_team_comms(
+                            r_seq_4d, mb_self.view(t_len, mb_n_radio, team_size, SELF_OBS_DIM)
+                        )
+                        assert r_seq_4d is not None
                         r_seq = r_seq_4d.reshape(t_len, mb_b, agent.team_dim)
-                        r_seq = gate_vq_radio_by_team_comms(r_seq, mb_self)
                         z_team_seq = z_team_base + r_seq
                     else:
                         z_phys_seq, z_team_seq, z_opp_seq = agent.unroll_context(
@@ -12801,9 +12911,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     # Phase 2D VQ-Radio losses + training-only scale-invariant RadioRxAuxHeads (branchless).
                     if use_vq_radio_active:
                         assert agent.vq_radio is not None and tx_out is not None
-                        vq_losses = agent.vq_radio.compute_losses(
+                        radio_out = compute_vq_radio_aux_losses(
+                            agent.vq_radio,
                             tx_out,
-                            alive_mask=mb_alive,
+                            r_seq_4d,
+                            mb_self,
+                            mb_alive,
                             anchor_projector=radio_anchor_proj,
                             anchor_embeddings=radio_anchor_embs,
                             ground_targets=mb_ground_tgt,
@@ -12811,36 +12924,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             sem_weight=radio_anchor_coef,
                             ent_weight=radio_ent_coef,
                             ground_weight=0.15,
+                            radio_rx_heads=radio_rx_heads,
+                            rx_sum_targets=mb_r_sum_tgt,
+                            rx_sum_valid=mb_r_sum_val,
+                            radio_mask=mb_r_mask,
+                            rx_bias_reg_coef=radio_rx_bias_reg_coef_f,
+                            codebag_weight=0.5,
                         )
-                        radio_total = vq_losses["loss_total"].float()
-                        radio_perp = vq_losses["perplexity"].detach().float()
-                        radio_active = (vq_losses["active_grounded"] + vq_losses["active_emergent"]).detach().float()
-                        if (
-                            radio_rx_heads is not None
-                            and r_seq_4d is not None
-                            and mb_r_sum_tgt is not None
-                            and mb_r_sum_val is not None
-                            and mb_r_mask is not None
-                        ):
-                            rx_losses = radio_rx_heads.compute_loss(
-                                r_seq_4d,
-                                mb_r_sum_tgt,
-                                mb_r_sum_val,
-                                tx_out["code_ids"].view(t_len, mb_n_radio, team_size),
-                                mb_r_mask,
-                                codebag_weight=0.5,
-                            )
-                            radio_rx_sum_l = rx_losses["loss_summary"].float()
-                            radio_rx_cb_l = rx_losses["loss_codebag"].float()
-                            radio_rx_total = rx_losses["loss_total"].float()
-                            if radio_rx_bias_reg_coef_f > 0.0:
-                                radio_rx_total = radio_rx_total + radio_rx_bias_reg_coef_f * compute_rx_bias_reg(
-                                    agent.vq_radio
-                                )
-                        else:
-                            radio_rx_sum_l = zero_f
-                            radio_rx_cb_l = zero_f
-                            radio_rx_total = zero_f
+                        radio_total = radio_out["radio_total"]
+                        radio_perp = radio_out["radio_perp"]
+                        radio_active = radio_out["radio_active"]
+                        radio_rx_sum_l = radio_out["radio_rx_sum_l"]
+                        radio_rx_cb_l = radio_out["radio_rx_cb_l"]
+                        radio_rx_total = radio_out["radio_rx_total"]
                     else:
                         radio_total = zero_f
                         radio_perp = zero_f
@@ -14655,10 +14751,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             cur_ally_drop_prob = (
                 0.0
-                if (not use_vq_radio_active or pg_scale <= 0.0 or radio_ally_dropout_prob <= 0.0)
+                if (not use_vq_radio_active or pg_scale <= 0.0 or eff_radio_ally_dropout_prob <= 0.0)
                 else radio_ally_dropout_schedule(
                     frac,
-                    radio_ally_dropout_prob,
+                    eff_radio_ally_dropout_prob,
                     radio_ally_dropout_warmup_frac,
                     delay_frac=radio_ally_dropout_warmup_frac if bc_active else 0.0,
                 )
@@ -17015,7 +17111,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     ):
                         np.copyto(pin_env_is_retake_np, env_is_retake)
                         gpu_env_is_retake.copy_(pin_env_is_retake, non_blocking=True)
-                    if use_vq_radio_active and (radio_ally_dropout_prob > 0.0 or env_ally_drop.any()):
+                    if use_vq_radio_active and (eff_radio_ally_dropout_prob > 0.0 or env_ally_drop.any()):
                         if cur_ally_drop_prob > 0.0:
                             env_ally_drop[done_idxs] = rng.random(done_idxs.size) < cur_ally_drop_prob
                         else:
@@ -17829,8 +17925,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 sem_coef_t.fill_(sem_coef_eff)
                 jepa_coef_t.fill_(float(jepa_coef_eff))
-                radio_coef_t.fill_(float(radio_coef))
-                radio_rx_coef_t.fill_(float(radio_rx_coef) if radio_rx_heads is not None else 0.0)
+                radio_coef_t.fill_(float(eff_radio_coef))
+                radio_rx_coef_t.fill_(float(eff_radio_rx_coef) if radio_rx_heads is not None else 0.0)
 
             acc_metrics.zero_()
             acc_gn.zero_()
@@ -18286,7 +18382,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         z_flat = tx_z_e.reshape(-1, VQ_CODE_DIM)
                         n_el = z_flat.shape[0]
                         revive_ze_buf[revive_cursor : revive_cursor + n_el].copy_(z_flat)
-                        revive_alive_buf[revive_cursor : revive_cursor + n_el].copy_(mb_alive.reshape(-1))
+                        mb_radio_alive = (
+                            (mb_alive.bool() & (mb_self[..., 66] <= 0.5))
+                            if mb_self.shape[-1] > 66
+                            else mb_alive.bool()
+                        )
+                        revive_alive_buf[revive_cursor : revive_cursor + n_el].copy_(mb_radio_alive.reshape(-1))
                         revive_cursor += n_el
 
                     # Keep LDCB DPO eager outside compiled ppo_fwd_loss_fn (zero host syncs).
@@ -18757,6 +18858,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 and revive_alive_buf is not None
                 and revive_cursor > 0
                 and not critic_only_warmup
+                and not team_comms_active
             ):
                 radio_revivals = int(
                     agent.vq_radio.revive_dead_codes(
@@ -19066,8 +19168,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "radio_perplexity": round(float(m_radio_perp), 3) if use_vq_radio_active else None,
                 "radio_active_codes": round(float(m_radio_active), 2) if use_vq_radio_active else None,
                 "radio_revivals": int(radio_revivals) if use_vq_radio_active else None,
-                "radio_rx_sum_loss": round(float(m_radio_rx_sum), 5) if (use_vq_radio_active and radio_rx_heads is not None) else None,
-                "radio_rx_cb_loss": round(float(m_radio_rx_cb), 5) if (use_vq_radio_active and radio_rx_heads is not None) else None,
+                "radio_rx_sum_loss": (
+                    round(float(m_radio_rx_sum), 5)
+                    if (
+                        use_vq_radio_active
+                        and (radio_rx_heads is not None or (team_comms_active and radio_rx_coef > 0.0))
+                    )
+                    else None
+                ),
+                "radio_rx_cb_loss": (
+                    round(float(m_radio_rx_cb), 5)
+                    if (
+                        use_vq_radio_active
+                        and (radio_rx_heads is not None or (team_comms_active and radio_rx_coef > 0.0))
+                    )
+                    else None
+                ),
                 "radio_ally_drop_prob": round(float(cur_ally_drop_prob), 4) if use_vq_radio_active else None,
                 "radio_ally_drop_frac": round(float(env_ally_drop.mean()), 4) if use_vq_radio_active else None,
                 "ent_coef": round(ent_coef, 5),
