@@ -9709,6 +9709,7 @@ def _check_ghost_clear_fov(
     gy: float,
     *,
     obs_sight_z: float = _SIGHT_Z_STAND,
+    smoke_cqb_los: bool = False,
 ) -> bool:
     """Return True iff world point (gx, gy) lies inside the agent's unobstructed FOV + vision range."""
     dx = gx - eye_x
@@ -9727,15 +9728,8 @@ def _check_ghost_clear_fov(
             return False
         if _low_cover_occludes_z(tiles, eye_x, eye_y, obs_sight_z, gx, gy, _SIGHT_Z_STAND):
             return False
-        for sx, sy, sr in smoke_xyr:
-            if _ray_circle_hit_t(eye_x, eye_y, ux, uy, sx, sy, sr, dist) >= 0.0:
-                return False
-            if (gx - sx) * (gx - sx) + (gy - sy) * (gy - sy) <= sr * sr:
-                return False
-    else:
-        for sx, sy, sr in smoke_xyr:
-            if (gx - sx) * (gx - sx) + (gy - sy) * (gy - sy) <= sr * sr:
-                return False
+    if _smoke_blocks_segment(smoke_xyr, eye_x, eye_y, gx, gy, smoke_cqb_los=smoke_cqb_los):
+        return False
     return True
 
 
@@ -9836,6 +9830,7 @@ def _compute_cell_clear_fov_mask_np(
     grid_size: int = 16,
     *,
     obs_sight_z: float = _SIGHT_Z_STAND,
+    smoke_cqb_los: bool = False,
 ) -> np.ndarray:
     """Return ``(G*G,)`` bool mask where non-solid cell's ALL walkable 1x1 tile centers are clear-FOV."""
     g = int(grid_size)
@@ -9885,6 +9880,7 @@ def _compute_cell_clear_fov_mask_np(
                         float(tx) + 0.5,
                         float(ty) + 0.5,
                         obs_sight_z=obs_sight_z,
+                        smoke_cqb_los=smoke_cqb_los,
                     ):
                         all_clear = False
                         break
@@ -10674,7 +10670,7 @@ def _run_spatial_rollout(
                     solid_e = solid_g_all[e_i] if (solid_g_all is not None) else None
                     env_smoke_xyr = (
                         _read_active_env_smokes(env, env_smoke_active_v, e_i)
-                        if (need_occ_now and vis_los_prob_np is not None)
+                        if (need_ghost_now or need_occ_now)
                         else []
                     )
 
@@ -10717,7 +10713,39 @@ def _run_spatial_rollout(
                         is_scout = bool(pre_so_tr[e_i, a_i, 12] > 0.5)
                         eff_fov = min(360.0, max(10.0, base_fov + (20.0 if is_scout else 0.0)))
                         chf_a = math.cos(math.radians(eff_fov * 0.5))
-                        eff_vr_a = _blind_vision_range(float(pre_so_tr[e_i, a_i, 40]) * 40.0, base_vr, rf_e)
+                        ego_idx = (0 if l_team == 0 else ts) + a_i
+                        ego_blind_ticks = int(round(float(pre_so_tr[e_i, a_i, 40]) * 40.0))
+                        ego_turn_bloom = (
+                            float(env_turn_bloom_v[e_i, ego_idx])
+                            if env_turn_bloom_v is not None
+                            else 0.0
+                        )
+
+                        # Full-env active smoke clouds (fallback to TOK_SMOKE only if env ptr unavailable)
+                        if env_smoke_active_v is not None:
+                            smoke_xyr = env_smoke_xyr
+                        else:
+                            sm_mask = (pre_tm_tr[e_i, a_i] > 0) & (pre_tok_tr[e_i, a_i, :, 3] > 0.5)
+                            smoke_xyr = []
+                            if bool(sm_mask.any()):
+                                sm_toks = pre_tok_tr[e_i, a_i, sm_mask]
+                                for row in sm_toks:
+                                    smoke_xyr.append(
+                                        (
+                                            ego_x + float(row[6]) * 32.0,
+                                            ego_y + float(row[7]) * 32.0,
+                                            float(row[11]) * 10.0,
+                                        )
+                                    )
+                        eff_vr_a = _agent_eff_vision_range(
+                            base_vr,
+                            rf_e,
+                            ego_x,
+                            ego_y,
+                            ego_turn_bloom,
+                            ego_blind_ticks,
+                            smoke_xyr,
+                        )
 
                         ego_p = int(pre_posture_tr[e_i, a_i]) if pre_posture_tr is not None else 0
                         ego_vault = bool(pre_so_tr[e_i, a_i, 37] > 0.5)
@@ -10737,20 +10765,6 @@ def _run_spatial_rollout(
                             if bool(vm.any())
                             else np.zeros((0, 2), dtype=np.float64)
                         )
-
-                        # Smoke circles from TOK_SMOKE (index 3; origin is agent body (ego_x, ego_y))
-                        sm_mask = (pre_tm_tr[e_i, a_i] > 0) & (pre_tok_tr[e_i, a_i, :, 3] > 0.5)
-                        smoke_xyr: list[tuple[float, float, float]] = []
-                        if bool(sm_mask.any()):
-                            sm_toks = pre_tok_tr[e_i, a_i, sm_mask]
-                            for row in sm_toks:
-                                smoke_xyr.append(
-                                    (
-                                        ego_x + float(row[6]) * 32.0,
-                                        ego_y + float(row[7]) * 32.0,
-                                        float(row[11]) * 10.0,
-                                    )
-                                )
 
                         # Strictly occluded alive enemies ONLY (exclude visible within 0.03 norm dist; NO fallback!)
                         rel_en = np.clip(en_xy_norm - np.array([ego_x_n, ego_y_n]), -1.0, 1.0)
@@ -10785,6 +10799,7 @@ def _run_spatial_rollout(
                                 smoke_xyr,
                                 grid_size=occ_grid_g,
                                 obs_sight_z=ego_sight_z,
+                                smoke_cqb_los=smoke_cqb_e,
                             )
                             occ_imp_samples += 1
                             occ_unm_solid_sum += float(p_u[solid_e].sum())
@@ -10817,6 +10832,7 @@ def _run_spatial_rollout(
                                             gx,
                                             gy,
                                             obs_sight_z=ego_sight_z,
+                                            smoke_cqb_los=smoke_cqb_e,
                                         )
                                 is_onv = False
                                 if vis_world_xy.shape[0] > 0:
@@ -10833,7 +10849,6 @@ def _run_spatial_rollout(
                                     occ_topk_viol["on_vis"] += 1
 
                             # Visibility / enemy-LOS ground truth (vertical LOS + prone/B4 reveal + concealment + smoke CQB)
-                            ego_idx = (0 if l_team == 0 else ts) + a_i
                             ego_muzzle_rev = (
                                 (int(env_shield_raise_cd_v[e_i, ego_idx]) >> 4) & 0x0F
                                 if env_shield_raise_cd_v is not None
@@ -11004,6 +11019,7 @@ def _run_spatial_rollout(
                                         gx,
                                         gy,
                                         obs_sight_z=ego_sight_z,
+                                        smoke_cqb_los=smoke_cqb_e,
                                     )
 
                             is_on_vis = False
@@ -12005,11 +12021,7 @@ def eval_memory_wipe(
                         rf_e = int(specs[e_i].rule_flags)
                         smoke_cqb_e = bool(rf_e & int(RULE_SMOKE_CQB_LOS))
                         solid_e = solid_g_all[e_i]
-                        env_smoke_xyr = (
-                            _read_active_env_smokes(env, env_smoke_active_v, e_i)
-                            if (not do_wipe and vis_pz_np is not None)
-                            else []
-                        )
+                        env_smoke_xyr = _read_active_env_smokes(env, env_smoke_active_v, e_i)
 
                         for a_i in range(ts):
                             if not bool(pre_alive_tr[e_i, a_i]):
@@ -12023,7 +12035,32 @@ def eval_memory_wipe(
                             is_scout = bool(pre_so_tr[e_i, a_i, 12] > 0.5)
                             eff_fov = min(360.0, max(10.0, base_fov + (20.0 if is_scout else 0.0)))
                             chf_a = math.cos(math.radians(eff_fov * 0.5))
-                            eff_vr_a = _blind_vision_range(float(pre_so_tr[e_i, a_i, 40]) * 40.0, base_vr, rf_e)
+                            ego_idx = (0 if l_team == 0 else ts) + a_i
+                            ego_blind_ticks = int(round(float(pre_so_tr[e_i, a_i, 40]) * 40.0))
+                            ego_turn_bloom = (
+                                float(env_turn_bloom_v[e_i, ego_idx])
+                                if env_turn_bloom_v is not None
+                                else 0.0
+                            )
+                            if env_smoke_active_v is not None:
+                                smoke_xyr = env_smoke_xyr
+                            else:
+                                sm_mask = (pre_tm_tr[e_i, a_i] > 0) & (pre_tok_tr[e_i, a_i, :, 3] > 0.5)
+                                smoke_xyr = []
+                                if bool(sm_mask.any()):
+                                    for row in pre_tok_tr[e_i, a_i, sm_mask]:
+                                        smoke_xyr.append(
+                                            (ego_x + float(row[6]) * 32.0, ego_y + float(row[7]) * 32.0, float(row[11]) * 10.0)
+                                        )
+                            eff_vr_a = _agent_eff_vision_range(
+                                base_vr,
+                                rf_e,
+                                ego_x,
+                                ego_y,
+                                ego_turn_bloom,
+                                ego_blind_ticks,
+                                smoke_xyr,
+                            )
                             ego_p = int(pre_posture_tr[e_i, a_i]) if pre_posture_tr is not None else 0
                             ego_vault = bool(pre_so_tr[e_i, a_i, 37] > 0.5)
                             eye_x, eye_y = _lean_eye_xy(ego_x, ego_y, ca_a, sa_a, ego_p)
@@ -12031,13 +12068,6 @@ def eval_memory_wipe(
 
                             vm = vis_tok_mask[e_i, a_i]
                             vis_rel_norm = pre_tok_tr[e_i, a_i, vm, 6:8].astype(np.float64) * 0.5
-                            sm_mask = (pre_tm_tr[e_i, a_i] > 0) & (pre_tok_tr[e_i, a_i, :, 3] > 0.5)
-                            smoke_xyr: list[tuple[float, float, float]] = []
-                            if bool(sm_mask.any()):
-                                for row in pre_tok_tr[e_i, a_i, sm_mask]:
-                                    smoke_xyr.append(
-                                        (ego_x + float(row[6]) * 32.0, ego_y + float(row[7]) * 32.0, float(row[11]) * 10.0)
-                                    )
 
                             p_u = occ_p_np[e_i, a_i].astype(np.float64)
                             cf_mask_g = _compute_cell_clear_fov_mask_np(
@@ -12052,12 +12082,12 @@ def eval_memory_wipe(
                                 smoke_xyr,
                                 grid_size=occ_grid_g,
                                 obs_sight_z=ego_sight_z,
+                                smoke_cqb_los=smoke_cqb_e,
                             )
                             post_cfov_sum += float(p_u[cf_mask_g].sum())
                             post_cfov_cnt += 1
 
                             if not do_wipe and vis_pz_np is not None:
-                                ego_idx = (0 if l_team == 0 else ts) + a_i
                                 ego_muzzle_rev = (
                                     (int(env_shield_raise_cd_v[e_i, ego_idx]) >> 4) & 0x0F
                                     if env_shield_raise_cd_v is not None
