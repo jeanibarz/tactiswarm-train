@@ -49,10 +49,8 @@ from .contract import (
     POSTURE_CROUCH,
     POSTURE_PRONE,
     POSTURE_STAND,
-    NUM_SUBGOAL_REGIONS,
     OBS_POS_SCALE,
     RAY_FEAT_DIM,
-    REGION_STATIC_DIM,
     RULE_CARD_DIM,
     SELF_OBS_DIM,
     SLAM_CHANNELS,
@@ -803,17 +801,6 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.ts_reset_slam_ledger_env.restype = None
 
-    lib.ts_batch_compute_region_bfs.argtypes = [
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.ts_batch_compute_region_bfs.restype = None
-
     lib.ts_bilinear_stencil_sample.argtypes = [
         ctypes.POINTER(ctypes.c_float),
         ctypes.c_int,
@@ -830,20 +817,6 @@ def load_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_float),
     ]
     lib.ts_bilinear_stencil_sample.restype = None
-
-    lib.ts_query_subgoal_compass_cpu.argtypes = [
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.ts_query_subgoal_compass_cpu.restype = None
 
     lib.ts_spatial_mem_step_write_cpu.argtypes = [
         ctypes.POINTER(ctypes.c_float),
@@ -1092,7 +1065,6 @@ class TactiSwarmVecEnv:
         include_audio_obs: bool = False,
         include_vis_obs: bool = False,
         include_slam_obs: bool = False,
-        include_region_bfs: bool = False,
         include_callout_mask: bool = False,
         vis_refresh_stride: int = 1,
     ) -> None:
@@ -1106,7 +1078,6 @@ class TactiSwarmVecEnv:
         self.include_audio_obs = bool(include_audio_obs)
         self.include_vis_obs = bool(include_vis_obs)
         self.include_slam_obs = bool(include_slam_obs)
-        self.include_region_bfs = bool(include_region_bfs)
         self.include_callout_mask = bool(include_callout_mask)
         # Pixel stagger (CT-4): ``reset`` / ``step`` render only the frames ``act`` reads this tick.
         # ``_vis_tick`` mirrors the agent's ``vis_tick`` (ticks since episode start); ``_vis_team_size``
@@ -1182,14 +1153,9 @@ class TactiSwarmVecEnv:
         self._audio_obs: np.ndarray | None = None
         self._vis_obs: np.ndarray | None = None
 
-        # Spatial R4 lazy out-of-TSEnv sidecar buffers (SLAM ledger & 16-region nav cache)
+        # Spatial R4a lazy out-of-TSEnv sidecar buffer (SLAM ledger)
         self._slam_obs: np.ndarray | None = None
         self._slam_ones: np.ndarray | None = None
-        self._region_bfs: np.ndarray | None = None
-        self._region_walkable: np.ndarray | None = None
-        self._region_static_feats: np.ndarray | None = None
-        self._region_bfs_dirty = np.ones((self.n_envs,), dtype=np.uint8)
-        self._any_region_bfs_dirty: bool = True
 
         if self.include_slam_obs:
             self._ensure_slam_buffers()
@@ -1205,8 +1171,6 @@ class TactiSwarmVecEnv:
             audio_obs=None,
             vis_obs=None,
             slam_obs=self._slam_obs if self.include_slam_obs else None,
-            region_bfs=None,
-            region_static_feats=None,
             env_dims=self._env_dims,
         )
 
@@ -1362,23 +1326,6 @@ class TactiSwarmVecEnv:
             )
             self._slam_obs[sel] = 0.0
 
-    def enable_region_bfs(self, enabled: bool = True) -> None:
-        """Toggle automatic population of ``BatchObs.region_bfs`` and ``BatchObs.region_static_feats``."""
-        self.include_region_bfs = bool(enabled)
-        if not self.include_region_bfs:
-            self._obs_view.region_bfs = None
-            self._obs_view.region_static_feats = None
-        elif self._envs is not None:
-            r_bfs, _, r_feats = self.ensure_region_bfs()
-            self._obs_view.region_bfs = r_bfs
-            self._obs_view.region_static_feats = r_feats
-
-    def _refresh_region_bfs_view(self) -> None:
-        if self.include_region_bfs:
-            r_bfs, _, r_feats = self.ensure_region_bfs()
-            self._obs_view.region_bfs = r_bfs
-            self._obs_view.region_static_feats = r_feats
-
     @property
     def team_size(self) -> int:
         return int(self._specs[0].team_size)
@@ -1495,10 +1442,8 @@ class TactiSwarmVecEnv:
             self._sync_env_dims()
             self._site_bfs_dirty.fill(1)
             self._static_tiles_dirty.fill(1)
-            self._region_bfs_dirty.fill(1)
             self._any_bfs_dirty = True
             self._any_static_tiles_dirty = True
-            self._any_region_bfs_dirty = True
             if self.include_slam_obs:
                 slam = self._ensure_slam_buffers()
                 assert self._slam_ones is not None
@@ -1517,10 +1462,8 @@ class TactiSwarmVecEnv:
         self._sync_env_dims(m_nz)
         self._site_bfs_dirty[m_nz] = 1
         self._static_tiles_dirty[m_nz] = 1
-        self._region_bfs_dirty[m_nz] = 1
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
-        self._any_region_bfs_dirty = True
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_batch_update_slam_ledger(
@@ -1557,7 +1500,6 @@ class TactiSwarmVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view(vis_agent_mask)
-        self._refresh_region_bfs_view()
         self._refresh_callout_mask_view()
         return self._obs_view
 
@@ -1593,7 +1535,6 @@ class TactiSwarmVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view(vis_agent_mask)
-        self._refresh_region_bfs_view()
         self._refresh_callout_mask_view()
         return self._obs_view
 
@@ -1618,7 +1559,6 @@ class TactiSwarmVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view()
-        self._refresh_region_bfs_view()
         self._refresh_callout_mask_view()
         return self._obs_view
 
@@ -1733,10 +1673,8 @@ class TactiSwarmVecEnv:
             done_m = self.dones != 0
             self._site_bfs_dirty[done_m] = 1
             self._static_tiles_dirty[done_m] = 1
-            self._region_bfs_dirty[done_m] = 1
             self._any_bfs_dirty = True
             self._any_static_tiles_dirty = True
-            self._any_region_bfs_dirty = True
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             null_u8 = ctypes.POINTER(ctypes.c_uint8)()
@@ -1755,7 +1693,6 @@ class TactiSwarmVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view(self._staggered_vis_mask())
-        self._refresh_region_bfs_view()
         return self._obs_view, self.rewards, self.dones
 
     def get_events(self) -> tuple[np.ndarray, np.ndarray]:
@@ -1936,10 +1873,8 @@ class TactiSwarmVecEnv:
         self._vis_tick[env_idx] = 0
         self._site_bfs_dirty[env_idx] = 1
         self._static_tiles_dirty[env_idx] = 1
-        self._region_bfs_dirty[env_idx] = 1
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
-        self._any_region_bfs_dirty = True
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_reset_slam_ledger_env(
@@ -1977,8 +1912,6 @@ class TactiSwarmVecEnv:
         if rc != 0:
             raise RuntimeError(f"ts_prepare_retake_state failed (rc={rc})")
         self._vis_tick[env_idx] = 0  # a fresh retake episode restarts the pixel stagger
-        self._region_bfs_dirty[env_idx] = 1
-        self._any_region_bfs_dirty = True
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_reset_slam_ledger_env(
@@ -2037,38 +1970,6 @@ class TactiSwarmVecEnv:
             self._any_static_tiles_dirty = False
             self._any_bfs_dirty = False
         return self._static_tiles, self._site_bfs
-
-    def ensure_region_bfs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Lazily allocate and recompute 16-region static BFS + static features for dirty envs."""
-        base = self._ensure_open()
-        static_tiles, _ = self.ensure_static_nav_cache()
-        if self._region_bfs is None:
-            self._region_bfs = np.full(
-                (self.n_envs, NUM_SUBGOAL_REGIONS, MAP_H, MAP_W),
-                BFS_UNREACHABLE,
-                dtype=np.uint8,
-            )
-            self._region_walkable = np.zeros((self.n_envs, NUM_SUBGOAL_REGIONS), dtype=np.uint8)
-            self._region_static_feats = np.zeros(
-                (self.n_envs, NUM_SUBGOAL_REGIONS, REGION_STATIC_DIM),
-                dtype=np.float32,
-            )
-            self._region_bfs_dirty.fill(1)
-            self._any_region_bfs_dirty = True
-        assert self._region_walkable is not None and self._region_static_feats is not None
-        if self._any_region_bfs_dirty:
-            self._lib.ts_batch_compute_region_bfs(
-                _u8_ptr(static_tiles),
-                ctypes.c_void_p(base),
-                self.n_envs,
-                _u8_ptr(self._region_bfs_dirty),
-                _u8_ptr(self._region_bfs),
-                _u8_ptr(self._region_walkable),
-                _f32_ptr(self._region_static_feats),
-            )
-            self._region_bfs_dirty.fill(0)
-            self._any_region_bfs_dirty = False
-        return self._region_bfs, self._region_walkable, self._region_static_feats
 
     def compute_nav_obs(self) -> np.ndarray:
         """Compute per-agent honest navigation features ``[n_envs, MAX_AGENTS, 32]`` float32."""

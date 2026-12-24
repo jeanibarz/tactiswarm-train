@@ -1109,17 +1109,13 @@ int ts_set_env_state(TSEnv *envs, int env_idx, const uint8_t *src, int src_bytes
 #define TS_AUDIO_FRAMES     4
 #define TS_AUDIO_DIM        (TS_AUDIO_BANDS * TS_AUDIO_FRAMES) /* 32 */
 
-/* Spatial R4: Deterministic Honest-View Geometric SLAM Ledger & 16-Region Nav Cache */
+/* Spatial R4a: Deterministic Honest-View Geometric SLAM Ledger */
 #define TS_SLAM_GRID            16
 #define TS_SLAM_CELLS           256
 #define TS_SLAM_CHANNELS        3
 #define TS_SLAM_CELL_TILES      4
 #define TS_SLAM_DECAY_VISITED   0.9965f
 #define TS_SLAM_DECAY_CLEARED   0.990f
-#define TS_SUBGOAL_GRID         4
-#define TS_NUM_SUBGOAL_REGIONS  16
-#define TS_SUBGOAL_COMPASS_DIM  6
-#define TS_REGION_STATIC_DIM    6
 
 /* Slice 3B: Re-seed an env's PRNG after snapshot restore (returns 0 on success, -1 on error) */
 int ts_reseed_env_rng(TSEnv *envs, int env_idx, uint64_t seed);
@@ -1236,20 +1232,6 @@ void ts_reset_slam_ledger_env(
     float *slam_ledger             /* float32 [n_envs, TS_MAX_AGENTS, 16, 16, 3] */
 );
 
-/* Spatial R4: 16-Region (4x4) static nav cache BFS + static region geometry.
- * out_region_bfs:          uint8   [n_envs, TS_NUM_SUBGOAL_REGIONS (16), TS_MAP_H, TS_MAP_W]
- * out_region_walkable:     uint8   [n_envs, TS_NUM_SUBGOAL_REGIONS (16)]
- * out_region_static_feats: float32 [n_envs, TS_NUM_SUBGOAL_REGIONS (16), TS_REGION_STATIC_DIM (6)] */
-void ts_batch_compute_region_bfs(
-    const uint8_t *static_tiles,
-    const TSEnv *envs,
-    int n_envs,
-    const uint8_t *dirty_mask,
-    uint8_t *out_region_bfs,
-    uint8_t *out_region_walkable,
-    float *out_region_static_feats
-);
-
 /* Utility: fast CPU B=5 inference helpers (bit-exact with PyTorch reference, 0 TSEnv ABI impact) */
 void ts_bilinear_stencil_sample(
     const float *grid_bhwc,
@@ -1265,19 +1247,6 @@ void ts_bilinear_stencil_sample(
     int include_max,
     float *out_feats,
     const float *env_dims
-);
-
-void ts_query_subgoal_compass_cpu(
-    const float *self_obs,
-    int so_stride,
-    const uint8_t *region_bfs,
-    int n_envs,
-    const int64_t *env_idx,
-    const int64_t *subgoal_id,
-    const uint8_t *subgoal_valid,
-    int bsz,
-    float *out_compass,
-    float *out_d_raw
 );
 
 void ts_spatial_mem_step_write_cpu(

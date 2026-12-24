@@ -78,7 +78,6 @@ struct TSCudaBatch {
     uint8_t *d_site_bfs;            /* [n_envs * 2 * TS_MAP_CELLS] lazy */
     uint8_t *d_bfs_dirty;           /* [n_envs] on device */
     uint8_t *d_static_dirty;        /* [n_envs] on device */
-    uint8_t *d_region_bfs_dirty;    /* [n_envs] on device */
     TSEnv *d_scratch_envs;          /* [n_scratch_envs] lazy, capped at TS_CUDA_SCRATCH_CAP */
     int n_scratch_envs;
 };
@@ -99,8 +98,7 @@ __global__ void k_batch_reset(
     const uint64_t *seeds,
     const uint8_t *reset_mask,
     uint8_t *bfs_dirty,
-    uint8_t *static_dirty,
-    uint8_t *region_bfs_dirty
+    uint8_t *static_dirty
 ) {
     int e = blockIdx.x;
     if (e >= n_envs) return;
@@ -109,7 +107,6 @@ __global__ void k_batch_reset(
         reset_env(&envs[e], &specs[e], seeds[e]);
         if (bfs_dirty != nullptr) bfs_dirty[e] = 1u;
         if (static_dirty != nullptr) static_dirty[e] = 1u;
-        if (region_bfs_dirty != nullptr) region_bfs_dirty[e] = 1u;
     }
 }
 
@@ -125,8 +122,7 @@ __global__ void k_batch_step_physics(
     uint8_t *out_dones,
     uint8_t auto_reset,
     uint8_t *bfs_dirty,
-    uint8_t *static_dirty,
-    uint8_t *region_bfs_dirty
+    uint8_t *static_dirty
 ) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n_envs) return;
@@ -180,7 +176,6 @@ __global__ void k_batch_step_physics(
         }
         if (bfs_dirty != nullptr) bfs_dirty[e] = 1u;
         if (static_dirty != nullptr) static_dirty[e] = 1u;
-        if (region_bfs_dirty != nullptr) region_bfs_dirty[e] = 1u;
     }
 }
 
@@ -1561,20 +1556,17 @@ __global__ void k_reseed_env_rng(TSEnv *envs, int env_idx, uint64_t seed) {
     rng_seed(envs[env_idx].rng_state, seed);
 }
 
-__global__ void k_prepare_retake_state(TSEnv *envs, int env_idx, uint64_t seed, uint8_t *region_bfs_dirty) {
+__global__ void k_prepare_retake_state(TSEnv *envs, int env_idx, uint64_t seed) {
     ts_prepare_retake_state_env(&envs[env_idx], seed);
-    if (region_bfs_dirty != nullptr) region_bfs_dirty[env_idx] = 1u;
 }
 
 __global__ void k_mark_dirty_single(
     uint8_t *bfs_dirty,
     uint8_t *static_dirty,
-    uint8_t *region_bfs_dirty,
     int env_idx
 ) {
     if (bfs_dirty != nullptr) bfs_dirty[env_idx] = 1u;
     if (static_dirty != nullptr) static_dirty[env_idx] = 1u;
-    if (region_bfs_dirty != nullptr) region_bfs_dirty[env_idx] = 1u;
 }
 
 __global__ void k_gather_stats(
@@ -1811,178 +1803,6 @@ __global__ void k_reset_slam_ledger_env(
     slam_update_agent_warp(&envs[env_idx], i, 1, L);
 }
 
-/* Spatial R4: Block-parallel 16-Region (4x4) static nav cache BFS + static geometry kernel.
- * Grid: (n_envs, 16), Block: 128 threads. Bit-identical to C99 ts_batch_compute_region_bfs. */
-__global__ void k_batch_compute_region_bfs(
-    const uint8_t *static_tiles,
-    const TSEnv *envs,
-    int n_envs,
-    const uint8_t *region_bfs_dirty,
-    uint8_t *out_region_bfs,
-    uint8_t *out_region_walkable,
-    float *out_region_static_feats
-) {
-    const int e = (int)blockIdx.x;
-    const int r = (int)blockIdx.y;
-    const int tid = (int)threadIdx.x;
-    if (e >= n_envs || r >= TS_NUM_SUBGOAL_REGIONS) return;
-    if (region_bfs_dirty != nullptr && region_bfs_dirty[e] == 0u) return;
-
-    __shared__ alignas(16) uint8_t s_tiles[TS_MAP_CELLS];
-    __shared__ alignas(16) uint8_t s_dist[TS_MAP_CELLS];
-    __shared__ int s_changed;
-    const int smooth_nav = ((envs[e].spec.rule_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
-
-    const uint8_t *st = &static_tiles[(size_t)e * TS_MAP_CELLS];
-    for (int k = tid; k < (TS_MAP_CELLS / 16); k += 128) {
-        reinterpret_cast<uint4 *>(s_tiles)[k] = reinterpret_cast<const uint4 *>(st)[k];
-    }
-    if (tid == 0) s_changed = 0;
-    __syncthreads();
-
-    const int dim = ts_map_logical_dim(ts_resolve_map_id_impl(&envs[e].spec));
-    const int reg_sz = dim / 4;
-    const int max_idx = dim * TS_MAP_W;
-    const int ry = r >> 2;
-    const int rx = r & 3;
-    const int x0 = (rx * reg_sz < 1) ? 1 : (rx * reg_sz);
-    const int x1 = (rx * reg_sz + reg_sz - 1 > dim - 2) ? (dim - 2) : (rx * reg_sz + reg_sz - 1);
-    const int y0 = (ry * reg_sz < 1) ? 1 : (ry * reg_sz);
-    const int y1 = (ry * reg_sz + reg_sz - 1 > dim - 2) ? (dim - 2) : (ry * reg_sz + reg_sz - 1);
-
-    /* 1. Initialize s_dist to 255 and seed interior walkable cells of region r at dist 0 */
-    for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
-        uint8_t d = TS_BFS_UNREACHABLE;
-        if (idx < max_idx) {
-            int x = idx & (TS_MAP_W - 1);
-            int y = idx >> 7;
-            if (x >= x0 && x <= x1 && y >= y0 && y <= y1 && !tile_blocks_bfs_doors_open(s_tiles[idx])) {
-                d = 0u;
-                atomicExch(&s_changed, 1);
-            }
-        }
-        s_dist[idx] = d;
-    }
-    __syncthreads();
-
-    const int has_seed = (s_changed != 0) ? 1 : 0;
-    if (tid == 0) {
-        out_region_walkable[(size_t)e * TS_NUM_SUBGOAL_REGIONS + (size_t)r] = has_seed ? 1u : 0u;
-        float *dst_f = &out_region_static_feats[
-            ((size_t)e * TS_NUM_SUBGOAL_REGIONS + (size_t)r) * TS_REGION_STATIC_DIM
-        ];
-        ts_compute_region_static_feats_1(s_tiles, &envs[e], r, dst_f);
-    }
-
-    if (has_seed) {
-        /* 2. Level-synchronous wave expansion across 128 threads in shared memory */
-        for (uint32_t level = 0u; level < 254u; ++level) {
-            if (tid == 0) s_changed = 0;
-            __syncthreads();
-
-            const uint8_t cur_d = (uint8_t)level;
-            const uint8_t nxt_d = (uint8_t)(level + 1u);
-            int local_changed = 0;
-
-            for (int idx = tid; idx < max_idx; idx += 128) {
-                if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
-                int x = idx & (TS_MAP_W - 1);
-                int y = idx >> 7;
-                if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
-                if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                if ((s_dist[idx + 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
-                    (s_dist[idx - 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
-                    (s_dist[idx + TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
-                    (s_dist[idx - TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
-                    s_dist[idx] = nxt_d;
-                    local_changed = 1;
-                }
-            }
-            if (local_changed) {
-                atomicExch(&s_changed, 1);
-            }
-            __syncthreads();
-            if (s_changed == 0) break;
-        }
-
-        /* Saturate remaining reachable cells at distance 254 if frontier reached level 254 */
-        if (s_changed != 0) {
-            constexpr int MASK_WORDS = (TS_MAP_CELLS / 128) / 32;
-            for (int pass = 0; pass < TS_MAP_CELLS; ++pass) {
-                if (tid == 0) s_changed = 0;
-                __syncthreads();
-                uint32_t mark_mask[MASK_WORDS];
-                #pragma unroll 1
-                for (int w = 0; w < MASK_WORDS; ++w) mark_mask[w] = 0u;
-                #pragma unroll 1
-                for (int w = 0; w < MASK_WORDS; ++w) {
-                    #pragma unroll 1
-                    for (int bit = 0; bit < 32; ++bit) {
-                        int idx = tid + (w * 32 + bit) * 128;
-                        if (idx >= max_idx) break;
-                        if (s_dist[idx] != TS_BFS_UNREACHABLE) continue;
-                        int x = idx & (TS_MAP_W - 1);
-                        int y = idx >> 7;
-                        if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
-                        if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                        if ((s_dist[idx + 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
-                            (s_dist[idx - 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
-                            (s_dist[idx + TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
-                            (s_dist[idx - TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
-                            mark_mask[w] |= (1u << bit);
-                        }
-                    }
-                }
-                __syncthreads();
-                int any = 0;
-                #pragma unroll 1
-                for (int w = 0; w < MASK_WORDS; ++w) {
-                    uint32_t m = mark_mask[w];
-                    if (m != 0u) {
-                        any = 1;
-                        while (m != 0u) {
-                            int bit = __ffs((int)m) - 1;
-                            s_dist[tid + (w * 32 + bit) * 128] = 254u;
-                            m &= (m - 1u);
-                        }
-                    }
-                }
-                if (any) atomicExch(&s_changed, 1);
-                __syncthreads();
-                if (s_changed == 0) break;
-            }
-        }
-
-        /* 3. Parallel LOW_COVER pass: min of valid non-LOW_COVER 4-neighbors < 255 + 1 */
-        if (!smooth_nav) {
-            for (int idx = tid; idx < max_idx; idx += 128) {
-                if (s_tiles[idx] != TS_TILE_LOW_COVER) continue;
-                int x = idx & (TS_MAP_W - 1);
-                int y = idx >> 7;
-                if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
-                uint8_t min_n = TS_BFS_UNREACHABLE;
-                const int nidxs[4] = { idx + 1, idx - 1, idx + TS_MAP_W, idx - TS_MAP_W };
-                for (int k = 0; k < 4; ++k) {
-                    int nidx = nidxs[k];
-                    if (s_tiles[nidx] == TS_TILE_LOW_COVER) continue;
-                    uint8_t nd = s_dist[nidx];
-                    if (nd < min_n) min_n = nd;
-                }
-                if (min_n < TS_BFS_UNREACHABLE) {
-                    s_dist[idx] = (min_n < 254u) ? (uint8_t)(min_n + 1u) : 254u;
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    /* 4. Coalesced 128-bit store s_dist -> out_region_bfs[e, r, :] */
-    uint8_t *dst_bfs = &out_region_bfs[((size_t)e * TS_NUM_SUBGOAL_REGIONS + (size_t)r) * TS_MAP_CELLS];
-    for (int k = tid; k < (TS_MAP_CELLS / 16); k += 128) {
-        reinterpret_cast<uint4 *>(dst_bfs)[k] = reinterpret_cast<const uint4 *>(s_dist)[k];
-    }
-}
-
 /* ============================================================================
  * Public C-ABI for Python ctypes (sim/cuda_env.py)
  * ============================================================================ */
@@ -2032,11 +1852,6 @@ TSCudaBatch *ts_cuda_batch_create(int n_envs, int device_id) {
     err = cudaMemset(b->d_static_dirty, 1, (size_t)n_envs * sizeof(uint8_t));
     if (err != cudaSuccess) goto fail;
 
-    err = cudaMalloc(&b->d_region_bfs_dirty, (size_t)n_envs * sizeof(uint8_t));
-    if (err != cudaSuccess) goto fail;
-    err = cudaMemset(b->d_region_bfs_dirty, 1, (size_t)n_envs * sizeof(uint8_t));
-    if (err != cudaSuccess) goto fail;
-
     return b;
 
 fail:
@@ -2048,7 +1863,6 @@ fail:
     if (b->d_stats_buf) cudaFree(b->d_stats_buf);
     if (b->d_bfs_dirty) cudaFree(b->d_bfs_dirty);
     if (b->d_static_dirty) cudaFree(b->d_static_dirty);
-    if (b->d_region_bfs_dirty) cudaFree(b->d_region_bfs_dirty);
     free(b);
     return nullptr;
 }
@@ -2072,7 +1886,6 @@ void ts_cuda_batch_destroy(TSCudaBatch *b) {
     if (b->d_site_bfs) cudaFree(b->d_site_bfs);
     if (b->d_bfs_dirty) cudaFree(b->d_bfs_dirty);
     if (b->d_static_dirty) cudaFree(b->d_static_dirty);
-    if (b->d_region_bfs_dirty) cudaFree(b->d_region_bfs_dirty);
     if (b->d_scratch_envs) cudaFree(b->d_scratch_envs);
     free(b);
 }
@@ -2110,7 +1923,7 @@ int ts_cuda_batch_reset(
 
     k_batch_reset<<<b->n_envs, 1, 0, stream>>>(
         b->d_envs, b->n_envs, b->d_specs, b->d_seeds, mask_dev,
-        b->d_bfs_dirty, b->d_static_dirty, b->d_region_bfs_dirty
+        b->d_bfs_dirty, b->d_static_dirty
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
@@ -2229,7 +2042,7 @@ int ts_cuda_batch_step_ex(
         b->d_envs, b->n_envs,
         d_move_dirs, d_aim_deltas, d_stance_acts, d_callouts, d_postures,
         d_rewards, d_dones, auto_reset,
-        b->d_bfs_dirty, b->d_static_dirty, b->d_region_bfs_dirty
+        b->d_bfs_dirty, b->d_static_dirty
     );
     if (cudaGetLastError() != cudaSuccess) return -3;
 
@@ -2444,7 +2257,7 @@ int ts_cuda_set_env_state(
     );
     if (err != cudaSuccess) return -2;
     k_mark_dirty_single<<<1, 1, 0, stream>>>(
-        b->d_bfs_dirty, b->d_static_dirty, b->d_region_bfs_dirty, env_idx
+        b->d_bfs_dirty, b->d_static_dirty, env_idx
     );
     if (cudaGetLastError() != cudaSuccess) return -3;
     return (int)sizeof(TSEnv);
@@ -2464,7 +2277,7 @@ int ts_cuda_prepare_retake_state(TSCudaBatch *b, int env_idx, uint64_t seed, voi
     ScopedCudaDevice dev_guard(b->device_id);
     if (!dev_guard.ok()) return -2;
     cudaStream_t stream = to_stream(cuda_stream);
-    k_prepare_retake_state<<<1, 1, 0, stream>>>(b->d_envs, env_idx, seed, b->d_region_bfs_dirty);
+    k_prepare_retake_state<<<1, 1, 0, stream>>>(b->d_envs, env_idx, seed);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
@@ -2766,48 +2579,6 @@ void ts_cuda_reset_slam_ledger_env(
     cudaStream_t s = to_stream(stream);
     dim3 grid(1u, (unsigned int)TS_MAX_AGENTS, 1u);
     k_reset_slam_ledger_env<<<grid, 32, 0, s>>>(batch->d_envs, env_idx, d_slam_ledger);
-}
-
-void ts_cuda_batch_ensure_region_bfs(
-    TSCudaBatch *batch,
-    uint8_t *d_out_region_bfs,
-    uint8_t *d_out_region_walkable,
-    float *d_out_region_static_feats,
-    void *stream
-) {
-    if (!batch || !d_out_region_bfs || !d_out_region_walkable || !d_out_region_static_feats || batch->n_envs <= 0) {
-        return;
-    }
-    ScopedCudaDevice dev_guard(batch->device_id);
-    if (!dev_guard.ok()) return;
-    cudaStream_t s = to_stream(stream);
-
-    /* Ensure d_static_tiles is allocated and up-to-date before computing 16-region BFS */
-    int rc = ensure_cache_buffers(batch, 1, 0, s);
-    if (rc != 0) return;
-    k_batch_update_nav_cache<<<batch->n_scratch_envs, 128, 0, s>>>(
-        batch->d_envs, batch->n_envs,
-        1, 0,
-        nullptr, batch->d_static_dirty,
-        batch->d_static_tiles, nullptr,
-        batch->d_scratch_envs,
-        0
-    );
-    if (cudaGetLastError() != cudaSuccess) return;
-
-    dim3 grid((unsigned int)batch->n_envs, (unsigned int)TS_NUM_SUBGOAL_REGIONS, 1u);
-    k_batch_compute_region_bfs<<<grid, 128, 0, s>>>(
-        batch->d_static_tiles,
-        batch->d_envs,
-        batch->n_envs,
-        batch->d_region_bfs_dirty,
-        d_out_region_bfs,
-        d_out_region_walkable,
-        d_out_region_static_feats
-    );
-    if (cudaGetLastError() != cudaSuccess) return;
-
-    (void)cudaMemsetAsync(batch->d_region_bfs_dirty, 0, (size_t)batch->n_envs * sizeof(uint8_t), s);
 }
 
 } /* extern "C" */

@@ -39,7 +39,7 @@
  *   - Every DOOR is 2-tile wide (1-hop leaf sync) & framed by WALL on both ends
  *   - Every vaultable LOW_COVER is 1-tile thick with walkable floor on both sides
  *   - Spawn pads >= 90 walkable tiles per team (fits up to 12v12 cleanly)
- *   - BFS shortest path <= 240 steps (fits uint8_t site_bfs / region_bfs)
+ *   - BFS shortest path <= 240 steps (fits uint8_t site_bfs)
  *
  * All Blue/Red mentions in this file are ENGINE-keyed and inverted vs display:
  * engine Blue = team 0 = displayed Red (Terrorists / Attack), engine Red =

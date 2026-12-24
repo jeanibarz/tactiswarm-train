@@ -36,11 +36,9 @@ from .contract import (
     NUM_POSTURE_ACTS,
     NUM_RAYS,
     NUM_REW_COMPS,
-    NUM_SUBGOAL_REGIONS,
     OBS_POS_SCALE,
     POSTURE_ACT_KEEP,
     RAY_FEAT_DIM,
-    REGION_STATIC_DIM,
     RULE_CARD_DIM,
     SELF_OBS_DIM,
     SLAM_CHANNELS,
@@ -389,15 +387,6 @@ def load_cuda_lib() -> ctypes.CDLL:
     ]
     lib.ts_cuda_reset_slam_ledger_env.restype = None
 
-    lib.ts_cuda_batch_ensure_region_bfs.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    lib.ts_cuda_batch_ensure_region_bfs.restype = None
-
     # Verify exact ABI parity with C99/Python structs
     c_spec = lib.ts_cuda_sizeof_mutator_spec()
     if c_spec != ctypes.sizeof(TSMutatorSpec) or c_spec != 64:
@@ -453,7 +442,6 @@ class TactiSwarmCudaVecEnv:
         include_audio_obs: bool = False,
         include_vis_obs: bool = False,
         include_slam_obs: bool = False,
-        include_region_bfs: bool = False,
         include_callout_mask: bool = False,
         device: torch.device | str | int = "cuda:0",
     ) -> None:
@@ -475,7 +463,6 @@ class TactiSwarmCudaVecEnv:
         self.include_audio_obs = bool(include_audio_obs)
         self.include_vis_obs = bool(include_vis_obs)
         self.include_slam_obs = bool(include_slam_obs)
-        self.include_region_bfs = bool(include_region_bfs)
         self.include_callout_mask = bool(include_callout_mask)
         self._defer_nav_obs = False
         self._base_seed = int(seed)
@@ -537,17 +524,12 @@ class TactiSwarmCudaVecEnv:
         self._slam_obs: torch.Tensor | None = None
         self._slam_ones: torch.Tensor | None = None
         self._slam_mask_buf: torch.Tensor | None = None
-        self._region_bfs: torch.Tensor | None = None
-        self._region_walkable: torch.Tensor | None = None
-        self._region_static_feats: torch.Tensor | None = None
 
-        # Dirty tracking for static tiles, geodesic BFS & 16-region BFS (device also tracks auto_reset dirty bits)
+        # Dirty tracking for static tiles & geodesic BFS (device also tracks auto_reset dirty bits)
         self._any_bfs_dirty: bool = True
         self._any_static_tiles_dirty: bool = True
-        self._any_region_bfs_dirty: bool = True
         self._cache_initialized_static: bool = False
         self._cache_initialized_bfs: bool = False
-        self._cache_initialized_region_bfs: bool = False
 
         if self.include_slam_obs:
             self._ensure_slam_buffers()
@@ -573,8 +555,6 @@ class TactiSwarmCudaVecEnv:
             audio_obs=None,
             vis_obs=None,
             slam_obs=self._slam_obs if self.include_slam_obs else None,
-            region_bfs=None,
-            region_static_feats=None,
             env_dims=self._env_dims,
         )
 
@@ -675,59 +655,6 @@ class TactiSwarmCudaVecEnv:
             assert e_bool is not None and a_bool is not None
             sel = (e_bool[:, None] & a_bool[None, :]) if a_bool.ndim == 1 else (e_bool[:, None] & a_bool)
             self._slam_obs.masked_fill_(sel[:, :, None, None, None], 0.0)
-
-    def enable_region_bfs(self, enabled: bool = True) -> None:
-        """Toggle automatic population of ``BatchObs.region_bfs`` and ``BatchObs.region_static_feats``."""
-        self.include_region_bfs = bool(enabled)
-        if not self.include_region_bfs:
-            self._obs_view.region_bfs = None
-            self._obs_view.region_static_feats = None
-        elif self._batch is not None:
-            r_bfs, _, r_feats = self.ensure_region_bfs()
-            self._obs_view.region_bfs = r_bfs
-            self._obs_view.region_static_feats = r_feats
-
-    def ensure_region_bfs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Lazily allocate and recompute 16-region static BFS + static features for dirty envs on GPU."""
-        batch = self._ensure_open()
-        if self._region_bfs is None:
-            self._region_bfs = torch.full(
-                (self.n_envs, NUM_SUBGOAL_REGIONS, MAP_H, MAP_W),
-                BFS_UNREACHABLE,
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            self._region_walkable = torch.zeros(
-                (self.n_envs, NUM_SUBGOAL_REGIONS),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            self._region_static_feats = torch.zeros(
-                (self.n_envs, NUM_SUBGOAL_REGIONS, REGION_STATIC_DIM),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            self._any_region_bfs_dirty = True
-        assert self._region_walkable is not None and self._region_static_feats is not None
-        if self._any_region_bfs_dirty or not self._cache_initialized_region_bfs:
-            self._lib.ts_cuda_batch_ensure_region_bfs(
-                batch,
-                ctypes.c_void_p(self._region_bfs.data_ptr()),
-                ctypes.c_void_p(self._region_walkable.data_ptr()),
-                ctypes.c_void_p(self._region_static_feats.data_ptr()),
-                self._stream_ptr(),
-            )
-            self._cache_initialized_region_bfs = True
-            self._any_region_bfs_dirty = False
-            self._cache_initialized_static = True
-            self._any_static_tiles_dirty = False
-        return self._region_bfs, self._region_walkable, self._region_static_feats
-
-    def _refresh_region_bfs_view(self) -> None:
-        if self.include_region_bfs:
-            r_bfs, _, r_feats = self.ensure_region_bfs()
-            self._obs_view.region_bfs = r_bfs
-            self._obs_view.region_static_feats = r_feats
 
     def enable_multimodal_obs(
         self,
@@ -941,7 +868,6 @@ class TactiSwarmCudaVecEnv:
             self._sync_env_dims(mask_arr != 0)
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
-        self._any_region_bfs_dirty = True
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             assert self._slam_ones is not None and self._slam_mask_buf is not None
@@ -988,7 +914,6 @@ class TactiSwarmCudaVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view()
-        self._refresh_region_bfs_view()
         self._refresh_callout_mask_view()
         return self._obs_view
 
@@ -1019,7 +944,6 @@ class TactiSwarmCudaVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view()
-        self._refresh_region_bfs_view()
         self._refresh_callout_mask_view()
         return self._obs_view
 
@@ -1046,7 +970,6 @@ class TactiSwarmCudaVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view()
-        self._refresh_region_bfs_view()
         self._refresh_callout_mask_view()
         return self._obs_view
 
@@ -1182,11 +1105,10 @@ class TactiSwarmCudaVecEnv:
         self._obs_view.callout_mask = cm_buf
 
         if ar:
-            # Under auto_reset=True, device kernel sets d_bfs_dirty/d_static_dirty/d_region_bfs_dirty
+            # Under auto_reset=True, device kernel sets d_bfs_dirty/d_static_dirty
             # on done envs without any host sync; mark host flags so next extras call checks device dirty bits.
             self._any_bfs_dirty = True
             self._any_static_tiles_dirty = True
-            self._any_region_bfs_dirty = True
 
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
@@ -1206,7 +1128,6 @@ class TactiSwarmCudaVecEnv:
             else:
                 self._obs_view.nav_obs = self.compute_nav_obs()
         self._refresh_multimodal_view()
-        self._refresh_region_bfs_view()
         return self._obs_view, self.rewards, self.dones
 
     def compute_rollout_extras(
@@ -1417,7 +1338,6 @@ class TactiSwarmCudaVecEnv:
         self._env_dims[env_idx] = float(map_dims(resolve_map_id(self._specs[env_idx]))[0])
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
-        self._any_region_bfs_dirty = True
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_cuda_reset_slam_ledger_env(
@@ -1455,7 +1375,6 @@ class TactiSwarmCudaVecEnv:
             self._stream_ptr(),
         )
         _check_rc(rc, "ts_cuda_prepare_retake_state")
-        self._any_region_bfs_dirty = True
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_cuda_reset_slam_ledger_env(

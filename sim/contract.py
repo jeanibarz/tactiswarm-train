@@ -60,16 +60,12 @@ AUDIO_BANDS = 8
 AUDIO_FRAMES = 4
 AUDIO_DIM = AUDIO_BANDS * AUDIO_FRAMES  # 32
 
-# Spatial R4: Honest-View Geometric SLAM Ledger & 16-Region Nav Cache
+# Spatial R4a: Honest-View Geometric SLAM Ledger
 SLAM_GRID = 16
 SLAM_CELLS = 256
 SLAM_CHANNELS = 3
 SLAM_DECAY_VISITED = 0.9965
 SLAM_DECAY_CLEARED = 0.990
-SUBGOAL_GRID = 4
-NUM_SUBGOAL_REGIONS = 16
-SUBGOAL_COMPASS_DIM = 6
-REGION_STATIC_DIM = 6
 
 NUM_MOVE_DIRS = 9
 MOVE_EGO_FLAG = 0x80
@@ -1598,8 +1594,6 @@ class BatchObs:
     audio_obs: object = None  # optional np.ndarray [N, MAX_AGENTS, 2, 32] float32 (Slice CT-4)
     vis_obs: object = None    # optional np.ndarray [N, MAX_AGENTS, 64, 64, 3] float32 patch-major (Slice CT-4)
     slam_obs: object = None   # optional [N, MAX_AGENTS, 16, 16, 3] float32 (Spatial R4a)
-    region_bfs: object = None  # optional [N, 16, 64, 64] uint8 (Spatial R4)
-    region_static_feats: object = None  # optional [N, 16, 6] float32 (Spatial R4)
     callout_mask: object = None  # optional [N, MAX_AGENTS, 20] uint8 (Team Comms RFC M2)
     env_dims: object = None  # optional [N] float32 logical map dim in meters (64/96/112/128)
 
@@ -1623,8 +1617,6 @@ def slice_batch_obs(
         audio_obs=None if obs.audio_obs is None else obs.audio_obs[idx],
         vis_obs=None if obs.vis_obs is None else obs.vis_obs[idx],
         slam_obs=None if obs.slam_obs is None else obs.slam_obs[idx],
-        region_bfs=None if obs.region_bfs is None else obs.region_bfs[idx],
-        region_static_feats=None if obs.region_static_feats is None else obs.region_static_feats[idx],
         callout_mask=None if obs.callout_mask is None else obs.callout_mask[idx],
         env_dims=None if obs.env_dims is None else obs.env_dims[idx],
     )
