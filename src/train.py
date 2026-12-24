@@ -74,6 +74,7 @@ from sim.contract import (
     MAP_SELECT_EXPLICIT,
     MAP_W,
     DEFAULT_RULE_FLAGS,
+    DEFAULT_VISION_RANGE,
     MAX_AGENTS,
     MAX_TOKENS,
     MUTATOR_PRESETS,
@@ -3000,7 +3001,12 @@ def run_stage_a_stem_alignment(
             if ammo_cqb is None
             else bool(ammo_cqb)
         )
-        opp_bot = make_bot("tactical", seed=int(seed) + 4057, ammo_cqb=stage_a_ammo_cqb)
+        opp_bot = make_bot(
+            "tactical",
+            seed=int(seed) + 4057,
+            ammo_cqb=stage_a_ammo_cqb,
+            vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
+        )
         opp_bot.reset(n_envs=n_e, team_size=ts)
         obs = align_env.reset()
 
@@ -3462,6 +3468,7 @@ def run_fine_aim_alignment(
             "tactical",
             seed=int(seed) + 4129,
             ammo_cqb=bool(eff_align_rf & int(RULE_AMMO_CQB)),
+            vision_range=_env_vision_range(env),
         )
         opp_bot.reset(n_envs=n_e, team_size=ts)
         obs = env.reset()
@@ -3909,6 +3916,22 @@ def _resolve_map_pool(map_pool: str = "classic", map_id: int | None = None) -> t
     if key not in MAP_POOLS:
         raise ValueError(f"Unknown map_pool {map_pool!r}; valid choices: {sorted(MAP_POOLS)}")
     return MAP_POOLS[key]
+
+
+def _spec_vision_range(spec: Any) -> float:
+    """Return effective preset vision range matching C99 ``core_reset.inc``."""
+    vr = float(getattr(spec, "vision_range", DEFAULT_VISION_RANGE))
+    return float(DEFAULT_VISION_RANGE) if vr <= 1.0 else vr
+
+
+def _env_vision_range(env: Any, env_idx: int = 0) -> float:
+    """Read effective preset vision range from a vec env or ``_EvalVecEnvAdapter``."""
+    specs = getattr(env, "_specs", None)
+    if specs is None and hasattr(env, "_env"):
+        specs = getattr(env._env, "_specs", None)
+    if specs is not None and len(specs) > env_idx >= 0:
+        return _spec_vision_range(specs[env_idx])
+    return float(DEFAULT_VISION_RANGE)
 
 
 def sample_mutator_spec(
@@ -5263,14 +5286,22 @@ def run_eval_suite(
         for b_i, name in enumerate(SCRIPTED_BOT_NAMES):
             # Learner=Blue (team 0), scripted bot=Red (team 1)
             sl_b = slice(b_i * envs_per_bucket, (b_i + 1) * envs_per_bucket)
-            bot_r = make_bot(name, seed=seed + 10 + b_i)
+            bot_r = make_bot(
+                name,
+                seed=seed + 10 + b_i,
+                vision_range=_env_vision_range(env, sl_b.start),
+            )
             bot_r.reset(n_envs=envs_per_bucket, team_size=team_size)
             bot_buckets.append((bot_r, sl_b, 1))
         for b_i, name in enumerate(SCRIPTED_BOT_NAMES):
             # Learner=Red (team 1), scripted bot=Blue (team 0)
             bucket = n_bots + b_i
             sl_r = slice(bucket * envs_per_bucket, (bucket + 1) * envs_per_bucket)
-            bot_b = make_bot(name, seed=seed + 110 + b_i)
+            bot_b = make_bot(
+                name,
+                seed=seed + 110 + b_i,
+                vision_range=_env_vision_range(env, sl_r.start),
+            )
             bot_b.reset(n_envs=envs_per_bucket, team_size=team_size)
             bot_buckets.append((bot_b, sl_r, 0))
 
@@ -5561,6 +5592,7 @@ class MixedTeamController:
         bot_kind: str = "tactical",
         ammo_cqb: bool = False,
         fine_aim: bool = False,
+        vision_range: float = DEFAULT_VISION_RANGE,
     ) -> None:
         self.n_envs = int(n_envs)
         self.team_size = int(team_size)
@@ -5573,8 +5605,20 @@ class MixedTeamController:
             self.env_is_mixed[:] = True
         elif self.mixed_frac <= 0.0:
             self.env_is_mixed[:] = False
-        self.bot_blue = make_bot(bot_kind, seed=int(seed) + 81_001, ammo_cqb=ammo_cqb, fine_aim=fine_aim)
-        self.bot_red = make_bot(bot_kind, seed=int(seed) + 81_002, ammo_cqb=ammo_cqb, fine_aim=fine_aim)
+        self.bot_blue = make_bot(
+            bot_kind,
+            seed=int(seed) + 81_001,
+            ammo_cqb=ammo_cqb,
+            fine_aim=fine_aim,
+            vision_range=vision_range,
+        )
+        self.bot_red = make_bot(
+            bot_kind,
+            seed=int(seed) + 81_002,
+            ammo_cqb=ammo_cqb,
+            fine_aim=fine_aim,
+            vision_range=vision_range,
+        )
         self.bot_blue.reset(self.n_envs, self.team_size)
         self.bot_red.reset(self.n_envs, self.team_size)
 
@@ -9577,6 +9621,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 seed=int(args.seed),
                 ammo_cqb=bool(train_ammo_cqb_bots_arg),
                 fine_aim=bool(train_fine_aim_bots_arg),
+                vision_range=_env_vision_range(env),
             )
             if mixed_team_active
             else None
@@ -9920,14 +9965,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 bot_kw["fine_aim"] = True
             if train_ammo_cqb_bots_arg:
                 bot_kw["ammo_cqb"] = True
-            bots = [
-                make_bot(name, seed=args.seed + seed_offset + i, **bot_kw)
-                for i, name in enumerate(train_scripted_bot_names)
-            ]
-            for b_i, bot in enumerate(bots):
+            for b_i, name in enumerate(train_scripted_bot_names):
                 lo = env_start + (b_i * env_count) // n_bots
                 hi = env_start + ((b_i + 1) * env_count) // n_bots
                 if hi > lo:
+                    bot = make_bot(
+                        name,
+                        seed=args.seed + seed_offset + b_i,
+                        vision_range=_env_vision_range(env, lo),
+                        **bot_kw,
+                    )
                     bot.reset(n_envs=hi - lo, team_size=team_size)
                     dst.append((bot, slice(lo, hi)))
 
@@ -11101,9 +11148,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 seed=args.seed,
             )
             ldcb_opp_bot = (
-                make_bot("tactical", seed=args.seed + 999, ammo_cqb=True)
+                make_bot(
+                    "tactical",
+                    seed=args.seed + 999,
+                    ammo_cqb=True,
+                    vision_range=_env_vision_range(env),
+                )
                 if train_ammo_cqb_bots_arg
-                else make_bot("tactical", seed=args.seed + 999)
+                else make_bot(
+                    "tactical",
+                    seed=args.seed + 999,
+                    vision_range=_env_vision_range(env),
+                )
             )
             ldcb_pre_step_accepts_radio_bus = "radio_bus" in inspect.signature(ldcb.detector.pre_step).parameters
             print(
@@ -15159,6 +15215,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     and compute_safe_util_bc_mask_fn is not None
                 ):
                     if util_bc_coef_cur > 0.0 and not critic_only_warmup:
+                        util_bc_vr = _env_vision_range(env)
                         if use_cuda_sim:
                             compute_safe_util_bc_mask_fn(
                                 buf_self[t].detach().cpu().numpy(),
@@ -15167,6 +15224,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 buf_tmask[t].detach().cpu().numpy(),
                                 flash_safety=util_bc_flash_safety,
                                 out=pin_util_bc_np,
+                                vision_range=util_bc_vr,
                             )
                         else:
                             compute_safe_util_bc_mask_fn(
@@ -15176,6 +15234,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 pin_tmask_np,
                                 flash_safety=util_bc_flash_safety,
                                 out=pin_util_bc_np,
+                                vision_range=util_bc_vr,
                             )
                         buf_util_bc_mask[t].copy_(pin_util_bc, non_blocking=False)
                     else:

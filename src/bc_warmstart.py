@@ -46,6 +46,7 @@ import torch.nn.functional as F
 
 from sim.contract import (
     DEFAULT_RULE_FLAGS,
+    DEFAULT_VISION_RANGE,
     GLOBAL_STATE_DIM,
     MAP_POOLS,
     MAX_TOKENS,
@@ -243,6 +244,7 @@ def _partition_bot_slices(
     use_nav_obs_avoid: bool = False,
     fine_aim: bool = False,
     ammo_cqb: bool = False,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> list[tuple[ScriptedSquadBot, slice]]:
     """Partition ``count`` contiguous env slots into fixed dedicated bot instances."""
     if count <= 0:
@@ -276,7 +278,7 @@ def _partition_bot_slices(
             bot_kw["fine_aim"] = True
         if ammo_cqb:
             bot_kw["ammo_cqb"] = True
-        bot = make_bot(name, **bot_kw)
+        bot = make_bot(name, vision_range=vision_range, **bot_kw)
         bot.reset(n_envs=k, team_size=team_size)
         slices.append((bot, slice(cur, cur + k)))
         cur += k
@@ -905,6 +907,8 @@ def run_bc_warmstart(
         eff_t_blue = teacher_mix if teacher_mix is not None else teacher_mix_blue
         eff_t_red = teacher_mix if teacher_mix is not None else teacher_mix_red
         opp_ammo_cqb = bool(resolved_rule_flags & int(RULE_AMMO_CQB))
+        raw_bc_vr = float(getattr(specs[0], "vision_range", DEFAULT_VISION_RANGE)) if specs else float(DEFAULT_VISION_RANGE)
+        bc_vision_range = float(DEFAULT_VISION_RANGE) if raw_bc_vr <= 1.0 else raw_bc_vr
         teacher_blue_slices = _partition_bot_slices(
             0,
             n_blue_envs,
@@ -914,6 +918,7 @@ def run_bc_warmstart(
             use_nav_obs_avoid=bool(teacher_nav_obs_avoid),
             fine_aim=bool(teacher_fine_aim),
             ammo_cqb=bool(teacher_ammo_cqb),
+            vision_range=bc_vision_range,
         )
         opp_red_slices = _partition_bot_slices(
             0,
@@ -922,6 +927,7 @@ def run_bc_warmstart(
             team_size,
             bc_seed + 201,
             ammo_cqb=opp_ammo_cqb,
+            vision_range=bc_vision_range,
         )
         teacher_red_slices = _partition_bot_slices(
             half_envs,
@@ -932,6 +938,7 @@ def run_bc_warmstart(
             use_nav_obs_avoid=bool(teacher_nav_obs_avoid),
             fine_aim=bool(teacher_fine_aim),
             ammo_cqb=bool(teacher_ammo_cqb),
+            vision_range=bc_vision_range,
         )
         opp_blue_slices = _partition_bot_slices(
             half_envs,
@@ -940,6 +947,7 @@ def run_bc_warmstart(
             team_size,
             bc_seed + 401,
             ammo_cqb=opp_ammo_cqb,
+            vision_range=bc_vision_range,
         )
         all_bot_slices = teacher_blue_slices + teacher_red_slices + opp_red_slices + opp_blue_slices
 

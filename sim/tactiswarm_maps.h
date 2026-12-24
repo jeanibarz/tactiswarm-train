@@ -308,7 +308,7 @@ TS_HD TS_NOINLINE static void ts_finalize_map_dim(TSEnv *env, const TSMapSpawns 
     }
 }
 
-/* Finalize Maps 1..9 (64x64 logical arena) */
+/* Finalize Maps 0..9 (64x64 logical arena) */
 TS_HD static void ts_finalize_map(TSEnv *env, const TSMapSpawns *sp) {
     ts_finalize_map_dim(env, sp, 64);
 }
@@ -415,45 +415,6 @@ TS_HD TS_NOINLINE static void generate_map_0_outpost(TSEnv *env, TSMapSpawns *sp
         sp->use_legacy_map0 = 1u;
     }
 
-    ts_fill_rect_dim(tiles, 64, sp->blue_x0, sp->blue_y0, sp->blue_x1, sp->blue_y1, TS_TILE_SPAWN_BLUE);
-    ts_fill_rect_dim(tiles, 64, sp->red_x0, sp->red_y0, sp->red_x1, sp->red_y1, TS_TILE_SPAWN_RED);
-
-    for (int y = 1; y < 63; ++y) {
-        for (int x = 1; x < 63; ++x) {
-            uint8_t cur = tiles[y * TS_MAP_W + x];
-            if (cur != TS_TILE_EMPTY) continue;
-            float cx = (float)x + 0.5f;
-            float cy = (float)y + 0.5f;
-            float da2 = (cx - env->site_a_x) * (cx - env->site_a_x) +
-                        (cy - env->site_a_y) * (cy - env->site_a_y);
-            if (da2 <= env->site_a_r * env->site_a_r) {
-                tiles[y * TS_MAP_W + x] = TS_TILE_SITE_A;
-                continue;
-            }
-            float db2 = (cx - env->site_b_x) * (cx - env->site_b_x) +
-                        (cy - env->site_b_y) * (cy - env->site_b_y);
-            if (db2 <= env->site_b_r * env->site_b_r) {
-                tiles[y * TS_MAP_W + x] = TS_TILE_SITE_B;
-            }
-        }
-    }
-
-    /* Seal 64x64 outer border & fill padding */
-    for (int i = 0; i < 64; ++i) {
-        tiles[0 * TS_MAP_W + i] = TS_TILE_WALL;
-        tiles[63 * TS_MAP_W + i] = TS_TILE_WALL;
-        tiles[i * TS_MAP_W + 0] = TS_TILE_WALL;
-        tiles[i * TS_MAP_W + 63] = TS_TILE_WALL;
-    }
-    for (int y = 0; y < TS_MAP_H; ++y) {
-        uint8_t *row = &tiles[y * TS_MAP_W];
-        if (y >= 64) {
-            memset(row, TS_TILE_WALL, TS_MAP_W);
-        } else if (64 < TS_MAP_W) {
-            memset(row + 64, TS_TILE_WALL, (size_t)(TS_MAP_W - 64));
-        }
-    }
-
     /* Small 64x64-sized fallback BFS (safe for CUDA per-thread stack!) */
     {
         uint8_t vis[64 * 64];
@@ -492,9 +453,9 @@ TS_HD TS_NOINLINE static void generate_map_0_outpost(TSEnv *env, TSMapSpawns *sp
         }
     }
 
-    for (int i = 0; i < TS_MAP_CELLS; ++i) {
-        env->door_hp[i] = (tiles[i] == TS_TILE_DOOR) ? TS_DOOR_INIT_HP : 0u;
-    }
+    /* Paint spawns/sites, seal border + padding, and init door_hp via the shared
+     * TS_NOINLINE finalizer after the fallback BFS (avoids unrolled byte stores). */
+    ts_finalize_map(env, sp);
 }
 
 /* ============================================================================

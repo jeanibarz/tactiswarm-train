@@ -274,6 +274,17 @@ def _elo_delta_from_wr(win_rate: float) -> float:
     return float(400.0 * math.log10(p / (1.0 - p)))
 
 
+def _spec_vision_range(spec: Any) -> float:
+    """Return effective preset vision range matching C99 ``core_reset.inc``."""
+    vr = float(getattr(spec, "vision_range", DEFAULT_VISION_RANGE))
+    return float(DEFAULT_VISION_RANGE) if vr <= 1.0 else vr
+
+
+def _preset_vision_range(preset_id: int) -> float:
+    """Return effective vision range for ``preset_id``."""
+    return _spec_vision_range(preset_mutator(preset_id=preset_id, map_seed=1))
+
+
 def _needs_nav_obs(obj: Any) -> bool:
     """Return True if ``obj`` requires ``nav_obs`` (nav encoder, dir_move_head, or ego move_mask)."""
     return bool(
@@ -3169,6 +3180,7 @@ def make_policy(
     deterministic: bool = False,
     compile_agent: bool = False,
     sensor_jam_p: float = 0.0,
+    vision_range: float = DEFAULT_VISION_RANGE,
 ) -> Any:
     if isinstance(name_or_agent, TactiSwarmAgent):
         return SquadPolicyWrapper(
@@ -3187,7 +3199,7 @@ def make_policy(
         )
     if float(sensor_jam_p) > 0.0:
         raise ValueError("sensor_jam_p applies to neural agents only, not scripted bots")
-    return make_bot(str(name_or_agent), seed=seed)
+    return make_bot(str(name_or_agent), seed=seed, vision_range=vision_range)
 
 
 def _slice_batch_obs(obs: BatchObs, sl: slice) -> BatchObs:
@@ -4179,7 +4191,8 @@ def play_batched_matchups(
             else:
                 opp_groups[oid][2].extend(env_range)
         else:
-            bots_inst.append((make_bot(str(opp), seed=b_seed), sl, opp_team))
+            bucket_vr = _spec_vision_range(specs[sl.start]) if sl.start < len(specs) else float(DEFAULT_VISION_RANGE)
+            bots_inst.append((make_bot(str(opp), seed=b_seed, vision_range=bucket_vr), sl, opp_team))
     any_he_active = any((int(sp.rule_flags) & int(RULE_HE_GRENADES)) != 0 for sp in specs)
     any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
 
@@ -4226,6 +4239,7 @@ def play_batched_matchups(
             deterministic=deterministic,
             compile_agent=compile_agent,
             sensor_jam_p=sensor_jam_p,
+            vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
         )
         learner_pol.reset(n_envs=n_total, team_size=ts)
         for bot_obj, _, _ in bots_inst:
@@ -4241,6 +4255,7 @@ def play_batched_matchups(
                 temperature=temperature,
                 deterministic=deterministic,
                 compile_agent=compile_agent,
+                vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
             )
             opp_pol.reset(n_envs=n_total, team_size=ts)
             t0_arr = np.asarray(t0_envs, dtype=np.int64)
@@ -4951,6 +4966,7 @@ def eval_vs_bots(
         for b_i, bot in enumerate(bots):
             match_pairs.append((bot, res_all[b_i], res_all[n_b + b_i]))
     else:
+        preset_vr = _preset_vision_range(preset_id)
         for b_i, bot in enumerate(bots):
             s_blue = seed * 100 + 10 * b_i + 1
             s_red = seed * 100 + 10 * b_i + 2
@@ -4964,8 +4980,9 @@ def eval_vs_bots(
                     deterministic=deterministic,
                     compile_agent=compile_agent,
                     sensor_jam_p=sensor_jam_p,
+                    vision_range=preset_vr,
                 ),
-                make_bot(bot, seed=s_blue),
+                make_bot(bot, seed=s_blue, vision_range=preset_vr),
                 n_episodes,
                 preset_id,
                 s_blue,
@@ -4981,7 +4998,7 @@ def eval_vs_bots(
                 collect_camping=collect_camping,
             )
             r_red = play_matchup(
-                make_bot(bot, seed=s_red),
+                make_bot(bot, seed=s_red, vision_range=preset_vr),
                 make_policy(
                     learner,
                     device,
@@ -4991,6 +5008,7 @@ def eval_vs_bots(
                     deterministic=deterministic,
                     compile_agent=compile_agent,
                     sensor_jam_p=sensor_jam_p,
+                    vision_range=preset_vr,
                 ),
                 n_episodes,
                 preset_id,
@@ -5983,6 +6001,7 @@ def zero_shot_presets(
         return out
 
     for pid in BENCHMARK_PRESET_IDS:
+        pid_vr = _preset_vision_range(pid)
         s_b = seed * 1000 + 37 * pid + 1
         s_r = seed * 1000 + 37 * pid + 2
         rb = play_matchup(
@@ -5993,8 +6012,9 @@ def zero_shot_presets(
                 temperature=temperature,
                 deterministic=deterministic,
                 compile_agent=compile_agent,
+                vision_range=pid_vr,
             ),
-            make_bot(bot, seed=s_b),
+            make_bot(bot, seed=s_b, vision_range=pid_vr),
             n_episodes,
             pid,
             s_b,
@@ -6005,7 +6025,7 @@ def zero_shot_presets(
             rule_flags_clear=rule_flags_clear,
         )
         rr = play_matchup(
-            make_bot(bot, seed=s_r),
+            make_bot(bot, seed=s_r, vision_range=pid_vr),
             make_policy(
                 learner,
                 device,
@@ -6013,6 +6033,7 @@ def zero_shot_presets(
                 temperature=temperature,
                 deterministic=deterministic,
                 compile_agent=compile_agent,
+                vision_range=pid_vr,
             ),
             n_episodes,
             pid,
@@ -6104,7 +6125,11 @@ def jepa_quality(
     if agent_rf or rule_flags_clear:
         for sp in specs:
             _apply_rule_flags(sp, agent_rf, rule_flags_clear)
-    opp = make_bot("tactical", seed=seed)
+    opp = make_bot(
+        "tactical",
+        seed=seed,
+        vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
+    )
     use_nav = _needs_nav_obs(agent)
     use_slam = bool(getattr(agent, "use_slam_obs", False))
     any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
@@ -6536,7 +6561,11 @@ def vq_radio_eval(
     if agent_rf or rule_flags_clear:
         for sp in specs:
             _apply_rule_flags(sp, agent_rf, rule_flags_clear)
-    opp = make_bot("tactical", seed=seed + 3)
+    opp = make_bot(
+        "tactical",
+        seed=seed + 3,
+        vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
+    )
     use_nav = _needs_nav_obs(agent)
     use_slam = bool(getattr(agent, "use_slam_obs", False))
     any_comms_main = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
@@ -6817,7 +6846,11 @@ def vq_radio_eval(
         for sp in bo_specs:
             _apply_rule_flags(sp, int(RULE_COMMS_BLACKOUT), bo_clear)
     played_map_ids.update(int(sp.map_id) for sp in bo_specs)
-    b_opp = make_bot("tactical", seed=seed + 102)
+    b_opp = make_bot(
+        "tactical",
+        seed=seed + 102,
+        vision_range=_spec_vision_range(bo_specs[0]) if bo_specs else float(DEFAULT_VISION_RANGE),
+    )
     any_comms_bo = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in bo_specs)
     bo_env = TactiSwarmVecEnv(
         n_envs=n_chk_envs,
@@ -6936,7 +6969,11 @@ def vq_radio_eval(
     for sp in prox_specs:
         _apply_rule_flags(sp, int(RULE_PROXIMITY_RADIO), prox_clear)
     played_map_ids.update(int(sp.map_id) for sp in prox_specs)
-    p_opp = make_bot("tactical", seed=seed + 202)
+    p_opp = make_bot(
+        "tactical",
+        seed=seed + 202,
+        vision_range=_spec_vision_range(prox_specs[0]) if prox_specs else float(DEFAULT_VISION_RANGE),
+    )
     any_comms_prox = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in prox_specs)
     prox_env = TactiSwarmVecEnv(
         n_envs=n_chk_envs,
@@ -7189,7 +7226,11 @@ def _play_voice_round_ex(
             _apply_rule_flags(sp, agent_rf, rule_flags_clear)
     use_aud, use_vis = _multimodal_obs_flags([agent])
     any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
-    opp = make_bot(opponent_bot, seed=seed)
+    opp = make_bot(
+        opponent_bot,
+        seed=seed,
+        vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
+    )
     env = TactiSwarmVecEnv(
         n_envs=n_episodes,
         preset_id=0,
@@ -7439,7 +7480,11 @@ def voice_film_eval(
         if agent_rf or rule_flags_clear:
             for sp in specs:
                 _apply_rule_flags(sp, agent_rf, rule_flags_clear)
-        opp = make_bot("tactical", seed=seed + 19)
+        opp = make_bot(
+            "tactical",
+            seed=seed + 19,
+            vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
+        )
         use_nav = _needs_nav_obs(agent)
         use_slam = bool(getattr(agent, "use_slam_obs", False))
         any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
@@ -8212,7 +8257,15 @@ def critic_eval(
             played_map_ids.add(int(sp.map_id))
         s0 = side_seed * 1000 + 1
         seeds_parts.append(np.arange(s0, s0 + n_ep, dtype=np.uint64))
-        bots_inst.append((make_bot(str(opponent), seed=side_seed + 1), slice(offset, offset + n_ep), 1 - team))
+        bots_inst.append((
+            make_bot(
+                str(opponent),
+                seed=side_seed + 1,
+                vision_range=_spec_vision_range(specs[offset]),
+            ),
+            slice(offset, offset + n_ep),
+            1 - team,
+        ))
         learner_teams.extend([team] * n_ep)
         offset += n_ep
 
@@ -8726,6 +8779,7 @@ def _run_strategy_rollout(
             sp.max_ticks = int(max_ticks)
         specs.append(sp)
 
+    strat_vr = _spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE)
     l_pol = make_policy(
         learner_or_name,
         device,
@@ -8733,8 +8787,9 @@ def _run_strategy_rollout(
         temperature=temperature,
         deterministic=deterministic,
         compile_agent=compile_agent,
+        vision_range=strat_vr,
     )
-    o_pol = make_bot(opp_name, seed=seed + 20)
+    o_pol = make_bot(opp_name, seed=seed + 20, vision_range=strat_vr)
     use_nav = bool(
         _needs_nav_obs(learner_or_name)
         or _bot_needs_nav_obs(l_pol)
@@ -9128,6 +9183,7 @@ def eval_memory_probe(
             _apply_rule_flags(sp, int(RULE_BALANCED_SPAWNS) | agent_rf, rule_flags_clear)
             sp.max_ticks = eff_max_ticks
             specs.append(sp)
+        arm_vr = _spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE)
         b_pol = make_policy(
             learner_or_name,
             device,
@@ -9135,9 +9191,10 @@ def eval_memory_probe(
             temperature=temperature,
             deterministic=deterministic,
             compile_agent=compile_agent,
+            vision_range=arm_vr,
         )
-        red_a = make_bot("eval_stack_a", seed=seed + 401)
-        red_b = make_bot("eval_stack_b", seed=seed + 402)
+        red_a = make_bot("eval_stack_a", seed=seed + 401, vision_range=arm_vr)
+        red_b = make_bot("eval_stack_b", seed=seed + 402, vision_range=arm_vr)
         env = TactiSwarmVecEnv(
             n_envs=n_ep,
             preset_id=0,
@@ -10155,27 +10212,29 @@ def _run_spatial_rollout(
     track_ht_probe = bool((not both_sides) and is_neural)
     probe_stride = max(4, 2 * g_stride)
 
+    vr_b = _spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE)
+    vr_r = _spec_vision_range(specs[n_ep]) if len(specs) > n_ep else vr_b
     if both_sides:
-        blue_bot = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71)
-        red_bot = make_bot(str(opponent), seed=int(seed) * 100 + 72)
+        blue_bot = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71, vision_range=vr_b)
+        red_bot = make_bot(str(opponent), seed=int(seed) * 100 + 72, vision_range=vr_b)
         opp_red = None
         opp_blue = None
         l_bot_b = None
         l_bot_r = None
         env_bots: tuple[Any, ...] = (blue_bot, red_bot)
     elif is_neural:
-        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 71)
-        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 72)
+        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 71, vision_range=vr_b)
+        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 72, vision_range=vr_r)
         blue_bot = None
         red_bot = None
         l_bot_b = None
         l_bot_r = None
         env_bots = (opp_red, opp_blue)
     else:
-        l_bot_b = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71)
-        l_bot_r = make_bot(str(learner_or_name), seed=int(seed) * 100 + 72)
-        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 73)
-        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 74)
+        l_bot_b = make_bot(str(learner_or_name), seed=int(seed) * 100 + 71, vision_range=vr_b)
+        l_bot_r = make_bot(str(learner_or_name), seed=int(seed) * 100 + 72, vision_range=vr_r)
+        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 73, vision_range=vr_b)
+        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 74, vision_range=vr_r)
         blue_bot = None
         red_bot = None
         env_bots = (l_bot_b, l_bot_r, opp_red, opp_blue)
@@ -10214,6 +10273,7 @@ def _run_spatial_rollout(
                 temperature=temperature,
                 deterministic=deterministic,
                 compile_agent=compile_agent,
+                vision_range=vr_b,
             )
             learner_pol.reset(n_envs=n_total, team_size=ts)
             if hasattr(opp_red, "reset"):
@@ -11762,8 +11822,10 @@ def eval_memory_wipe(
         do_wipe: bool,
         intact_snap_at_wipe: np.ndarray | None,
     ) -> dict[str, Any]:
-        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 91)
-        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 92)
+        vr_b = _spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE)
+        vr_r = _spec_vision_range(specs[n_ep]) if len(specs) > n_ep else vr_b
+        opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 91, vision_range=vr_b)
+        opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 92, vision_range=vr_r)
         env = TactiSwarmVecEnv(
             n_envs=n_total,
             preset_id=preset_id,
@@ -11789,6 +11851,7 @@ def eval_memory_wipe(
                 temperature=temperature,
                 deterministic=deterministic,
                 compile_agent=compile_agent,
+                vision_range=vr_b,
             )
             learner_pol.reset(n_envs=n_total, team_size=ts)
             if hasattr(opp_red, "reset"):
@@ -13256,7 +13319,15 @@ def eval_team_comms_study(
                     specs_all.extend(chunk_specs_base)
                     seeds_all[sl] = seat_seeds
                     learner_team_arr[sl] = seat
-                    opp_bot = make_bot(bot_name, seed=bot_seed)
+                    opp_bot = make_bot(
+                        bot_name,
+                        seed=bot_seed,
+                        vision_range=(
+                            _spec_vision_range(specs_all[sl.start])
+                            if sl.start < len(specs_all)
+                            else float(DEFAULT_VISION_RANGE)
+                        ),
+                    )
                     if _bot_needs_nav_obs(opp_bot):
                         any_bot_nav = True
                     bots_inst.append((opp_bot, sl, opp_team))

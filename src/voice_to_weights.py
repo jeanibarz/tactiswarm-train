@@ -1426,7 +1426,7 @@ def train_voice_film_adapter(
         raise ValueError("Agent is missing one or more voice_film_* FiLMModulator submodules")
 
     # Local imports avoid circular dependency with src.model / sim.env at module import time.
-    from sim.contract import NUM_STANCE_ACTS, OBS_POS_SCALE, SELF_OBS_DIM
+    from sim.contract import DEFAULT_VISION_RANGE, NUM_STANCE_ACTS, OBS_POS_SCALE, SELF_OBS_DIM
     from sim.env import TactiSwarmVecEnv, preset_mutator
     from src.bots import make_bot
     from src.model import ACTION_OH_DIM, AgentState, agent_env_rule_flags, apply_stance_mask, compute_stance_mask
@@ -1626,9 +1626,11 @@ def train_voice_film_adapter(
         try:
             team_size = int(env.team_size)
             obs = env.reset(seeds=int(seed))
-            red_bot = make_bot("tactical", seed=int(seed) + 1009)
+            raw_vr = float(getattr(env_spec, "vision_range", DEFAULT_VISION_RANGE))
+            bot_vr = float(DEFAULT_VISION_RANGE) if raw_vr <= 1.0 else raw_vr
+            red_bot = make_bot("tactical", seed=int(seed) + 1009, vision_range=bot_vr)
             red_bot.reset(n_envs=n_envs, team_size=team_size)
-            blue_bot = make_bot("tactical", seed=int(seed) + 2017) if n_red > 0 else None
+            blue_bot = make_bot("tactical", seed=int(seed) + 2017, vision_range=bot_vr) if n_red > 0 else None
             if blue_bot is not None:
                 blue_bot.reset(n_envs=n_envs, team_size=team_size)
 
