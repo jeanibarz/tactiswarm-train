@@ -111,6 +111,7 @@ from src.macro import (
     SPATIAL_MEM_GRID,
     SlamActorEncoder,
     SpatialGridMemory,
+    _get_c99_fast_lib,
     _normalize_env_dims_np,
     _normalize_env_dims_torch,
     compute_macro_triggers,
@@ -3924,11 +3925,40 @@ class TactiSwarmAgent(nn.Module):
                 d["_cpu_actor_plan"] = None
                 return None
         ps_p = None
+        ps_c99: tuple[int, int, int, int, int] | None = None
         if d.get("use_proprio_slip", False) and ps is not None:
             ps_p = self._compile_cpu_seq(ps)
             if ps_p is None:
                 d["_cpu_actor_plan"] = None
                 return None
+            ps_ops_c = ps_p[0]
+            if (
+                len(ps_ops_c) == 3
+                and ps_ops_c[0][0] == 0
+                and ps_ops_c[0][2] is None
+                and ps_ops_c[1][0] == 2
+                and ps_ops_c[2][0] == 0
+                and ps_ops_c[2][2] is None
+            ):
+                w0_ps = ps_ops_c[0][1]
+                w1_ps = ps_ops_c[2][1]
+                if (
+                    w0_ps.ndim == 2
+                    and w1_ps.ndim == 2
+                    and w0_ps.shape[1] == PROPRIO_SLIP_DIM
+                    and 0 < w0_ps.shape[0] <= 128
+                    and w1_ps.shape[1] == w0_ps.shape[0]
+                    and w1_ps.shape[0] > 0
+                    and w0_ps.is_contiguous()
+                    and w1_ps.is_contiguous()
+                ):
+                    ps_c99 = (
+                        w0_ps.data_ptr(),
+                        w1_ps.data_ptr(),
+                        int(w0_ps.shape[0]),
+                        int(w1_ps.shape[0]),
+                        int(w0_ps.shape[1]),
+                    )
         all_params: list[tuple[Any, str, torch.Tensor, int, int]] = []
         all_params.extend(at_p[2])
         if lg_p is not None:
@@ -3974,6 +4004,7 @@ class TactiSwarmAgent(nn.Module):
             head_wb[1],
             head_wb[2],
             head_wb[3],
+            ps_c99,
         )
         d["_cpu_actor_plan"] = (r_mods, tuple(hook_mods), tuple(seq_children), tuple(all_params), act_data)
         return act_data
@@ -4573,7 +4604,7 @@ class TactiSwarmAgent(nn.Module):
         ):
             act_plan = self._get_cpu_actor_plan()
             if act_plan is not None:
-                at_ops, lg_ops, ps_ops, mh_wb, ah_wb, sh_wb, ch_wb = act_plan
+                at_ops, lg_ops, ps_ops, mh_wb, ah_wb, sh_wb, ch_wb, ps_c99 = act_plan
                 d = self.__dict__
                 use_jepa = d.get("use_jepa", False)
                 use_mm = d.get("use_macro_mingru", False)
@@ -4636,23 +4667,85 @@ class TactiSwarmAgent(nn.Module):
                             nav_in = nav_in.to(torch.float32)
                         feat = feat + self._run_cpu_seq(lg_ops, nav_in)
                     if use_ps and ps_ops is not None and self_obs is not None and prev_act is not None and prev_xy is not None:
+                        bsz_ps = int(self_obs.shape[0]) if self_obs.ndim == 2 else 0
+                        ps_done = False
                         if (
-                            self_obs.ndim == 2
+                            ps_c99 is not None
+                            and bsz_ps > 0
                             and prev_act.ndim == 2
                             and prev_xy.ndim == 2
-                            and self_obs.shape[0] == prev_act.shape[0]
-                            and self_obs.shape[0] == prev_xy.shape[0]
-                            and (rule_card is None or (rule_card.ndim == 2 and rule_card.shape[0] in (1, self_obs.shape[0])))
+                            and feat.ndim == 2
+                            and int(prev_act.shape[0]) == bsz_ps
+                            and int(prev_xy.shape[0]) == bsz_ps
+                            and int(feat.shape[0]) == bsz_ps
+                            and int(feat.shape[1]) == ps_c99[3]
+                            and int(self_obs.shape[1]) >= 9
+                            and int(prev_act.shape[1]) >= 9
+                            and int(prev_xy.shape[1]) >= 2
+                            and self_obs.dtype == torch.float32
+                            and prev_act.dtype == torch.float32
+                            and prev_xy.dtype == torch.float32
+                            and feat.dtype == torch.float32
+                            and self_obs.is_contiguous()
+                            and prev_act.is_contiguous()
+                            and prev_xy.is_contiguous()
+                            and feat.is_contiguous()
+                            and (
+                                rule_card is None
+                                or (
+                                    rule_card.ndim == 2
+                                    and int(rule_card.shape[0]) in (1, bsz_ps)
+                                    and rule_card.dtype == torch.float32
+                                    and rule_card.is_contiguous()
+                                )
+                            )
                         ):
-                            ps_np = _compute_proprio_slip_features_cpu_np(
-                                self_obs, prev_act, ego_move_frame=ego_mf, rule_card=rule_card, prev_xy=prev_xy
-                            )
-                            ps_in = torch.from_numpy(ps_np)
-                        else:
-                            ps_in = compute_proprio_slip_features(
-                                self_obs, prev_act, ego_move_frame=ego_mf, rule_card=rule_card, prev_xy=prev_xy
-                            )
-                        feat = feat + self._run_cpu_seq(ps_ops, ps_in)
+                            lib = _get_c99_fast_lib()
+                            if lib is not None and hasattr(lib, "ts_proprio_slip_skip_cpu"):
+                                rc_ptr = rule_card.data_ptr() if rule_card is not None else 0
+                                rc_rows = int(rule_card.shape[0]) if rule_card is not None else 0
+                                rc_stride = int(rule_card.shape[1]) if rule_card is not None else 0
+                                out_feat = torch.empty((bsz_ps, ps_c99[3]), dtype=torch.float32)
+                                if lib.ts_proprio_slip_skip_cpu(
+                                    self_obs.data_ptr(),
+                                    int(self_obs.shape[1]),
+                                    prev_act.data_ptr(),
+                                    int(prev_act.shape[1]),
+                                    prev_xy.data_ptr(),
+                                    int(prev_xy.shape[1]),
+                                    rc_ptr,
+                                    rc_rows,
+                                    rc_stride,
+                                    1 if ego_mf else 0,
+                                    bsz_ps,
+                                    ps_c99[4],
+                                    ps_c99[2],
+                                    ps_c99[3],
+                                    ps_c99[0],
+                                    ps_c99[1],
+                                    feat.data_ptr(),
+                                    out_feat.data_ptr(),
+                                ) == 0:
+                                    feat = out_feat
+                                    ps_done = True
+                        if not ps_done:
+                            if (
+                                self_obs.ndim == 2
+                                and prev_act.ndim == 2
+                                and prev_xy.ndim == 2
+                                and self_obs.shape[0] == prev_act.shape[0]
+                                and self_obs.shape[0] == prev_xy.shape[0]
+                                and (rule_card is None or (rule_card.ndim == 2 and rule_card.shape[0] in (1, self_obs.shape[0])))
+                            ):
+                                ps_np = _compute_proprio_slip_features_cpu_np(
+                                    self_obs, prev_act, ego_move_frame=ego_mf, rule_card=rule_card, prev_xy=prev_xy
+                                )
+                                ps_in = torch.from_numpy(ps_np)
+                            else:
+                                ps_in = compute_proprio_slip_features(
+                                    self_obs, prev_act, ego_move_frame=ego_mf, rule_card=rule_card, prev_xy=prev_xy
+                                )
+                            feat = feat + self._run_cpu_seq(ps_ops, ps_in)
                     if use_slam and slam_obs is not None and self_obs is not None:
                         slam_m = self._modules.get("slam_encoder")
                         if slam_m is not None:

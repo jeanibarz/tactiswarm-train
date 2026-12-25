@@ -1476,4 +1476,162 @@ int ts_revisit_mem_read_actor_cpu(
     return 0;
 }
 
+static inline float ts_clamp_f32(float x, float lo, float hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+int ts_proprio_slip_skip_cpu(
+    const float *self_obs,
+    int so_stride,
+    const float *prev_act,
+    int pa_stride,
+    const float *prev_xy,
+    int pxy_stride,
+    const float *rule_card,
+    int rc_rows,
+    int rc_stride,
+    int ego_move_frame,
+    int bsz,
+    int in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *w1,
+    const float *in_feat,
+    float *out_feat
+) {
+    if (!self_obs || !prev_act || !prev_xy || !w0 || !w1 || !out_feat) {
+        return -1;
+    }
+    if (bsz <= 0 || so_stride < 9 || pa_stride < 9 || pxy_stride < 2
+        || in_dim != 10 || hid_dim <= 0 || hid_dim > 128 || d_model <= 0) {
+        return -1;
+    }
+    if (rc_rows != 0 && rc_rows != 1 && rc_rows != bsz) {
+        return -1;
+    }
+    if (rc_rows > 0 && (rule_card == NULL || rc_stride < 0)) {
+        return -1;
+    }
+
+    const int has_rc = (rule_card != NULL && rc_rows > 0 && rc_stride > 7);
+    const int rc_single = (rc_rows == 1);
+    const float pos_scale = 64.0f;
+    const float tick_hz = 20.0f;
+    const float inv_vn = 1.0f / 5.0f;
+    const float inv_vr = 1.0f / 2.2f;
+    const float inv_sr = 1.0f / 1.5f;
+    const float rev_thresh = -0.2f;
+
+    float feat_buf[10];
+    float hid_buf[128];
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        const float *pa_b = &prev_act[(size_t)b * (size_t)pa_stride];
+        const float *in_b = in_feat ? &in_feat[(size_t)b * (size_t)d_model] : NULL;
+        float *out_b = &out_feat[(size_t)b * (size_t)d_model];
+
+        int masked = !(so[8] > 0.5f)
+            || (so_stride > 37 && !(so[37] <= 0.5f))
+            || (so_stride > 56 && !(so[56] <= 1e-4f))
+            || (has_rc && !(rule_card[(size_t)(rc_single ? 0 : b) * (size_t)rc_stride + 7u] <= 1e-4f));
+
+        float valid = 0.0f;
+        if (!masked) {
+            float wm = 0.0f;
+            for (int k = 0; k < 8; ++k) wm += pa_b[1 + k];
+            if (isfinite(wm)) {
+                valid = ts_clamp_f32(wm, 0.0f, 1.0f);
+            }
+        }
+        if (!(valid > 0.0f)) {
+            if (in_b != NULL) {
+                if (out_b != in_b) {
+                    memcpy(out_b, in_b, (size_t)d_model * sizeof(float));
+                }
+            } else {
+                memset(out_b, 0, (size_t)d_model * sizeof(float));
+            }
+            continue;
+        }
+
+        const float *pxy_b = &prev_xy[(size_t)b * (size_t)pxy_stride];
+        const float vx = (so[0] * pos_scale - pxy_b[0]) * tick_hz;
+        const float vy = (so[1] * pos_scale - pxy_b[1]) * tick_hz;
+        const float ca = so[4];
+        const float sa = so[5];
+
+        float cmd_fwd;
+        float cmd_lat;
+        float v_along;
+        float v_perp;
+        if (ego_move_frame) {
+            float cf = 0.0f;
+            float cl = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                const float v = pa_b[1 + k];
+                if (v != 0.0f) {
+                    cf += v * EGO_DIR_COS[k];
+                    cl += v * EGO_DIR_SIN[k];
+                }
+            }
+            const float v_fwd = vx * ca + vy * sa;
+            const float v_lat = -vx * sa + vy * ca;
+            cmd_fwd = cf;
+            cmd_lat = cl;
+            v_along = cf * v_fwd + cl * v_lat;
+            v_perp = cf * v_lat - cl * v_fwd;
+        } else {
+            float mx = 0.0f;
+            float my = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                const float v = pa_b[1 + k];
+                if (v != 0.0f) {
+                    mx += v * MOVE_DX[1 + k];
+                    my += v * MOVE_DY[1 + k];
+                }
+            }
+            cmd_fwd = mx * ca + my * sa;
+            cmd_lat = -mx * sa + my * ca;
+            v_along = mx * vx + my * vy;
+            v_perp = mx * vy - my * vx;
+        }
+        const float spd = hypotf(vx, vy);
+        const float va_pos = (v_along > 0.0f) ? v_along : 0.0f;
+        const float stall_a = ts_clamp_f32(1.0f - va_pos, 0.0f, 1.0f);
+        const float stall_s = ts_clamp_f32(1.0f - spd * inv_sr, 0.0f, 1.0f);
+
+        feat_buf[0] = valid;
+        feat_buf[1] = cmd_fwd * valid;
+        feat_buf[2] = cmd_lat * valid;
+        feat_buf[3] = ts_clamp_f32(v_along * inv_vn, -2.0f, 2.0f) * valid;
+        feat_buf[4] = ts_clamp_f32(v_perp * inv_vn, -2.0f, 2.0f) * valid;
+        feat_buf[5] = ts_clamp_f32(spd * inv_vn, 0.0f, 2.0f) * valid;
+        feat_buf[6] = ts_clamp_f32(1.0f - v_along * inv_vr, 0.0f, 2.0f) * valid;
+        feat_buf[7] = ts_clamp_f32(1.0f - spd * inv_vr, 0.0f, 1.0f) * valid;
+        feat_buf[8] = (v_along < rev_thresh) ? valid : 0.0f;
+        feat_buf[9] = stall_a * stall_s * valid;
+
+        for (int o = 0; o < hid_dim; ++o) {
+            const float *w_row = &w0[(size_t)o * 10u];
+            hid_buf[o] = ts_silu_f32(ts_dot_f32_8(w_row, feat_buf, 10));
+        }
+        if (in_b != NULL) {
+            for (int d = 0; d < d_model; ++d) {
+                const float *w_row = &w1[(size_t)d * (size_t)hid_dim];
+                out_b[d] = in_b[d] + ts_dot_f32_8(w_row, hid_buf, hid_dim);
+            }
+        } else {
+            for (int d = 0; d < d_model; ++d) {
+                const float *w_row = &w1[(size_t)d * (size_t)hid_dim];
+                out_b[d] = ts_dot_f32_8(w_row, hid_buf, hid_dim);
+            }
+        }
+    }
+    return 0;
+}
+
 #endif /* !TS_CUDA_CORE_ONLY */

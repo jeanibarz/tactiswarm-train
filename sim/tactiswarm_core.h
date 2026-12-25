@@ -1380,6 +1380,32 @@ int ts_revisit_mem_read_actor_cpu(
     float *out_actor
 );
 
+/* Nav Loop T19 (#1011 Backlog #2): fused CPU B=5 kernel for proprioceptive slip features
+ * (realized Δpos * 20 Hz vs prev_act) + bias-free Linear(10->hid)->SiLU->Linear(hid->d_model)
+ * + optional residual add (out_feat[b,d] = (in_feat ? in_feat[b,d] : 0) + mlp(slip)).
+ * Thread-safe and re-entrant; borrows all pointers without retaining them.
+ * out_feat == in_feat aliasing is safe. Returns 0 on success, -1 on invalid args. */
+int ts_proprio_slip_skip_cpu(
+    const float *self_obs,
+    int so_stride,
+    const float *prev_act,
+    int pa_stride,
+    const float *prev_xy,
+    int pxy_stride,
+    const float *rule_card,     /* nullable: [rc_rows, rc_stride] */
+    int rc_rows,                /* 0=unused, 1=broadcast, bsz=per-row */
+    int rc_stride,
+    int ego_move_frame,         /* non-zero=ego heading frame, 0=world frame */
+    int bsz,
+    int in_dim,                 /* must be 10 (PROPRIO_SLIP_DIM) */
+    int hid_dim,                /* 1..128 */
+    int d_model,                /* >0 */
+    const float *w0,            /* [hid_dim, in_dim] row-major */
+    const float *w1,            /* [d_model, hid_dim] row-major */
+    const float *in_feat,       /* nullable: [bsz, d_model] */
+    float *out_feat             /* [bsz, d_model] */
+);
+
 int ts_horizon_pyramid_bottleneck_cpu(
     int bsz,
     const float *h_t,
