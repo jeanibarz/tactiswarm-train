@@ -1416,15 +1416,41 @@ TS_HD TS_NOINLINE static void ts_apply_d4_map_transform(
     }
 }
 
+/* Swap Site A <-> Site B coordinates, radii, and tile labels within logical [0..dim).
+ * Commutes with D4 transforms and leaves walls, cover, doors, and spawns untouched. */
+TS_HD static void ts_apply_site_swap(TSEnv *env, int dim) {
+    float tx = env->site_a_x, ty = env->site_a_y, tr = env->site_a_r;
+    env->site_a_x = env->site_b_x;
+    env->site_a_y = env->site_b_y;
+    env->site_a_r = env->site_b_r;
+    env->site_b_x = tx;
+    env->site_b_y = ty;
+    env->site_b_r = tr;
+    if (dim < 0) dim = 0;
+    if (dim > TS_MAP_W) dim = TS_MAP_W;
+    if (dim > TS_MAP_H) dim = TS_MAP_H;
+    for (int y = 0; y < dim; ++y) {
+        uint8_t *row = &env->tiles[y * TS_MAP_W];
+        for (int x = 0; x < dim; ++x) {
+            if (row[x] == TS_TILE_SITE_A) {
+                row[x] = TS_TILE_SITE_B;
+            } else if (row[x] == TS_TILE_SITE_B) {
+                row[x] = TS_TILE_SITE_A;
+            }
+        }
+    }
+}
+
 /* ============================================================================
  * Map Dispatcher & Multi-Orientation Spawn Placement
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map(TSEnv *env, TSMapSpawns *sp) {
     uint8_t mid = ts_resolve_map_id_impl(&env->spec);
+    const int map_dim = ts_map_logical_dim(mid);
     int handled = 0;
     if ((env->spec.map_flags & TS_MAPF_PROC_TOPOLOGY) != 0u) {
-        ts_generate_proc_topology(env, sp, ts_map_logical_dim(mid));
+        ts_generate_proc_topology(env, sp, map_dim);
         handled = 1;
     }
 #ifdef TS_HAVE_CUSTOM_MAP_GENERATORS
@@ -1459,7 +1485,10 @@ TS_HD TS_NOINLINE static void generate_map(TSEnv *env, TSMapSpawns *sp) {
     }
     uint16_t d4_flags = (uint16_t)(env->spec.map_flags & TS_MAPF_D4_MASK);
     if (d4_flags != 0u) {
-        ts_apply_d4_map_transform(env, sp, ts_map_logical_dim(mid), d4_flags);
+        ts_apply_d4_map_transform(env, sp, map_dim, d4_flags);
+    }
+    if ((env->spec.map_flags & TS_MAPF_SWAP_SITES) != 0u) {
+        ts_apply_site_swap(env, map_dim);
     }
 }
 

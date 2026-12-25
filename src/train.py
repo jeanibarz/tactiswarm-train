@@ -71,6 +71,7 @@ from sim.contract import (
     default_max_ticks,
     GLOBAL_STATE_DIM,
     MAP_FLAG_PROC_TOPOLOGY,
+    MAP_FLAG_SWAP_SITES,
     MAP_H,
     MAP_POOLS,
     MAP_SELECT_EXPLICIT,
@@ -4127,6 +4128,7 @@ def sample_mutator_spec(
     rule_flags_clear: int = 0,
     map_d4_sym: bool = False,
     proc_topology_prob: float = 0.0,
+    swap_sites_prob: float = 0.0,
 ) -> TSMutatorSpec:
     """Create a ``TSMutatorSpec`` with fresh procedural map seed, map pool selection, and optional in-dist DR.
 
@@ -4153,6 +4155,12 @@ def sample_mutator_spec(
             raise ValueError(f"proc_topology_prob must be finite and in [0.0, 1.0], got {proc_topology_prob!r}")
         if float(rng.random()) < ptp:
             spec.map_flags = int(spec.map_flags) | int(MAP_FLAG_PROC_TOPOLOGY)
+    if swap_sites_prob != 0.0:
+        ssp = float(swap_sites_prob)
+        if not math.isfinite(ssp) or ssp < 0.0 or ssp > 1.0:
+            raise ValueError(f"swap_sites_prob must be finite and in [0.0, 1.0], got {swap_sites_prob!r}")
+        if float(rng.random()) < ssp:
+            spec.map_flags = int(spec.map_flags) | int(MAP_FLAG_SWAP_SITES)
     if rule_flags_or:
         spec.rule_flags = int(spec.rule_flags) | int(rule_flags_or)
     if rule_flags_clear:
@@ -6088,6 +6096,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Probability [0.0, 1.0] per PPO training episode reset to generate a procedural "
             "multi-archetype tactical layout (TS_MAPF_PROC_TOPOLOGY, bit 4) at the sampled map's "
             "logical dim while leaving authored/held-out/eval maps untouched (default 0.0)"
+        ),
+    )
+    p.add_argument(
+        "--swap-sites-prob",
+        type=float,
+        default=0.0,
+        help=(
+            "Probability [0.0, 1.0] per PPO training episode reset to exchange Site A <-> Site B "
+            "labels, coordinates, and site tiles (TS_MAPF_SWAP_SITES, bit 5) for exact site-label "
+            "equivariance while leaving eval/held-out maps untouched (default 0.0)"
         ),
     )
     p.add_argument(
@@ -8246,6 +8264,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(
                 f"--proc-topology-prob must be finite and in [0.0, 1.0], got {proc_topology_prob_arg!r}"
             )
+        swap_sites_prob_arg = float(getattr(args, "swap_sites_prob", 0.0))
+        if (
+            not math.isfinite(swap_sites_prob_arg)
+            or swap_sites_prob_arg < 0.0
+            or swap_sites_prob_arg > 1.0
+        ):
+            raise ValueError(
+                f"--swap-sites-prob must be finite and in [0.0, 1.0], got {swap_sites_prob_arg!r}"
+            )
         balanced_spawns = bool(getattr(args, "balanced_spawns", False))
         live_swept_nav_arg = bool(getattr(args, "live_swept_nav", False))
         legacy_defuse_arg = bool(getattr(args, "legacy_defuse", False))
@@ -8333,6 +8360,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             print(
                 f"[ProcTopology] enabled (prob={proc_topology_prob_arg:.2f} via TS_MAPF_PROC_TOPOLOGY; "
                 "training rollouts only)"
+            )
+        if swap_sites_prob_arg > 0.0:
+            map_kw["swap_sites_prob"] = swap_sites_prob_arg
+            print(
+                f"[SwapSites] enabled (prob={swap_sites_prob_arg:.2f} via TS_MAPF_SWAP_SITES; "
+                "Site A <-> Site B label symmetry)"
             )
         init_specs = [
             sample_mutator_spec(
@@ -10109,6 +10142,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             save_config["map_d4_sym_resolved"] = True
         if proc_topology_prob_arg > 0.0:
             save_config["proc_topology_prob_resolved"] = float(proc_topology_prob_arg)
+        if swap_sites_prob_arg > 0.0:
+            save_config["swap_sites_prob_resolved"] = float(swap_sites_prob_arg)
         save_config["use_critic_macro_resolved"] = bool(use_critic_macro_active)
         save_config["critic_macro_dim_resolved"] = int(critic_macro_dim_active)
         save_config["realism_rules_resolved"] = bool(realism_rules_active)
