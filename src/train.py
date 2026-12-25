@@ -68,6 +68,7 @@ from sim.contract import (
     AUDIO_EARS,
     CRITIC_MAP_DIM,
     DEFAULT_REWARD_WEIGHTS,
+    default_max_ticks,
     GLOBAL_STATE_DIM,
     MAP_H,
     MAP_POOLS,
@@ -4225,8 +4226,13 @@ class _EvalVecEnvAdapter:
         if np.any(mask):
             for i in range(self.n_envs):
                 if mask[i]:
+                    new_mid = self._pool[self._map_cursor % len(self._pool)]
                     self._env._specs[i].map_seed = int(self._rng.integers(1, 2**31 - 1))
-                    self._env._specs[i].map_id = self._pool[self._map_cursor % len(self._pool)]
+                    self._env._specs[i].map_id = new_mid
+                    new_mt = default_max_ticks(new_mid)
+                    self._env._specs[i].max_ticks = (
+                        min(new_mt, self._max_ticks) if self._max_ticks is not None else new_mt
+                    )
                     self._map_cursor += 1
             return self._env.reset(reset_mask=mask)
         return self._env.observe()

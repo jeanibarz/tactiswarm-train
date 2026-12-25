@@ -12,7 +12,6 @@ TS_HD static void sanitize_spec(TSMutatorSpec *s) {
     if (s->vision_range <= 1.0f) s->vision_range = TS_DEFAULT_VISION_RANGE;
     if (s->sound_range_mult < 0.0f) s->sound_range_mult = 1.0f;
     if (s->radio_range <= 0.0f) s->radio_range = 14.0f;
-    if (s->max_ticks == 0) s->max_ticks = TS_DEFAULT_MAX_TICKS;
     if (s->capture_ticks == 0) s->capture_ticks = 80;
     if (s->rule_flags & TS_RULE_LEGACY_DEFUSE) {
         if (s->defuse_ticks == 0u || s->defuse_ticks == (uint16_t)TS_DEFAULT_DEFUSE_TICKS) {
@@ -33,6 +32,7 @@ TS_HD static void sanitize_spec(TSMutatorSpec *s) {
     if (s->map_flags == TS_MAPF_LEGACY_1F) s->map_flags = 0u;
     if (s->map_select > TS_MAPSEL_POOL_ALL) s->map_select = TS_MAPSEL_EXPLICIT;
     if (s->map_id >= TS_NUM_TOTAL_MAPS) s->map_id = 0u;
+    if (s->max_ticks == 0) s->max_ticks = ts_map_default_max_ticks(ts_resolve_map_id_impl(s));
     if (s->smoke_radius <= 0.5f) s->smoke_radius = 4.5f;
     if (s->spread_mult_q4 == 0u) s->spread_mult_q4 = 16u;
     if (s->suppress_mult_q4 == 0u) s->suppress_mult_q4 = 16u;

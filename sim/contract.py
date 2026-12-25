@@ -764,6 +764,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 128,
         "height": 128,
+        "max_ticks": 1300,
         "inspiration": "CS Italy Market",
         "orientation": "S → N",
         "spotlight": "Scout / Breacher",
@@ -802,6 +803,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 112,
         "height": 112,
+        "max_ticks": 1300,
         "inspiration": "CS Office Complex",
         "orientation": "W → E",
         "spotlight": "Breacher CQB",
@@ -840,6 +842,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 128,
         "height": 128,
+        "max_ticks": 1400,
         "inspiration": "CS Mirage Full",
         "orientation": "E → W",
         "spotlight": "Smoker / Scout",
@@ -879,6 +882,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 128,
         "height": 128,
+        "max_ticks": 1500,
         "inspiration": "CS Dust2 Full",
         "orientation": "S → N",
         "spotlight": "Scout / Smoker",
@@ -918,6 +922,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 112,
         "height": 112,
+        "max_ticks": 1400,
         "inspiration": "CS Inferno Full",
         "orientation": "W → E",
         "spotlight": "Breacher / Smoker",
@@ -956,6 +961,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 128,
         "height": 128,
+        "max_ticks": 1300,
         "inspiration": "CS Overpass Full",
         "orientation": "SW → NE",
         "spotlight": "Scout / Smoker",
@@ -994,6 +1000,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 96,
         "height": 96,
+        "max_ticks": 1200,
         "inspiration": "CS Vertigo Highrise",
         "orientation": "S → N",
         "spotlight": "Breacher / Scout",
@@ -1032,6 +1039,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 128,
         "height": 128,
+        "max_ticks": 1300,
         "inspiration": "CS Cbble Castle",
         "orientation": "NW → SE",
         "spotlight": "Scout / Breacher",
@@ -1070,6 +1078,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 112,
         "height": 112,
+        "max_ticks": 1300,
         "inspiration": "CS Aztec / Ancient",
         "orientation": "N → S",
         "spotlight": "Smoker / Breacher",
@@ -1108,6 +1117,7 @@ MAP_CATALOG: dict[int, dict[str, object]] = {
         "pool": "large",
         "width": 96,
         "height": 96,
+        "max_ticks": 1000,
         "inspiration": "CS Agency Penthouse",
         "orientation": "E → W",
         "spotlight": "Breacher / Scout",
@@ -1165,6 +1175,41 @@ def map_dims(map_id: int) -> tuple[int, int]:
     if meta is not None:
         return (int(meta.get("width", 64)), int(meta.get("height", 64)))
     return (64, 64)
+
+
+def default_max_ticks_for_dim(dim: int) -> int:
+    """Fallback pre-plant round clock for unauthored maps (mirrors C99 ``ts_map_default_max_ticks_for_dim``)."""
+    d = int(dim)
+    if d <= 64:
+        return DEFAULT_MAX_TICKS
+    raw = DEFAULT_MAX_TICKS + 10 * (d - 64)
+    return ((raw + 99) // 100) * 100
+
+
+def default_max_ticks(map_id: int) -> int:
+    """Default pre-plant round clock (20 Hz ticks) for ``map_id`` (mirrors C99 ``ts_map_default_max_ticks``)."""
+    mid = int(map_id)
+    meta = MAP_CATALOG.get(mid)
+    if meta is not None and meta.get("max_ticks") is not None:
+        return int(meta["max_ticks"])
+    builtin = BUILTIN_MAP_CATALOG.get(mid)
+    if builtin is not None and builtin.get("max_ticks") is not None:
+        return int(builtin["max_ticks"])
+    w, h = map_dims(mid)
+    return default_max_ticks_for_dim(max(w, h))
+
+
+def spec_max_ticks_bound(spec: object) -> int:
+    """Upper bound on ``spec``'s resolved pre-plant ``max_ticks`` (mirrors C99 ``sanitize_spec``)."""
+    mt = int(getattr(spec, "max_ticks", 0) or 0)
+    if mt > 0:
+        return mt
+    sel = int(getattr(spec, "map_select", MAP_SELECT_EXPLICIT) or 0)
+    if sel == MAP_SELECT_POOL_SMALL:
+        return DEFAULT_MAX_TICKS
+    if sel == MAP_SELECT_POOL_ALL:
+        return max(default_max_ticks(m) for m in range(NUM_MAPS))
+    return default_max_ticks(int(getattr(spec, "map_id", 0) or 0))
 
 
 MAP_POOLS: dict[str, tuple[int, ...]] = {

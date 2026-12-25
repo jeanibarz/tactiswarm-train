@@ -37,6 +37,7 @@ from .contract import (
     NUM_AIM_DELTAS,
     NUM_CALLOUT_ACTS,
     NUM_CUSTOM_MAPS,
+    default_max_ticks,
     NUM_MOVE_DIRS,
     NUM_POSTURE_ACTS,
     NUM_RAYS,
@@ -489,6 +490,10 @@ def load_lib() -> ctypes.CDLL:
     if hasattr(lib, "ts_map_dim"):
         lib.ts_map_dim.argtypes = [ctypes.c_uint8]
         lib.ts_map_dim.restype = ctypes.c_int
+
+    if hasattr(lib, "ts_map_max_ticks"):
+        lib.ts_map_max_ticks.argtypes = [ctypes.c_uint8]
+        lib.ts_map_max_ticks.restype = ctypes.c_uint16
 
     lib.ts_resolve_map_id.argtypes = [ctypes.POINTER(TSMutatorSpec)]
     lib.ts_resolve_map_id.restype = ctypes.c_uint8
@@ -1073,6 +1078,8 @@ def default_mutator(
     spec.map_id = int(map_id) & 0xFF
     spec.map_select = int(map_select) & 0xFF
     spec.map_flags = int(map_flags) & 0xFFFF
+    if spec.max_ticks == 0 and spec.map_select == 0:
+        spec.max_ticks = default_max_ticks(spec.map_id)
     return spec
 
 
@@ -1097,6 +1104,8 @@ def preset_mutator(
         if not hasattr(spec, k):
             raise AttributeError(f"TSMutatorSpec has no field {k!r}")
         setattr(spec, k, v)
+    if "max_ticks" not in overrides and spec.max_ticks == 0 and spec.map_select == 0:
+        spec.max_ticks = default_max_ticks(spec.map_id)
     return spec
 
 

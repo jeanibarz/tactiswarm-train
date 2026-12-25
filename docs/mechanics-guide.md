@@ -9,14 +9,16 @@
 
 ## 1. Match Objective & Round Loop (Live)
 
-TactiSwarm 2D is a deterministic **5v5** (zero-shot scalable `1v1` to `12v12`) top-down tactical site-control arena running at **60 Hz physics / 20 Hz policy ticks** (`TS_SUBSTEPS = 3`, default round length **`700` ticks = `35.0 s`**).
+TactiSwarm 2D is a deterministic **5v5** (zero-shot scalable `1v1` to `12v12`) top-down tactical site-control arena running at **60 Hz physics / 20 Hz policy ticks** (`TS_SUBSTEPS = 3`, default round length **`700` ticks = `35.0 s`** on `64×64` maps; per-map **`1000–1500` ticks = `50–75 s`** on `96×96–128×128` maps).
 
 - **Red (Terrorists · Attack):** Capture and arm **Site A** or **Site B** (`80` ticks = **`4.0 s`** uncontested, accelerated `+35%` per extra teammate on site) and hold until detonation (`440` ticks = **`22.0 s`** fuse; opt-out `TS_RULE_LEGACY_DEFUSE`, bit 17, restores the legacy `240`-tick / `12.0 s` fuse), or eliminate all Blue defenders.
-- **Blue (Counter-Terrorists · Defend):** Prevent an arm until time expires (`700` ticks), eliminate all Red attackers before arming, or **defuse** an armed site (**`180` ticks = `9.0 s`** with one uncontested defender, `+35%` per extra defender capped at **`100` ticks = `5.0 s`** minimum — `6.7 s` with 2, `5.3 s` with 3, `5.0 s` with 4+) before the `22.0 s` fuse expires (the `50%` halfway decay checkpoint stays unchanged). Opt-out `TS_RULE_LEGACY_DEFUSE` (bit 17) restores the legacy uncapped `60`-tick (`3.0 s`) defuse and `240`-tick (`12.0 s`) fuse bit-for-bit.
+- **Blue (Counter-Terrorists · Defend):** Prevent an arm until time expires (`700` ticks on `64×64` maps; `1000–1500` ticks on large maps), eliminate all Red attackers before arming, or **defuse** an armed site (**`180` ticks = `9.0 s`** with one uncontested defender, `+35%` per extra defender capped at **`100` ticks = `5.0 s`** minimum — `6.7 s` with 2, `5.3 s` with 3, `5.0 s` with 4+) before the `22.0 s` fuse expires (the `50%` halfway decay checkpoint stays unchanged). Opt-out `TS_RULE_LEGACY_DEFUSE` (bit 17) restores the legacy uncapped `60`-tick (`3.0 s`) defuse and `240`-tick (`12.0 s`) fuse bit-for-bit.
+
+**Per-Map Round Duration (`ts_map_default_max_ticks`):** Small `64×64` maps (`0..9`) keep `700` ticks (`35 s`). Large maps scale with walkable spawn-to-site and `A↔B` rotate distance: `Agency` (`96×96`) `1000` (`50 s`), `Vertigo Deck` (`96×96`) `1200` (`60 s`), `Bella Italia` / `Corporate` / `Overpass Park` / `Cobblestone` / `Ziggurat` `1300` (`65 s`), `Mirage Grand` / `Inferno Manor` `1400` (`70 s`), `Dust Valley` `1500` (`75 s`). Unauthored custom maps fall back to `700 + 10 × max(0, dim − 64)` rounded up to `100`-tick (`5 s`) increments.
 
 ```mermaid
 flowchart LR
-    START["Round Start (35.0 s / 700 ticks)"] --> PRE["Pre-Plant Phase"]
+    START["Round Start (35–75 s / 700–1500 ticks)"] --> PRE["Pre-Plant Phase"]
     PRE -- "Red eliminates Blue" --> RWIN["Red Win"]
     PRE -- "Blue eliminates Red or Timer = 0" --> BWIN["Blue Win"]
     PRE -- "Red uncontested on A or B (80 ticks / 4.0 s)" --> ARMED["Site Armed (22.0 s / 440-tick Fuse)"]

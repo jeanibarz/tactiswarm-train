@@ -113,7 +113,7 @@ void ts_default_mutator(TSMutatorSpec *spec, uint32_t map_seed) {
     spec->radio_range = 14.0f;
     spec->rule_flags = TS_DEFAULT_RULE_FLAGS;
     spec->map_seed = map_seed;
-    spec->max_ticks = TS_DEFAULT_MAX_TICKS;
+    spec->max_ticks = 0u; /* 0 = resolve per-map default in sanitize_spec() */
     spec->capture_ticks = 80;
     spec->defuse_ticks = (uint16_t)TS_DEFAULT_DEFUSE_TICKS;
     spec->plant_fuse_ticks = (uint16_t)TS_DEFAULT_FUSE_TICKS;
@@ -226,6 +226,10 @@ int ts_num_custom_maps(void) {
 
 int ts_map_dim(uint8_t map_id) {
     return ts_map_logical_dim(map_id);
+}
+
+uint16_t ts_map_max_ticks(uint8_t map_id) {
+    return ts_map_default_max_ticks(map_id);
 }
 #endif
 

@@ -41,6 +41,9 @@ extern "C" {
 #ifndef TS_CUSTOM_MAP_DIM_CASES
 #define TS_CUSTOM_MAP_DIM_CASES
 #endif
+#ifndef TS_CUSTOM_MAP_MAX_TICKS_CASES
+#define TS_CUSTOM_MAP_MAX_TICKS_CASES
+#endif
 #define TS_NUM_TOTAL_MAPS   (TS_NUM_MAPS + TS_NUM_CUSTOM_MAPS) /* Valid explicit map_id bound */
 
 #ifdef __CUDACC__
@@ -90,7 +93,33 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
 #define TS_PHYSICS_HZ       60
 #define TS_POLICY_HZ        20
 #define TS_SUBSTEPS         3                       /* 60 / 20 = 3 substeps per tick */
-#define TS_DEFAULT_MAX_TICKS 700                    /* 35.0 s rounds at 20 Hz */
+#define TS_DEFAULT_MAX_TICKS 700                    /* 35.0 s default on 64x64 maps at 20 Hz */
+
+/* Per-map default pre-plant round clock (20 Hz). Small 64x64 maps stay at 700 ticks (35 s);
+ * large 96x96..128x128 maps scale with walkable spawn-to-site and A<->B rotate distance
+ * (fallback for unauthored custom maps: 700 + 10 * (dim - 64), rounded up to 100-tick / 5 s). */
+TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks_for_dim(int dim) {
+    if (dim <= 64) return (uint16_t)TS_DEFAULT_MAX_TICKS;
+    int raw = TS_DEFAULT_MAX_TICKS + 10 * (dim - 64);
+    return (uint16_t)(((raw + 99) / 100) * 100);
+}
+
+TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
+    switch (map_id) {
+        TS_CUSTOM_MAP_MAX_TICKS_CASES
+        case 10u: return 1300u; /* Bella Italia (128x128, 65 s) */
+        case 11u: return 1300u; /* Corporate (112x112, 65 s) */
+        case 12u: return 1400u; /* Mirage Grand (128x128, 70 s) */
+        case 13u: return 1500u; /* Dust Valley (128x128, 75 s) */
+        case 14u: return 1400u; /* Inferno Manor (112x112, 70 s; 84 m A<->B) */
+        case 15u: return 1300u; /* Overpass Park (128x128, 65 s) */
+        case 16u: return 1200u; /* Vertigo Deck (96x96, 60 s) */
+        case 17u: return 1300u; /* Cobblestone (128x128, 65 s) */
+        case 18u: return 1300u; /* Ziggurat (112x112, 65 s) */
+        case 19u: return 1000u; /* Agency (96x96, 50 s) */
+        default:  return ts_map_default_max_ticks_for_dim(ts_map_logical_dim(map_id));
+    }
+}
 
 /* Observation dimensions (STRICT FIXED CONTRACT for Open-Weights Arena)
  * RFC team-communication v7 Slice M1 widens self_obs (62->69), tokens (16->24) and nav_obs (28->32)
@@ -369,7 +398,7 @@ typedef struct __attribute__((aligned(64))) {
     /* Rules & Timing (20 B) */
     uint32_t rule_flags;        /* Bitmask of TS_RULE_* */
     uint32_t map_seed;          /* Deterministic procedural 3-lane tactical map seed */
-    uint16_t max_ticks;         /* Default 700 (35 s @ 20 Hz) */
+    uint16_t max_ticks;         /* 0 = resolve per-map default (700 on 64x64; 1000..1500 on large) */
     uint16_t capture_ticks;     /* Default 80 (4.0 s uncontested arm) */
     uint16_t defuse_ticks;      /* Default 180 (9.0 s uncontested defuse; 60 under TS_RULE_LEGACY_DEFUSE) */
     uint16_t plant_fuse_ticks;  /* Default 440 (22.0 s fuse after arm; 240 under TS_RULE_LEGACY_DEFUSE) */
@@ -963,6 +992,7 @@ int ts_num_maps(void);
 int ts_num_small_maps(void);
 int ts_num_large_maps(void);
 int ts_map_dim(uint8_t map_id);
+uint16_t ts_map_max_ticks(uint8_t map_id);
 uint8_t ts_resolve_map_id(const TSMutatorSpec *spec);
 
 /* Batch lifecycle */

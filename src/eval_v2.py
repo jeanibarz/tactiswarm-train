@@ -156,6 +156,7 @@ from sim.contract import (
     VIS_H,
     VIS_W,
     map_dims,
+    spec_max_ticks_bound,
 )
 from sim.env import (
     TactiSwarmVecEnv,
@@ -495,13 +496,14 @@ def round_loop_ticks(specs: Sequence[Any]) -> int:
     750 ticks) cuts late-plant rounds before the bomb explodes or is defused. Such a
     cut round keeps ``winner == -1`` and no terminal ``round_win`` reward.
 
-    The C core's ``sanitize_spec`` replaces a zero ``max_ticks`` with
-    ``DEFAULT_MAX_TICKS`` and a zero ``plant_fuse_ticks`` with at most
-    ``DEFAULT_FUSE_TICKS``, so a zero is sized here as those defaults (#215).
+    The C core's ``sanitize_spec`` replaces a zero ``max_ticks`` with the map's
+    default (``ts_map_default_max_ticks``, 700 on 64×64 maps and 1000–1500 on
+    large maps) and a zero ``plant_fuse_ticks`` with at most ``DEFAULT_FUSE_TICKS``,
+    so a zero is sized here via ``spec_max_ticks_bound`` (#215).
     """
     return (
         max(
-            (int(sp.max_ticks) or DEFAULT_MAX_TICKS) + (int(sp.plant_fuse_ticks) or DEFAULT_FUSE_TICKS)
+            spec_max_ticks_bound(sp) + (int(sp.plant_fuse_ticks) or DEFAULT_FUSE_TICKS)
             for sp in specs
         )
         + ROUND_LOOP_MARGIN_TICKS
@@ -3916,7 +3918,8 @@ def play_matchup(
         free_defuse_opp_e = np.zeros((n_episodes,), dtype=bool)
         red_free_defuse_opps = 0
         red_free_defuse_convs = 0
-        for t in range(max_ticks):
+        loop_ticks = round_loop_ticks(specs)
+        for t in range(loop_ticks):
             if t % spread_stride == 0:
                 pos = obs.self_obs[:, :n_act, 0:2] * 64.0
                 alive = obs.self_obs[:, :n_act, 8] > 0.5
@@ -4395,7 +4398,8 @@ def play_batched_matchups(
         mask_tk_buf = np.empty_like(obs.tokens) if mask_learner_allies else None
         mask_tm_buf = np.empty_like(obs.token_mask) if mask_learner_allies else None
 
-        for t in range(max_ticks):
+        loop_ticks = round_loop_ticks(specs)
+        for t in range(loop_ticks):
             if t % spread_stride == 0:
                 pos = obs.self_obs[:, :n_act, 0:2] * 64.0
                 alive = obs.self_obs[:, :n_act, 8] > 0.5
@@ -9498,6 +9502,8 @@ def eval_strategy_scorecard(
         and vs_stack_a["win_rate"] >= 0.60
     )
 
+    # eval_memory_probe hardcodes map_id=0 and raises sp.max_ticks to max(max_ticks, commit_tick + 250),
+    # so keep its pre-PR 750-tick cap instead of passing the 2000-tick outer loop cap.
     mem_probe = eval_memory_probe(
         learner_or_name,
         device,
@@ -9506,7 +9512,7 @@ def eval_strategy_scorecard(
         temperature=temperature,
         deterministic=deterministic,
         compile_agent=compile_agent,
-        max_ticks=max_ticks,
+        max_ticks=min(750, int(max_ticks)),
         rule_flags_clear=rule_flags_clear,
     )
 
@@ -10520,7 +10526,8 @@ def _run_spatial_rollout(
                 return arr[:, :n_act]
             return np.concatenate((arr[blue_sl, :ts], arr[red_sl, ts:n_act]), axis=0)
 
-        for t in range(max_ticks):
+        loop_ticks = round_loop_ticks(specs)
+        for t in range(loop_ticks):
             live_e = ~done
             if not bool(live_e.any()):
                 break
@@ -14374,7 +14381,7 @@ def evaluate_checkpoint(
             seed,
             n_episodes=c_ep,
             gamma=critic_gamma,
-            max_ticks=min(750, int(max_ticks)),
+            max_ticks=int(max_ticks),
             rule_flags_or=rule_flags_or,
             rule_flags_clear=rule_flags_clear,
             map_pool=map_pool,
@@ -14396,7 +14403,7 @@ def evaluate_checkpoint(
             rule_flags_clear=int(rule_flags_clear) & ~(strategy_forced & ~int(explicit_rf_clear)),
             temperature=temperature,
             compile_agent=compile_agent,
-            max_ticks=min(750, int(max_ticks)),
+            max_ticks=int(max_ticks),
             memory_probe_episodes=memory_probe_episodes,
         )
     if "spatial" in sections:
@@ -14412,7 +14419,7 @@ def evaluate_checkpoint(
             rule_flags_clear=rule_flags_clear,
             temperature=temperature,
             compile_agent=compile_agent,
-            max_ticks=min(750, int(max_ticks)),
+            max_ticks=int(max_ticks),
             include_bot_reference=bool(spatial_bot_ref),
             ablate_nav_bfs=bool(ablate_nav_bfs),
         )
@@ -14430,7 +14437,7 @@ def evaluate_checkpoint(
             rule_flags_clear=rule_flags_clear,
             temperature=temperature,
             compile_agent=compile_agent,
-            max_ticks=min(750, int(max_ticks)),
+            max_ticks=int(max_ticks),
         )
     if "camping" in sections:
         c_ep = min(32, n_episodes) if camping_episodes is None else int(camping_episodes)
