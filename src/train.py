@@ -649,6 +649,87 @@ def radio_ally_dropout_schedule(
     return float(p_tgt * t)
 
 
+def nav_bfs_dropout_schedule(
+    frac: float,
+    prob_start: float,
+    prob_final: float | None = None,
+    warmup_frac: float = 0.0,
+) -> float:
+    """Episode-level oracle-BFS dropout probability schedule in ``[0.0, 1.0]``.
+
+    Linearly interpolates from ``prob_start`` to ``prob_final`` (defaulting to
+    ``prob_start`` when ``None``) over post-warmup progress ``frac in [0, 1]``.
+    If ``warmup_frac > 0``, linearly ramps from ``0.0`` to the scheduled value
+    over ``frac in [0, warmup_frac]``.
+    """
+    p0 = min(max(float(prob_start), 0.0), 1.0)
+    p1 = p0 if prob_final is None else min(max(float(prob_final), 0.0), 1.0)
+    f = min(max(float(frac), 0.0), 1.0)
+    p_base = p0 + (p1 - p0) * f
+    wf = min(max(float(warmup_frac), 0.0), 1.0)
+    if wf > 0.0 and f < wf:
+        p_base *= f / wf
+    return float(min(max(p_base, 0.0), 1.0))
+
+
+def update_nav_bfs_dropout_mask(
+    prev_mask: torch.Tensor | None,
+    done_prev: torch.Tensor,
+    cur_p: float,
+    *,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Update per-stream episode-atomic BFS-dropout mask, resampling only on ``done_prev``.
+
+    Zero host-device syncs. Active episodes keep their round-start draw across
+    ticks and rollout chunk boundaries so recurrent state cannot cheat by caching
+    a flickering BFS gradient across adjacent ticks.
+    """
+    p = min(max(float(cur_p), 0.0), 1.0)
+    if prev_mask is None:
+        if p <= 0.0:
+            return torch.zeros(done_prev.shape, dtype=torch.bool, device=done_prev.device)
+        if p >= 1.0:
+            return torch.ones(done_prev.shape, dtype=torch.bool, device=done_prev.device)
+        return torch.rand(done_prev.shape, device=done_prev.device, generator=generator) < p
+    reset_b = done_prev.to(device=prev_mask.device, dtype=torch.bool)
+    if p <= 0.0:
+        return torch.where(reset_b, torch.zeros_like(prev_mask), prev_mask)
+    if p >= 1.0:
+        return torch.where(reset_b, torch.ones_like(prev_mask), prev_mask)
+    fresh = torch.rand(prev_mask.shape, device=prev_mask.device, generator=generator) < p
+    return torch.where(reset_b, fresh, prev_mask)
+
+
+def apply_nav_bfs_unreachable_mask_(
+    nav: torch.Tensor,
+    stream_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Mask oracle BFS channels ``nav[..., 16:26]`` in place with neutral ``TS_BFS_UNREACHABLE``.
+
+    Matches ``src.eval_v2.ablate_nav_bfs_obs`` bit-for-bit:
+      - ``nav[..., 16] = 1.0``, ``nav[..., 17:21] = 0.0`` (Site A unreachable + zero grad)
+      - ``nav[..., 21] = 1.0``, ``nav[..., 22:26] = 0.0`` (Site B unreachable + zero grad)
+    Preserves swept-disk/tile clearance (``0:16``), posture (``26:28``), and K6 site
+    knowledge (``28:32``). Zero host-device syncs.
+    """
+    if nav.shape[-1] <= 16:
+        return nav
+    if not nav.is_floating_point():
+        raise TypeError(f"Expected floating nav tensor, got {nav.dtype}")
+    m = stream_mask.to(device=nav.device, dtype=torch.bool).unsqueeze(-1)
+    one = nav.new_ones(())
+    zero = nav.new_zeros(())
+    nav[..., 16:17] = torch.where(m, one, nav[..., 16:17])
+    if nav.shape[-1] > 17:
+        nav[..., 17:21] = torch.where(m, zero, nav[..., 17:21])
+    if nav.shape[-1] > 21:
+        nav[..., 21:22] = torch.where(m, one, nav[..., 21:22])
+    if nav.shape[-1] > 22:
+        nav[..., 22:26] = torch.where(m, zero, nav[..., 22:26])
+    return nav
+
+
 def compute_vq_radio_aux_losses(
     vq_radio: SemanticallyAnchoredVQRadio,
     tx_out: dict[str, torch.Tensor],
@@ -6664,6 +6745,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Append Honest-View corridor navigation features (clearance rays, low-cover/door flags, Site A/B geodesic gradients) to agent encoder",
     )
     p.add_argument(
+        "--nav-bfs-dropout-prob",
+        type=float,
+        default=0.0,
+        help=(
+            "Per-agent per-episode probability of masking learner nav_obs[16:26] with the "
+            "neutral TS_BFS_UNREACHABLE encoding during training rollouts (0.0 disables, bit-identical)"
+        ),
+    )
+    p.add_argument(
+        "--nav-bfs-dropout-prob-final",
+        type=float,
+        default=None,
+        help="Optional end-of-training target for linear schedule of --nav-bfs-dropout-prob",
+    )
+    p.add_argument(
+        "--nav-bfs-dropout-warmup-frac",
+        type=float,
+        default=0.0,
+        help="Optional post-warmup fraction over which BFS-dropout linearly ramps from 0.0 to scheduled rate",
+    )
+    p.add_argument(
         "--ego-move-frame",
         action="store_true",
         help="Spatial R3: egocentric heading-frame movement action space (encodes nonzero move_dir with 0x80 for sim)",
@@ -8382,6 +8484,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(
                 f"--radio-ally-dropout-warmup-frac must be in [0.0, 1.0], got {radio_ally_dropout_warmup_frac}"
             )
+        nav_bfs_dropout_prob = float(getattr(args, "nav_bfs_dropout_prob", 0.0))
+        raw_nav_bfs_dropout_final = getattr(args, "nav_bfs_dropout_prob_final", None)
+        nav_bfs_dropout_prob_final = (
+            None if raw_nav_bfs_dropout_final is None else float(raw_nav_bfs_dropout_final)
+        )
+        nav_bfs_dropout_warmup_frac = float(getattr(args, "nav_bfs_dropout_warmup_frac", 0.0))
+        if not math.isfinite(nav_bfs_dropout_prob) or not (0.0 <= nav_bfs_dropout_prob <= 1.0):
+            raise ValueError(
+                f"--nav-bfs-dropout-prob must be in [0.0, 1.0], got {nav_bfs_dropout_prob}"
+            )
+        if nav_bfs_dropout_prob_final is not None and (
+            not math.isfinite(nav_bfs_dropout_prob_final)
+            or not (0.0 <= nav_bfs_dropout_prob_final <= 1.0)
+        ):
+            raise ValueError(
+                f"--nav-bfs-dropout-prob-final must be in [0.0, 1.0], got {nav_bfs_dropout_prob_final}"
+            )
+        if not math.isfinite(nav_bfs_dropout_warmup_frac) or not (0.0 <= nav_bfs_dropout_warmup_frac <= 1.0):
+            raise ValueError(
+                f"--nav-bfs-dropout-warmup-frac must be in [0.0, 1.0], got {nav_bfs_dropout_warmup_frac}"
+            )
+        nav_bfs_dropout_enabled = bool(
+            nav_bfs_dropout_prob > 0.0
+            or (nav_bfs_dropout_prob_final is not None and nav_bfs_dropout_prob_final > 0.0)
+        )
 
         ckpt: dict[str, Any] | None = None
         raw_allow_arch_upg = getattr(args, "allow_arch_upgrade", None)
@@ -9438,6 +9565,30 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             scripted_warmup_frac = 0.0
         magnet_warmup_frac = float(resolved_hp["magnet_warmup_frac"])
         kickstart_kl_init = float(resolved_hp["kickstart_kl"])
+        if nav_bfs_dropout_enabled:
+            if not use_nav_obs_active:
+                raise ValueError(
+                    "--nav-bfs-dropout-prob requires --use-nav-obs (or a checkpoint with use_nav_obs=True)"
+                )
+            if armed_relative_nav_active:
+                raise ValueError(
+                    "--nav-bfs-dropout-prob is incompatible with armed_relative_nav=True "
+                    "(CTDE critic reads armed_relative_nav_features from buf_nav)"
+                )
+            if teacher_has_nav and (teacher_kl_coef > 0.0 or teacher_latent_coef > 0.0):
+                raise ValueError(
+                    "--nav-bfs-dropout-prob is incompatible with a nav-consuming --teacher-checkpoint "
+                    "while --teacher-kl-coef > 0 or --teacher-latent-coef > 0"
+                )
+            if kickstart_kl_init > 0.0:
+                raise ValueError(
+                    "--nav-bfs-dropout-prob is incompatible with kickstart_kl > 0"
+                )
+            print(
+                f"[NavBFSDropout] enabled p={nav_bfs_dropout_prob:.2f}"
+                f"->{nav_bfs_dropout_prob if nav_bfs_dropout_prob_final is None else nav_bfs_dropout_prob_final:.2f} "
+                f"warmup={nav_bfs_dropout_warmup_frac:.2f} (episode-atomic TS_BFS_UNREACHABLE on nav_obs[16:26])"
+            )
         ent_coef_init = float(resolved_hp["ent_coef"])
         ent_coef_final = float(resolved_hp["ent_coef_final"])
         kickstart_steps = max(0, int(getattr(args, "kickstart_steps", 1_000_000) or 0))
@@ -9653,6 +9804,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["spatial_wm_grid_resolved"] = int(spatial_wm_grid_active)
         save_config["use_slam_obs_resolved"] = bool(use_slam_obs_active)
         save_config["use_spatial_mem_resolved"] = bool(use_spatial_mem_active)
+        if nav_bfs_dropout_enabled:
+            save_config["nav_bfs_dropout_enabled_resolved"] = True
+            save_config["nav_bfs_dropout_prob_resolved"] = float(nav_bfs_dropout_prob)
+            save_config["nav_bfs_dropout_prob_final_resolved"] = nav_bfs_dropout_prob_final
+            save_config["nav_bfs_dropout_warmup_frac_resolved"] = float(nav_bfs_dropout_warmup_frac)
         save_config["swm_mem_grad_scale_resolved"] = float(swm_mem_grad_scale_f)
         save_config["use_critic_macro_resolved"] = bool(use_critic_macro_active)
         save_config["critic_macro_dim_resolved"] = int(critic_macro_dim_active)
@@ -10830,6 +10986,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             t3_osc_tracker = T3OscTracker(n_streams, device)
             t3_posture_env_np = np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
             t3_buf_posture_np = np.zeros((t_len, n_streams), dtype=np.uint8)
+        # Episode-atomic oracle-BFS dropout state (allocated only when enabled; bit-identical when off).
+        nav_bfs_drop_mask: torch.Tensor | None = (
+            torch.zeros((n_streams,), dtype=torch.bool, device=device)
+            if nav_bfs_dropout_enabled
+            else None
+        )
+        nav_bfs_drop_init = False
+        nav_bfs_drop_boot_resampled = False
+        nav_bfs_drop_masked_t: torch.Tensor | None = (
+            torch.zeros((), dtype=torch.float32, device=device)
+            if nav_bfs_dropout_enabled
+            else None
+        )
+        nav_bfs_drop_alive_t: torch.Tensor | None = (
+            torch.zeros((), dtype=torch.float32, device=device)
+            if nav_bfs_dropout_enabled
+            else None
+        )
 
         # Lightweight CPU buffers ONLY for CPU event caption backdating (Phase 2B) & CTDE flash credit (Phase 3B).
         buf_self_cpu: np.ndarray | None = (
@@ -14815,6 +14989,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     delay_frac=radio_ally_dropout_warmup_frac if bc_active else 0.0,
                 )
             )
+            cur_nav_bfs_drop_p = (
+                0.0
+                if (not nav_bfs_dropout_enabled or critic_only_warmup)
+                else nav_bfs_dropout_schedule(
+                    frac,
+                    nav_bfs_dropout_prob,
+                    nav_bfs_dropout_prob_final,
+                    nav_bfs_dropout_warmup_frac,
+                )
+            )
+            if nav_bfs_dropout_enabled:
+                if nav_bfs_drop_masked_t is not None:
+                    nav_bfs_drop_masked_t.zero_()
+                if nav_bfs_drop_alive_t is not None:
+                    nav_bfs_drop_alive_t.zero_()
             opp_kind = (
                 "self_play"
                 if symmetric_self_play
@@ -15176,6 +15365,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         buf_slam[t].copy_(pin_slam, non_blocking=True)
                     if use_critic_map_active and buf_cmap_env is not None and pin_cmap_env is not None:
                         buf_cmap_env[t].copy_(pin_cmap_env, non_blocking=True)
+                if nav_bfs_dropout_enabled and buf_nav is not None and nav_bfs_drop_mask is not None:
+                    if not nav_bfs_drop_init:
+                        nav_bfs_drop_mask = update_nav_bfs_dropout_mask(
+                            None, last_done_streams_t, cur_nav_bfs_drop_p
+                        )
+                        nav_bfs_drop_init = True
+                    elif nav_bfs_drop_boot_resampled:
+                        nav_bfs_drop_boot_resampled = False
+                    else:
+                        nav_bfs_drop_mask = update_nav_bfs_dropout_mask(
+                            nav_bfs_drop_mask, last_done_streams_t, cur_nav_bfs_drop_p
+                        )
+                    apply_nav_bfs_unreachable_mask_(buf_nav[t], nav_bfs_drop_mask)
                 if t3_buf_posture_np is not None and t3_posture_env_np is not None:
                     env.get_agent_posture(out=t3_posture_env_np)  # pre-step, like buf_self[t]
                     t3_buf_posture_np[t] = t3_posture_env_np[stream_to_env_np, stream_agent_slot_np]
@@ -15191,6 +15393,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         and last_rst_prev_h is not None
                         and last_rst_has_prev is not None
                     )
+                    if nav_bfs_dropout_enabled and nav_bfs_drop_mask is not None:
+                        drop_rst = last_done_streams_t & nav_bfs_drop_mask
+                        keep_rst = ~drop_rst
+                        keep_2d = keep_rst.unsqueeze(-1)
+                        last_rst_h_phys.mul_(keep_2d.to(last_rst_h_phys.dtype))
+                        last_rst_h_social.mul_(keep_2d.to(last_rst_h_social.dtype))
+                        last_rst_prev_h.mul_(keep_2d.to(last_rst_prev_h.dtype))
+                        last_rst_has_prev.logical_and_(keep_rst)
+                        if last_rst_h_macro is not None:
+                            last_rst_h_macro.mul_(keep_2d.to(last_rst_h_macro.dtype))
+                        if last_rst_h_spatial_mem is not None:
+                            last_rst_h_spatial_mem.mul_(
+                                keep_rst.reshape(-1, *([1] * (last_rst_h_spatial_mem.ndim - 1))).to(
+                                    last_rst_h_spatial_mem.dtype
+                                )
+                            )
+                        _copy_agent_state_(learner_state, learner_state.reset_where(drop_rst))
                     buf_rst_h_phys[t].copy_(last_rst_h_phys)
                     buf_rst_h_social[t].copy_(last_rst_h_social)
                     buf_rst_prev_h[t].copy_(last_rst_prev_h)
@@ -15207,6 +15426,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         last_rst_h_spatial_mem.zero_()
                     last_rst_dirty = False
                 buf_alive[t].copy_(buf_self[t, :, 8] > 0.5)
+                if (
+                    nav_bfs_dropout_enabled
+                    and nav_bfs_drop_mask is not None
+                    and nav_bfs_drop_masked_t is not None
+                    and nav_bfs_drop_alive_t is not None
+                ):
+                    nav_bfs_drop_alive_t.add_(buf_alive[t].float().sum())
+                    nav_bfs_drop_masked_t.add_((buf_alive[t] & nav_bfs_drop_mask).float().sum())
                 if (
                     use_util_bc_static
                     and buf_util_bc_mask is not None
@@ -17367,6 +17594,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     assert buf_geo is not None and pin_geo is not None and geo_scratch is not None
                     _slice_learner_geo_into_pinned(geo_scratch)
                     buf_geo[t_len].copy_(pin_geo, non_blocking=True)
+            if nav_bfs_dropout_enabled and buf_nav is not None and nav_bfs_drop_mask is not None:
+                nav_bfs_drop_mask = update_nav_bfs_dropout_mask(
+                    nav_bfs_drop_mask, last_done_streams_t, cur_nav_bfs_drop_p
+                )
+                nav_bfs_drop_boot_resampled = True
+                apply_nav_bfs_unreachable_mask_(buf_nav[t_len], nav_bfs_drop_mask)
 
             defuse_credit_mean_u = 0.0
             with torch.no_grad():
@@ -19435,6 +19668,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if t3_osc_tracker is not None:
                 # Share of the learner's alive ticks in this update's rollout that took the T3 penalty.
                 record["t3_osc_pen_frac"] = round(t3_pen_ticks_u / max(1, t3_alive_ticks_u), 5)
+            if nav_bfs_dropout_enabled and nav_bfs_drop_masked_t is not None and nav_bfs_drop_alive_t is not None:
+                masked_u, alive_u = torch.stack(
+                    (nav_bfs_drop_masked_t, nav_bfs_drop_alive_t)
+                ).cpu().tolist()
+                record["nav_bfs_drop_p"] = round(float(cur_nav_bfs_drop_p), 5)
+                record["nav_bfs_drop_frac"] = round(float(masked_u) / max(1.0, float(alive_u)), 5)
             if auto_posture_ctrl is not None:
                 if use_cuda_sim and ap_crouch_gpu is not None and ap_prone_gpu is not None and ap_alive_gpu is not None:
                     ap_c_u = int(ap_crouch_gpu.item())
