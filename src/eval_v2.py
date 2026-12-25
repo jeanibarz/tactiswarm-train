@@ -10458,6 +10458,16 @@ def _run_spatial_rollout(
         crouch_lean_ticks = 0
         lean_ticks = 0
         idle_in_cover_ticks = 0
+        true_in_cover_ticks = 0
+        stand_adj_wall_only_ticks = 0
+        crouch_only_ticks = 0
+        combat_alive_ticks = 0
+        transit_alive_ticks = 0
+        transit_move_ticks = 0
+        combat_crouch_lean_ticks = 0
+        combat_true_in_cover_ticks = 0
+        transit_crouch_lean_ticks = 0
+        transit_move_wall_only_ticks = 0
         learner_cover_blocks = 0
         learner_vaults = 0
         match_vaults_performed = 0
@@ -10501,6 +10511,7 @@ def _run_spatial_rollout(
         blue_sl = slice(0, n_ep)
         red_sl = slice(n_ep, 2 * n_ep)
         has_posture_api = hasattr(env, "get_agent_posture")
+        has_auto_posture_api = hasattr(env, "get_auto_posture_flags")
         env_smoke_active_v, env_turn_bloom_v, env_shield_raise_cd_v = _env_los_truth_views(env, n_total, n_act)
 
         def _extract_tracked_view(arr: np.ndarray) -> np.ndarray:
@@ -10558,6 +10569,7 @@ def _run_spatial_rollout(
             pre_tok_all = obs.tokens[:, :n_act].copy()
             pre_gs = obs.global_state.copy()
             pre_posture_all = env.get_agent_posture()[:, :n_act].copy() if has_posture_api else None
+            pre_auto_all = env.get_auto_posture_flags()[:, :n_act].copy() if has_auto_posture_api else None
             pre_slam_tr = (
                 _extract_tracked_view(obs.slam_obs[:, :n_act]).copy()
                 if (use_slam and obs.slam_obs is not None)
@@ -10575,19 +10587,44 @@ def _run_spatial_rollout(
             cmd_move_tr = _extract_tracked_view(move[:, :n_act])
             cmd_stance_tr = _extract_tracked_view(act[:, :n_act])
             pre_posture_tr = _extract_tracked_view(pre_posture_all) if pre_posture_all is not None else None
+            pre_auto_tr = _extract_tracked_view(pre_auto_all) if pre_auto_all is not None else None
 
-            pre_alive_tr = (pre_so_tr[..., 8] > 0.5) & live_e[:, None]
-            pre_alive_ticks += int(pre_alive_tr.sum())
-            in_cover_hold_tr = pre_alive_tr & (pre_so_tr[..., 36] >= 0.45)
-            cover_hold_ticks += int(in_cover_hold_tr.sum())
-            crouch_lean_ticks += int((pre_alive_tr & (pre_so_tr[..., 36] > 0.75)).sum())
-            if pre_posture_tr is not None:
-                lean_ticks += int((pre_alive_tr & ((pre_posture_tr & 6) != 0)).sum())
-            idle_in_cover_ticks += int((in_cover_hold_tr & ((cmd_move_tr & 0x7F) == 0)).sum())
             pre_vault_tr = pre_so_tr[..., 37] > 0.5
             vis_tok_mask = (pre_tm_tr > 0) & (pre_tok_tr[..., 1] > 0.5)
             has_vis_en_tr = vis_tok_mask.any(axis=-1)
             is_combat_tr = has_vis_en_tr | (cmd_stance_tr == 2)
+            is_cmd_move_tr = (cmd_move_tr & 0x7F) != 0
+
+            pre_alive_tr = (pre_so_tr[..., 8] > 0.5) & live_e[:, None]
+            pre_alive_ticks += int(pre_alive_tr.sum())
+            so36_tr = pre_so_tr[..., 36]
+            in_cover_hold_tr = pre_alive_tr & (so36_tr >= 0.45)
+            crouch_lean_tr = pre_alive_tr & (so36_tr > 0.75)
+            cover_hold_ticks += int(in_cover_hold_tr.sum())
+            crouch_lean_ticks += int(crouch_lean_tr.sum())
+            if pre_posture_tr is not None:
+                lean_bit_tr = (pre_posture_tr & (_POSTURE_BIT_LEAN_LEFT | _POSTURE_BIT_LEAN_RIGHT)) != 0
+                crouch_bit_tr = (pre_posture_tr & _POSTURE_BIT_CROUCH) != 0
+                prone_bit_tr = (pre_posture_tr & _POSTURE_BIT_PRONE) != 0
+                lean_ticks += int((pre_alive_tr & lean_bit_tr).sum())
+                crouch_only_ticks += int((pre_alive_tr & crouch_bit_tr & (~prone_bit_tr) & (~lean_bit_tr)).sum())
+            idle_in_cover_ticks += int((in_cover_hold_tr & (~is_cmd_move_tr)).sum())
+
+            combat_alive_tr = pre_alive_tr & is_combat_tr
+            transit_alive_tr = pre_alive_tr & (~is_combat_tr)
+            transit_move_tr = transit_alive_tr & is_cmd_move_tr
+            combat_alive_ticks += int(combat_alive_tr.sum())
+            transit_alive_ticks += int(transit_alive_tr.sum())
+            transit_move_ticks += int(transit_move_tr.sum())
+            combat_crouch_lean_ticks += int((combat_alive_tr & crouch_lean_tr).sum())
+            transit_crouch_lean_ticks += int((transit_alive_tr & crouch_lean_tr).sum())
+            if pre_auto_tr is not None:
+                true_in_cover_tr = pre_alive_tr & ((pre_auto_tr & 1) != 0)
+                stand_adj_wall_only_tr = in_cover_hold_tr & (so36_tr <= 0.75) & (~true_in_cover_tr)
+                true_in_cover_ticks += int(true_in_cover_tr.sum())
+                stand_adj_wall_only_ticks += int(stand_adj_wall_only_tr.sum())
+                combat_true_in_cover_ticks += int((combat_alive_tr & true_in_cover_tr).sum())
+                transit_move_wall_only_ticks += int((transit_move_tr & stand_adj_wall_only_tr).sum())
 
             # (b) Enemy-aware backpedal decomposition (pre-step state & command)
             ca_tr = pre_so_tr[..., 4].astype(np.float64)
@@ -11411,10 +11448,56 @@ def _run_spatial_rollout(
             "crouch_lean_rate": round(float(crouch_lean_ticks / max(pre_alive_ticks, 1)), 6),
             "lean_rate": round(float(lean_ticks / max(pre_alive_ticks, 1)), 6),
             "idle_in_cover_rate": round(float(idle_in_cover_ticks / max(pre_alive_ticks, 1)), 6),
+            "true_in_cover_rate": (
+                round(float(true_in_cover_ticks / max(pre_alive_ticks, 1)), 6)
+                if has_auto_posture_api
+                else None
+            ),
+            "stand_adj_wall_only_rate": (
+                round(float(stand_adj_wall_only_ticks / max(pre_alive_ticks, 1)), 6)
+                if has_auto_posture_api
+                else None
+            ),
+            "crouch_only_rate": (
+                round(float(crouch_only_ticks / max(pre_alive_ticks, 1)), 6)
+                if has_posture_api
+                else None
+            ),
+            "combat_crouch_lean_rate": (
+                round(float(combat_crouch_lean_ticks / combat_alive_ticks), 6)
+                if combat_alive_ticks > 0
+                else 0.0
+            ),
+            "combat_true_in_cover_rate": (
+                (
+                    round(float(combat_true_in_cover_ticks / combat_alive_ticks), 6)
+                    if combat_alive_ticks > 0
+                    else 0.0
+                )
+                if has_auto_posture_api
+                else None
+            ),
+            "transit_crouch_lean_rate": (
+                round(float(transit_crouch_lean_ticks / transit_alive_ticks), 6)
+                if transit_alive_ticks > 0
+                else 0.0
+            ),
+            "transit_move_wall_only_rate": (
+                (
+                    round(float(transit_move_wall_only_ticks / transit_move_ticks), 6)
+                    if transit_move_ticks > 0
+                    else 0.0
+                )
+                if has_auto_posture_api
+                else None
+            ),
             "cover_blocks_per_round": round(float(learner_cover_blocks / max(n_team_rounds, 1)), 4),
             "vaults_per_round": round(float(learner_vaults / max(n_team_rounds, 1)), 4),
             "match_vaults_per_round": round(float(match_vaults_performed / max(n_total, 1)), 4),
             "pre_alive_ticks": int(pre_alive_ticks),
+            "combat_alive_ticks": int(combat_alive_ticks),
+            "transit_alive_ticks": int(transit_alive_ticks),
+            "transit_move_ticks": int(transit_move_ticks),
         }
 
         # Finalize backpedal summary (exact MECE 4-way split)
