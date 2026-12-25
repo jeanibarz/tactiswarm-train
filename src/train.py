@@ -5921,7 +5921,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="classic",
         choices=sorted(MAP_POOLS.keys()),
-        help="Map pool to sample per episode: classic (Map 0), small (10 small maps), all, spatial_train (7 maps), or spatial_heldout (3 held-out maps)",
+        help=(
+            "Map pool to sample per episode: classic (Map 0), small (10 small maps), large, all, "
+            "spatial_train (7 small), spatial_heldout (3 held-out small), large_train (7 large), "
+            "large_heldout (3 held-out large), or nav_train (spatial_train + large_train)"
+        ),
     )
     p.add_argument(
         "--map-id",
@@ -15372,6 +15376,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         )
                         nav_bfs_drop_init = True
                     elif nav_bfs_drop_boot_resampled:
+                        # Bootstrap at t_len of the prior update already resampled done streams
+                        # for tick 0 of this update; consume the flag so we do not double-sample.
                         nav_bfs_drop_boot_resampled = False
                     else:
                         nav_bfs_drop_mask = update_nav_bfs_dropout_mask(

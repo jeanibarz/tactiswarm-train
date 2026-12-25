@@ -1172,6 +1172,7 @@ MAP_POOLS: dict[str, tuple[int, ...]] = {
     "spatial_heldout": (1, 3, 8),
     "large_train": (10, 11, 12, 13, 14, 15, 16),
     "large_heldout": (17, 18, 19),
+    "nav_train": (0, 2, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16),
 }
 if NUM_CUSTOM_MAPS:
     MAP_POOLS["custom"] = tuple(range(NUM_MAPS, NUM_TOTAL_MAPS))
