@@ -182,6 +182,7 @@ from src.horizon_pyramid import (
 )
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, mask_ally_tokens
 from src.macro import (
+    revisit_grid_memory_param_count,
     MACRO_NUM_OPTIONS,
     MACRO_RADIO_DIM,
     MACRO_RADIO_INTERVAL,
@@ -10235,6 +10236,7 @@ def _run_spatial_rollout(
     is_ego_move = bool(is_neural and getattr(learner_or_name, "ego_move_frame", False))
     use_slam = bool(getattr(learner_or_name, "use_slam_obs", False))
     use_smem = bool(getattr(learner_or_name, "use_spatial_mem", False))
+    use_rmem = bool(getattr(learner_or_name, "use_revisit_mem", False))
     track_ghosts = bool(
         (not both_sides)
         and is_neural
@@ -10344,7 +10346,7 @@ def _run_spatial_rollout(
         cell_sf_t: torch.Tensor | None = None
         env_dims_env_np: np.ndarray | None = None
         env_dims_swm_t: torch.Tensor | None = None
-        if track_occ or use_slam or use_smem:
+        if track_occ or use_slam or use_smem or use_rmem:
             env_dims_env_np = np.asarray(
                 [float(map_dims(resolve_map_id(sp))[0]) for sp in env._specs],
                 dtype=np.float32,
@@ -11913,7 +11915,7 @@ def eval_memory_wipe(
             cell_sf_t: torch.Tensor | None = None
             env_dims_env_np: np.ndarray | None = None
             env_dims_swm_t: torch.Tensor | None = None
-            if has_swm or use_slam or use_smem:
+            if has_swm or use_slam or use_smem or bool(getattr(agent, "use_revisit_mem", False)):
                 env_dims_env_np = np.asarray(
                     [float(map_dims(resolve_map_id(sp))[0]) for sp in env._specs],
                     dtype=np.float32,
@@ -12577,6 +12579,8 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += directional_move_head_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_proprio_slip", False)):
         expected_params_ref += proprio_slip_param_count(d_model=int(cpu_agent.d_model))
+    if bool(getattr(cpu_agent, "use_revisit_mem", False)):
+        expected_params_ref += revisit_grid_memory_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_unit_bearing_enc", False)):
         expected_params_ref += UNIT_BEARING_DIM * int(cpu_agent.d_model)
     if bool(getattr(cpu_agent, "armed_relative_nav", False)):
@@ -12815,6 +12819,7 @@ def nano_audit(
             "use_local_geo_skip": bool(getattr(cpu_agent, "use_local_geo_skip", False)),
             "use_dir_move_head": bool(getattr(cpu_agent, "use_dir_move_head", False)),
             "use_proprio_slip": bool(getattr(cpu_agent, "use_proprio_slip", False)),
+            "use_revisit_mem": bool(getattr(cpu_agent, "use_revisit_mem", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),

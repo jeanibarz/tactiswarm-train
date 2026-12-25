@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sim.contract import OBS_POS_SCALE, RULE_COMMS_BLACKOUT, RULE_PROXIMITY_RADIO
+from sim.contract import EGO_DIR_COS, EGO_DIR_SIN, OBS_POS_SCALE, RULE_COMMS_BLACKOUT, RULE_PROXIMITY_RADIO
 
 # ---------------------------------------------------------------------------
 # Slice 4.2 Constants — Bounded Multi-Timescale Macro-MinGRU
@@ -95,6 +95,21 @@ SLAM_CHANNELS = 3
 SPATIAL_MEM_GRID = 8
 SPATIAL_MEM_CELLS = SPATIAL_MEM_GRID * SPATIAL_MEM_GRID  # 64
 SPATIAL_MEM_DIM = 4
+
+# Nav loop T9 (#1011 Backlog #4) — 16x16x5 D4/SO(2)-equivariant episodic revisit & directional-slip memory
+REVISIT_MEM_GRID = 16
+REVISIT_MEM_CELLS = REVISIT_MEM_GRID * REVISIT_MEM_GRID  # 256
+REVISIT_MEM_DIM = 5
+# Half-lives (s) @ 20 Hz: ch0 fast revisit (4s, targets 82% tight <=4s bounces), ch1 episodic visited (45s),
+# ch2..4 directional realized-slip (wx, wy) + scalar mag (30s).
+REVISIT_MEM_HALF_LIVES_S: tuple[float, ...] = (4.0, 45.0, 30.0, 30.0, 30.0)
+# Per-tick charge rates (decoupled from retention decay): ch0=0.15, ch1=0.10, ch2..4=0.25*slip_mag.
+REVISIT_MEM_ALPHAS: tuple[float, ...] = (0.15, 0.10, 0.25, 0.25, 0.25)
+REVISIT_MEM_HIDDEN_DIM = 32
+_REVISIT_TICK_HZ = 20.0
+_REVISIT_V_REF = 2.2  # matches DirectionalMoveHead / proprio_slip floor (crouch/backpedal-safe)
+_REVISIT_WORLD_DX: tuple[float, ...] = (1.0, 0.70710678, 0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678)
+_REVISIT_WORLD_DY: tuple[float, ...] = (0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678, 1.0, 0.70710678)
 
 NUM_REW_COMPS = 6
 
@@ -3050,6 +3065,604 @@ class SpatialGridMemory(nn.Module):
         feats = torch.cat(
             [sampled.reshape(bsz, 25 * self.mem_dim), g_mean, g_max], dim=-1
         ).to(dtype=out_dtype)
+
+        out = self.read_net(feats)
+        if so_flat.shape[-1] > 8:
+            alive_f = (so_flat[:, 8:9] > 0.5).to(dtype=out.dtype)
+            out = out * alive_f
+        return out.reshape(*lead, self.d_model)
+
+
+# ---------------------------------------------------------------------------
+# Nav Loop T9 (#1011 Backlog #4) — Episodic Revisit & Realized-Slip Memory
+# ---------------------------------------------------------------------------
+_REVISIT_EGO_MAT_NP = np.stack(
+    [np.asarray(EGO_DIR_COS, dtype=np.float32), np.asarray(EGO_DIR_SIN, dtype=np.float32)],
+    axis=1,
+)  # (8, 2)
+_REVISIT_WORLD_MAT_NP = np.stack(
+    [np.asarray(_REVISIT_WORLD_DX, dtype=np.float32), np.asarray(_REVISIT_WORLD_DY, dtype=np.float32)],
+    axis=1,
+)  # (8, 2)
+
+
+def revisit_grid_memory_param_count(
+    d_model: int = 128,
+    mem_dim: int = REVISIT_MEM_DIM,
+    hidden_dim: int = REVISIT_MEM_HIDDEN_DIM,
+) -> int:
+    """Exact parameter count of ``RevisitGridMemory`` (8,448 for ``d_model=128, mem_dim=5, hidden_dim=32``)."""
+    dm = int(d_model)
+    md = int(mem_dim)
+    hd = int(hidden_dim)
+    read_in = 25 * md + 8
+    return (read_in * hd + hd) + (2 * hd) + (hd * dm)
+
+
+def _compute_revisit_slip_write_np(
+    so_np: np.ndarray,
+    prev_act_np: np.ndarray | None,
+    prev_xy_np: np.ndarray | None,
+    *,
+    ego_move_frame: bool,
+    rule_card_np: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """2D CPU fp32 NumPy realized-slip write signal matching ``compute_revisit_slip_write``."""
+    bsz = int(so_np.shape[0])
+    slip_mag = np.zeros((bsz,), dtype=np.float32)
+    cmd_wx = np.zeros((bsz,), dtype=np.float32)
+    cmd_wy = np.zeros((bsz,), dtype=np.float32)
+    if (
+        prev_act_np is None
+        or prev_xy_np is None
+        or so_np.shape[-1] < 9
+        or prev_act_np.shape[-1] < 9
+        or prev_xy_np.shape[-1] < 2
+    ):
+        return slip_mag, cmd_wx, cmd_wy
+    if bsz <= 16:
+        has_v = so_np.shape[-1] > 37
+        has_e = so_np.shape[-1] > 56
+        has_rc = rule_card_np is not None and rule_card_np.shape[-1] > 7
+        rc_single = has_rc and rule_card_np.shape[0] == 1  # type: ignore[union-attr]
+        mat = _REVISIT_EGO_MAT_NP if ego_move_frame else _REVISIT_WORLD_MAT_NP
+        pos_scale = float(OBS_POS_SCALE)
+        hz = _REVISIT_TICK_HZ
+        inv_vr = 1.0 / _REVISIT_V_REF
+        for b in range(bsz):
+            if float(so_np[b, 8]) <= 0.5:
+                continue
+            if has_v and float(so_np[b, 37]) > 0.5:
+                continue
+            if has_e and float(so_np[b, 56]) > 1e-4:
+                continue
+            if has_rc and float(rule_card_np[0 if rc_single else b, 7]) > 1e-4:  # type: ignore[index]
+                continue
+            pa_row = prev_act_np[b]
+            wm = 0.0
+            c0 = 0.0
+            c1 = 0.0
+            for k in range(8):
+                v = float(pa_row[1 + k])
+                if v != 0.0:
+                    wm += v
+                    c0 += v * float(mat[k, 0])
+                    c1 += v * float(mat[k, 1])
+            if wm <= 0.0:
+                continue
+            if wm > 1.0:
+                wm = 1.0
+            vx = (float(so_np[b, 0]) * pos_scale - float(prev_xy_np[b, 0])) * hz
+            vy = (float(so_np[b, 1]) * pos_scale - float(prev_xy_np[b, 1])) * hz
+            spd = math.hypot(vx, vy)
+            sm = 1.0 - spd * inv_vr
+            if sm < 0.0:
+                sm = 0.0
+            elif sm > 1.0:
+                sm = 1.0
+            slip_mag[b] = sm * wm
+            if ego_move_frame:
+                ca_r = float(so_np[b, 4])
+                sa_r = float(so_np[b, 5])
+                hn = math.hypot(ca_r, sa_r)
+                if hn < 1e-6:
+                    hn = 1e-6
+                ca = ca_r / hn
+                sa = sa_r / hn
+                cmd_wx[b] = (c0 * ca - c1 * sa) * wm
+                cmd_wy[b] = (c0 * sa + c1 * ca) * wm
+            else:
+                cmd_wx[b] = c0 * wm
+                cmd_wy[b] = c1 * wm
+        return slip_mag, cmd_wx, cmd_wy
+    pa_dirs = prev_act_np[:, 1:9]
+    was_moving = np.clip(pa_dirs.sum(axis=-1), 0.0, 1.0)
+    valid = (so_np[:, 8] > np.float32(0.5)).astype(np.float32) * was_moving
+    if so_np.shape[-1] > 37:
+        valid *= (so_np[:, 37] <= np.float32(0.5)).astype(np.float32)
+    if so_np.shape[-1] > 56:
+        valid *= (so_np[:, 56] <= np.float32(1e-4)).astype(np.float32)
+    if rule_card_np is not None and rule_card_np.shape[-1] > 7:
+        valid *= (rule_card_np[:, 7] <= np.float32(1e-4)).astype(np.float32)
+
+    pos_scale = np.float32(OBS_POS_SCALE)
+    hz = np.float32(_REVISIT_TICK_HZ)
+    vx = (so_np[:, 0] * pos_scale - prev_xy_np[:, 0]) * hz
+    vy = (so_np[:, 1] * pos_scale - prev_xy_np[:, 1]) * hz
+    spd = np.hypot(vx, vy)
+    slip_mag = np.clip(np.float32(1.0) - spd * np.float32(1.0 / _REVISIT_V_REF), 0.0, 1.0) * valid
+
+    if ego_move_frame:
+        ca_raw = so_np[:, 4]
+        sa_raw = so_np[:, 5]
+        hn = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
+        ca = ca_raw / hn
+        sa = sa_raw / hn
+        cmd_el = pa_dirs @ _REVISIT_EGO_MAT_NP
+        cmd_wx = (cmd_el[:, 0] * ca - cmd_el[:, 1] * sa) * valid
+        cmd_wy = (cmd_el[:, 0] * sa + cmd_el[:, 1] * ca) * valid
+    else:
+        cmd_w = pa_dirs @ _REVISIT_WORLD_MAT_NP
+        cmd_wx = cmd_w[:, 0] * valid
+        cmd_wy = cmd_w[:, 1] * valid
+    return slip_mag, cmd_wx, cmd_wy
+
+
+def compute_revisit_slip_write(
+    self_obs: torch.Tensor,
+    prev_act: torch.Tensor | None,
+    prev_xy: torch.Tensor | None,
+    *,
+    ego_move_frame: bool = True,
+    rule_card: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute post-collision realized-slip write signal ``(slip_mag, cmd_wx, cmd_wy)``.
+
+    Uses true displacement velocity ``(xy_t - prev_xy) * 20 Hz`` (never pre-collision
+    ``self_obs[2:4]``). Emits exact zeros on dead, idle, vault, dynamic-evade, action-delay
+    mutator games (``rule_card[..., 7] > 1e-4`` disables slip writes game-wide), or
+    ``prev_xy is None`` ticks so ``RevisitGridMemory`` never fabricates slip traces.
+    """
+    lead = self_obs.shape[:-1]
+    if (
+        prev_act is None
+        or prev_xy is None
+        or self_obs.shape[-1] < 9
+        or prev_act.shape[-1] < 9
+        or prev_xy.shape[-1] < 2
+    ):
+        z = self_obs.new_zeros(lead, dtype=torch.float32)
+        return z, z, z
+
+    so = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
+    pa = prev_act if prev_act.dtype == torch.float32 else prev_act.float()
+    pxy = prev_xy if prev_xy.dtype == torch.float32 else prev_xy.float()
+    pa_dirs = pa[..., 1:9]
+    was_moving = pa_dirs.sum(dim=-1).clamp(0.0, 1.0)
+    valid = (so[..., 8] > 0.5).to(dtype=torch.float32) * was_moving
+    if so.shape[-1] > 37:
+        valid = valid * (so[..., 37] <= 0.5).to(dtype=torch.float32)
+    if so.shape[-1] > 56:
+        valid = valid * (so[..., 56] <= 1e-4).to(dtype=torch.float32)
+    if rule_card is not None and rule_card.shape[-1] > 7:
+        rc = rule_card if rule_card.dtype == torch.float32 else rule_card.float()
+        valid = valid * (rc[..., 7] <= 1e-4).to(dtype=torch.float32)
+
+    pos_scale = float(OBS_POS_SCALE)
+    vx = (so[..., 0] * pos_scale - pxy[..., 0]) * _REVISIT_TICK_HZ
+    vy = (so[..., 1] * pos_scale - pxy[..., 1]) * _REVISIT_TICK_HZ
+    spd = torch.hypot(vx, vy)
+    slip_mag = (1.0 - spd * (1.0 / _REVISIT_V_REF)).clamp(0.0, 1.0) * valid
+
+    if ego_move_frame:
+        ca_raw = so[..., 4]
+        sa_raw = so[..., 5]
+        hn = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
+        ca = ca_raw / hn
+        sa = sa_raw / hn
+        mat = so.new_tensor(_REVISIT_EGO_MAT_NP)
+        with torch.autocast(device_type=so.device.type, enabled=False):
+            cmd_el = torch.matmul(pa_dirs.float(), mat.float())
+        cmd_wx = (cmd_el[..., 0] * ca - cmd_el[..., 1] * sa) * valid
+        cmd_wy = (cmd_el[..., 0] * sa + cmd_el[..., 1] * ca) * valid
+    else:
+        mat = so.new_tensor(_REVISIT_WORLD_MAT_NP)
+        with torch.autocast(device_type=so.device.type, enabled=False):
+            cmd_w = torch.matmul(pa_dirs.float(), mat.float())
+        cmd_wx = cmd_w[..., 0] * valid
+        cmd_wy = cmd_w[..., 1] * valid
+    return slip_mag, cmd_wx, cmd_wy
+
+
+class RevisitGridMemory(nn.Module):
+    """C4-equivariant (approx. SO(2) under bilinear sampling) 16x16x5 episodic revisit & slip memory (Backlog #4, #1011).
+
+    Parameter-free causal state transition (immune to sigmoid decay saturation and sparse-reward
+    write discovery):
+      - ch0: fast revisit dwell trace (4 s half-life, charge 0.15/tick; targets tight <=4 s bounces)
+      - ch1: long episodic visited trace (45 s half-life, charge 0.10/tick; whole-round coverage)
+      - ch2, ch3: world-frame directional realized-slip vector (30 s half-life, charge 0.25*slip_mag)
+      - ch4: scalar realized-slip magnitude (30 s half-life, never cancels on opposing wall jams)
+
+    Reads sample a heading-aligned 5x5 foveated stencil at ``(-16, -6, 0, +6, +16)`` m in
+    channel-major ``(5, 25)`` layout (reusing C99 ``ts_bilinear_stencil_sample`` on CPU), rotate
+    ``(ch2, ch3)`` and ``gmean[2:4]`` into the agent's heading frame ``(slip_fwd, slip_lat)``, and
+    pass 133 C4-invariant (approx. SO(2)-invariant) features (``25*5 + 8``) through a Single-Zero
+    Boundary MLP (only final linear weight zero-initialized, bias-free) for exact ``0.0`` step-0
+    logit diff on checkpoint upgrade.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        grid_size: int = REVISIT_MEM_GRID,
+        mem_dim: int = REVISIT_MEM_DIM,
+        hidden_dim: int = REVISIT_MEM_HIDDEN_DIM,
+    ) -> None:
+        super().__init__()
+        if int(mem_dim) != REVISIT_MEM_DIM:
+            raise ValueError(f"RevisitGridMemory requires mem_dim={REVISIT_MEM_DIM}, got {mem_dim}")
+        self.d_model = int(d_model)
+        self.grid_size = int(grid_size)
+        self.num_cells = self.grid_size * self.grid_size
+        self.mem_dim = int(mem_dim)
+        self.hidden_dim = int(hidden_dim)
+
+        gammas = [0.5 ** (1.0 / (_REVISIT_TICK_HZ * hl)) for hl in REVISIT_MEM_HALF_LIVES_S]
+        self._base_gamma_np = np.asarray(gammas, dtype=np.float32)
+        self._base_alpha_np = np.asarray(REVISIT_MEM_ALPHAS, dtype=np.float32)
+        self.register_buffer("base_gamma", torch.tensor(gammas, dtype=torch.float32), persistent=False)
+        self.register_buffer("base_alpha", torch.tensor(REVISIT_MEM_ALPHAS, dtype=torch.float32), persistent=False)
+
+        offs = torch.tensor([-16.0, -6.0, 0.0, 6.0, 16.0], dtype=torch.float32)
+        fwd, lat = torch.meshgrid(offs, offs, indexing="ij")
+        self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)  # (5, 5, 2)
+        self._fwd_flat_np = fwd.reshape(-1).numpy().copy()
+        self._lat_flat_np = lat.reshape(-1).numpy().copy()
+
+        read_in_dim = 25 * self.mem_dim + 8  # 133 for mem_dim=5
+        self.read_net = nn.Sequential(
+            _ortho_init(nn.Linear(read_in_dim, self.hidden_dim)),
+            nn.LayerNorm(self.hidden_dim),
+            nn.SiLU(),
+            nn.Linear(self.hidden_dim, self.d_model, bias=False),
+        )
+        nn.init.zeros_(self.read_net[-1].weight)
+
+    def _read_net_has_hooks(self) -> bool:
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return True
+        rn = self._modules.get("read_net")
+        if rn is None or rn._forward_hooks or rn._forward_pre_hooks or type(rn) is not nn.Sequential:
+            return True
+        for m in rn._modules.values():
+            if m is not None and (m._forward_hooks or m._forward_pre_hooks):
+                return True
+        return False
+
+    def _effective_rates_torch(self, clock_ratio: float, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        rho = float(clock_ratio)
+        if not math.isfinite(rho) or rho <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {clock_ratio}")
+        gamma = self.base_gamma.to(device=device, dtype=torch.float32)
+        alpha = self.base_alpha.to(device=device, dtype=torch.float32)
+        if rho != 1.0:
+            gamma = gamma.pow(rho)
+            alpha = -torch.expm1(rho * torch.log1p(-alpha.clamp(min=0.0, max=1.0 - 1e-7)))
+        return gamma, alpha
+
+    def _write_ab(
+        self,
+        self_obs: torch.Tensor,
+        *,
+        prev_act: torch.Tensor | None = None,
+        prev_xy: torch.Tensor | None = None,
+        ego_move_frame: bool = True,
+        rule_card: torch.Tensor | None = None,
+        clock_ratio: float = 1.0,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        gamma, alpha = self._effective_rates_torch(clock_ratio, self_obs.device)
+        g_sz = self.grid_size
+        dims_t = _normalize_env_dims_torch(env_dims, tuple(self_obs.shape[:-1]), device=self_obs.device)
+        if dims_t is None:
+            ex = (self_obs[..., 0].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
+            ey = (self_obs[..., 1].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
+        else:
+            scale_pg = float(OBS_POS_SCALE) * float(g_sz)
+            ex = ((self_obs[..., 0].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
+            ey = ((self_obs[..., 1].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
+        c_t = ey * g_sz + ex
+        w_t = F.one_hot(c_t, self.num_cells).to(torch.float32).unsqueeze(-1)  # (..., 256, 1)
+        alive_f = (self_obs[..., 8].float() > 0.5).to(torch.float32).unsqueeze(-1).unsqueeze(-1)  # (..., 1, 1)
+
+        slip_mag, cmd_wx, cmd_wy = compute_revisit_slip_write(
+            self_obs, prev_act, prev_xy, ego_move_frame=ego_move_frame, rule_card=rule_card
+        )
+        lead_ones = torch.ones_like(slip_mag)
+        a_v0 = alpha[0] * lead_ones
+        a_v1 = alpha[1] * lead_ones
+        a_sl = alpha[2] * slip_mag
+        a_ch = torch.stack((a_v0, a_v1, a_sl, a_sl, a_sl), dim=-1).unsqueeze(-2)  # (..., 1, 5)
+        tgt_ch = torch.stack((lead_ones, lead_ones, cmd_wx, cmd_wy, lead_ones), dim=-1).unsqueeze(-2)  # (..., 1, 5)
+        gamma_u = gamma.view(*([1] * (w_t.ndim - 1)), self.mem_dim)
+
+        # m_t = ((1 - w_t * alpha_ch) * gamma * alive) * m_{t-1} + (w_t * alpha_ch * tgt_ch * alive)
+        a_t = ((1.0 - w_t * a_ch) * gamma_u) * alive_f
+        b_t = (w_t * a_ch * tgt_ch) * alive_f
+        return a_t, b_t
+
+    def step_write(
+        self,
+        self_obs: torch.Tensor,
+        h_mem_prev: torch.Tensor,
+        *,
+        prev_act: torch.Tensor | None = None,
+        prev_xy: torch.Tensor | None = None,
+        ego_move_frame: bool = True,
+        rule_card: torch.Tensor | None = None,
+        clock_ratio: float = 1.0,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> torch.Tensor:
+        """Single-tick fp32 revisit & slip grid update returning ``(..., 256, 5)`` fp32."""
+        rho = float(clock_ratio)
+        if not math.isfinite(rho) or rho <= 0.0:
+            raise ValueError(f"clock_ratio must be finite and > 0, got {clock_ratio}")
+        if (
+            self_obs.ndim == 2
+            and h_mem_prev.ndim == 3
+            and self_obs.device.type == "cpu"
+            and h_mem_prev.device.type == "cpu"
+            and (prev_act is None or prev_act.device.type == "cpu")
+            and (prev_xy is None or prev_xy.device.type == "cpu")
+            and (rule_card is None or rule_card.device.type == "cpu")
+            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            bsz = int(self_obs.shape[0])
+            if bsz > 0 and int(h_mem_prev.shape[0]) == bsz:
+                so_np = self_obs.detach().numpy() if self_obs.dtype == torch.float32 else self_obs.detach().float().numpy()
+                prev_np = h_mem_prev.detach().numpy() if h_mem_prev.dtype == torch.float32 else h_mem_prev.detach().float().numpy()
+                pa_np = (
+                    (prev_act.detach().numpy() if prev_act.dtype == torch.float32 else prev_act.detach().float().numpy())
+                    if prev_act is not None
+                    else None
+                )
+                pxy_np = (
+                    (prev_xy.detach().numpy() if prev_xy.dtype == torch.float32 else prev_xy.detach().float().numpy())
+                    if prev_xy is not None
+                    else None
+                )
+                rc_np = (
+                    (rule_card.detach().numpy() if rule_card.dtype == torch.float32 else rule_card.detach().float().numpy())
+                    if rule_card is not None
+                    else None
+                )
+                gamma_np = self._base_gamma_np
+                alpha_np = self._base_alpha_np
+                if rho != 1.0:
+                    gamma_np = np.power(gamma_np, np.float32(rho)).astype(np.float32)
+                    alpha_np = (-np.expm1(np.float32(rho) * np.log1p(-np.clip(alpha_np, 0.0, 1.0 - 1e-7)))).astype(np.float32)
+                g_sz = self.grid_size
+                dims_np = _normalize_env_dims_np(env_dims, (bsz,))
+                if dims_np is not None:
+                    scale_pg = np.float32(OBS_POS_SCALE * g_sz)
+                    ex = np.clip(np.floor((so_np[:, 0] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                    ey = np.clip(np.floor((so_np[:, 1] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                    c_list = (ey * g_sz + ex).tolist()
+                elif bsz <= 16:
+                    gf = np.float32(g_sz)
+                    c_list = [
+                        max(0, min(g_sz - 1, int(math.floor(float(np.float32(so_np[b, 1]) * gf))))) * g_sz
+                        + max(0, min(g_sz - 1, int(math.floor(float(np.float32(so_np[b, 0]) * gf)))))
+                        for b in range(bsz)
+                    ]
+                else:
+                    ex = np.clip(np.floor(so_np[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                    ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                    c_list = (ey * g_sz + ex).tolist()
+                slip_mag, cmd_wx, cmd_wy = _compute_revisit_slip_write_np(
+                    so_np, pa_np, pxy_np, ego_move_frame=ego_move_frame, rule_card_np=rc_np
+                )
+                out_np = np.multiply(prev_np, gamma_np)
+                a_v0 = float(alpha_np[0])
+                a_v1 = float(alpha_np[1])
+                om_v0 = 1.0 - a_v0
+                om_v1 = 1.0 - a_v1
+                a_sl_base = float(alpha_np[2])
+                for b in range(bsz):
+                    if float(so_np[b, 8]) <= 0.5:
+                        out_np[b] = 0.0
+                        continue
+                    c = c_list[b]
+                    out_np[b, c, 0] = om_v0 * out_np[b, c, 0] + a_v0
+                    out_np[b, c, 1] = om_v1 * out_np[b, c, 1] + a_v1
+                    sm_b = float(slip_mag[b])
+                    if sm_b > 0.0:
+                        a_sl = a_sl_base * sm_b
+                        om_sl = 1.0 - a_sl
+                        out_np[b, c, 2] = om_sl * out_np[b, c, 2] + a_sl * float(cmd_wx[b])
+                        out_np[b, c, 3] = om_sl * out_np[b, c, 3] + a_sl * float(cmd_wy[b])
+                        out_np[b, c, 4] = om_sl * out_np[b, c, 4] + a_sl
+                return torch.from_numpy(out_np)
+
+        with torch.no_grad():
+            a_t, b_t = self._write_ab(
+                self_obs,
+                prev_act=prev_act,
+                prev_xy=prev_xy,
+                ego_move_frame=ego_move_frame,
+                rule_card=rule_card,
+                clock_ratio=rho,
+                env_dims=env_dims,
+            )
+            return a_t * h_mem_prev.float() + b_t
+
+    def unroll_write(
+        self,
+        self_obs_seq: torch.Tensor,
+        done_prev_seq: torch.Tensor,
+        init_h_mem: torch.Tensor,
+        *,
+        prev_act_seq: torch.Tensor | None = None,
+        prev_xy_seq: torch.Tensor | None = None,
+        ego_move_frame: bool = True,
+        rule_card_seq: torch.Tensor | None = None,
+        restore_h_mem: torch.Tensor | None = None,
+        clock_ratio: float = 1.0,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact fp32 O(log T) Hillis-Steele parallel scan over ``(T, B, 256, 5)`` (parameter-free)."""
+        with torch.no_grad():
+            t_len = int(self_obs_seq.shape[0])
+            a_step, b_step = self._write_ab(
+                self_obs_seq,
+                prev_act=prev_act_seq,
+                prev_xy=prev_xy_seq,
+                ego_move_frame=ego_move_frame,
+                rule_card=rule_card_seq,
+                clock_ratio=clock_ratio,
+                env_dims=env_dims,
+            )
+            keep = (~done_prev_seq.bool()).to(torch.float32).unsqueeze(-1).unsqueeze(-1)  # (T, B, 1, 1)
+            a = a_step * keep
+            b = b_step
+            if restore_h_mem is not None:
+                b = b + a_step * (1.0 - keep) * restore_h_mem.float()
+            b0 = a[0] * init_h_mem.float() + b[0]
+            if t_len == 1:
+                return b0.unsqueeze(0), b0
+            b = torch.cat([b0.unsqueeze(0), b[1:]], dim=0)
+            step = 1
+            while step < t_len:
+                b = torch.cat([b[:step], a[step:] * b[:-step] + b[step:]], dim=0)
+                if (step << 1) < t_len:
+                    a = torch.cat([a[:step], a[step:] * a[:-step]], dim=0)
+                step <<= 1
+            return b, b[-1]
+
+    def read_actor(
+        self,
+        h_mem: torch.Tensor,
+        self_obs: torch.Tensor,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> torch.Tensor:
+        """Heading-aligned 5x5 foveated read + SO(2)-invariant slip rotation -> ``(*lead, d_model)``."""
+        if h_mem.ndim >= 3 and h_mem.shape[-2] == self.grid_size and h_mem.shape[-3] == self.grid_size:
+            lead = h_mem.shape[:-3]
+        else:
+            lead = h_mem.shape[:-2]
+        bsz = int(math.prod(lead)) if lead else 1
+        w = self.read_net[0].weight
+        out_dtype = w.dtype if isinstance(w, torch.Tensor) else torch.float32
+
+        mem_grid = h_mem.reshape(bsz, self.grid_size, self.grid_size, self.mem_dim)
+        so_flat = self_obs.reshape(bsz, self_obs.shape[-1])
+
+        if (
+            mem_grid.device.type == "cpu"
+            and so_flat.device.type == "cpu"
+            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            dims_np = _normalize_env_dims_np(env_dims, lead)
+            mem_np = mem_grid.detach().numpy() if mem_grid.dtype == torch.float32 else mem_grid.detach().float().numpy()
+            so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
+            raw_np = _bilinear_stencil_feats_cpu(
+                mem_np, so_np, self._fwd_flat_np, self._lat_flat_np, include_max=True, env_dims=dims_np
+            )  # (B, 5*25 + 5 + 5) channel-major (CHW) layout; freshly allocated, rotate in-place
+            n_pts = 25
+            n_st = n_pts * self.mem_dim
+            ca_r = so_np[:, 4]
+            sa_r = so_np[:, 5]
+            inv_hn = np.float32(1.0) / np.maximum(np.hypot(ca_r, sa_r), np.float32(1e-6))
+            ca = ca_r * inv_hn
+            sa = sa_r * inv_hn
+            sx = raw_np[:, 2 * n_pts : 3 * n_pts]
+            sy = raw_np[:, 3 * n_pts : 4 * n_pts]
+            nsf = sx * ca[:, None] + sy * sa[:, None]
+            nsl = -sx * sa[:, None] + sy * ca[:, None]
+            raw_np[:, 2 * n_pts : 3 * n_pts] = nsf
+            raw_np[:, 3 * n_pts : 4 * n_pts] = nsl
+            gm2 = raw_np[:, n_st + 2].copy()
+            gm3 = raw_np[:, n_st + 3].copy()
+            raw_np[:, n_st + 2] = gm2 * ca + gm3 * sa
+            raw_np[:, n_st + 3] = -gm2 * sa + gm3 * ca
+            raw_np[:, n_st + 7] = raw_np[:, n_st + 9]
+            feats = torch.from_numpy(raw_np[:, : n_st + 8])
+            if out_dtype == torch.float32 and not self.training and not self._read_net_has_hooks():
+                rn = self._modules["read_net"]
+                l0, ln, l1 = rn._modules["0"], rn._modules["1"], rn._modules["3"]
+                h = torch._C._nn.linear(feats, l0.weight, l0.bias)
+                h = F.silu(F.layer_norm(h, ln.normalized_shape, ln.weight, ln.bias, ln.eps))
+                out = torch._C._nn.linear(h, l1.weight, l1.bias)
+            else:
+                if out_dtype != torch.float32:
+                    feats = feats.to(dtype=out_dtype)
+                out = self.read_net(feats)
+            if so_flat.shape[-1] > 8:
+                alive_np = so_np[:, 8] > np.float32(0.5)
+                if not bool(alive_np.all()):
+                    out = out * torch.from_numpy(alive_np.astype(np.float32)[:, None]).to(dtype=out.dtype)
+            return out.reshape(*lead, self.d_model)
+
+        mem_nchw = mem_grid.permute(0, 3, 1, 2).float()  # (B, 5, 16, 16)
+        ego_x_n = so_flat[:, 0].float()
+        ego_y_n = so_flat[:, 1].float()
+        ca_raw = so_flat[:, 4].float()
+        sa_raw = so_flat[:, 5].float()
+        h_norm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
+        ca = ca_raw / h_norm
+        sa = sa_raw / h_norm
+
+        fwd = self.stencil_offsets[..., 0]  # (5, 5)
+        lat = self.stencil_offsets[..., 1]  # (5, 5)
+        dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
+        dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
+        dims_t = _normalize_env_dims_torch(env_dims, lead, device=mem_grid.device)
+        if dims_t is None:
+            inv64 = 1.0 / float(OBS_POS_SCALE)
+            wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv64
+            wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv64
+        else:
+            pos_scale = float(OBS_POS_SCALE)
+            dims_v = dims_t.reshape(bsz, 1, 1)
+            wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
+            wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
+        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 5, 5, 2)
+
+        sampled_nchw = F.grid_sample(
+            mem_nchw, grid, mode="bilinear", padding_mode="zeros", align_corners=False
+        )  # (B, 5, 5, 5) channel-major (matching C99 ts_bilinear_stencil_sample)
+        sampled_chw = sampled_nchw.reshape(bsz, self.mem_dim, 25)
+        sx = sampled_chw[:, 2, :]
+        sy = sampled_chw[:, 3, :]
+        ca_u = ca.unsqueeze(-1)
+        sa_u = sa.unsqueeze(-1)
+        sampled_rot = torch.stack(
+            (
+                sampled_chw[:, 0, :],
+                sampled_chw[:, 1, :],
+                sx * ca_u + sy * sa_u,
+                -sx * sa_u + sy * ca_u,
+                sampled_chw[:, 4, :],
+            ),
+            dim=1,
+        ).reshape(bsz, 25 * self.mem_dim)
+
+        g_mean = mem_nchw.mean(dim=(-2, -1))  # (B, 5)
+        g_max = mem_nchw.amax(dim=(-2, -1))   # (B, 5)
+        gm_sf = g_mean[:, 2] * ca + g_mean[:, 3] * sa
+        gm_sl = -g_mean[:, 2] * sa + g_mean[:, 3] * ca
+        g_inv = torch.stack(
+            (g_mean[:, 0], g_mean[:, 1], gm_sf, gm_sl, g_mean[:, 4], g_max[:, 0], g_max[:, 1], g_max[:, 4]),
+            dim=-1,
+        )
+        feats = torch.cat([sampled_rot, g_inv], dim=-1).to(dtype=out_dtype)
 
         out = self.read_net(feats)
         if so_flat.shape[-1] > 8:
