@@ -1325,6 +1325,55 @@ int ts_spatial_mem_write_actor_cpu(
     float *out_mem
 );
 
+/* Nav Loop T11 (#1011 Backlog #4): fused CPU B=5 kernels for RevisitGridMemory.
+ * Thread-safe and re-entrant; borrows all input pointers without retaining them.
+ * out_mem == prev_mem aliasing is safe in ts_revisit_mem_step_write_cpu. Returns 0 on success, -1 on invalid args. */
+int ts_revisit_mem_step_write_cpu(
+    const float *prev_mem,
+    const float *self_obs,
+    int so_stride,
+    const float *prev_act,      /* nullable */
+    int pa_stride,
+    const uint8_t *has_prev,    /* nullable: 0 skips slip write for row b */
+    const float *prev_xy,       /* nullable: [bsz, 2] world meters */
+    const float *rule_card,     /* nullable: [rc_rows, rc_stride] */
+    int rc_rows,                /* 0=unused, 1=broadcast, bsz=per-row */
+    int rc_stride,
+    int ego_move_frame,         /* non-zero=ego heading frame, 0=world frame */
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    float rho,
+    const float *base_gamma,    /* length 5 */
+    const float *base_alpha,    /* length >= 3: [v0, v1, slip_base, ...] */
+    const float *env_dims,      /* nullable: [bsz] meters */
+    float *out_mem
+);
+
+int ts_revisit_mem_read_actor_cpu(
+    const float *grid_bhwc,
+    int bsz,
+    int h_sz,
+    int w_sz,
+    int c_sz,
+    const float *self_obs,
+    int so_stride,
+    const float *fwd_flat,
+    const float *lat_flat,
+    int n_pts,
+    const float *env_dims,
+    int read_in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    float *out_actor
+);
+
 int ts_horizon_pyramid_bottleneck_cpu(
     int bsz,
     const float *h_t,

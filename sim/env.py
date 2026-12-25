@@ -897,6 +897,54 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.ts_spatial_mem_write_actor_cpu.restype = ctypes.c_int
 
+    lib.ts_revisit_mem_step_write_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_revisit_mem_step_write_cpu.restype = ctypes.c_int
+
+    lib.ts_revisit_mem_read_actor_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_revisit_mem_read_actor_cpu.restype = ctypes.c_int
+
     lib.ts_horizon_pyramid_bottleneck_cpu.argtypes = [
         ctypes.c_int,
         ctypes.c_void_p,

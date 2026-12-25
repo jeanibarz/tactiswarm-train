@@ -5190,11 +5190,11 @@ class TactiSwarmAgent(nn.Module):
                     dtype=torch.float32,
                 )
             )
-            masked_pa_rm = st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
             next_h_revisit_mem = self.revisit_mem.step_write(
                 self_obs,
                 prev_rm,
-                prev_act=masked_pa_rm,
+                prev_act=st.prev_act,
+                has_prev=st.has_prev,
                 prev_xy=st.prev_xy,
                 ego_move_frame=self.ego_move_frame,
                 rule_card=rule_card,

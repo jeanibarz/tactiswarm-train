@@ -3106,6 +3106,7 @@ def _compute_revisit_slip_write_np(
     *,
     ego_move_frame: bool,
     rule_card_np: np.ndarray | None = None,
+    has_prev_np: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """2D CPU fp32 NumPy realized-slip write signal matching ``compute_revisit_slip_write``."""
     bsz = int(so_np.shape[0])
@@ -3131,6 +3132,8 @@ def _compute_revisit_slip_write_np(
         inv_vr = 1.0 / _REVISIT_V_REF
         for b in range(bsz):
             if float(so_np[b, 8]) <= 0.5:
+                continue
+            if has_prev_np is not None and not bool(has_prev_np[b]):
                 continue
             if has_v and float(so_np[b, 37]) > 0.5:
                 continue
@@ -3178,6 +3181,8 @@ def _compute_revisit_slip_write_np(
     pa_dirs = prev_act_np[:, 1:9]
     was_moving = np.clip(pa_dirs.sum(axis=-1), 0.0, 1.0)
     valid = (so_np[:, 8] > np.float32(0.5)).astype(np.float32) * was_moving
+    if has_prev_np is not None:
+        valid *= (has_prev_np != 0).astype(np.float32)
     if so_np.shape[-1] > 37:
         valid *= (so_np[:, 37] <= np.float32(0.5)).astype(np.float32)
     if so_np.shape[-1] > 56:
@@ -3328,6 +3333,15 @@ class RevisitGridMemory(nn.Module):
             nn.Linear(self.hidden_dim, self.d_model, bias=False),
         )
         nn.init.zeros_(self.read_net[-1].weight)
+        self._c99_read_cache: tuple[Any, ...] | None = None
+        self._c99_write_cache: tuple[Any, ...] | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Strip raw ctypes pointer caches so copy.deepcopy / pickle never carry stale pointers.
+        st = self.__dict__.copy()
+        st["_c99_read_cache"] = None
+        st["_c99_write_cache"] = None
+        return st
 
     def _read_net_has_hooks(self) -> bool:
         nn_mod = torch.nn.modules.module
@@ -3340,6 +3354,152 @@ class RevisitGridMemory(nn.Module):
             if m is not None and (m._forward_hooks or m._forward_pre_hooks):
                 return True
         return False
+
+    def _get_c99_read_packed(self) -> tuple[Any, ...] | None:
+        """Pack and cache CPU fp32 ctypes pointers for ``read_actor`` fused C99 call."""
+        d = self.__dict__
+        rn = self._modules.get("read_net")
+        if rn is None:
+            d["_c99_read_cache"] = None
+            return None
+        cached = d.get("_c99_read_cache")
+        if cached is not None:
+            try:
+                (
+                    r_rn, r_0, r_1, r_2, r_3,
+                    p_w0, p_b0, p_lnw, p_lnb, p_w1,
+                    v0, v1, v2, v3, v4,
+                    d0, d1, d2, d3, d4,
+                    r_fwd, r_lat,
+                ) = cached[0]
+                rm = rn._modules
+                if (
+                    rn is r_rn
+                    and len(rm) == 4
+                    and rm.get("0") is r_0
+                    and rm.get("1") is r_1
+                    and rm.get("2") is r_2
+                    and rm.get("3") is r_3
+                    and d.get("_fwd_flat_np") is r_fwd
+                    and d.get("_lat_flat_np") is r_lat
+                    and r_0._parameters.get("weight") is p_w0 and p_w0._version == v0 and p_w0.data_ptr() == d0
+                    and r_0._parameters.get("bias") is p_b0 and (p_b0 is None or (p_b0._version == v1 and p_b0.data_ptr() == d1))
+                    and r_1._parameters.get("weight") is p_lnw and (p_lnw is None or (p_lnw._version == v2 and p_lnw.data_ptr() == d2))
+                    and r_1._parameters.get("bias") is p_lnb and (p_lnb is None or (p_lnb._version == v3 and p_lnb.data_ptr() == d3))
+                    and r_3._parameters.get("weight") is p_w1 and p_w1._version == v4 and p_w1.data_ptr() == d4
+                ):
+                    return cached[1]
+            except (AttributeError, IndexError, TypeError, ValueError):
+                d["_c99_read_cache"] = None
+                return None
+        if (
+            type(rn) is not nn.Sequential
+            or len(rn) != 4
+            or type(rn[0]) is not nn.Linear
+            or type(rn[1]) is not nn.LayerNorm
+            or type(rn[2]) is not nn.SiLU
+            or type(rn[3]) is not nn.Linear
+            or rn[3].bias is not None
+        ):
+            self._c99_read_cache = None
+            return None
+        l0, ln, l1 = rn[0], rn[1], rn[3]
+        if l0.bias is None or ln.weight is None or ln.bias is None:
+            self._c99_read_cache = None
+            return None
+        read_in_dim = int(l0.in_features)
+        hid_dim = int(l0.out_features)
+        d_model = int(l1.out_features)
+        fwd_np = self._fwd_flat_np
+        lat_np = self._lat_flat_np
+        if (
+            fwd_np.dtype != np.float32
+            or lat_np.dtype != np.float32
+            or not fwd_np.flags.c_contiguous
+            or not lat_np.flags.c_contiguous
+            or fwd_np.ndim != 1
+            or lat_np.shape != fwd_np.shape
+        ):
+            self._c99_read_cache = None
+            return None
+        n_pts = int(fwd_np.shape[0])
+        if (
+            self.mem_dim != REVISIT_MEM_DIM
+            or n_pts <= 0
+            or n_pts > 100
+            or not (0 < read_in_dim + 2 <= 512)
+            or not (0 < hid_dim <= 128)
+            or read_in_dim != n_pts * self.mem_dim + 8
+            or int(ln.normalized_shape[0]) != hid_dim
+            or int(l1.in_features) != hid_dim
+            or d_model != self.d_model
+        ):
+            self._c99_read_cache = None
+            return None
+        params = (l0.weight, l0.bias, ln.weight, ln.bias, l1.weight)
+        if any(
+            p.device.type != "cpu"
+            or p.dtype != torch.float32
+            or not p.is_contiguous()
+            or p.is_inference()
+            for p in params
+        ):
+            self._c99_read_cache = None
+            return None
+        key = (
+            rn, rn[0], rn[1], rn[2], rn[3],
+            l0.weight, l0.bias, ln.weight, ln.bias, l1.weight,
+            l0.weight._version, l0.bias._version, ln.weight._version, ln.bias._version, l1.weight._version,
+            l0.weight.data_ptr(), l0.bias.data_ptr(), ln.weight.data_ptr(), ln.bias.data_ptr(), l1.weight.data_ptr(),
+            fwd_np, lat_np,
+        )
+        w0_np = l0.weight.detach().numpy()
+        b0_np = l0.bias.detach().numpy()
+        ln_w_np = ln.weight.detach().numpy()
+        ln_b_np = ln.bias.detach().numpy()
+        w1_np = l1.weight.detach().numpy()
+        kept_refs = (w0_np, b0_np, ln_w_np, ln_b_np, w1_np, fwd_np, lat_np)
+        packed = (
+            int(w0_np.ctypes.data),
+            int(b0_np.ctypes.data),
+            int(ln_w_np.ctypes.data),
+            int(ln_b_np.ctypes.data),
+            int(w1_np.ctypes.data),
+            int(fwd_np.ctypes.data),
+            int(lat_np.ctypes.data),
+            n_pts,
+            read_in_dim,
+            hid_dim,
+        )
+        self._c99_read_cache = (key, packed, kept_refs)
+        return packed
+
+    def _get_c99_write_packed(self) -> tuple[int, int] | None:
+        """Cache CPU fp32 ctypes pointers for ``_base_gamma_np`` / ``_base_alpha_np``."""
+        d = self.__dict__
+        g_np = d.get("_base_gamma_np")
+        a_np = d.get("_base_alpha_np")
+        cached = d.get("_c99_write_cache")
+        if cached is not None and cached[0] is g_np and cached[1] is a_np:
+            return cached[2]
+        if (
+            not isinstance(g_np, np.ndarray)
+            or not isinstance(a_np, np.ndarray)
+            or g_np.dtype != np.float32
+            or a_np.dtype != np.float32
+            or not g_np.flags.c_contiguous
+            or not a_np.flags.c_contiguous
+            or g_np.shape != (REVISIT_MEM_DIM,)
+            or not (
+                a_np.shape == (3,)
+                or (a_np.shape == (REVISIT_MEM_DIM,) and bool(a_np[2] == a_np[3] == a_np[4]))
+            )
+        ):
+            d["_c99_write_cache"] = None
+            return None
+        ptrs = (int(g_np.ctypes.data), int(a_np.ctypes.data))
+        d["_c99_write_cache"] = (g_np, a_np, ptrs)
+        return ptrs
 
     def _effective_rates_torch(self, clock_ratio: float, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         rho = float(clock_ratio)
@@ -3357,6 +3517,7 @@ class RevisitGridMemory(nn.Module):
         self_obs: torch.Tensor,
         *,
         prev_act: torch.Tensor | None = None,
+        has_prev: torch.Tensor | None = None,
         prev_xy: torch.Tensor | None = None,
         ego_move_frame: bool = True,
         rule_card: torch.Tensor | None = None,
@@ -3377,8 +3538,11 @@ class RevisitGridMemory(nn.Module):
         w_t = F.one_hot(c_t, self.num_cells).to(torch.float32).unsqueeze(-1)  # (..., 256, 1)
         alive_f = (self_obs[..., 8].float() > 0.5).to(torch.float32).unsqueeze(-1).unsqueeze(-1)  # (..., 1, 1)
 
+        pa_eff = prev_act
+        if pa_eff is not None and has_prev is not None:
+            pa_eff = pa_eff * has_prev.to(device=pa_eff.device, dtype=pa_eff.dtype).unsqueeze(-1)
         slip_mag, cmd_wx, cmd_wy = compute_revisit_slip_write(
-            self_obs, prev_act, prev_xy, ego_move_frame=ego_move_frame, rule_card=rule_card
+            self_obs, pa_eff, prev_xy, ego_move_frame=ego_move_frame, rule_card=rule_card
         )
         lead_ones = torch.ones_like(slip_mag)
         a_v0 = alpha[0] * lead_ones
@@ -3399,6 +3563,7 @@ class RevisitGridMemory(nn.Module):
         h_mem_prev: torch.Tensor,
         *,
         prev_act: torch.Tensor | None = None,
+        has_prev: torch.Tensor | None = None,
         prev_xy: torch.Tensor | None = None,
         ego_move_frame: bool = True,
         rule_card: torch.Tensor | None = None,
@@ -3415,6 +3580,7 @@ class RevisitGridMemory(nn.Module):
             and self_obs.device.type == "cpu"
             and h_mem_prev.device.type == "cpu"
             and (prev_act is None or prev_act.device.type == "cpu")
+            and (has_prev is None or has_prev.device.type == "cpu")
             and (prev_xy is None or prev_xy.device.type == "cpu")
             and (rule_card is None or rule_card.device.type == "cpu")
             and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
@@ -3422,12 +3588,110 @@ class RevisitGridMemory(nn.Module):
             and not torch.compiler.is_compiling()
         ):
             bsz = int(self_obs.shape[0])
-            if bsz > 0 and int(h_mem_prev.shape[0]) == bsz:
+            if (
+                bsz > 0
+                and int(h_mem_prev.shape[0]) == bsz
+                and int(h_mem_prev.shape[1]) == self.num_cells
+                and int(h_mem_prev.shape[2]) == self.mem_dim
+            ):
+                if (
+                    self.mem_dim == REVISIT_MEM_DIM
+                    and 0 < self.grid_size <= 64
+                    and int(self_obs.shape[1]) >= 9
+                    and self_obs.dtype == torch.float32
+                    and h_mem_prev.dtype == torch.float32
+                    and self_obs.is_contiguous()
+                    and h_mem_prev.is_contiguous()
+                    and (
+                        prev_act is None
+                        or (
+                            prev_act.ndim == 2
+                            and int(prev_act.shape[0]) == bsz
+                            and prev_act.dtype == torch.float32
+                            and prev_act.is_contiguous()
+                        )
+                    )
+                    and (
+                        has_prev is None
+                        or (
+                            has_prev.ndim == 1
+                            and int(has_prev.shape[0]) == bsz
+                            and has_prev.dtype in (torch.bool, torch.uint8)
+                            and has_prev.is_contiguous()
+                        )
+                    )
+                    and (
+                        prev_xy is None
+                        or (
+                            prev_xy.ndim == 2
+                            and int(prev_xy.shape[0]) == bsz
+                            and int(prev_xy.shape[1]) == 2
+                            and prev_xy.dtype == torch.float32
+                            and prev_xy.is_contiguous()
+                        )
+                    )
+                    and (
+                        rule_card is None
+                        or (
+                            rule_card.ndim == 2
+                            and int(rule_card.shape[0]) in (1, bsz)
+                            and rule_card.dtype == torch.float32
+                            and rule_card.is_contiguous()
+                        )
+                    )
+                ):
+                    lib = _get_c99_fast_lib()
+                    if lib is not None and hasattr(lib, "ts_revisit_mem_step_write_cpu"):
+                        w_ptrs = self._get_c99_write_packed()
+                        if w_ptrs is not None:
+                            dims_np = _normalize_env_dims_np(env_dims, (bsz,))
+                            dims_ptr = int(dims_np.ctypes.data) if dims_np is not None else 0
+                            pa_ptr = prev_act.data_ptr() if prev_act is not None else 0
+                            pa_stride = int(prev_act.shape[1]) if prev_act is not None else 0
+                            hp_ptr = has_prev.data_ptr() if has_prev is not None else 0
+                            pxy_ptr = prev_xy.data_ptr() if prev_xy is not None else 0
+                            rc_ptr = rule_card.data_ptr() if rule_card is not None else 0
+                            rc_rows = int(rule_card.shape[0]) if rule_card is not None else 0
+                            rc_stride = int(rule_card.shape[1]) if rule_card is not None else 0
+                            out_t = torch.empty((bsz, self.num_cells, self.mem_dim), dtype=torch.float32)
+                            rc = lib.ts_revisit_mem_step_write_cpu(
+                                h_mem_prev.data_ptr(),
+                                self_obs.data_ptr(),
+                                int(self_obs.shape[1]),
+                                pa_ptr,
+                                pa_stride,
+                                hp_ptr,
+                                pxy_ptr,
+                                rc_ptr,
+                                rc_rows,
+                                rc_stride,
+                                1 if ego_move_frame else 0,
+                                bsz,
+                                self.grid_size,
+                                self.mem_dim,
+                                rho,
+                                w_ptrs[0],
+                                w_ptrs[1],
+                                dims_ptr,
+                                out_t.data_ptr(),
+                            )
+                            if rc == 0:
+                                return out_t
+
                 so_np = self_obs.detach().numpy() if self_obs.dtype == torch.float32 else self_obs.detach().float().numpy()
                 prev_np = h_mem_prev.detach().numpy() if h_mem_prev.dtype == torch.float32 else h_mem_prev.detach().float().numpy()
                 pa_np = (
                     (prev_act.detach().numpy() if prev_act.dtype == torch.float32 else prev_act.detach().float().numpy())
                     if prev_act is not None
+                    else None
+                )
+                hp_np = (
+                    (
+                        has_prev.detach().numpy()
+                        if has_prev.dtype in (torch.bool, torch.uint8)
+                        else has_prev.detach().to(torch.uint8).numpy()
+                    )
+                    if has_prev is not None
                     else None
                 )
                 pxy_np = (
@@ -3464,7 +3728,12 @@ class RevisitGridMemory(nn.Module):
                     ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
                     c_list = (ey * g_sz + ex).tolist()
                 slip_mag, cmd_wx, cmd_wy = _compute_revisit_slip_write_np(
-                    so_np, pa_np, pxy_np, ego_move_frame=ego_move_frame, rule_card_np=rc_np
+                    so_np,
+                    pa_np,
+                    pxy_np,
+                    ego_move_frame=ego_move_frame,
+                    rule_card_np=rc_np,
+                    has_prev_np=hp_np,
                 )
                 out_np = np.multiply(prev_np, gamma_np)
                 a_v0 = float(alpha_np[0])
@@ -3492,6 +3761,7 @@ class RevisitGridMemory(nn.Module):
             a_t, b_t = self._write_ab(
                 self_obs,
                 prev_act=prev_act,
+                has_prev=has_prev,
                 prev_xy=prev_xy,
                 ego_move_frame=ego_move_frame,
                 rule_card=rule_card,
@@ -3570,6 +3840,61 @@ class RevisitGridMemory(nn.Module):
             and not torch.compiler.is_compiling()
         ):
             dims_np = _normalize_env_dims_np(env_dims, lead)
+            if (
+                not self.training
+                and bsz > 0
+                and mem_grid.dtype == torch.float32
+                and so_flat.dtype == torch.float32
+                and mem_grid.is_contiguous()
+                and so_flat.is_contiguous()
+                and so_flat.shape[-1] >= 6
+                and out_dtype == torch.float32
+                and not self._read_net_has_hooks()
+            ):
+                lib = _get_c99_fast_lib()
+                if lib is not None and hasattr(lib, "ts_revisit_mem_read_actor_cpu"):
+                    packed = self._get_c99_read_packed()
+                    if packed is not None:
+                        (
+                            w0_ptr,
+                            b0_ptr,
+                            ln_w_ptr,
+                            ln_b_ptr,
+                            w1_ptr,
+                            fwd_ptr,
+                            lat_ptr,
+                            n_pts,
+                            read_in_dim,
+                            hid_dim,
+                        ) = packed
+                        dims_ptr = int(dims_np.ctypes.data) if dims_np is not None else 0
+                        out_t = torch.empty((bsz, self.d_model), dtype=torch.float32)
+                        rc = lib.ts_revisit_mem_read_actor_cpu(
+                            mem_grid.data_ptr(),
+                            bsz,
+                            self.grid_size,
+                            self.grid_size,
+                            self.mem_dim,
+                            so_flat.data_ptr(),
+                            int(so_flat.shape[1]),
+                            fwd_ptr,
+                            lat_ptr,
+                            n_pts,
+                            dims_ptr,
+                            read_in_dim,
+                            hid_dim,
+                            self.d_model,
+                            w0_ptr,
+                            b0_ptr,
+                            ln_w_ptr,
+                            ln_b_ptr,
+                            float(self.read_net[1].eps),
+                            w1_ptr,
+                            out_t.data_ptr(),
+                        )
+                        if rc == 0:
+                            return out_t.reshape(*lead, self.d_model)
+
             mem_np = mem_grid.detach().numpy() if mem_grid.dtype == torch.float32 else mem_grid.detach().float().numpy()
             so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
             raw_np = _bilinear_stencil_feats_cpu(

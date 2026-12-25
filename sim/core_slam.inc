@@ -1215,4 +1215,262 @@ int ts_horizon_pyramid_bottleneck_cpu(
     return 0;
 }
 
+int ts_revisit_mem_step_write_cpu(
+    const float *prev_mem,
+    const float *self_obs,
+    int so_stride,
+    const float *prev_act,
+    int pa_stride,
+    const uint8_t *has_prev,
+    const float *prev_xy,
+    const float *rule_card,
+    int rc_rows,
+    int rc_stride,
+    int ego_move_frame,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    float rho,
+    const float *base_gamma,
+    const float *base_alpha,
+    const float *env_dims,
+    float *out_mem
+) {
+    if (!prev_mem || !self_obs || !base_gamma || !base_alpha || !out_mem) {
+        return -1;
+    }
+    if (bsz <= 0 || grid_size <= 0 || grid_size > 64 || mem_dim != 5 || so_stride < 9
+        || !isfinite(rho) || rho <= 0.0f) {
+        return -1;
+    }
+    if (rc_rows != 0 && rc_rows != 1 && rc_rows != bsz) {
+        return -1;
+    }
+    if ((rule_card != NULL && rc_rows > 0 && rc_stride < 0)
+        || (prev_act != NULL && pa_stride < 0)) {
+        return -1;
+    }
+
+    float gm[5];
+    float al[3];
+    for (int d = 0; d < 5; ++d) {
+        if (!isfinite(base_gamma[d]) || base_gamma[d] < 0.0f) return -1;
+        gm[d] = (rho != 1.0f) ? powf(base_gamma[d], rho) : base_gamma[d];
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (!isfinite(base_alpha[k])) return -1;
+        if (rho != 1.0f) {
+            float ac = base_alpha[k];
+            if (ac < 0.0f) ac = 0.0f;
+            else if (ac > 1.0f - 1e-7f) ac = 1.0f - 1e-7f;
+            al[k] = -expm1f(rho * log1pf(-ac));
+        } else {
+            al[k] = base_alpha[k];
+        }
+    }
+
+    const float gm0 = gm[0], gm1 = gm[1], gm2 = gm[2], gm3 = gm[3], gm4 = gm[4];
+    const float a_v0 = al[0], a_v1 = al[1], a_sl_base = al[2];
+    const float om_v0 = 1.0f - a_v0;
+    const float om_v1 = 1.0f - a_v1;
+    const float grid_f = (float)grid_size;
+    const float scale_pg = 64.0f * grid_f;
+    const size_t n_cells = (size_t)grid_size * (size_t)grid_size;
+    const size_t stride_b = n_cells * 5u;
+    const int slip_eligible = (prev_act != NULL && prev_xy != NULL && pa_stride >= 9);
+    const int has_rc = (rule_card != NULL && rc_rows > 0 && rc_stride > 7);
+    const int rc_single = (rc_rows == 1);
+    const float sin_sign = ego_move_frame ? 1.0f : -1.0f;
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        float *dst = &out_mem[(size_t)b * stride_b];
+        if (!(so[8] > 0.5f)) {
+            memset(dst, 0, stride_b * sizeof(float));
+            continue;
+        }
+        const float *src = &prev_mem[(size_t)b * stride_b];
+        for (size_t c = 0; c < n_cells; ++c) {
+            const float *sc = &src[c * 5u];
+            float *dc = &dst[c * 5u];
+            dc[0] = sc[0] * gm0;
+            dc[1] = sc[1] * gm1;
+            dc[2] = sc[2] * gm2;
+            dc[3] = sc[3] * gm3;
+            dc[4] = sc[4] * gm4;
+        }
+
+        float fx, fy;
+        if (env_dims != NULL) {
+            const float raw_dim = env_dims[b];
+            const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
+            fx = (so[0] * scale_pg) / dim_b;
+            fy = (so[1] * scale_pg) / dim_b;
+        } else {
+            fx = so[0] * grid_f;
+            fy = so[1] * grid_f;
+        }
+        int ex = 0;
+        int ey = 0;
+        if (isfinite(fx)) {
+            if (fx < 0.0f) ex = 0;
+            else if (fx >= grid_f) ex = grid_size - 1;
+            else ex = (int)floorf(fx);
+        }
+        if (isfinite(fy)) {
+            if (fy < 0.0f) ey = 0;
+            else if (fy >= grid_f) ey = grid_size - 1;
+            else ey = (int)floorf(fy);
+        }
+        float *dc = &dst[((size_t)ey * (size_t)grid_size + (size_t)ex) * 5u];
+        dc[0] = om_v0 * dc[0] + a_v0;
+        dc[1] = om_v1 * dc[1] + a_v1;
+
+        if (!slip_eligible) continue;
+        if (has_prev != NULL && has_prev[b] == 0u) continue;
+        if (so_stride > 37 && so[37] > 0.5f) continue;
+        if (so_stride > 56 && so[56] > 1e-4f) continue;
+        if (has_rc && rule_card[(size_t)(rc_single ? 0 : b) * (size_t)rc_stride + 7u] > 1e-4f) {
+            continue;
+        }
+
+        const float *pa_b = &prev_act[(size_t)b * (size_t)pa_stride];
+        float wm = 0.0f;
+        float c0 = 0.0f;
+        float c1 = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            const float v = pa_b[1 + k];
+            if (v != 0.0f) {
+                wm += v;
+                c0 += v * EGO_DIR_COS[k];
+                c1 += v * (EGO_DIR_SIN[k] * sin_sign);
+            }
+        }
+        if (!(wm > 0.0f)) continue;
+        if (wm > 1.0f) wm = 1.0f;
+
+        const float *pxy_b = &prev_xy[(size_t)b * 2u];
+        const float vx = (so[0] * 64.0f - pxy_b[0]) * 20.0f;
+        const float vy = (so[1] * 64.0f - pxy_b[1]) * 20.0f;
+        const float spd = hypotf(vx, vy);
+        float sm = 1.0f - spd * (1.0f / 2.2f);
+        if (!(sm > 0.0f)) continue;
+        if (sm > 1.0f) sm = 1.0f;
+        sm *= wm;
+
+        float cmd_wx;
+        float cmd_wy;
+        if (ego_move_frame) {
+            const float ca_raw = so[4];
+            const float sa_raw = so[5];
+            float hn = hypotf(ca_raw, sa_raw);
+            if (hn < 1e-6f) hn = 1e-6f;
+            const float ca = ca_raw / hn;
+            const float sa = sa_raw / hn;
+            cmd_wx = (c0 * ca - c1 * sa) * wm;
+            cmd_wy = (c0 * sa + c1 * ca) * wm;
+        } else {
+            cmd_wx = c0 * wm;
+            cmd_wy = c1 * wm;
+        }
+        const float a_sl = a_sl_base * sm;
+        const float om_sl = 1.0f - a_sl;
+        dc[2] = om_sl * dc[2] + a_sl * cmd_wx;
+        dc[3] = om_sl * dc[3] + a_sl * cmd_wy;
+        dc[4] = om_sl * dc[4] + a_sl;
+    }
+    return 0;
+}
+
+int ts_revisit_mem_read_actor_cpu(
+    const float *grid_bhwc,
+    int bsz,
+    int h_sz,
+    int w_sz,
+    int c_sz,
+    const float *self_obs,
+    int so_stride,
+    const float *fwd_flat,
+    const float *lat_flat,
+    int n_pts,
+    const float *env_dims,
+    int read_in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    float *out_actor
+) {
+    if (!grid_bhwc || !self_obs || !fwd_flat || !lat_flat
+        || !w0 || !b0 || !ln_w || !ln_b || !w1 || !out_actor) {
+        return -1;
+    }
+    if (bsz <= 0 || h_sz <= 0 || w_sz <= 0 || c_sz != 5 || n_pts <= 0 || n_pts > 100
+        || so_stride < 6 || read_in_dim != n_pts * 5 + 8 || read_in_dim + 2 > 512
+        || hid_dim <= 0 || hid_dim > 128 || d_model <= 0
+        || !isfinite(ln_eps) || ln_eps < 0.0f) {
+        return -1;
+    }
+
+    const size_t hw = (size_t)h_sz * (size_t)w_sz;
+    const int n_st = n_pts * 5;
+    float raw_buf[512];
+    float hid_buf[128];
+    float norm_buf[128];
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        float *out_b = &out_actor[(size_t)b * (size_t)d_model];
+        if (so_stride > 8 && !(so[8] > 0.5f)) {
+            memset(out_b, 0, (size_t)d_model * sizeof(float));
+            continue;
+        }
+        const float raw_dim = env_dims ? env_dims[b] : 64.0f;
+        const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
+        const float *g = &grid_bhwc[(size_t)b * hw * 5u];
+        ts_bilinear_stencil_sample_one(
+            g, h_sz, w_sz, 5, so, fwd_flat, lat_flat, n_pts, 1, dim_b, raw_buf
+        );
+
+        const float ca_raw = so[4];
+        const float sa_raw = so[5];
+        float h_norm = hypotf(ca_raw, sa_raw);
+        if (h_norm < 1e-6f) h_norm = 1e-6f;
+        const float ca = ca_raw / h_norm;
+        const float sa = sa_raw / h_norm;
+
+        /* Rotate world-frame slip stencil (ch2, ch3) into heading frame (fwd, lat). */
+        float *sx = &raw_buf[2 * n_pts];
+        float *sy = &raw_buf[3 * n_pts];
+        for (int p = 0; p < n_pts; ++p) {
+            const float vx = sx[p];
+            const float vy = sy[p];
+            sx[p] = vx * ca + vy * sa;
+            sy[p] = -vx * sa + vy * ca;
+        }
+        /* Rotate gmean[2:4] and drop non-invariant gmax[2:3], keeping gmax[0,1,4]. */
+        const float gm2 = raw_buf[n_st + 2];
+        const float gm3 = raw_buf[n_st + 3];
+        raw_buf[n_st + 2] = gm2 * ca + gm3 * sa;
+        raw_buf[n_st + 3] = -gm2 * sa + gm3 * ca;
+        raw_buf[n_st + 7] = raw_buf[n_st + 9];
+
+        for (int o = 0; o < hid_dim; ++o) {
+            const float *w_row = &w0[(size_t)o * (size_t)read_in_dim];
+            hid_buf[o] = b0[o] + ts_dot_f32_8(w_row, raw_buf, read_in_dim);
+        }
+        ts_layernorm_f32(hid_buf, ln_w, ln_b, hid_dim, ln_eps, norm_buf);
+        for (int o = 0; o < hid_dim; ++o) norm_buf[o] = ts_silu_f32(norm_buf[o]);
+        for (int d = 0; d < d_model; ++d) {
+            const float *w_row = &w1[(size_t)d * (size_t)hid_dim];
+            out_b[d] = ts_dot_f32_8(w_row, norm_buf, hid_dim);
+        }
+    }
+    return 0;
+}
+
 #endif /* !TS_CUDA_CORE_ONLY */
