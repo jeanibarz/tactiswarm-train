@@ -6530,6 +6530,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Gradient scale from SpatialWorldModelHead back into shared (h_t, z_opp) (1.0 always into z_phys & spatial_wm)",
     )
     p.add_argument(
+        "--swm-dynamic-afford",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include approach-only alive agent disks (allies + enemies, self excluded) in SpatialWorldModelHead afford_blocked_8dir targets (default: False; 0 deployed params/latency)",
+    )
+    p.add_argument(
         "--phys-lr-floor",
         type=float,
         default=None,
@@ -8439,6 +8445,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         swm_ego_w_f = float(getattr(args, "ego_weight", 0.30))
         swm_vis_w_f = float(getattr(args, "vis_weight", 0.25))
         swm_h_grad_scale_f = float(getattr(args, "swm_h_grad_scale", 0.15))
+        swm_dynamic_afford_arg = bool(getattr(args, "swm_dynamic_afford", False))
         raw_phys_lr_floor = getattr(args, "phys_lr_floor", None)
         if raw_phys_lr_floor is not None:
             raw_phys_lr_floor = float(raw_phys_lr_floor)
@@ -9254,6 +9261,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_multimodal_active = use_audio_stem_active or use_pixel_stem_active
         use_spatial_wm_active = bool(getattr(agent, "use_spatial_wm", False) and getattr(agent, "spatial_wm", None) is not None)
         spatial_wm_grid_active = int(getattr(agent, "spatial_wm_grid", spatial_wm_grid_arg))
+        if swm_dynamic_afford_arg and not (
+            use_spatial_wm_active and bool(args.use_jepa) and getattr(agent, "use_jepa", True)
+        ):
+            raise ValueError(
+                "--swm-dynamic-afford requires active SpatialWorldModelHead training "
+                "(use_spatial_wm=True and use_jepa=True)"
+            )
         use_horizon_pyramid_active = bool(
             getattr(agent, "use_horizon_pyramid", False)
             and getattr(agent, "horizon_pyramid_bottleneck", None) is not None
@@ -9814,6 +9828,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             save_config["nav_bfs_dropout_prob_final_resolved"] = nav_bfs_dropout_prob_final
             save_config["nav_bfs_dropout_warmup_frac_resolved"] = float(nav_bfs_dropout_warmup_frac)
         save_config["swm_mem_grad_scale_resolved"] = float(swm_mem_grad_scale_f)
+        if swm_dynamic_afford_arg:
+            save_config["swm_dynamic_afford_resolved"] = True
         save_config["use_critic_macro_resolved"] = bool(use_critic_macro_active)
         save_config["critic_macro_dim_resolved"] = int(critic_macro_dim_active)
         save_config["realism_rules_resolved"] = bool(realism_rules_active)
@@ -18002,6 +18018,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             stream_to_env_t,
                             team_size=team_size,
                             grid_size=spatial_wm_grid_active,
+                            include_dynamic_agents=swm_dynamic_afford_arg,
                         )
 
                 buf_ground_tgt: torch.Tensor | None = None

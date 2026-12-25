@@ -1892,6 +1892,7 @@ def extract_spatial_wm_targets(
     grid_size: int = 16,
     time_chunk: int = 4,
     include_expanded_cell_sf: bool = False,
+    include_dynamic_agents: bool = False,
 ) -> dict[str, torch.Tensor]:
     """GPU-vectorized target extraction for Phase R2 ``SpatialWorldModelHead`` (zero host sync).
 
@@ -1909,6 +1910,11 @@ def extract_spatial_wm_targets(
         ``include_expanded_cell_sf=True`` for callers that require the expanded layout.
       - ``afford_blocked_8dir`` ``(T, B, 8)`` float32: exact ``r=0.65m`` swept-disk collision at
         ``0.25m`` along ``aim + k*45 deg`` against ``static_tiles`` (Honest-View static geometry).
+        When ``include_dynamic_agents=True``, also ORs in an approach-only ``min_sep = 2*r``
+        (``1.30m``) check against other alive agents (allies and enemies) from ``global_state``,
+        excluding self via closest alive same-team agent within ``1e-4 m^2`` and requiring
+        ``d2_probe < d2_now`` so escape directions stay open on overlaps. Smoke is excluded (LOS
+        only); ``global_state`` omits ``vault_ticks`` so rare mid-vault pass-throughs are ignored.
       - ``in_enemy_los`` ``(T, B)`` float32: symmetric unobstructed LOS within ``200.0m`` to any
         alive enemy (static tiles + active ``TOK_SMOKE``).
       - ``see_enemy_k`` ``(T, B, 3)`` & ``see_valid_k`` ``(T, B, 3)`` float32 for ``k in (1, 4, 8)``.
@@ -1996,6 +2002,10 @@ def extract_spatial_wm_targets(
 
     # 280-step uniform LOS samples (max step 200/280 = 0.71m < 1.0m tile width)
     los_s = (torch.arange(280, device=device, dtype=torch.float32) + 0.5) / 280.0  # (280,)
+    if include_dynamic_agents:
+        ag_idx_dyn = torch.arange(n_active, device=device, dtype=torch.long).view(1, 1, n_active)
+        is_blue_dyn = is_blue.view(1, bsz, 1)
+        min_sep2_dyn = (2.0 * SPATIAL_WM_AGENT_RADIUS) * (2.0 * SPATIAL_WM_AGENT_RADIUS)
 
     chunk = max(1, int(time_chunk))
     for t0 in range(0, t_len, chunk):
@@ -2064,7 +2074,33 @@ def extract_spatial_wm_targets(
         cy_cl = py.unsqueeze(-1).clamp(nty.float(), (nty + 1).float())
         d2_tile = (px.unsqueeze(-1) - cx_cl).pow(2) + (py.unsqueeze(-1) - cy_cl).pow(2)
         hit_tile = (tile_blk & (d2_tile < (r * r))).any(dim=-1)
-        afford_blocked_8dir[t0:t1] = (oob | hit_tile).float()
+        blocked_8dir = oob | hit_tile
+        if include_dynamic_agents:
+            ag_c = gs_c[..., 16 : 16 + 4 * n_active].reshape(tc, bsz, n_active, 4)
+            ag_x = ag_c[..., 0] * float(OBS_POS_SCALE)
+            ag_y = ag_c[..., 1] * float(OBS_POS_SCALE)
+            ag_hp = ag_c[..., 2]
+            ag_tsign = ag_c[..., 3]
+            # Dead slots have hp=0 and team_sign=0 in core_obs.inc / tactiswarm_core.cu.
+            ag_alive = (ag_hp > 1e-4) & (ag_tsign.abs() > 0.5)
+            dx_now = ag_x - ego_x.unsqueeze(-1)
+            dy_now = ag_y - ego_y.unsqueeze(-1)
+            d2_now = dx_now * dx_now + dy_now * dy_now
+            same_team = torch.where(is_blue_dyn, ag_tsign > 0.5, ag_tsign < -0.5)
+            d2_same = d2_now.masked_fill(~(ag_alive & same_team), 1e12)
+            min_d2_same, self_idx = d2_same.min(dim=-1)
+            is_self = (ag_idx_dyn == self_idx.unsqueeze(-1)) & (min_d2_same.unsqueeze(-1) < 1e-4)
+            other_alive = ag_alive & (~is_self)
+            dx_p_ag = ag_x.unsqueeze(2) - px.unsqueeze(-1)
+            dy_p_ag = ag_y.unsqueeze(2) - py.unsqueeze(-1)
+            d2_probe = dx_p_ag * dx_p_ag + dy_p_ag * dy_p_ag
+            hit_dyn = (
+                other_alive.unsqueeze(2)
+                & (d2_probe < min_sep2_dyn)
+                & (d2_probe < d2_now.unsqueeze(2))
+            ).any(dim=-1)
+            blocked_8dir = blocked_8dir | hit_dyn
+        afford_blocked_8dir[t0:t1] = blocked_8dir.float()
 
         # --- 3c. Symmetric unobstructed enemy LOS within 200.0m (static tiles + active TOK_SMOKE) ---
         ex_c = enemy_xy_n[t0:t1, :, :, 0] * float(OBS_POS_SCALE)  # (tc, B, ts)
