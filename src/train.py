@@ -1479,6 +1479,41 @@ T3_ACT_FIRE, T3_ACT_UTILITY, T3_ACT_MELEE = 2, 3, 5
 T3_THROW_CD_OBS_MAX = 0.15
 
 
+def validate_t3_osc_params(
+    *,
+    path_min_m: float = 0.0,
+    path_ratio_min: float = 0.0,
+    net_max_m: float = T3_NET_MAX_M,
+    max_idle_gap: int = 0,
+    cover_min_ticks: int = T3_COVER_MIN_TICKS,
+) -> tuple[float, float, float, int, int]:
+    """Validate optional ``T3OscTracker`` tuning knobs (defaults match frozen #265 T3)."""
+    pm = float(path_min_m)
+    pr = float(path_ratio_min)
+    nm = float(net_max_m)
+    if not math.isfinite(pm) or pm < 0.0:
+        raise ValueError(f"--t3-osc-path-min-m must be finite and >= 0, got {path_min_m!r}")
+    if not math.isfinite(pr) or pr < 0.0:
+        raise ValueError(f"--t3-osc-path-ratio-min must be finite and >= 0, got {path_ratio_min!r}")
+    if not math.isfinite(nm) or nm <= 0.0:
+        raise ValueError(f"--t3-osc-net-max-m must be finite and > 0, got {net_max_m!r}")
+    if isinstance(max_idle_gap, bool) or not isinstance(max_idle_gap, (int, np.integer)):
+        raise ValueError(f"--t3-osc-max-idle-gap must be an int, got {max_idle_gap!r}")
+    ig = int(max_idle_gap)
+    if not (0 <= ig < T3_MOVE_WINDOW):
+        raise ValueError(
+            f"--t3-osc-max-idle-gap must be in [0, {T3_MOVE_WINDOW - 1}], got {max_idle_gap!r}"
+        )
+    if isinstance(cover_min_ticks, bool) or not isinstance(cover_min_ticks, (int, np.integer)):
+        raise ValueError(f"--t3-osc-cover-min-ticks must be an int, got {cover_min_ticks!r}")
+    cm = int(cover_min_ticks)
+    if not (1 <= cm <= T3_MOVE_WINDOW + 1):
+        raise ValueError(
+            f"--t3-osc-cover-min-ticks must be in [1, {T3_MOVE_WINDOW + 1}], got {cover_min_ticks!r}"
+        )
+    return pm, pr, nm, ig, cm
+
+
 class T3OscTracker:
     """Per-stream state of the T3 penalty on unengaged oscillation ticks; carries history across rollouts.
 
@@ -1486,31 +1521,70 @@ class T3OscTracker:
     is oscillating while unengaged. A tick counts when all three conditions hold:
 
     1. Moving without getting anywhere. The agent made an active move on this tick and on each of the
-       15 before it. An active move is a commanded move (``move != 0``) by an agent that is alive
-       before and after the step, is not vaulting before or after it, and whose round does not end on
-       that tick. The net displacement, from the position before the oldest of the 16 ticks to the
-       position after this one, is under 0.45 m. This is the bout detector of ``eval_v2``.
+       15 before it (or, when ``max_idle_gap > 0``, up to ``max_idle_gap`` consecutive idle ticks keep
+       the wall-clock 16-tick window open while still requiring at least ``16 - max_idle_gap`` active
+       move ticks in the window and an active move on this tick). An active move is a commanded move
+       (``move != 0``) by an agent that is alive before and after the step, is not vaulting before or
+       after it, and whose round does not end on that tick. The net displacement, from the position
+       before the oldest of the 16 ticks to the position after this one, is under ``net_max_m``
+       (default 0.45 m). When ``path_min_m > 0`` or ``path_ratio_min > 0``, the 16-tick path length
+       must also satisfy ``path >= path_min_m`` and ``path >= path_ratio_min * net`` (matching
+       ``eval_v2``'s ``osc16`` filter at ``0.45`` / ``2.2``).
     2. Unengaged. No contact tick among this tick and the 47 before it. A contact tick has an enemy
        token visible, or act 2 (fire) or act 5 (melee) commanded, or act 3 (utility) commanded when it
        actually throws (a charge held and a cooldown of 0 at the sim's check), or damage taken (hp
        lower than on the previous tick, the step-1 rule of ``tools/nav16_bout_windows.py``).
-    3. Not in a cover posture. The agent was crouched or leaning (posture bits 0-2) on fewer than 8 of
-       the last 16 ticks. ``cover_obs`` is deliberately not an exemption (it is 0.5 beside any wall).
+    3. Not in a cover posture. The agent was crouched or leaning (posture bits 0-2) on fewer than
+       ``cover_min_ticks`` (default 8) of the last 16 ticks. ``cover_obs`` is deliberately not an
+       exemption (it is 0.5 beside any wall).
 
     Standing still (``move == 0``) never counts. A round end (``done``) clears every history.
+    With all optional parameters at their defaults, behavior is bit-identical to frozen #265 T3.
     """
 
     _NEVER = 1 << 20  # "ticks since the last contact" when the round has had none
 
-    def __init__(self, n_streams: int, device: torch.device) -> None:
+    def __init__(
+        self,
+        n_streams: int,
+        device: torch.device,
+        *,
+        path_min_m: float = 0.0,
+        path_ratio_min: float = 0.0,
+        net_max_m: float = T3_NET_MAX_M,
+        max_idle_gap: int = 0,
+        cover_min_ticks: int = T3_COVER_MIN_TICKS,
+    ) -> None:
+        pm, pr, nm, ig, cm = validate_t3_osc_params(
+            path_min_m=path_min_m,
+            path_ratio_min=path_ratio_min,
+            net_max_m=net_max_m,
+            max_idle_gap=max_idle_gap,
+            cover_min_ticks=cover_min_ticks,
+        )
         w = T3_MOVE_WINDOW
         self.n_streams = int(n_streams)
+        self.path_min_m = pm
+        self.path_ratio_min = pr
+        self.net_max_m = nm
+        self.max_idle_gap = ig
+        self.cover_min_ticks = cm
+        self._use_path = pm > 0.0 or pr > 0.0
         self.streak = torch.zeros(n_streams, dtype=torch.int32, device=device)
         self.since_contact = torch.full((n_streams,), self._NEVER, dtype=torch.int32, device=device)
         self.prev_hp = torch.zeros(n_streams, dtype=torch.float32, device=device)
         self.hp_valid = torch.zeros(n_streams, dtype=torch.bool, device=device)
         self.ring_x = torch.zeros((w, n_streams), dtype=torch.float32, device=device)
         self.ring_y = torch.zeros((w, n_streams), dtype=torch.float32, device=device)
+        self.ring_disp: torch.Tensor | None = (
+            torch.zeros((w, n_streams), dtype=torch.float32, device=device) if self._use_path else None
+        )
+        self.idle_gap: torch.Tensor | None = (
+            torch.zeros(n_streams, dtype=torch.int32, device=device) if ig > 0 else None
+        )
+        self.ring_active: torch.Tensor | None = (
+            torch.zeros((w, n_streams), dtype=torch.bool, device=device) if ig > 0 else None
+        )
         self.ring_cover = torch.zeros((w, n_streams), dtype=torch.bool, device=device)
         self.new_round = torch.ones(n_streams, dtype=torch.bool, device=device)
         self.k = 0
@@ -1535,6 +1609,7 @@ class T3OscTracker:
         bitfield of ``env.get_agent_posture()``.
         """
         w = T3_MOVE_WINDOW
+        pos_scale = float(OBS_POS_SCALE)
         t_len = int(move.shape[0])
         out = torch.zeros((t_len, self.n_streams), dtype=torch.bool, device=move.device)
         for t in range(t_len):
@@ -1542,10 +1617,15 @@ class T3OscTracker:
             so_next = self_seq[t + 1]
             nr = self.new_round
             self.streak = torch.where(nr, torch.zeros_like(self.streak), self.streak)
+            if self.idle_gap is not None:
+                self.idle_gap = torch.where(nr, torch.zeros_like(self.idle_gap), self.idle_gap)
             self.since_contact = torch.where(nr, torch.full_like(self.since_contact, self._NEVER), self.since_contact)
             self.hp_valid = self.hp_valid & ~nr
 
             alive = so[:, 8] > 0.5
+            alive_next = so_next[:, 8] > 0.5
+            not_vault = (so[:, 37] <= 0.5) & (so_next[:, 37] <= 0.5)
+            not_done = ~done[t]
             hp = so[:, 6].float()
             st = stance[t]
             enemy_visible = ((tmask_seq[t] > 0) & (tok_seq[t][..., 1] > 0.5)).any(dim=-1)
@@ -1559,31 +1639,48 @@ class T3OscTracker:
             )
 
             slot = self.k % w
-            self.ring_x[slot] = so[:, 0].float() * float(OBS_POS_SCALE)
-            self.ring_y[slot] = so[:, 1].float() * float(OBS_POS_SCALE)
+            cur_x = so[:, 0].float() * pos_scale
+            cur_y = so[:, 1].float() * pos_scale
+            nxt_x = so_next[:, 0].float() * pos_scale
+            nxt_y = so_next[:, 1].float() * pos_scale
+            self.ring_x[slot] = cur_x
+            self.ring_y[slot] = cur_y
+            if self.ring_disp is not None:
+                self.ring_disp[slot] = torch.hypot(nxt_x - cur_x, nxt_y - cur_y)
             self.ring_cover[slot] = alive & ((posture[t].to(torch.int32) & 7) != 0)
 
-            active_move = (
-                alive
-                & (so_next[:, 8] > 0.5)
-                & (move[t] != 0)
-                & (so[:, 37] <= 0.5)
-                & (so_next[:, 37] <= 0.5)
-                & ~done[t]
-            )
-            self.streak = torch.where(active_move, self.streak + 1, torch.zeros_like(self.streak))
+            base_ok = alive & alive_next & not_vault & not_done
+            mv_t = move[t]
+            active_move = base_ok & (mv_t != 0)
+            if self.idle_gap is not None and self.ring_active is not None:
+                is_idle_ok = base_ok & (mv_t == 0)
+                keep_idle = is_idle_ok & (self.streak > 0) & (self.idle_gap < self.max_idle_gap)
+                zeros_i = torch.zeros_like(self.idle_gap)
+                self.idle_gap = torch.where(
+                    active_move, zeros_i, torch.where(keep_idle, self.idle_gap + 1, zeros_i)
+                )
+                self.streak = torch.where(active_move | keep_idle, self.streak + 1, zeros_i)
+                self.ring_active[slot] = active_move
+                streak_ok = (
+                    (self.streak >= w)
+                    & active_move
+                    & (self.ring_active.sum(dim=0) >= (w - self.max_idle_gap))
+                )
+            else:
+                self.streak = torch.where(active_move, self.streak + 1, torch.zeros_like(self.streak))
+                streak_ok = self.streak >= w
+
             oldest = (self.k + 1) % w
-            net = torch.hypot(
-                so_next[:, 0].float() * float(OBS_POS_SCALE) - self.ring_x[oldest],
-                so_next[:, 1].float() * float(OBS_POS_SCALE) - self.ring_y[oldest],
-            )
-            in_cover = self.ring_cover.sum(dim=0) >= T3_COVER_MIN_TICKS
-            out[t] = (
-                (self.streak >= w)
-                & (net < T3_NET_MAX_M)
-                & (self.since_contact >= T3_CONTACT_HORIZON)
-                & ~in_cover
-            )
+            net = torch.hypot(nxt_x - self.ring_x[oldest], nxt_y - self.ring_y[oldest])
+            in_cover = self.ring_cover.sum(dim=0) >= self.cover_min_ticks
+            hit = streak_ok & (net < self.net_max_m) & (self.since_contact >= T3_CONTACT_HORIZON) & ~in_cover
+            if self.ring_disp is not None:
+                path = self.ring_disp.sum(dim=0)
+                if self.path_min_m > 0.0:
+                    hit = hit & (path >= self.path_min_m)
+                if self.path_ratio_min > 0.0:
+                    hit = hit & (path >= self.path_ratio_min * net)
+            out[t] = hit
 
             self.prev_hp = hp.clone()  # hp is a view of the caller's buffer, rewritten every rollout
             self.hp_valid = torch.ones_like(self.hp_valid)
@@ -6390,6 +6487,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "unchanged (default: 0)",
     )
     p.add_argument(
+        "--t3-osc-path-min-m",
+        type=float,
+        default=0.0,
+        help="Optional T3 path-length floor in meters over the 16-tick window (0 = frozen #265 T3; "
+        "0.45 matches eval_v2 osc16). Never penalizes move_dir == 0.",
+    )
+    p.add_argument(
+        "--t3-osc-path-ratio-min",
+        type=float,
+        default=0.0,
+        help="Optional T3 tortuosity floor: require path >= ratio * net over the 16-tick window "
+        "(0 = frozen #265 T3; 2.2 matches eval_v2 osc16 and prevents penalizing straight creeps when "
+        "--t3-osc-net-max-m is raised).",
+    )
+    p.add_argument(
+        "--t3-osc-net-max-m",
+        type=float,
+        default=T3_NET_MAX_M,
+        help="Optional T3 net displacement ceiling in meters over the 16-tick window (default: 0.45, "
+        "frozen #265 T3). Pair with --t3-osc-path-ratio-min 2.2 to target wider pacing loops.",
+    )
+    p.add_argument(
+        "--t3-osc-max-idle-gap",
+        type=int,
+        default=0,
+        help="Optional T3 consecutive idle-tick tolerance inside the 16-tick wall-clock window "
+        "(0..15, default: 0 = frozen #265 T3). Requires >= 16 - gap active move ticks in the window "
+        "and still never penalizes move_dir == 0 ticks.",
+    )
+    p.add_argument(
+        "--t3-osc-cover-min-ticks",
+        type=int,
+        default=T3_COVER_MIN_TICKS,
+        help="Optional T3 crouch/lean exemption threshold out of the last 16 ticks (1..17, default: 8 "
+        "= frozen #265 T3; 1 exempts any brief crouch/lean peek).",
+    )
+    p.add_argument(
         "--per-side-adv-norm",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -8030,6 +8164,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         t3_osc_penalty = float(getattr(args, "t3_osc_penalty", 0.0) or 0.0)
         if not math.isfinite(t3_osc_penalty) or t3_osc_penalty < 0.0:
             raise ValueError(f"--t3-osc-penalty must be a finite value >= 0, got {t3_osc_penalty!r}")
+        (
+            t3_osc_path_min_m,
+            t3_osc_path_ratio_min,
+            t3_osc_net_max_m,
+            t3_osc_max_idle_gap,
+            t3_osc_cover_min_ticks,
+        ) = validate_t3_osc_params(
+            path_min_m=getattr(args, "t3_osc_path_min_m", 0.0),
+            path_ratio_min=getattr(args, "t3_osc_path_ratio_min", 0.0),
+            net_max_m=getattr(args, "t3_osc_net_max_m", T3_NET_MAX_M),
+            max_idle_gap=getattr(args, "t3_osc_max_idle_gap", 0),
+            cover_min_ticks=getattr(args, "t3_osc_cover_min_ticks", T3_COVER_MIN_TICKS),
+        )
         life_value_raw = getattr(args, "life_value", 0.0)
         life_value = validate_life_value(
             0.0 if life_value_raw is None else life_value_raw,
@@ -11083,7 +11230,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError(f"--t3-osc-penalty needs a positive anti-stall weight, got {w_anti_stall}")
             # The PPO advantage weights each channel, so -penalty / w costs exactly `penalty` round-win units.
             t3_anti_stall_scale = t3_osc_penalty / w_anti_stall
-            t3_osc_tracker = T3OscTracker(n_streams, device)
+            t3_osc_tracker = T3OscTracker(
+                n_streams,
+                device,
+                path_min_m=t3_osc_path_min_m,
+                path_ratio_min=t3_osc_path_ratio_min,
+                net_max_m=t3_osc_net_max_m,
+                max_idle_gap=t3_osc_max_idle_gap,
+                cover_min_ticks=t3_osc_cover_min_ticks,
+            )
             t3_posture_env_np = np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
             t3_buf_posture_np = np.zeros((t_len, n_streams), dtype=np.uint8)
         # Episode-atomic oracle-BFS dropout state (allocated only when enabled; bit-identical when off).
