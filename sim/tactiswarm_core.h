@@ -72,6 +72,10 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
 
 /* Map flags in TSMutatorSpec.map_flags */
 #define TS_MAPF_CANONICAL    (1u << 0)              /* Suppress seed cover jitter on maps >= 1 */
+#define TS_MAPF_FLIP_X       (1u << 1)              /* D4 dihedral: mirror X within logical [0..dim) */
+#define TS_MAPF_FLIP_Y       (1u << 2)              /* D4 dihedral: mirror Y within logical [0..dim) */
+#define TS_MAPF_TRANSPOSE    (1u << 3)              /* D4 dihedral: transpose (x,y) within logical [0..dim) */
+#define TS_MAPF_D4_MASK      (TS_MAPF_FLIP_X | TS_MAPF_FLIP_Y | TS_MAPF_TRANSPOSE)
 #define TS_MAPF_LEGACY_1F    0x3F80u                /* Legacy IEEE-754 1.0f upper half from old bullet_speed_mult */
 #define TS_MAX_PER_TEAM     12
 #define TS_MAX_AGENTS       (TS_MAX_PER_TEAM * 2)   /* 24 max active agents */

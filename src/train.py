@@ -4123,6 +4123,7 @@ def sample_mutator_spec(
     map_id: int | None = None,
     rule_flags_or: int = 0,
     rule_flags_clear: int = 0,
+    map_d4_sym: bool = False,
 ) -> TSMutatorSpec:
     """Create a ``TSMutatorSpec`` with fresh procedural map seed, map pool selection, and optional in-dist DR.
 
@@ -4140,6 +4141,9 @@ def sample_mutator_spec(
         map_id=chosen_map_id,
         map_select=MAP_SELECT_EXPLICIT,
     )
+    if map_d4_sym:
+        # Uniform over the 8 D4 dihedral symmetries (bits 1..3: FLIP_X, FLIP_Y, TRANSPOSE).
+        spec.map_flags = int(spec.map_flags) | (int(rng.integers(0, 8)) << 1)
     if rule_flags_or:
         spec.rule_flags = int(spec.rule_flags) | int(rule_flags_or)
     if rule_flags_clear:
@@ -6052,6 +6056,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Pin training & eval to a single explicit map id (0..9); overrides --map-pool",
+    )
+    p.add_argument(
+        "--map-d4-sym",
+        action="store_true",
+        help=(
+            "Sample uniform D4 dihedral layout symmetry (TS_MAPF_FLIP_X/FLIP_Y/TRANSPOSE) "
+            "per PPO training episode reset for 8x layout diversity (default off; BC warm-start "
+            "and stem alignment stay canonical)"
+        ),
     )
     p.add_argument(
         "--balanced-spawns",
@@ -8199,6 +8212,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
         map_pool = str(getattr(args, "map_pool", "classic"))
         map_id_arg = getattr(args, "map_id", None)
+        map_d4_sym_arg = bool(getattr(args, "map_d4_sym", False))
         balanced_spawns = bool(getattr(args, "balanced_spawns", False))
         live_swept_nav_arg = bool(getattr(args, "live_swept_nav", False))
         legacy_defuse_arg = bool(getattr(args, "legacy_defuse", False))
@@ -8278,6 +8292,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             map_kw["rule_flags_or"] = base_rule_flags
         if base_rule_flags_clear:
             map_kw["rule_flags_clear"] = base_rule_flags_clear
+        if map_d4_sym_arg:
+            map_kw["map_d4_sym"] = True
+            print("[MapD4Sym] enabled (uniform 8x D4 dihedral symmetry via TS_MAPF_FLIP_X/FLIP_Y/TRANSPOSE)")
         init_specs = [
             sample_mutator_spec(
                 args.preset,
@@ -10048,6 +10065,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["swm_mem_grad_scale_resolved"] = float(swm_mem_grad_scale_f)
         if swm_dynamic_afford_arg:
             save_config["swm_dynamic_afford_resolved"] = True
+        if map_d4_sym_arg:
+            save_config["map_d4_sym_resolved"] = True
         save_config["use_critic_macro_resolved"] = bool(use_critic_macro_active)
         save_config["critic_macro_dim_resolved"] = int(critic_macro_dim_active)
         save_config["realism_rules_resolved"] = bool(realism_rules_active)

@@ -1280,36 +1280,179 @@ TS_HD TS_NOINLINE static void generate_map_9_killhouse(TSEnv *env, TSMapSpawns *
 #endif
 
 /* ============================================================================
+ * D4 Dihedral Map Symmetry Helpers (canonical order: TRANSPOSE -> FLIP_X -> FLIP_Y)
+ * ============================================================================ */
+
+TS_HD static inline void ts_d4_transform_point_aim(
+    float dim_f, uint16_t d4_flags, float *io_x, float *io_y, float *io_aim
+) {
+    float x = *io_x;
+    float y = *io_y;
+    if ((d4_flags & TS_MAPF_TRANSPOSE) != 0u) {
+        float t = x;
+        x = y;
+        y = t;
+    }
+    if ((d4_flags & TS_MAPF_FLIP_X) != 0u) {
+        x = dim_f - x;
+    }
+    if ((d4_flags & TS_MAPF_FLIP_Y) != 0u) {
+        y = dim_f - y;
+    }
+    *io_x = x;
+    *io_y = y;
+
+    if (io_aim) {
+        /* Exact angle algebra matching TRANSPOSE -> FLIP_X -> FLIP_Y (no trig, zero ULP drift). */
+        float a = *io_aim;
+        if (a > TS_PI) a -= 2.0f * TS_PI;
+        if (a <= -TS_PI) a += 2.0f * TS_PI;
+        if ((d4_flags & TS_MAPF_TRANSPOSE) != 0u) a = TS_PI * 0.5f - a;
+        if ((d4_flags & TS_MAPF_FLIP_X) != 0u) a = TS_PI - a;
+        if ((d4_flags & TS_MAPF_FLIP_Y) != 0u) a = -a;
+        if (a > TS_PI) a -= 2.0f * TS_PI;
+        if (a <= -TS_PI) a += 2.0f * TS_PI;
+        if (a == 0.0f) a = 0.0f;
+        *io_aim = a;
+    }
+}
+
+TS_HD static inline void ts_d4_transform_box(
+    int dim, uint16_t d4_flags, int *io_x0, int *io_y0, int *io_x1, int *io_y1
+) {
+    int x0 = *io_x0, y0 = *io_y0, x1 = *io_x1, y1 = *io_y1;
+    if ((d4_flags & TS_MAPF_TRANSPOSE) != 0u) {
+        int t0 = x0; x0 = y0; y0 = t0;
+        int t1 = x1; x1 = y1; y1 = t1;
+    }
+    if ((d4_flags & TS_MAPF_FLIP_X) != 0u) {
+        int nx0 = (dim - 1) - x1;
+        int nx1 = (dim - 1) - x0;
+        x0 = nx0;
+        x1 = nx1;
+    }
+    if ((d4_flags & TS_MAPF_FLIP_Y) != 0u) {
+        int ny0 = (dim - 1) - y1;
+        int ny1 = (dim - 1) - y0;
+        y0 = ny0;
+        y1 = ny1;
+    }
+    *io_x0 = x0;
+    *io_y0 = y0;
+    *io_x1 = x1;
+    *io_y1 = y1;
+}
+
+/* In-place O(1)-stack D4 symmetry over logical [0..dim) x [0..dim); padding stays WALL/0. */
+TS_HD TS_NOINLINE static void ts_apply_d4_map_transform(
+    TSEnv *env, TSMapSpawns *sp, int dim, uint16_t d4_flags
+) {
+    if (d4_flags == 0u) return;
+    if (dim < 8) dim = 8;
+    if (dim > TS_MAP_W) dim = TS_MAP_W;
+    if (dim > TS_MAP_H) dim = TS_MAP_H;
+
+    uint8_t *tiles = env->tiles;
+    uint8_t *door_hp = env->door_hp;
+
+    if ((d4_flags & TS_MAPF_TRANSPOSE) != 0u) {
+        for (int y = 0; y < dim; ++y) {
+            for (int x = y + 1; x < dim; ++x) {
+                int i0 = y * TS_MAP_W + x;
+                int i1 = x * TS_MAP_W + y;
+                uint8_t tt = tiles[i0];
+                tiles[i0] = tiles[i1];
+                tiles[i1] = tt;
+                uint8_t td = door_hp[i0];
+                door_hp[i0] = door_hp[i1];
+                door_hp[i1] = td;
+            }
+        }
+    }
+    if ((d4_flags & TS_MAPF_FLIP_X) != 0u) {
+        int half_x = dim / 2;
+        for (int y = 0; y < dim; ++y) {
+            int row = y * TS_MAP_W;
+            for (int x = 0; x < half_x; ++x) {
+                int i0 = row + x;
+                int i1 = row + (dim - 1 - x);
+                uint8_t tt = tiles[i0];
+                tiles[i0] = tiles[i1];
+                tiles[i1] = tt;
+                uint8_t td = door_hp[i0];
+                door_hp[i0] = door_hp[i1];
+                door_hp[i1] = td;
+            }
+        }
+    }
+    if ((d4_flags & TS_MAPF_FLIP_Y) != 0u) {
+        int half_y = dim / 2;
+        for (int y = 0; y < half_y; ++y) {
+            int row0 = y * TS_MAP_W;
+            int row1 = (dim - 1 - y) * TS_MAP_W;
+            for (int x = 0; x < dim; ++x) {
+                int i0 = row0 + x;
+                int i1 = row1 + x;
+                uint8_t tt = tiles[i0];
+                tiles[i0] = tiles[i1];
+                tiles[i1] = tt;
+                uint8_t td = door_hp[i0];
+                door_hp[i0] = door_hp[i1];
+                door_hp[i1] = td;
+            }
+        }
+    }
+
+    float dim_f = (float)dim;
+    ts_d4_transform_point_aim(dim_f, d4_flags, &env->site_a_x, &env->site_a_y, NULL);
+    ts_d4_transform_point_aim(dim_f, d4_flags, &env->site_b_x, &env->site_b_y, NULL);
+    if (sp) {
+        ts_d4_transform_box(dim, d4_flags, &sp->blue_x0, &sp->blue_y0, &sp->blue_x1, &sp->blue_y1);
+        ts_d4_transform_box(dim, d4_flags, &sp->red_x0, &sp->red_y0, &sp->red_x1, &sp->red_y1);
+        float dummy_x = 0.0f, dummy_y = 0.0f;
+        ts_d4_transform_point_aim(dim_f, d4_flags, &dummy_x, &dummy_y, &sp->blue_aim);
+        ts_d4_transform_point_aim(dim_f, d4_flags, &dummy_x, &dummy_y, &sp->red_aim);
+    }
+}
+
+/* ============================================================================
  * Map Dispatcher & Multi-Orientation Spawn Placement
  * ============================================================================ */
 
 TS_HD TS_NOINLINE static void generate_map(TSEnv *env, TSMapSpawns *sp) {
     uint8_t mid = ts_resolve_map_id_impl(&env->spec);
+    int handled = 0;
 #ifdef TS_HAVE_CUSTOM_MAP_GENERATORS
-    if (ts_generate_custom_map(env, sp, mid)) return;
+    handled = ts_generate_custom_map(env, sp, mid);
 #endif
-    switch (mid) {
-        case 1u:  generate_map_1_sandgate(env, sp);       break;
-        case 2u:  generate_map_2_bazaar(env, sp);         break;
-        case 3u:  generate_map_3_old_town(env, sp);       break;
-        case 4u:  generate_map_4_reactor(env, sp);        break;
-        case 5u:  generate_map_5_depot(env, sp);          break;
-        case 6u:  generate_map_6_carousel(env, sp);       break;
-        case 7u:  generate_map_7_switchyard(env, sp);     break;
-        case 8u:  generate_map_8_canal(env, sp);          break;
-        case 9u:  generate_map_9_killhouse(env, sp);      break;
-        case 10u: generate_map_10_bella_italia(env, sp);  break;
-        case 11u: generate_map_11_corporate(env, sp);     break;
-        case 12u: generate_map_12_mirage_grand(env, sp);  break;
-        case 13u: generate_map_13_dust_valley(env, sp);   break;
-        case 14u: generate_map_14_inferno_manor(env, sp); break;
-        case 15u: generate_map_15_overpass_park(env, sp); break;
-        case 16u: generate_map_16_vertigo_deck(env, sp);  break;
-        case 17u: generate_map_17_cobblestone(env, sp);   break;
-        case 18u: generate_map_18_ziggurat(env, sp);      break;
-        case 19u: generate_map_19_agency(env, sp);        break;
-        case 0u:
-        default:  generate_map_0_outpost(env, sp);        break;
+    if (!handled) {
+        switch (mid) {
+            case 1u:  generate_map_1_sandgate(env, sp);       break;
+            case 2u:  generate_map_2_bazaar(env, sp);         break;
+            case 3u:  generate_map_3_old_town(env, sp);       break;
+            case 4u:  generate_map_4_reactor(env, sp);        break;
+            case 5u:  generate_map_5_depot(env, sp);          break;
+            case 6u:  generate_map_6_carousel(env, sp);       break;
+            case 7u:  generate_map_7_switchyard(env, sp);     break;
+            case 8u:  generate_map_8_canal(env, sp);          break;
+            case 9u:  generate_map_9_killhouse(env, sp);      break;
+            case 10u: generate_map_10_bella_italia(env, sp);  break;
+            case 11u: generate_map_11_corporate(env, sp);     break;
+            case 12u: generate_map_12_mirage_grand(env, sp);  break;
+            case 13u: generate_map_13_dust_valley(env, sp);   break;
+            case 14u: generate_map_14_inferno_manor(env, sp); break;
+            case 15u: generate_map_15_overpass_park(env, sp); break;
+            case 16u: generate_map_16_vertigo_deck(env, sp);  break;
+            case 17u: generate_map_17_cobblestone(env, sp);   break;
+            case 18u: generate_map_18_ziggurat(env, sp);      break;
+            case 19u: generate_map_19_agency(env, sp);        break;
+            case 0u:
+            default:  generate_map_0_outpost(env, sp);        break;
+        }
+    }
+    uint16_t d4_flags = (uint16_t)(env->spec.map_flags & TS_MAPF_D4_MASK);
+    if (d4_flags != 0u) {
+        ts_apply_d4_map_transform(env, sp, ts_map_logical_dim(mid), d4_flags);
     }
 }
 

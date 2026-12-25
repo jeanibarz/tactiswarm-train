@@ -618,8 +618,11 @@ static inline void ts_bilinear_stencil_sample_one(
         const float lp = lat_flat[p];
         const float wx_n = (ego_x_m + (ca * fp - sa * lp)) / dim_b;
         const float wy_n = (ego_y_m + (sa * fp + ca * lp)) / dim_b;
-        const float ix = wx_n * (float)w_sz - 0.5f;
-        const float iy = wy_n * (float)h_sz - 0.5f;
+        const float ix_raw = wx_n * (float)w_sz - 0.5f;
+        const float iy_raw = wy_n * (float)h_sz - 0.5f;
+        /* Clamp out-of-bounds/non-finite coords before float->int to avoid UB and x0+1 overflow. */
+        const float ix = isfinite(ix_raw) ? clampf(ix_raw, -2.0f, (float)w_sz + 1.0f) : -2.0f;
+        const float iy = isfinite(iy_raw) ? clampf(iy_raw, -2.0f, (float)h_sz + 1.0f) : -2.0f;
         const int x0 = (int)floorf(ix);
         const int y0 = (int)floorf(iy);
         const int x1 = x0 + 1;

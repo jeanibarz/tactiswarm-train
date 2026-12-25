@@ -84,6 +84,10 @@ TS_HD TS_NOINLINE static void reset_env(TSEnv *env, const TSMutatorSpec *spec, u
                 sy = 11.0f + row_frac * 16.0f + (rng_f01(env->rng_state) - 0.5f) * 0.4f;
                 aim = TS_PI; /* Face West */
             }
+            uint16_t d4_flags = (uint16_t)(env->spec.map_flags & TS_MAPF_D4_MASK);
+            if (d4_flags != 0u) {
+                ts_d4_transform_point_aim((float)map_dim, d4_flags, &sx, &sy, &aim);
+            }
         } else {
             ts_compute_spawn_pose(&spawns, team, slot, ts, env->rng_state, &sx, &sy, &aim);
         }
