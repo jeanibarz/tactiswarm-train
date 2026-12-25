@@ -3207,6 +3207,30 @@ def _slice_batch_obs(obs: BatchObs, sl: slice) -> BatchObs:
     return slice_batch_obs(obs, sl)
 
 
+def ablate_nav_bfs_obs(obs: Any) -> Any:
+    """Return a shallow copy of ``obs`` with oracle BFS channels ``nav_obs[..., 16:26]`` masked.
+
+    Uses the simulator's neutral ``TS_BFS_UNREACHABLE`` encoding (``da_n = db_n = 1.0`` at slots
+    ``16`` and ``21``, descent gradients ``17:21`` and ``22:26`` set to ``0.0``) rather than all
+    zeros (which means "standing on both sites" in ``sim/core_slam.inc``). Preserves local
+    swept-disk/tile clearance (``0:16``), posture (``26:28``), and K6 site knowledge (``28:32``),
+    and never mutates ``obs.nav_obs`` in place.
+    """
+    nav = getattr(obs, "nav_obs", None)
+    if nav is None or nav.shape[-1] <= 16:
+        return obs
+    nav_masked = np.array(nav, copy=True)
+    if nav_masked.shape[-1] > 16:
+        nav_masked[..., 16] = 1.0
+    if nav_masked.shape[-1] > 17:
+        nav_masked[..., 17:21] = 0.0
+    if nav_masked.shape[-1] > 21:
+        nav_masked[..., 21] = 1.0
+    if nav_masked.shape[-1] > 22:
+        nav_masked[..., 22:26] = 0.0
+    return replace(obs, nav_obs=nav_masked)
+
+
 def _mask_ally_tokens_per_env(
     obs: BatchObs,
     learner_team: np.ndarray,
@@ -3747,6 +3771,7 @@ def play_matchup(
     seed: int,
     *,
     mask_team: int | None = None,
+    ablate_nav_bfs_team: int | None = None,
     max_ticks: int = 2000,
     spread_stride: int = 4,
     map_pool: str = "classic",
@@ -3902,6 +3927,10 @@ def play_matchup(
                 r_cnt += (rv & live)
             obs_b = mask_ally_tokens(obs, team=0, team_size=ts) if mask_team == 0 else obs
             obs_r = mask_ally_tokens(obs, team=1, team_size=ts) if mask_team == 1 else obs
+            if ablate_nav_bfs_team == 0:
+                obs_b = ablate_nav_bfs_obs(obs_b)
+            elif ablate_nav_bfs_team == 1:
+                obs_r = ablate_nav_bfs_obs(obs_r)
             bm, ba, bs_ = blue.act_batch(obs_b, team=0, team_size=ts)
             rm, ra, rs_ = red.act_batch(obs_r, team=1, team_size=ts)
 
@@ -4123,6 +4152,7 @@ def play_batched_matchups(
     n_episodes: int,
     *,
     mask_learner_allies: bool = False,
+    ablate_nav_bfs: bool = False,
     radio_mode: str = "normal",
     radio_perm_seed: int | None = None,
     max_ticks: int = 2000,
@@ -4386,6 +4416,8 @@ def play_batched_matchups(
                 if mask_learner_allies
                 else obs
             )
+            if ablate_nav_bfs:
+                obs_learner = ablate_nav_bfs_obs(obs_learner)
             n_done = int(done.sum())
             # Compact to active envs only when deterministic (preserves paired CRN RNG alignment
             # for stochastic ablations) and not shuffling radio or compiling fixed-shape graphs.
@@ -4882,6 +4914,7 @@ def eval_vs_bots(
     preset_id: int = 0,
     bots: tuple[str, ...] = BOT_NAMES,
     mask_learner_allies: bool = False,
+    ablate_nav_bfs: bool = False,
     radio_mode: str = "normal",
     map_pool: str = "classic",
     map_id: int | None = None,
@@ -4945,6 +4978,7 @@ def eval_vs_bots(
             buckets,
             n_episodes,
             mask_learner_allies=mask_learner_allies,
+            ablate_nav_bfs=ablate_nav_bfs,
             radio_mode=radio_mode,
             radio_perm_seed=seed * 100 + 1,
             max_ticks=max_ticks,
@@ -4987,6 +5021,7 @@ def eval_vs_bots(
                 preset_id,
                 s_blue,
                 mask_team=0 if mask_learner_allies else None,
+                ablate_nav_bfs_team=0 if (ablate_nav_bfs and isinstance(learner, TactiSwarmAgent)) else None,
                 max_ticks=max_ticks,
                 map_pool=map_pool,
                 map_id=map_id,
@@ -5014,6 +5049,7 @@ def eval_vs_bots(
                 preset_id,
                 s_red,
                 mask_team=1 if mask_learner_allies else None,
+                ablate_nav_bfs_team=1 if (ablate_nav_bfs and isinstance(learner, TactiSwarmAgent)) else None,
                 max_ticks=max_ticks,
                 map_pool=map_pool,
                 map_id=map_id,
@@ -10135,6 +10171,7 @@ def _run_spatial_rollout(
     max_ticks: int = 750,
     ghost_stride: int = 2,
     both_sides: bool = False,
+    ablate_nav_bfs: bool = False,
 ) -> dict[str, Any]:
     """Run one batched spatial diagnostic rollout (zero get_render_snapshot calls)."""
     _assert_no_human_cont_aim(rule_flags_or)
@@ -10482,8 +10519,9 @@ def _run_spatial_rollout(
                 move[:, ts:n_act], aim[:, ts:n_act], act[:, ts:n_act] = rm, ra, rs_
             elif is_neural:
                 assert learner_pol is not None and opp_red is not None and opp_blue is not None
+                obs_learner = ablate_nav_bfs_obs(obs) if ablate_nav_bfs else obs
                 pending = learner_pol.act_batch_async(
-                    obs,
+                    obs_learner,
                     team=learner_team_arr,
                     team_size=ts,
                     **({"env_dims": env_dims_env_np} if env_dims_env_np is not None else {}),
@@ -11680,6 +11718,8 @@ def _run_spatial_rollout(
             "worst_map_vel_bp": worst_map_vel_bp,
             "worst_map_vel_bp_map": worst_bp_key,
         }
+        if ablate_nav_bfs and is_neural:
+            out_res["ablate_nav_bfs"] = True
         return out_res
     finally:
         env.close()
@@ -11703,6 +11743,7 @@ def eval_spatial(
     max_ticks: int = 750,
     ghost_stride: int = 2,
     include_bot_reference: bool = False,
+    ablate_nav_bfs: bool = False,
 ) -> dict[str, Any]:
     """Phase R0 opt-in spatial locomotion & occluded belief-ghost diagnostic (``--sections spatial``)."""
     _assert_no_human_cont_aim(rule_flags_or)
@@ -11723,6 +11764,7 @@ def eval_spatial(
         max_ticks=max_ticks,
         ghost_stride=ghost_stride,
         both_sides=False,
+        ablate_nav_bfs=ablate_nav_bfs,
     )
     if include_bot_reference:
         res["bot_reference"] = _run_spatial_rollout(
@@ -13723,6 +13765,7 @@ def evaluate_checkpoint(
     memory_wipe_tick: int = 120,
     spatial_episodes: int | None = None,
     spatial_bot_ref: bool = False,
+    ablate_nav_bfs: bool = False,
     map_pool: str = "classic",
     map_id: int | None = None,
     save_paired_wins: bool = False,
@@ -13913,6 +13956,17 @@ def evaluate_checkpoint(
     want_aim = "aim" in sections
     want_aim_dual = "aim_dual" in sections
     want_cqb_dual = "cqb_dual" in sections
+    if ablate_nav_bfs:
+        if not _needs_nav_obs(agent):
+            raise ValueError(
+                "--ablate-nav-bfs requires a checkpoint that consumes nav_obs (refusing silent no-op)"
+            )
+        unsupported = sorted(s for s in sections if s not in {"bots", "spatial", "realism", "aim"})
+        if unsupported:
+            raise ValueError(
+                "--ablate-nav-bfs only supports sections bots,spatial,realism,aim "
+                f"(refusing {unsupported} because paired/other sections would mix ablated and unablated arms)"
+            )
     if "bots" in sections or want_realism or want_aim:
         bots_full = eval_vs_bots(
             agent,
@@ -13920,6 +13974,7 @@ def evaluate_checkpoint(
             seed,
             n_episodes,
             bots=bots_tuple,
+            ablate_nav_bfs=ablate_nav_bfs,
             map_pool=map_pool,
             map_id=map_id,
             rule_flags_or=rule_flags_or,
@@ -14267,6 +14322,7 @@ def evaluate_checkpoint(
             compile_agent=compile_agent,
             max_ticks=min(750, int(max_ticks)),
             include_bot_reference=bool(spatial_bot_ref),
+            ablate_nav_bfs=bool(ablate_nav_bfs),
         )
     if "memory_wipe" in sections:
         mw_ep = min(32, n_episodes) if spatial_episodes is None else int(spatial_episodes)
@@ -14306,6 +14362,8 @@ def evaluate_checkpoint(
         )
     if "nano" in sections:
         report["nano"] = nano_audit(agent)
+    if ablate_nav_bfs:
+        report["ablate_nav_bfs"] = True
     report["eval_seconds"] = round(time.perf_counter() - t0, 1)
     return report
 
@@ -14805,6 +14863,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--memory-wipe-tick", type=int, default=120, help="Tick at which to wipe learner spatial memory in --sections memory_wipe (default: 120)")
     ap.add_argument("--spatial-episodes", type=int, default=None, help="Episodes per seat for --sections spatial (default: min(32, --episodes))")
     ap.add_argument("--spatial-bot-ref", action="store_true", help="Include tactical-vs-tactical bot_reference in --sections spatial")
+    ap.add_argument(
+        "--ablate-nav-bfs",
+        action="store_true",
+        help="Diagnostic: mask oracle geodesic BFS channels (nav_obs[16,21]=1.0 TS_BFS_UNREACHABLE, [17:21,22:26]=0.0) for the neural learner (supports sections: bots, spatial, realism, aim)",
+    )
     ap.add_argument("--sections", type=str, default=None, help=f"Comma-separated sections (default: {DEFAULT_EVAL_SECTIONS}; opt-in: critic,realism,strategy,spatial,memory_wipe,aim,aim_dual,cqb_dual,hard_cqb,h2h,jam,camping,comms)")
     ap.add_argument(
         "--comms-episodes",
@@ -15077,6 +15140,7 @@ def main(*, _enforce_mirror: bool = False) -> None:
                 memory_wipe_tick=args.memory_wipe_tick,
                 spatial_episodes=args.spatial_episodes,
                 spatial_bot_ref=bool(args.spatial_bot_ref),
+                ablate_nav_bfs=bool(args.ablate_nav_bfs),
                 map_pool=args.map_pool,
                 map_id=args.map_id,
                 save_paired_wins=args.save_paired_wins,
