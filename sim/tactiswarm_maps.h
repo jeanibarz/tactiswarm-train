@@ -1270,6 +1270,7 @@ TS_HD TS_NOINLINE static void generate_map_9_killhouse(TSEnv *env, TSMapSpawns *
 }
 
 #include "tactiswarm_maps_large.h"
+#include "tactiswarm_maps_proc.h"
 
 /* maps-editor: custom maps and built-in overrides (generated, optional). */
 #if !defined(TS_NO_CUSTOM_MAPS) && defined(__has_include)
@@ -1422,8 +1423,14 @@ TS_HD TS_NOINLINE static void ts_apply_d4_map_transform(
 TS_HD TS_NOINLINE static void generate_map(TSEnv *env, TSMapSpawns *sp) {
     uint8_t mid = ts_resolve_map_id_impl(&env->spec);
     int handled = 0;
+    if ((env->spec.map_flags & TS_MAPF_PROC_TOPOLOGY) != 0u) {
+        ts_generate_proc_topology(env, sp, ts_map_logical_dim(mid));
+        handled = 1;
+    }
 #ifdef TS_HAVE_CUSTOM_MAP_GENERATORS
-    handled = ts_generate_custom_map(env, sp, mid);
+    if (!handled) {
+        handled = ts_generate_custom_map(env, sp, mid);
+    }
 #endif
     if (!handled) {
         switch (mid) {

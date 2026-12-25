@@ -70,6 +70,7 @@ from sim.contract import (
     DEFAULT_REWARD_WEIGHTS,
     default_max_ticks,
     GLOBAL_STATE_DIM,
+    MAP_FLAG_PROC_TOPOLOGY,
     MAP_H,
     MAP_POOLS,
     MAP_SELECT_EXPLICIT,
@@ -4125,6 +4126,7 @@ def sample_mutator_spec(
     rule_flags_or: int = 0,
     rule_flags_clear: int = 0,
     map_d4_sym: bool = False,
+    proc_topology_prob: float = 0.0,
 ) -> TSMutatorSpec:
     """Create a ``TSMutatorSpec`` with fresh procedural map seed, map pool selection, and optional in-dist DR.
 
@@ -4145,6 +4147,12 @@ def sample_mutator_spec(
     if map_d4_sym:
         # Uniform over the 8 D4 dihedral symmetries (bits 1..3: FLIP_X, FLIP_Y, TRANSPOSE).
         spec.map_flags = int(spec.map_flags) | (int(rng.integers(0, 8)) << 1)
+    if proc_topology_prob != 0.0:
+        ptp = float(proc_topology_prob)
+        if not math.isfinite(ptp) or ptp < 0.0 or ptp > 1.0:
+            raise ValueError(f"proc_topology_prob must be finite and in [0.0, 1.0], got {proc_topology_prob!r}")
+        if float(rng.random()) < ptp:
+            spec.map_flags = int(spec.map_flags) | int(MAP_FLAG_PROC_TOPOLOGY)
     if rule_flags_or:
         spec.rule_flags = int(spec.rule_flags) | int(rule_flags_or)
     if rule_flags_clear:
@@ -6070,6 +6078,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Sample uniform D4 dihedral layout symmetry (TS_MAPF_FLIP_X/FLIP_Y/TRANSPOSE) "
             "per PPO training episode reset for 8x layout diversity (default off; BC warm-start "
             "and stem alignment stay canonical)"
+        ),
+    )
+    p.add_argument(
+        "--proc-topology-prob",
+        type=float,
+        default=0.0,
+        help=(
+            "Probability [0.0, 1.0] per PPO training episode reset to generate a procedural "
+            "multi-archetype tactical layout (TS_MAPF_PROC_TOPOLOGY, bit 4) at the sampled map's "
+            "logical dim while leaving authored/held-out/eval maps untouched (default 0.0)"
         ),
     )
     p.add_argument(
@@ -8219,6 +8237,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         map_pool = str(getattr(args, "map_pool", "classic"))
         map_id_arg = getattr(args, "map_id", None)
         map_d4_sym_arg = bool(getattr(args, "map_d4_sym", False))
+        proc_topology_prob_arg = float(getattr(args, "proc_topology_prob", 0.0))
+        if (
+            not math.isfinite(proc_topology_prob_arg)
+            or proc_topology_prob_arg < 0.0
+            or proc_topology_prob_arg > 1.0
+        ):
+            raise ValueError(
+                f"--proc-topology-prob must be finite and in [0.0, 1.0], got {proc_topology_prob_arg!r}"
+            )
         balanced_spawns = bool(getattr(args, "balanced_spawns", False))
         live_swept_nav_arg = bool(getattr(args, "live_swept_nav", False))
         legacy_defuse_arg = bool(getattr(args, "legacy_defuse", False))
@@ -8301,6 +8328,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if map_d4_sym_arg:
             map_kw["map_d4_sym"] = True
             print("[MapD4Sym] enabled (uniform 8x D4 dihedral symmetry via TS_MAPF_FLIP_X/FLIP_Y/TRANSPOSE)")
+        if proc_topology_prob_arg > 0.0:
+            map_kw["proc_topology_prob"] = proc_topology_prob_arg
+            print(
+                f"[ProcTopology] enabled (prob={proc_topology_prob_arg:.2f} via TS_MAPF_PROC_TOPOLOGY; "
+                "training rollouts only)"
+            )
         init_specs = [
             sample_mutator_spec(
                 args.preset,
@@ -10074,6 +10107,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             save_config["swm_live_tiles_resolved"] = True
         if map_d4_sym_arg:
             save_config["map_d4_sym_resolved"] = True
+        if proc_topology_prob_arg > 0.0:
+            save_config["proc_topology_prob_resolved"] = float(proc_topology_prob_arg)
         save_config["use_critic_macro_resolved"] = bool(use_critic_macro_active)
         save_config["critic_macro_dim_resolved"] = int(critic_macro_dim_active)
         save_config["realism_rules_resolved"] = bool(realism_rules_active)

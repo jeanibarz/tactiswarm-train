@@ -200,3 +200,13 @@ Every `TS_RULE_*` bit in `sim/tactiswarm_core.h`. **Default** says what a match 
 | `29` | `TS_RULE_LEGACY_ACOUSTICS` | Opt-out | Restores unoccluded omnidirectional hearing through walls and closed doors (section 4). |
 | `30` | `TS_RULE_LEGACY_FLASH` | Opt-out | Restores legacy flat `40`-tick (`±80°` / `14.0 m`) / `18`-tick (`5.0 m`) flashbangs and binary `3.0 m` vision clamp (section 4). |
 <!-- END:RULE_FLAGS_TABLE -->
+
+### Map Flags (`TSMutatorSpec.map_flags`, Training/Layout Diversity Only)
+
+Separate from `TS_RULE_*`, `TSMutatorSpec.map_flags` controls layout transforms and procedural generation without altering game rules or the 64-byte ABI (`0x3F80` is sanitized to `0` for legacy compatibility):
+
+| Bit | Flag | Default | Effect |
+|---:|---|---|---|
+| `0` | `TS_MAPF_CANONICAL` | Opt-in | Suppresses per-seed cover jitter on authored maps `>= 1`. |
+| `1–3` | `TS_MAPF_FLIP_X` / `FLIP_Y` / `TRANSPOSE` | Opt-in | Applies D4 dihedral reflection/transposition within logical `[0..dim)` (`--map-d4-sym` during PPO training). |
+| `4` | `TS_MAPF_PROC_TOPOLOGY` | Opt-in | Generates a deterministic 4-archetype procedural tactical layout (compound + 2-door rooms, U-pocket courtyard, partitioned multi-room grid, zig-zag switchback) at the sampled map's logical `dim ∈ {64, 96, 112, 128}` from `map_seed` and `map_id` (`--proc-topology-prob` during PPO training; eval and held-out maps stay untouched). |
