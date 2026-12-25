@@ -3621,6 +3621,7 @@ class TactiSwarmAgent(nn.Module):
             and tokens.device.type == "cpu"
             and tokens.dtype == torch.float32
             and token_mask.device.type == "cpu"
+            and token_mask.dtype != torch.bfloat16
             and not nn_mod._global_forward_hooks
             and not nn_mod._global_forward_pre_hooks
             and not self.call_kind_emb._forward_hooks
@@ -4045,6 +4046,16 @@ class TactiSwarmAgent(nn.Module):
             and tokens.device.type == "cpu"
             and tokens.dtype == torch.float32
             and token_mask.device.type == "cpu"
+            and token_mask.dtype in (
+                torch.bool,
+                torch.uint8,
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+                torch.float32,
+                torch.float64,
+            )
             and rule_card.device.type == "cpu"
             and rule_card.dtype == torch.float32
             and (nav_obs is None or nav_obs.device.type == "cpu")
@@ -4096,6 +4107,112 @@ class TactiSwarmAgent(nn.Module):
                 q = self._run_cpu_seq(se_ops, q_in)
                 if voice_film is not None and use_vf:
                     q = _apply_cached_film(q, voice_film.attn_scale, voice_film.attn_shift)
+                # CPU fp32 eval fast path: bypass zero-valid token batches and compact sparse/scattered
+                # masks before unit-bearing/entity_encoder/attention (sublayer hooks inside
+                # MaskedCrossAttentionBlock observe compacted (B, max_k, D) or (B, 0, D) tensors).
+                if (
+                    tokens.dtype == torch.float32
+                    and tokens.ndim == 3
+                    and token_mask.ndim == 2
+                    and tokens.shape[:2] == token_mask.shape
+                ):
+                    tm_np = token_mask.detach().numpy()
+                    valid_np = tm_np != 0
+                    n_tok = int(tokens.shape[1])
+                    if not valid_np.any():
+                        c_lin = torch._C._nn.linear
+                        c_ln = torch.layer_norm
+                        c_silu = torch._C._nn.silu
+                        ent_empty: torch.Tensor | None = None
+                        mb_empty: torch.Tensor | None = None
+                        mf_empty: torch.Tensor | None = None
+                        for layer in ca_layers:
+                            fast = (
+                                layer._get_cpu_fast()
+                                if type(layer) is MaskedCrossAttentionBlock
+                                else None
+                            )
+                            if fast is not None:
+                                (
+                                    _nh, _hd, _ad, _sc,
+                                    _qn_sh, _qn_w, _qn_b, _qn_e,
+                                    _qp_w, _qp_b, _kv_w, _kv_b, _op_w, op_b,
+                                    fn_sh, fn_w, fn_b, fn_e,
+                                    f0_w, f0_b, f2_w, f2_b,
+                                ) = fast
+                                if op_b is not None:
+                                    q = q + op_b
+                                fn = c_ln(q, fn_sh, fn_w, fn_b, fn_e)
+                                q = q + c_lin(c_silu(c_lin(fn, f0_w, f0_b)), f2_w, f2_b)
+                            else:
+                                if ent_empty is None:
+                                    ent_empty = q.new_zeros((bsz, 0, q.shape[-1]))
+                                    mb_empty = torch.zeros((bsz, 0, 1), dtype=torch.bool)
+                                    mf_empty = mb_empty.to(torch.float32)
+                                assert mb_empty is not None and mf_empty is not None
+                                q = layer(q, ent_empty, mb_empty, mf_empty, all_valid=False)
+                        zeros_pool = torch.zeros_like(q)
+                        return self._run_cpu_seq(
+                            fu_ops, torch.cat((q, zeros_pool, zeros_pool), dim=-1)
+                        )
+                    row_counts = valid_np.sum(axis=1)
+                    n_valid = int(row_counts.sum())
+                    if n_valid < bsz * n_tok:
+                        max_k = int(row_counts.max())
+                        flat_r, flat_c = np.nonzero(valid_np)
+                        tok_np = tokens.detach().numpy()
+                        tok_flat_np = tok_np[flat_r, flat_c]
+                        tm_flat_np = tm_np[flat_r, flat_c]
+                        tok_flat_t = torch.from_numpy(tok_flat_np)
+                        tok_in = (
+                            augment_tokens_with_unit_bearing(
+                                tok_flat_t, torch.from_numpy(tm_flat_np)
+                            )
+                            if use_ub
+                            else tok_flat_t
+                        )
+                        ent_flat = self._run_cpu_seq(ee_ops, tok_in)
+                        if ck_emb is not None:
+                            is_call_np = (
+                                (tm_flat_np > 0)
+                                & (tok_flat_np[:, 5] > 0.5)
+                                & (tok_flat_np[:, 11] > 0.25)
+                                & (tok_flat_np[:, 11] < 0.75)
+                            )
+                            if is_call_np.any():
+                                scale = float(max(1, n_call - 1))
+                                kind_np = np.clip(
+                                    np.rint(tok_flat_np[:, 12][is_call_np] * scale), 0.0, scale
+                                ).astype(np.int64)
+                                emb_sel = torch.embedding(ck_emb.weight, torch.from_numpy(kind_np))
+                                if emb_sel.dtype != ent_flat.dtype:
+                                    emb_sel = emb_sel.to(dtype=ent_flat.dtype)
+                                ent_flat[torch.from_numpy(is_call_np)] += emb_sel
+                        starts = np.cumsum(row_counts) - row_counts
+                        dest_c = np.arange(n_valid, dtype=np.int64) - np.repeat(starts, row_counts)
+                        ent_c = ent_flat.new_zeros((bsz, max_k, ent_flat.shape[-1]))
+                        ent_c[torch.from_numpy(flat_r), torch.from_numpy(dest_c)] = ent_flat
+                        if n_valid == bsz * max_k:
+                            mask_bool_3d = torch.ones((bsz, max_k, 1), dtype=torch.bool)
+                            mask_f_3d = mask_bool_3d.to(torch.float32)
+                            for layer in ca_layers:
+                                q = layer(q, ent_c, mask_bool_3d, mask_f_3d, all_valid=True)
+                            mean_pool = ent_c.mean(dim=1)
+                            max_pool = ent_c.max(dim=1).values
+                        else:
+                            mb_np = np.zeros((bsz, max_k, 1), dtype=bool)
+                            mb_np[flat_r, dest_c, 0] = True
+                            mask_bool_3d = torch.from_numpy(mb_np)
+                            mask_f_3d = mask_bool_3d.to(torch.float32)
+                            for layer in ca_layers:
+                                q = layer(q, ent_c, mask_bool_3d, mask_f_3d, all_valid=False)
+                            tok_count = torch.from_numpy(row_counts.astype(np.float32)).unsqueeze(-1)
+                            mean_pool = ent_c.sum(dim=1) / tok_count.clamp_min(1.0)
+                            max_raw = ent_c.masked_fill(~mask_bool_3d, -1e9).max(dim=1).values
+                            max_pool = torch.where(tok_count > 0.0, max_raw, torch.zeros_like(max_raw))
+                        return self._run_cpu_seq(
+                            fu_ops, torch.cat((q, mean_pool, max_pool), dim=-1)
+                        )
                 tok_in = augment_tokens_with_unit_bearing(tokens, token_mask) if use_ub else tokens
                 ent = self._run_cpu_seq(ee_ops, tok_in)
                 if ck_emb is not None:
@@ -4129,10 +4246,14 @@ class TactiSwarmAgent(nn.Module):
                     mask_f_3d = mask_bool_3d.to(torch.float32)
                     for layer in ca_layers:
                         q = layer(q, ent, mask_bool_3d, mask_f_3d, all_valid=False)
-                    tok_count = mask_f_3d.sum(dim=1)
-                    mean_pool = (ent * mask_f_3d).sum(dim=1) / tok_count.clamp_min(1.0)
-                    max_raw = ent.masked_fill(~mask_bool_3d, -1e9).max(dim=1).values
-                    max_pool = torch.where(tok_count > 0.0, max_raw, torch.zeros_like(max_raw))
+                    if ent.shape[1] == 0:
+                        mean_pool = torch.zeros_like(q)
+                        max_pool = mean_pool
+                    else:
+                        tok_count = mask_f_3d.sum(dim=1)
+                        mean_pool = (ent * mask_f_3d).sum(dim=1) / tok_count.clamp_min(1.0)
+                        max_raw = ent.masked_fill(~mask_bool_3d, -1e9).max(dim=1).values
+                        max_pool = torch.where(tok_count > 0.0, max_raw, torch.zeros_like(max_raw))
                 return self._run_cpu_seq(fu_ops, torch.cat((q, mean_pool, max_pool), dim=-1))
 
         self_obs = self._adapt_self_obs(self_obs)
@@ -4225,14 +4346,18 @@ class TactiSwarmAgent(nn.Module):
         for layer in self.cross_attn_layers:
             q = layer(q, ent, mask_bool_3d, mask_f_3d)
 
-        # Masked DeepSets Mean + Max pooling (NaN-safe for all-zero masks).
-        tok_count = mask_f_3d.sum(dim=1)  # (B, 1)
-        mean_pool = (ent * mask_f_3d).sum(dim=1) / tok_count.clamp_min(1.0)
+        # Masked DeepSets Mean + Max pooling (NaN-safe for all-zero masks and M=0).
+        if ent.shape[1] == 0:
+            mean_pool = torch.zeros_like(q)
+            max_pool = mean_pool
+        else:
+            tok_count = mask_f_3d.sum(dim=1)  # (B, 1)
+            mean_pool = (ent * mask_f_3d).sum(dim=1) / tok_count.clamp_min(1.0)
 
-        neg_val = -1e4 if ent.dtype == torch.float16 else -1e9
-        max_raw = ent.masked_fill(~mask_bool_3d, neg_val).max(dim=1).values
-        has_any = tok_count > 0.0  # (B, 1)
-        max_pool = torch.where(has_any, max_raw, torch.zeros_like(max_raw))
+            neg_val = -1e4 if ent.dtype == torch.float16 else -1e9
+            max_raw = ent.masked_fill(~mask_bool_3d, neg_val).max(dim=1).values
+            has_any = tok_count > 0.0  # (B, 1)
+            max_pool = torch.where(has_any, max_raw, torch.zeros_like(max_raw))
 
         return self.fusion(torch.cat([q, mean_pool, max_pool], dim=-1))
 

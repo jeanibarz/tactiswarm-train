@@ -67,6 +67,7 @@ def augment_tokens_with_unit_bearing(tokens: torch.Tensor, token_mask: torch.Ten
         and not torch.compiler.is_compiling()
         and tokens.dtype == torch.float32
         and token_mask.device.type == "cpu"
+        and token_mask.dtype != torch.bfloat16
     ):
         tok_np = tokens.detach().numpy()
         tm_np = token_mask.detach().numpy()
@@ -762,6 +763,8 @@ class StructuredRayMLP(nn.Module):
                     and bufs.get("diff_mat") is data[5]
                     and bufs.get("ray_angles") is data[6]
                     and bufs.get("win_idx") is data[7]
+                    and (r_mods[0].bias is None) == (data[14] is None)
+                    and (r_mods[1].bias is None) == (data[16] is None)
                 ):
                     ok = True
                     for is_buf, owner, attr, t, ver, ptr in r_params:
@@ -789,6 +792,9 @@ class StructuredRayMLP(nn.Module):
         if any(x is None or x.device.type != "cpu" for x in (elo, ehi, dm, ra, wi)):
             d["_cpu_fast"] = None
             return None
+        if wp.weight is None or op.weight is None:
+            d["_cpu_fast"] = None
+            return None
         entries = (
             (False, wp, "weight", wp.weight), (False, wp, "bias", wp.bias),
             (False, op, "weight", op.weight), (False, op, "bias", op.bias),
@@ -803,9 +809,20 @@ class StructuredRayMLP(nn.Module):
                     d["_cpu_fast"] = None
                     return None
                 r_params.append((is_buf, owner, attr, t, t._version, t.data_ptr()))
+        elo_np = elo.detach().numpy()
+        ehi_np = ehi.detach().numpy()
+        dm_np = dm.detach().numpy()
+        ra_np = ra.detach().numpy()
+        wi_np = wi.detach().numpy()
+        wp_wt_np = wp.weight.detach().numpy().T
+        wb_np = None if wp.bias is None else wp.bias.detach().numpy()
+        ow_wt_np = op.weight.detach().numpy().T
+        ob_np = None if op.bias is None else op.bias.detach().numpy()
         data = (
             d["num_rays"], d["ray_feat_dim"], d["win_hidden"],
-            elo, ehi, dm, ra, wi, wp.weight, wp.bias, op.weight, op.bias,
+            elo, ehi, dm, ra, wi,
+            elo_np, ehi_np, dm_np, ra_np, wi_np,
+            wp_wt_np, wb_np, ow_wt_np, ob_np,
         )
         d["_cpu_fast"] = ((wp, op), tuple(r_params), data)
         return data
@@ -821,24 +838,43 @@ class StructuredRayMLP(nn.Module):
         ):
             fast = self._get_cpu_fast()
             if fast is not None:
-                r_sz, f_dim, w_hid, elo, ehi, dm, ra, wi, ww, wb, ow, ob = fast
-                if ray_obs.ndim >= 2 and ray_obs.shape[-1] == f_dim and ray_obs.shape[-2] == r_sz:
-                    x = ray_obs
-                else:
-                    x = ray_obs.reshape(*ray_obs.shape[:-1], r_sz, f_dim)
+                (
+                    r_sz, f_dim, w_hid,
+                    _elo, _ehi, _dm, _ra, _wi,
+                    elo_np, ehi_np, dm_np, ra_np, wi_np,
+                    wp_wt_np, wb_np, ow_wt_np, ob_np,
+                ) = fast
+                x = ray_obs.detach().numpy()
+                if not (x.ndim >= 2 and x.shape[-1] == f_dim and x.shape[-2] == r_sz):
+                    x = x.reshape(*x.shape[:-1], r_sz, f_dim)
                 lead = x.shape[:-2]
                 depth = x[..., 0]
-                ht = x[..., 1].unsqueeze(-1)
-                oh = ((ht >= elo) & (ht < ehi)).to(torch.float32)
-                diffs = torch.matmul(depth, dm).reshape(*lead, r_sz, 2)
+                ht = x[..., 1:2]
+                oh = ((ht >= elo_np) & (ht < ehi_np)).astype(np.float32)
+                diffs = np.matmul(depth, dm_np).reshape(*lead, r_sz, 2)
                 if len(lead) == 1:
-                    angles = ra.expand(lead[0], r_sz, 1)
+                    angles = np.broadcast_to(ra_np, (lead[0], r_sz, 1))
+                elif len(lead) == 0:
+                    angles = ra_np.reshape(r_sz, 1)
                 else:
-                    angles = ra.view((1,) * len(lead) + (r_sz, 1)).expand(*lead, r_sz, 1)
-                per_ray = torch.cat((depth.unsqueeze(-1), oh, diffs, angles), dim=-1)
-                win = per_ray.index_select(-2, wi).reshape(*lead, r_sz, 33)
-                h = _C_SILU(_C_LINEAR(win, ww, wb)).reshape(*lead, r_sz * w_hid)
-                return _C_SILU(_C_LINEAR(h, ow, ob))
+                    angles = np.broadcast_to(
+                        ra_np.reshape((1,) * len(lead) + (r_sz, 1)),
+                        (*lead, r_sz, 1),
+                    )
+                per_ray = np.concatenate((depth[..., None], oh, diffs, angles), axis=-1)
+                win = per_ray[..., wi_np, :].reshape(*lead, r_sz, 33)
+                h = np.matmul(win, wp_wt_np)
+                if wb_np is not None:
+                    h = h + wb_np
+                one = np.float32(1.0)
+                lo = np.float32(-80.0)
+                hi = np.float32(80.0)
+                h = (h / (one + np.exp(-np.clip(h, lo, hi)))).reshape(*lead, r_sz * w_hid)
+                out = np.matmul(h, ow_wt_np)
+                if ob_np is not None:
+                    out = out + ob_np
+                out = out / (one + np.exp(-np.clip(out, lo, hi)))
+                return torch.from_numpy(out)
 
         if (
             ray_obs.ndim >= 2
