@@ -336,8 +336,9 @@ void ts_batch_compute_rollout_extras(
             const TSAgent *a = &env->agents[i];
             uint8_t da = sample_agent_bfs(a, bfs_a);
             uint8_t db = sample_agent_bfs(a, bfs_b);
-            float da_n = (da == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)da * (1.0f / 64.0f), 0.0f, 1.0f);
-            float db_n = (db == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)db * (1.0f / 64.0f), 0.0f, 1.0f);
+            /* Reserve 1.0f strictly for TS_BFS_UNREACHABLE; keep da <= 63 bit-identical. */
+            float da_n = (da == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)da * (1.0f / 64.0f), 0.0f, 63.0f / 64.0f);
+            float db_n = (db == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)db * (1.0f / 64.0f), 0.0f, 63.0f / 64.0f);
 
             if (env_nav) {
                 float *nav = &env_nav[(size_t)i * TS_NAV_OBS_DIM];

@@ -1170,8 +1170,8 @@ void ts_batch_compute_static_nav_cache(
  * Writes float32 [n_envs, TS_MAX_AGENTS, TS_NAV_OBS_DIM (32)]:
  *   [0..7]   8-dir ego-relative move-clearance (0..1 over 8.0m; swept r=0.65m + FOV-gated live doors if TS_RULE_LIVE_SWEPT_NAV)
  *   [8..15]  8-dir obstacle type flags within 4.0m (1.0 LOW_COVER, 0.5 DOOR, 0.0 else)
- *   [16..20] Site A: [geo_dist/64, gx, gy, ego_fwd, ego_right]
- *   [21..25] Site B: [geo_dist/64, gx, gy, ego_fwd, ego_right]
+ *   [16..20] Site A: [geo_dist/64 (reachable>=64 -> 63/64, unreachable -> 1.0), gx, gy, ego_fwd, ego_right]
+ *   [21..25] Site B: [geo_dist/64 (reachable>=64 -> 63/64, unreachable -> 1.0), gx, gy, ego_fwd, ego_right]
  *   [26..27] Posture: [crouched (0/1), lean_side (-1/0/+1)]
  *   [28..31] Reserved for K6 site knowledge [site_A_state, site_A_age, site_B_state, site_B_age] (0.0f otherwise) */
 void ts_batch_compute_nav_obs(
@@ -1182,7 +1182,7 @@ void ts_batch_compute_nav_obs(
 
 /* Tier 2A / Phase 4 Slice 4.1: Map-aware CTDECritic v3 sidecar features (0 deployed params).
  * Writes float32 [n_envs, TS_CRITIC_MAP_DIM (54)]:
- *   [0..47]  per-agent [geo_dist_A/64, geo_dist_B/64] (0.0 for dead/inactive)
+ *   [0..47]  per-agent [geo_dist_A/64, geo_dist_B/64] (reachable>=64 -> 63/64, unreachable -> 1.0; 0.0 dead/inactive)
  *   [48..53] 3-lane alive fractions [blue_y0, blue_y1, blue_y2, red_y0, red_y1, red_y2] */
 void ts_batch_compute_critic_map_feats(
     const TSEnv *envs, int n_envs, const uint8_t *site_bfs, float *out_critic_map

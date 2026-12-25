@@ -5997,8 +5997,9 @@ def armed_geo_agg_features(global_state: torch.Tensor, critic_map_feats: torch.T
     """Team-aggregated, alive-masked geodesic distances to the bomb sites, ``[..., 12]``.
 
     The v3 critic map stores every agent slot's geodesic distance to sites A and B
-    (``critic_map[2i]``, ``critic_map[2i + 1]``, in units of 64 tiles, 1.0 = unreachable or
-    64+ tiles). A dead slot is written as 0.0, which reads as "standing on the site". To
+    (``critic_map[2i]``, ``critic_map[2i + 1]``, in units of 64 tiles; reachable distances
+    >= 64 clamp to ``63/64``, reserving ``1.0`` strictly for unreachable). A dead slot is
+    written as 0.0, which reads as "standing on the site". To
     read "how far is the nearest living defender from the armed bomb" the critic must
     mask slots by alive and team (``global_state[16 + 4i + 3]``: +1 team 0, -1 team 1,
     0 dead) and pick the column the armed flag (``global_state[7]``, ``[8]``) selects.
