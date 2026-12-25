@@ -4795,6 +4795,7 @@ class _CompiledEvalRunner:
         )
         self.use_slam_obs = bool(getattr(agent, "use_slam_obs", False))
         self.use_spatial_mem = bool(getattr(agent, "use_spatial_mem", False))
+        self.use_proprio_slip = bool(getattr(agent, "use_proprio_slip", False))
         self.need_env_dims = bool(self.use_slam_obs or self.use_spatial_mem)
         self.need_rc_phys = bool(self.use_vq_radio or self.use_macro_radio)
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
@@ -4898,6 +4899,7 @@ class _CompiledEvalRunner:
         use_macro_radio_static = self.use_macro_radio
         use_slam_obs_static = self.use_slam_obs
         use_spatial_mem_static = self.use_spatial_mem
+        use_proprio_slip_static = self.use_proprio_slip
         need_env_dims_static = self.need_env_dims
 
         def _step_unified(
@@ -4934,6 +4936,7 @@ class _CompiledEvalRunner:
             mr_has_prev: torch.Tensor | None,
             h_spatial_mem: torch.Tensor | None,
             env_dims_env_t: torch.Tensor | None,
+            prev_xy: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_t = rc_env_t.unsqueeze(1).expand(n_envs, ts, RULE_CARD_DIM).reshape(n_streams, RULE_CARD_DIM)
             st = AgentState(
@@ -4948,6 +4951,7 @@ class _CompiledEvalRunner:
                 macro_prev_armed=macro_prev_armed if use_macro_manager_static else None,
                 macro_prev_alive=macro_prev_alive if use_macro_manager_static else None,
                 h_spatial_mem=h_spatial_mem if use_spatial_mem_static else None,
+                prev_xy=prev_xy if use_proprio_slip_static else None,
             )
             so_3d = so_t.view(n_envs, ts, SELF_OBS_DIM)
             rx_xy = so_3d[..., :2] * float(OBS_POS_SCALE)
@@ -5100,6 +5104,9 @@ class _CompiledEvalRunner:
             if use_spatial_mem_static:
                 assert ns.h_spatial_mem is not None
                 res.append(ns.h_spatial_mem.float())
+            if use_proprio_slip_static:
+                assert ns.prev_xy is not None
+                res.append(ns.prev_xy.float())
             return tuple(res)
 
         self._step_fn = torch.compile(_step_unified, mode=compile_mode)
@@ -5246,6 +5253,7 @@ class _CompiledEvalRunner:
             cur_mb.has_prev if cur_mb is not None else None,
             cur_st.h_spatial_mem,
             self.gpu_env_dims,
+            cur_st.prev_xy if self.use_proprio_slip else None,
         )
         idx = 0
         acts_t = step_out[idx]; idx += 1
@@ -5284,6 +5292,8 @@ class _CompiledEvalRunner:
             dst_mb.has_prev.copy_(step_out[idx]); idx += 1
         if self.use_spatial_mem and dst_st.h_spatial_mem is not None:
             dst_st.h_spatial_mem.copy_(step_out[idx]); idx += 1
+        if self.use_proprio_slip and dst_st.prev_xy is not None:
+            dst_st.prev_xy.copy_(step_out[idx]); idx += 1
         self.parity = nxt_parity
         self.pin_acts.copy_(acts_t, non_blocking=False)
         return self.pin_acts_np
@@ -7008,6 +7018,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="RFC #120 N2 (A1): add zero-initialized ego-aligned per-direction DirectionalMoveHead residual (implies --use-nav-obs; requires --ego-move-frame)",
     )
     p.add_argument(
+        "--use-proprio-slip",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop T8 (#1011 Backlog #2): add zero-initialized 10-D proprioceptive slip/block residual comparing prev_act vs realized velocity (vault/evade/delay masked; works with or without --use-nav-obs)",
+    )
+    p.add_argument(
         "--dir-move-lr-mult",
         type=float,
         default=8.0,
@@ -8324,6 +8340,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         ego_move_frame_arg = bool(getattr(args, "ego_move_frame", False))
         use_local_geo_skip_arg = bool(getattr(args, "use_local_geo_skip", False))
         use_dir_move_head_arg = bool(getattr(args, "use_dir_move_head", False))
+        use_proprio_slip_arg = bool(getattr(args, "use_proprio_slip", False))
         use_structured_rays_arg = bool(getattr(args, "use_structured_rays", False))
         use_nav_obs_arg = bool(
             getattr(args, "use_nav_obs", False)
@@ -8616,6 +8633,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "ego_move_frame": bool(getattr(agent, "ego_move_frame", False) or ego_move_frame_arg),
                     "use_local_geo_skip": bool(getattr(agent, "use_local_geo_skip", False) or use_local_geo_skip_arg),
                     "use_dir_move_head": bool(getattr(agent, "use_dir_move_head", False) or use_dir_move_head_arg),
+                    "use_proprio_slip": bool(getattr(agent, "use_proprio_slip", False) or use_proprio_slip_arg),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -8737,6 +8755,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_dir_move_head_arg and not bool(getattr(agent, "use_dir_move_head", False)):
                     raise ValueError(
                         "--resume with --use-dir-move-head requires a checkpoint trained with use_dir_move_head=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_proprio_slip_arg and not bool(getattr(agent, "use_proprio_slip", False)):
+                    raise ValueError(
+                        "--resume with --use-proprio-slip requires a checkpoint trained with use_proprio_slip=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
@@ -8953,6 +8976,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "ego_move_frame": bool(getattr(agent, "ego_move_frame", False) or ego_move_frame_arg),
                     "use_local_geo_skip": bool(getattr(agent, "use_local_geo_skip", False) or use_local_geo_skip_arg),
                     "use_dir_move_head": bool(getattr(agent, "use_dir_move_head", False) or use_dir_move_head_arg),
+                    "use_proprio_slip": bool(getattr(agent, "use_proprio_slip", False) or use_proprio_slip_arg),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9075,6 +9099,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-dir-move-head requires a checkpoint trained with use_dir_move_head=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_proprio_slip_arg and not bool(getattr(agent, "use_proprio_slip", False)):
+                    raise ValueError(
+                        "--init-from with --use-proprio-slip requires a checkpoint trained with use_proprio_slip=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
                     raise ValueError(
                         "--init-from with --use-callout-head requires a checkpoint trained with use_callout_head=True "
@@ -9176,6 +9205,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 ego_move_frame=ego_move_frame_arg,
                 use_local_geo_skip=use_local_geo_skip_arg,
                 use_dir_move_head=use_dir_move_head_arg,
+                use_proprio_slip=use_proprio_slip_arg,
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
                 use_spatial_mem=use_spatial_mem_arg,
@@ -9243,6 +9273,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_voice_film_active = bool(agent.use_voice_film)
         ego_move_frame_active = bool(getattr(agent, "ego_move_frame", False))
         use_dir_move_head_active = bool(getattr(agent, "use_dir_move_head", False))
+        use_proprio_slip_active = bool(getattr(agent, "use_proprio_slip", False))
         use_unit_bearing_enc_active = bool(getattr(agent, "use_unit_bearing_enc", False))
         use_nav_obs_active = bool(
             getattr(agent, "use_nav_obs", False)
@@ -9808,6 +9839,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_local_geo_skip"] = bool(use_local_geo_skip_active)
         save_config["use_dir_move_head"] = bool(use_dir_move_head_active)
         save_config["use_dir_move_head_resolved"] = bool(use_dir_move_head_active)
+        save_config["use_proprio_slip"] = bool(use_proprio_slip_active)
+        save_config["use_proprio_slip_resolved"] = bool(use_proprio_slip_active)
         save_config["use_unit_bearing_enc"] = bool(use_unit_bearing_enc_active)
         save_config["use_unit_bearing_enc_resolved"] = bool(use_unit_bearing_enc_active)
         save_config["armed_relative_nav"] = bool(armed_relative_nav_active)
@@ -10919,6 +10952,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         buf_prev_act = torch.zeros((t_len, n_streams, ACTION_OH_DIM), dtype=torch.float32, device=device)
+        buf_prev_xy: torch.Tensor | None = (
+            torch.zeros((t_len, n_streams, 2), dtype=torch.float32, device=device)
+            if use_proprio_slip_active
+            else None
+        )
         buf_move = torch.zeros((t_len, n_streams), dtype=torch.int64, device=device)
         buf_aim = torch.zeros((t_len, n_streams), dtype=torch.int64, device=device)
         buf_stance = torch.zeros((t_len, n_streams), dtype=torch.int64, device=device)
@@ -11696,6 +11734,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             use_slot_slam = bool(getattr(slot_model, "use_slam_obs", False))
             use_slot_smem = bool(getattr(slot_model, "use_spatial_mem", False))
+            use_slot_ps = bool(getattr(slot_model, "use_proprio_slip", False))
             opp_rr_view = env_radio_range_t.narrow(0, opp_env_start, n_opp_envs)
 
             def _opp_step_unified(
@@ -11733,6 +11772,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mr_has_prev: torch.Tensor | None,
                 h_spatial_mem: torch.Tensor | None,
                 oenv_dims_t: torch.Tensor | None = None,
+                prev_xy: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 rc_t = rc_env_t.unsqueeze(1).expand(n_opp_envs, team_size, RULE_CARD_DIM).reshape(
                     n_opp_streams, RULE_CARD_DIM
@@ -11749,6 +11789,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     macro_prev_armed=macro_prev_armed if use_slot_macro_mgr else None,
                     macro_prev_alive=macro_prev_alive if use_slot_macro_mgr else None,
                     h_spatial_mem=h_spatial_mem if use_slot_smem else None,
+                    prev_xy=prev_xy if use_slot_ps else None,
                 )
                 rc_phys = gs_env_t[:, 112:128]
                 so_3d = oso_t.view(n_opp_envs, team_size, SELF_OBS_DIM)
@@ -11941,6 +11982,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_slot_smem:
                     assert ns.h_spatial_mem is not None and h_spatial_mem is not None
                     res.append(torch.where(sm_3d, ns.h_spatial_mem.float(), h_spatial_mem))
+                if use_slot_ps:
+                    assert ns.prev_xy is not None and prev_xy is not None
+                    res.append(torch.where(sm_2d, ns.prev_xy.float(), prev_xy))
                 return tuple(res)
 
             fn = torch.compile(_opp_step_unified, mode=compile_mode)
@@ -12149,6 +12193,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             h_spatial_mem: torch.Tensor | None,
             env_dims_env_t: torch.Tensor | None = None,
             callout_mask_t: torch.Tensor | None = None,
+            prev_xy: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_sq = rc_env_t.index_select(0, squad_to_env_t) if has_dual_envs else rc_env_t
             gs_sq = gs_env_t.index_select(0, squad_to_env_t) if has_dual_envs else gs_env_t
@@ -12175,6 +12220,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 macro_prev_armed=macro_prev_armed if use_macro_manager_active else None,
                 macro_prev_alive=macro_prev_alive if use_macro_manager_active else None,
                 h_spatial_mem=h_spatial_mem if use_spatial_mem_active else None,
+                prev_xy=prev_xy if use_proprio_slip_active else None,
             )
             rc_phys = gs_sq[:, 112:128]
             so_3d = so_t.view(n_squads, team_size, SELF_OBS_DIM)
@@ -12407,6 +12453,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_callout_head_active:
                 c_act_t = out.get("callout_act")
                 res.append(torch.zeros_like(stance) if c_act_t is None else c_act_t.long())
+            if use_proprio_slip_active:
+                assert ns.prev_xy is not None
+                res.append(ns.prev_xy.float())
             return tuple(res)
 
         if use_compile and not use_compile_blocked:
@@ -12574,6 +12623,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_pyr_grad_scale: float | torch.Tensor = 0.0,
                 mb_foveal_targets: tuple[torch.Tensor, torch.Tensor] | None = None,
                 mb_pyr_return_metrics: bool = False,
+                mb_prev_xy: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 mb_b = mb_self.shape[1]
                 tb = t_len * mb_b
@@ -12797,6 +12847,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             return_callout=True,
                             env_dims=mb_swm_env_dims,
                             forecast_summary=(fc_mb_out["summary"] if fc_mb_out is not None else None),
+                            prev_xy=mb_prev_xy,
                         )
                     else:
                         m_logits, a_logits, s_logits = agent.actor_logits(
@@ -12817,6 +12868,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             prev_act=mb_prev_act,
                             env_dims=mb_swm_env_dims,
                             forecast_summary=(fc_mb_out["summary"] if fc_mb_out is not None else None),
+                            prev_xy=mb_prev_xy,
                         )
 
                     # Factored fp32 log-prob + per-head entropies (single log_softmax per head).
@@ -13444,6 +13496,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ema_has_spatial_mem_static = bool(
                 use_spatial_mem_active and getattr(ema_agent, "use_spatial_mem", False)
             )
+            ema_has_proprio_slip_static = bool(
+                use_proprio_slip_active and getattr(ema_agent, "use_proprio_slip", False)
+            )
 
             def _ema_chunk_fwd_impl(
                 c_self: torch.Tensor,
@@ -13475,6 +13530,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 init_h_spatial_mem: torch.Tensor | None = None,
                 c_rst_h_spatial_mem: torch.Tensor | None = None,
                 c_env_dims_sq: torch.Tensor | None = None,
+                c_prev_xy: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 c_b_i = c_self.shape[1]
                 c_q_i = c_rc_sq.shape[1]
@@ -13581,6 +13637,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         spatial_mem=ema_sm,
                         prev_act=c_prev_act,
                         env_dims=c_env_dims_f,
+                        prev_xy=c_prev_xy if ema_has_proprio_slip_static else None,
                     )
                 return em_l.float(), ea_l.float(), es_l.float()
 
@@ -13700,7 +13757,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"n_envs={n_envs} team_size={team_size} squads={n_squads} streams={n_streams} opponent={args.opponent} "
             f"{part_banner}jepa={args.use_jepa}(every={jepa_every}) {sem_banner}vq_radio={use_vq_radio_active} "
             f"voice_film={use_voice_film_active} nav_obs={use_nav_obs_active} "
-            f"dir_move_head={use_dir_move_head_active} unit_bearing={use_unit_bearing_enc_active} "
+            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} unit_bearing={use_unit_bearing_enc_active} "
             f"stance_mask={use_stance_mask_static} critic=v{critic.critic_version}(vn={critic.use_value_norm}) "
             f"amp={use_amp} compile={use_compile}({compile_mode}) async_eval={use_async_eval} omp={target_omp} "
             f"mutator_mix={args.mutator_mix} "
@@ -14349,6 +14406,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if src_state.h_spatial_mem is not None
                 else None
             )
+            pxy_np = (
+                src_state.prev_xy.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+                if src_state.prev_xy is not None
+                else None
+            )
             for k, (e, pfx, _s) in enumerate(entries):
                 lo = k * team_size
                 hi = lo + team_size
@@ -14370,6 +14432,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     snap_d[pfx + "macro_prev_alive"] = np.ascontiguousarray(malv_np[lo:hi])
                 if hsm_np is not None:
                     snap_d[pfx + "h_spatial_mem"] = np.ascontiguousarray(hsm_np[lo:hi])
+                if pxy_np is not None:
+                    snap_d[pfx + "prev_xy"] = np.ascontiguousarray(pxy_np[lo:hi])
 
         def _extract_retake_hidden_snapshots(
             elig_idxs: np.ndarray,
@@ -14480,6 +14544,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 ("macro_prev_armed", None),
                 ("macro_prev_alive", None),
                 ("h_spatial_mem", rst_h_spatial_mem),
+                ("prev_xy", None),
             ):
                 dst_f = getattr(dst_state, attr_name, None)
                 if dst_f is None:
@@ -14502,6 +14567,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     dst_f.index_copy_(0, sub_idx_t, sub_val_t)
                     if carry_buf is not None:
                         carry_buf.index_copy_(0, sub_idx_t, sub_val_t.to(carry_buf.dtype))
+                if attr_name == "prev_xy":
+                    # Defensive guard for external/legacy snapshots taken without prev_xy;
+                    # within a --use-proprio-slip run every snapshot written by _gather_retake_state_entries carries it.
+                    miss_streams = [
+                        streams
+                        for streams, pfx, snap_d in valid_entries
+                        if snap_d.get(pfx + "prev_xy") is None or snap_d.get(pfx + "prev_xy").shape != exp_shape
+                    ]
+                    if miss_streams:
+                        miss_idx_t = torch.from_numpy(np.concatenate(miss_streams, axis=0)).to(
+                            device=dev, dtype=torch.long
+                        )
+                        dst_state.prev_act.index_fill_(0, miss_idx_t, 0.0)
             return True
 
         def _slice_learner_rew_gpu(rew_gpu: torch.Tensor, dst_rew: torch.Tensor) -> None:
@@ -15498,6 +15576,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             )
                         )
                 buf_prev_act[t].copy_(learner_state.prev_act.detach())
+                if buf_prev_xy is not None and learner_state.prev_xy is not None:
+                    buf_prev_xy[t].copy_(learner_state.prev_xy.detach())
                 if buf_h_macro_in is not None and learner_state.h_macro is not None:
                     buf_h_macro_in[t].copy_(learner_state.h_macro.detach().float())
                 if buf_radio_range_env is not None:
@@ -15580,6 +15660,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             learner_state.h_spatial_mem,
                             cur_swm_env_dims_env,
                             buf_callout_mask[t] if (use_callout_head_active and buf_callout_mask is not None) else None,
+                            learner_state.prev_xy if use_proprio_slip_active else None,
                         )
                         s_i = 0
                         move_t = step_out[s_i]; s_i += 1
@@ -15697,6 +15778,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             callout_full_gpu.zero_()
                         elif callout_full is not None:
                             callout_full.fill(0)
+                        if use_proprio_slip_active:
+                            assert dst_state.prev_xy is not None
+                            dst_state.prev_xy.copy_(step_out[s_i]); s_i += 1
                         buf_logp[t].copy_(logp_t)
                         buf_val[t].copy_(val_t)
                         val_t_for_smdp = buf_val[t]
@@ -15934,6 +16018,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             latched_vis_valid=ns.latched_vis_valid,
                             vis_tick=ns.vis_tick,
                             h_spatial_mem=ns.h_spatial_mem.float() if ns.h_spatial_mem is not None else None,
+                            prev_xy=ns.prev_xy.float() if ns.prev_xy is not None else None,
                         )
                         move_t = out["move_dir"].long()
                         aim_t = out["aim_delta"].long()
@@ -16147,6 +16232,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 and opp_mbus_bufs is not None
                             )
                             use_slot_smem_c = bool(getattr(slot_model_c, "use_spatial_mem", False))
+                            use_slot_ps_c = bool(getattr(slot_model_c, "use_proprio_slip", False))
                             with torch.no_grad():
                                 torch.compiler.cudagraph_mark_step_begin()
                                 o_step_out = opp_fn(
@@ -16184,6 +16270,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_macro_radio_bus.has_prev if opp_macro_radio_bus is not None else None,
                                     opp_state.h_spatial_mem,
                                     opp_env_dims_t,
+                                    opp_state.prev_xy if use_slot_ps_c else None,
                                 )
                                 oi = 0
                                 o_acts_t = o_step_out[oi]; oi += 1
@@ -16226,6 +16313,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_macro_radio_bus = dst_omb
                                 if use_slot_smem_c and dst_ost.h_spatial_mem is not None:
                                     dst_ost.h_spatial_mem.copy_(o_step_out[oi]); oi += 1
+                                if use_slot_ps_c and dst_ost.prev_xy is not None:
+                                    dst_ost.prev_xy.copy_(o_step_out[oi]); oi += 1
                                 opp_state = dst_ost
                                 opp_state_parity = nxt_op
                                 if use_cuda_sim:
@@ -17896,6 +17985,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             else None,
                             buf_rst_h_spatial_mem[:, s_lo:s_hi] if buf_rst_h_spatial_mem is not None else None,
                             c_env_dims_sq,
+                            buf_prev_xy[:, s_lo:s_hi] if buf_prev_xy is not None else None,
                         )
                         buf_ema_m[:, s_lo:s_hi].copy_(em_l)
                         buf_ema_a[:, s_lo:s_hi].copy_(ea_l)
@@ -18352,6 +18442,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     mb_rc = buf_rc_env[:, mb_env_idx_t]
                     mb_gs = buf_gs_env[:, mb_env_idx_t]
                     mb_prev_act = buf_prev_act[:, mb_idx_t]
+                    mb_prev_xy = buf_prev_xy[:, mb_idx_t] if buf_prev_xy is not None else None
                     mb_move = buf_move[:, mb_idx_t]
                     mb_aim = buf_aim[:, mb_idx_t]
                     mb_stance = buf_stance[:, mb_idx_t]
@@ -18637,6 +18728,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         pyr_grad_scale_t,
                         None if use_pyr_outside_static else mb_foveal_targets,
                         False if use_pyr_outside_static else (_epoch == args.ppo_epochs - 1 and mb_i == len(mb_iter) - 1),
+                        mb_prev_xy,
                     )
                     out_i = 0
                     loss = fwd_out[out_i]; out_i += 1

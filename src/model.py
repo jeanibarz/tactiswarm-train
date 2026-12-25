@@ -929,6 +929,8 @@ class AgentState:
     vis_tick: torch.Tensor | None = None            # (B,) long
     # Phase R4 optional spatial grid memory state (None when disabled)
     h_spatial_mem: torch.Tensor | None = None       # (B, 64, 4) float32
+    # Nav loop T8 (#1011 Backlog #2) optional previous world (x, y) meters for realized Δpos velocity
+    prev_xy: torch.Tensor | None = None             # (B, 2) float32
 
     def reset_where(self, done_mask: torch.Tensor) -> "AgentState":
         """Zero recurrent state for environments/agents where ``done_mask`` is True."""
@@ -958,6 +960,11 @@ class AgentState:
                 if self.h_spatial_mem is not None
                 else None
             ),
+            prev_xy=(
+                self.prev_xy * (~m).to(self.prev_xy.dtype).unsqueeze(-1)
+                if self.prev_xy is not None
+                else None
+            ),
         )
 
     def detach(self) -> "AgentState":
@@ -976,6 +983,7 @@ class AgentState:
             latched_vis_valid=self.latched_vis_valid.detach() if self.latched_vis_valid is not None else None,
             vis_tick=self.vis_tick.detach() if self.vis_tick is not None else None,
             h_spatial_mem=self.h_spatial_mem.detach() if self.h_spatial_mem is not None else None,
+            prev_xy=self.prev_xy.detach() if self.prev_xy is not None else None,
         )
 
 
@@ -2409,6 +2417,225 @@ class DirectionalMoveHead(nn.Module):
         return delta - delta.mean(dim=-1, keepdim=True)
 
 
+# ---------------------------------------------------------------------------
+# Lean Proprioceptive Slip & Block Residual (Backlog #2, #1011)
+# ---------------------------------------------------------------------------
+PROPRIO_SLIP_DIM = 10
+PROPRIO_SLIP_HIDDEN_DIM = 32
+# sim/core_step.inc updates a->vx, a->vy PRE-collision (before wall/ally separation),
+# so true realized velocity must come from per-tick Δpos * 20 Hz decision rate.
+_PROPRIO_SLIP_TICK_HZ = 20.0
+_PROPRIO_SLIP_V_NORM = 5.0
+_PROPRIO_SLIP_V_REF = 2.2  # matches DirectionalMoveHead floor (crouch/backpedal-safe)
+_PROPRIO_SLIP_STALL_ALONG_REF = 1.0
+_PROPRIO_SLIP_STALL_SPD_REF = 1.5
+_PROPRIO_SLIP_REV_THRESH = -0.2  # m/s: matches Turn 6 rev_vel open-air reversal threshold
+
+# Move direction unit vectors 1..8 matching sim/tactiswarm_core.c MOVE_DX/MOVE_DY (+y = south).
+_WORLD_MOVE_DX_NP = np.asarray(
+    (1.0, 0.70710678, 0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678),
+    dtype=np.float32,
+)
+_WORLD_MOVE_DY_NP = np.asarray(
+    (0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678, 1.0, 0.70710678),
+    dtype=np.float32,
+)
+_EGO_DIR_COS_NP = np.asarray(EGO_DIR_COS, dtype=np.float32)
+_EGO_DIR_SIN_NP = np.asarray(EGO_DIR_SIN, dtype=np.float32)
+_PROPRIO_EGO_MAT_NP = np.stack([_EGO_DIR_COS_NP, _EGO_DIR_SIN_NP], axis=1)  # (8, 2)
+_PROPRIO_WORLD_MAT_NP = np.stack([_WORLD_MOVE_DX_NP, _WORLD_MOVE_DY_NP], axis=1)  # (8, 2)
+
+
+def proprio_slip_param_count(
+    d_model: int = 128,
+    in_dim: int = PROPRIO_SLIP_DIM,
+    hidden_dim: int = PROPRIO_SLIP_HIDDEN_DIM,
+) -> int:
+    """Exact parameter count of ``TactiSwarmAgent.proprio_slip_skip`` (bias-free so masked ticks emit exact 0)."""
+    return int(hidden_dim) * (int(in_dim) + int(d_model))
+
+
+def _compute_proprio_slip_features_cpu_np(
+    self_obs: torch.Tensor,
+    prev_act: torch.Tensor | None,
+    *,
+    ego_move_frame: bool,
+    rule_card: torch.Tensor | None = None,
+    prev_xy: torch.Tensor | None = None,
+) -> np.ndarray:
+    """2D CPU fp32 NumPy fast path matching ``compute_proprio_slip_features``."""
+    bsz = int(self_obs.shape[0])
+    out = np.zeros((bsz, PROPRIO_SLIP_DIM), dtype=np.float32)
+    if (
+        prev_act is None
+        or prev_xy is None
+        or self_obs.shape[-1] < 9
+        or prev_act.shape[-1] < 9
+        or prev_xy.shape[-1] < 2
+    ):
+        return out
+    so_np = self_obs.detach().numpy() if self_obs.dtype == torch.float32 else self_obs.detach().float().numpy()
+    pa_np = prev_act.detach().numpy() if prev_act.dtype == torch.float32 else prev_act.detach().float().numpy()
+    pxy_np = prev_xy.detach().numpy() if prev_xy.dtype == torch.float32 else prev_xy.detach().float().numpy()
+    pa_dirs = pa_np[:, 1:9]
+    was_moving = np.clip(pa_dirs.sum(axis=-1), 0.0, 1.0).astype(np.float32, copy=False)
+    valid = (so_np[:, 8] > 0.5).astype(np.float32, copy=False) * was_moving
+    if so_np.shape[-1] > 37:
+        valid = valid * (so_np[:, 37] <= 0.5).astype(np.float32, copy=False)
+    if so_np.shape[-1] > 56:
+        valid = valid * (so_np[:, 56] <= 1e-4).astype(np.float32, copy=False)
+    if rule_card is not None and rule_card.ndim == 2 and rule_card.shape[-1] > 7:
+        rc_np = rule_card.detach().numpy() if rule_card.dtype == torch.float32 else rule_card.detach().float().numpy()
+        valid = valid * (rc_np[:, 7] <= 1e-4).astype(np.float32, copy=False)
+    if not np.any(valid > 0.0):
+        return out
+
+    pos_scale = np.float32(OBS_POS_SCALE)
+    tick_hz = np.float32(_PROPRIO_SLIP_TICK_HZ)
+    vx = (so_np[:, 0] * pos_scale - pxy_np[:, 0]) * tick_hz
+    vy = (so_np[:, 1] * pos_scale - pxy_np[:, 1]) * tick_hz
+    ca = so_np[:, 4]
+    sa = so_np[:, 5]
+    if ego_move_frame:
+        cmd_xy = pa_dirs @ _PROPRIO_EGO_MAT_NP
+        cmd_fwd = cmd_xy[:, 0]
+        cmd_lat = cmd_xy[:, 1]
+        v_fwd = vx * ca + vy * sa
+        v_lat = -vx * sa + vy * ca
+        v_along = cmd_fwd * v_fwd + cmd_lat * v_lat
+        v_perp = cmd_fwd * v_lat - cmd_lat * v_fwd
+    else:
+        cmd_xy = pa_dirs @ _PROPRIO_WORLD_MAT_NP
+        mx = cmd_xy[:, 0]
+        my = cmd_xy[:, 1]
+        cmd_fwd = mx * ca + my * sa
+        cmd_lat = -mx * sa + my * ca
+        v_along = mx * vx + my * vy
+        v_perp = mx * vy - my * vx
+    spd = np.hypot(vx, vy)
+
+    inv_vn = np.float32(1.0 / _PROPRIO_SLIP_V_NORM)
+    inv_vr = np.float32(1.0 / _PROPRIO_SLIP_V_REF)
+    out[:, 0] = valid
+    out[:, 1] = cmd_fwd * valid
+    out[:, 2] = cmd_lat * valid
+    out[:, 3] = np.clip(v_along * inv_vn, -2.0, 2.0) * valid
+    out[:, 4] = np.clip(v_perp * inv_vn, -2.0, 2.0) * valid
+    out[:, 5] = np.clip(spd * inv_vn, 0.0, 2.0) * valid
+    out[:, 6] = np.clip(np.float32(1.0) - v_along * inv_vr, 0.0, 2.0) * valid
+    out[:, 7] = np.clip(np.float32(1.0) - spd * inv_vr, 0.0, 1.0) * valid
+    out[:, 8] = (v_along < np.float32(_PROPRIO_SLIP_REV_THRESH)).astype(np.float32, copy=False) * valid
+    stall_a = np.clip(np.float32(1.0) - np.maximum(v_along, np.float32(0.0)) * np.float32(1.0 / _PROPRIO_SLIP_STALL_ALONG_REF), 0.0, 1.0)
+    stall_s = np.clip(np.float32(1.0) - spd * np.float32(1.0 / _PROPRIO_SLIP_STALL_SPD_REF), 0.0, 1.0)
+    out[:, 9] = stall_a * stall_s * valid
+    return out
+
+
+def compute_proprio_slip_features(
+    self_obs: torch.Tensor | None,
+    prev_act: torch.Tensor | None,
+    *,
+    ego_move_frame: bool = True,
+    rule_card: torch.Tensor | None = None,
+    prev_xy: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute 10-D proprioceptive slip & block residual comparing ``prev_act`` vs realized ``Δpos * 20 Hz``.
+
+    Uses true post-collision displacement velocity ``(xy_t - prev_xy) * 20 Hz`` rather than
+    ``self_obs[2:4]`` (``sim/core_step.inc`` updates ``a->vx, a->vy`` pre-collision, hiding wall/ally
+    blocks and strafe-flip momentum cancellations). When ``prev_xy`` is omitted, emits exact zeros.
+
+    Masks out dead ticks (``so[..., 8] <= 0.5``), idle / no-prev ticks (``sum(prev_act[..., 1:9]) == 0``),
+    vault ticks (``so[..., 37] > 0.5``), dynamic-movement evade ticks (``so[..., 56] > 1e-4``), and
+    action-delayed mutators (``rule_card[..., 7] > 1e-4``), emitting exact zeros on all masked ticks.
+
+    Channels:
+      0: ``valid`` (1 when an active move command is compared against realized velocity)
+      1: ``cmd_fwd`` (ego forward component of previous commanded move)
+      2: ``cmd_lat`` (ego lateral component of previous commanded move)
+      3: ``v_along / 5`` (signed realized velocity along commanded direction)
+      4: ``v_perp / 5`` (signed lateral slide/deflection velocity)
+      5: ``spd / 5`` (realized speed magnitude)
+      6: ``slip_along`` (``clamp(1 - v_along / 2.2, 0, 2)``)
+      7: ``slip_mag`` (``clamp(1 - spd / 2.2, 0, 1)``)
+      8: ``rev_vel`` (``1`` when ``v_along < -0.2 m/s``)
+      9: ``blocked_stall`` (high when speed and forward progress are both near zero)
+    """
+    if self_obs is None:
+        if prev_act is None:
+            return torch.zeros((PROPRIO_SLIP_DIM,), dtype=torch.float32)
+        return prev_act.new_zeros((*prev_act.shape[:-1], PROPRIO_SLIP_DIM), dtype=torch.float32)
+    lead = self_obs.shape[:-1]
+    if (
+        prev_act is None
+        or prev_xy is None
+        or self_obs.shape[-1] < 9
+        or prev_act.shape[-1] < 9
+        or prev_xy.shape[-1] < 2
+    ):
+        return self_obs.new_zeros((*lead, PROPRIO_SLIP_DIM), dtype=torch.float32)
+
+    so = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
+    pa = prev_act if prev_act.dtype == torch.float32 else prev_act.float()
+    pxy = prev_xy if prev_xy.dtype == torch.float32 else prev_xy.float()
+    pa_dirs = pa[..., 1:9]
+    was_moving = pa_dirs.sum(dim=-1).clamp(0.0, 1.0)
+    valid = (so[..., 8] > 0.5).to(dtype=torch.float32) * was_moving
+    if so.shape[-1] > 37:
+        valid = valid * (so[..., 37] <= 0.5).to(dtype=torch.float32)
+    if so.shape[-1] > 56:
+        valid = valid * (so[..., 56] <= 1e-4).to(dtype=torch.float32)
+    if rule_card is not None and rule_card.shape[-1] > 7:
+        rc = rule_card if rule_card.dtype == torch.float32 else rule_card.float()
+        valid = valid * (rc[..., 7] <= 1e-4).to(dtype=torch.float32)
+
+    pos_scale = float(OBS_POS_SCALE)
+    vx = (so[..., 0] * pos_scale - pxy[..., 0]) * _PROPRIO_SLIP_TICK_HZ
+    vy = (so[..., 1] * pos_scale - pxy[..., 1]) * _PROPRIO_SLIP_TICK_HZ
+    ca = so[..., 4]
+    sa = so[..., 5]
+    if ego_move_frame:
+        mat = so.new_tensor(_PROPRIO_EGO_MAT_NP)
+        cmd_xy = torch.matmul(pa_dirs, mat)
+        cmd_fwd = cmd_xy[..., 0]
+        cmd_lat = cmd_xy[..., 1]
+        v_fwd = vx * ca + vy * sa
+        v_lat = -vx * sa + vy * ca
+        v_along = cmd_fwd * v_fwd + cmd_lat * v_lat
+        v_perp = cmd_fwd * v_lat - cmd_lat * v_fwd
+    else:
+        mat = so.new_tensor(_PROPRIO_WORLD_MAT_NP)
+        cmd_xy = torch.matmul(pa_dirs, mat)
+        mx = cmd_xy[..., 0]
+        my = cmd_xy[..., 1]
+        cmd_fwd = mx * ca + my * sa
+        cmd_lat = -mx * sa + my * ca
+        v_along = mx * vx + my * vy
+        v_perp = mx * vy - my * vx
+    spd = torch.hypot(vx, vy)
+
+    inv_vn = 1.0 / _PROPRIO_SLIP_V_NORM
+    inv_vr = 1.0 / _PROPRIO_SLIP_V_REF
+    stall_a = (1.0 - v_along.clamp(min=0.0) * (1.0 / _PROPRIO_SLIP_STALL_ALONG_REF)).clamp(0.0, 1.0)
+    stall_s = (1.0 - spd * (1.0 / _PROPRIO_SLIP_STALL_SPD_REF)).clamp(0.0, 1.0)
+    rev_vel = (v_along < _PROPRIO_SLIP_REV_THRESH).to(dtype=torch.float32)
+    return torch.stack(
+        (
+            valid,
+            cmd_fwd * valid,
+            cmd_lat * valid,
+            (v_along * inv_vn).clamp(-2.0, 2.0) * valid,
+            (v_perp * inv_vn).clamp(-2.0, 2.0) * valid,
+            (spd * inv_vn).clamp(0.0, 2.0) * valid,
+            (1.0 - v_along * inv_vr).clamp(0.0, 2.0) * valid,
+            (1.0 - spd * inv_vr).clamp(0.0, 1.0) * valid,
+            rev_vel * valid,
+            stall_a * stall_s * valid,
+        ),
+        dim=-1,
+    )
+
+
 class TactiSwarmAgent(nn.Module):
     """Scale-Agnostic Nano Tactical Swarm Agent (deployed policy + JEPA + Belief Ghosts).
 
@@ -2483,6 +2710,7 @@ class TactiSwarmAgent(nn.Module):
         cf_q_vmin: float | None = None,
         cf_q_vmax: float | None = None,
         strip_cf_decoders: bool = False,
+        use_proprio_slip: bool = False,
     ) -> None:
         super().__init__()
         if bool(armed_relative_nav) and (
@@ -2565,6 +2793,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_move_mask = bool(use_move_mask)
         self.num_aim_deltas = int(num_aim_deltas)
         self.use_dir_move_head = bool(use_dir_move_head)
+        self.use_proprio_slip = bool(use_proprio_slip)
         self.use_unit_bearing_enc = bool(use_unit_bearing_enc)
         self.num_stance_acts = int(num_stance_acts)
         self.armed_relative_nav = bool(armed_relative_nav)
@@ -3011,6 +3240,19 @@ class TactiSwarmAgent(nn.Module):
             self.macro_cf_planner = None
             self.macro_cf_decoders = None
 
+        # 15. Lean proprioceptive slip & block residual into actor trunk output (Backlog #2, #1011).
+        # Created strictly last so legacy RNG order is bit-identical when False.
+        # Bias-free throughout so SiLU(0)==0 guarantees exact zero residual on all masked ticks forever.
+        if self.use_proprio_slip:
+            self.proprio_slip_skip: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(PROPRIO_SLIP_DIM, PROPRIO_SLIP_HIDDEN_DIM, bias=False)),
+                nn.SiLU(),
+                nn.Linear(PROPRIO_SLIP_HIDDEN_DIM, d_model, bias=False),
+            )
+            nn.init.zeros_(self.proprio_slip_skip[2].weight)
+        else:
+            self.proprio_slip_skip = None
+
     def __getattr__(self, name: str) -> Any:
         try:
             return super().__getattr__(name)
@@ -3272,6 +3514,11 @@ class TactiSwarmAgent(nn.Module):
             h_spatial_mem=(
                 torch.zeros((batch_size, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM), device=device, dtype=torch.float32)
                 if self.use_spatial_mem
+                else None
+            ),
+            prev_xy=(
+                torch.zeros((batch_size, 2), device=device, dtype=torch.float32)
+                if self.use_proprio_slip
                 else None
             ),
         )
@@ -3574,10 +3821,11 @@ class TactiSwarmAgent(nn.Module):
             if (
                 mods_dict.get("actor_trunk") is r_mods[0]
                 and mods_dict.get("local_geo_skip") is r_mods[1]
-                and mods_dict.get("move_head") is r_mods[2]
-                and mods_dict.get("aim_head") is r_mods[3]
-                and mods_dict.get("stance_head") is r_mods[4]
-                and mods_dict.get("callout_head") is r_mods[5]
+                and mods_dict.get("proprio_slip_skip") is r_mods[2]
+                and mods_dict.get("move_head") is r_mods[3]
+                and mods_dict.get("aim_head") is r_mods[4]
+                and mods_dict.get("stance_head") is r_mods[5]
+                and mods_dict.get("callout_head") is r_mods[6]
             ):
                 ok = True
                 for m in hook_mods:
@@ -3605,6 +3853,7 @@ class TactiSwarmAgent(nn.Module):
                     return act_data
         at = mods_dict.get("actor_trunk")
         lg = mods_dict.get("local_geo_skip")
+        ps = mods_dict.get("proprio_slip_skip")
         mh = mods_dict.get("move_head")
         ah = mods_dict.get("aim_head")
         sh = mods_dict.get("stance_head")
@@ -3619,16 +3868,28 @@ class TactiSwarmAgent(nn.Module):
             if lg_p is None:
                 d["_cpu_actor_plan"] = None
                 return None
+        ps_p = None
+        if d.get("use_proprio_slip", False) and ps is not None:
+            ps_p = self._compile_cpu_seq(ps)
+            if ps_p is None:
+                d["_cpu_actor_plan"] = None
+                return None
         all_params: list[tuple[Any, str, torch.Tensor, int, int]] = []
         all_params.extend(at_p[2])
         if lg_p is not None:
             all_params.extend(lg_p[2])
+        if ps_p is not None:
+            all_params.extend(ps_p[2])
         seq_children: list[tuple[Any, tuple[tuple[str, Any], ...]]] = list(at_p[3])
         if lg_p is not None:
             seq_children.extend(lg_p[3])
+        if ps_p is not None:
+            seq_children.extend(ps_p[3])
         hook_mods: list[Any] = list(at_p[1])
         if lg_p is not None:
             hook_mods.extend(lg_p[1])
+        if ps_p is not None:
+            hook_mods.extend(ps_p[1])
         head_wb: list[tuple[torch.Tensor, torch.Tensor | None] | None] = []
         for hm in (mh, ah, sh, ch):
             if hm is None:
@@ -3649,10 +3910,11 @@ class TactiSwarmAgent(nn.Module):
             all_params.append((hm, "weight", w, w._version, w.data_ptr()))
             if b is not None:
                 all_params.append((hm, "bias", b, b._version, b.data_ptr()))
-        r_mods = (at, lg, mh, ah, sh, ch)
+        r_mods = (at, lg, ps, mh, ah, sh, ch)
         act_data = (
             at_p[0],
             lg_p[0] if lg_p is not None else None,
+            ps_p[0] if ps_p is not None else None,
             head_wb[0],
             head_wb[1],
             head_wb[2],
@@ -4196,6 +4458,7 @@ class TactiSwarmAgent(nn.Module):
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         forecast_summary: torch.Tensor | None = None,
         forecast_residual: torch.Tensor | None = None,
+        prev_xy: torch.Tensor | None = None,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         if (
@@ -4210,10 +4473,12 @@ class TactiSwarmAgent(nn.Module):
             and (nav_obs is None or nav_obs.device.type == "cpu")
             and (self_obs is None or self_obs.device.type == "cpu")
             and (rule_card is None or rule_card.device.type == "cpu")
+            and (prev_act is None or prev_act.device.type == "cpu")
+            and (prev_xy is None or prev_xy.device.type == "cpu")
         ):
             act_plan = self._get_cpu_actor_plan()
             if act_plan is not None:
-                at_ops, lg_ops, mh_wb, ah_wb, sh_wb, ch_wb = act_plan
+                at_ops, lg_ops, ps_ops, mh_wb, ah_wb, sh_wb, ch_wb = act_plan
                 d = self.__dict__
                 use_jepa = d.get("use_jepa", False)
                 use_mm = d.get("use_macro_mingru", False)
@@ -4222,6 +4487,7 @@ class TactiSwarmAgent(nn.Module):
                 use_mr = d.get("use_macro_radio", False)
                 use_hp = d.get("use_horizon_pyramid", False)
                 use_lg = d.get("use_local_geo_skip", False)
+                use_ps = d.get("use_proprio_slip", False)
                 use_slam = d.get("use_slam_obs", False)
                 use_smem = d.get("use_spatial_mem", False)
                 use_vf = d.get("use_voice_film", False)
@@ -4273,6 +4539,24 @@ class TactiSwarmAgent(nn.Module):
                         if nav_in.dtype != torch.float32:
                             nav_in = nav_in.to(torch.float32)
                         feat = feat + self._run_cpu_seq(lg_ops, nav_in)
+                    if use_ps and ps_ops is not None and self_obs is not None and prev_act is not None and prev_xy is not None:
+                        if (
+                            self_obs.ndim == 2
+                            and prev_act.ndim == 2
+                            and prev_xy.ndim == 2
+                            and self_obs.shape[0] == prev_act.shape[0]
+                            and self_obs.shape[0] == prev_xy.shape[0]
+                            and (rule_card is None or (rule_card.ndim == 2 and rule_card.shape[0] in (1, self_obs.shape[0])))
+                        ):
+                            ps_np = _compute_proprio_slip_features_cpu_np(
+                                self_obs, prev_act, ego_move_frame=ego_mf, rule_card=rule_card, prev_xy=prev_xy
+                            )
+                            ps_in = torch.from_numpy(ps_np)
+                        else:
+                            ps_in = compute_proprio_slip_features(
+                                self_obs, prev_act, ego_move_frame=ego_mf, rule_card=rule_card, prev_xy=prev_xy
+                            )
+                        feat = feat + self._run_cpu_seq(ps_ops, ps_in)
                     if use_slam and slam_obs is not None and self_obs is not None:
                         slam_m = self._modules.get("slam_encoder")
                         if slam_m is not None:
@@ -4386,6 +4670,19 @@ class TactiSwarmAgent(nn.Module):
             if nav_in.dtype != feat.dtype:
                 nav_in = nav_in.to(dtype=feat.dtype)
             feat = feat + self.local_geo_skip(nav_in)
+        if (
+            self.use_proprio_slip
+            and self.proprio_slip_skip is not None
+            and self_obs is not None
+            and prev_act is not None
+            and prev_xy is not None
+        ):
+            ps_in = compute_proprio_slip_features(
+                self_obs, prev_act, ego_move_frame=self.ego_move_frame, rule_card=rule_card, prev_xy=prev_xy
+            )
+            if ps_in.dtype != feat.dtype:
+                ps_in = ps_in.to(dtype=feat.dtype)
+            feat = feat + self.proprio_slip_skip(ps_in)
         if self.use_slam_obs and self.slam_encoder is not None and slam_obs is not None and self_obs is not None:
             slam_res = self.slam_encoder(slam_obs, self_obs, env_dims=env_dims)
             if slam_res.dtype != feat.dtype:
@@ -5052,7 +5349,7 @@ class TactiSwarmAgent(nn.Module):
                 spatial_mem=next_h_spatial_mem,
                 prev_act=(
                     st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
-                    if self.use_dir_move_head
+                    if (self.use_dir_move_head or self.use_proprio_slip)
                     else None
                 ),
                 ammo_cqb=ammo_cqb,
@@ -5062,6 +5359,7 @@ class TactiSwarmAgent(nn.Module):
                 env_dims=env_dims,
                 forecast_summary=(fc_out.get("summary") if fc_out is not None else None),
                 forecast_residual=(fc_out.get("actor_residual") if fc_out is not None else None),
+                prev_xy=(st.prev_xy if self.use_proprio_slip else None),
             )
         else:
             move_logits, aim_logits, stance_logits = self.actor_logits(
@@ -5084,13 +5382,14 @@ class TactiSwarmAgent(nn.Module):
                 spatial_mem=next_h_spatial_mem,
                 prev_act=(
                     st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
-                    if self.use_dir_move_head
+                    if (self.use_dir_move_head or self.use_proprio_slip)
                     else None
                 ),
                 ammo_cqb=ammo_cqb,
                 env_dims=env_dims,
                 forecast_summary=(fc_out.get("summary") if fc_out is not None else None),
                 forecast_residual=(fc_out.get("actor_residual") if fc_out is not None else None),
+                prev_xy=(st.prev_xy if self.use_proprio_slip else None),
             )
 
         out: dict[str, Any] = {
@@ -5401,7 +5700,12 @@ class TactiSwarmAgent(nn.Module):
                     _get_aim_bary_table(prev_act.device, prev_act.dtype),
                 )
             sim_move = torch.where(move > 0, move | MOVE_EGO_FLAG, move) if self.ego_move_frame else move
-        updated_state = dataclass_replace(out["state"], prev_act=prev_act)
+        next_prev_xy = (
+            (self_obs[..., :2].float() * float(OBS_POS_SCALE)).detach()
+            if self.use_proprio_slip
+            else out["state"].prev_xy
+        )
+        updated_state = dataclass_replace(out["state"], prev_act=prev_act, prev_xy=next_prev_xy)
         out["state"] = updated_state
         out["hidden"] = updated_state
         out["move_dir"] = move
@@ -5967,6 +6271,7 @@ class TactiSwarmAgent(nn.Module):
             "use_move_mask": self.use_move_mask,
             "num_aim_deltas": self.num_aim_deltas,
             "use_dir_move_head": self.use_dir_move_head,
+            "use_proprio_slip": self.use_proprio_slip,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -6885,6 +7190,7 @@ def upgrade_agent_checkpoint(
         "use_spatial_mem",
         "use_move_mask",
         "use_dir_move_head",
+        "use_proprio_slip",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -7075,6 +7381,7 @@ def upgrade_agent_checkpoint(
         "use_slam_obs",
         "use_spatial_mem",
         "use_dir_move_head",
+        "use_proprio_slip",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -7624,6 +7931,7 @@ def build_agent_from_payload(
         "use_move_mask",
         "num_aim_deltas",
         "use_dir_move_head",
+        "use_proprio_slip",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
@@ -8252,6 +8560,7 @@ class SquadPolicyWrapper:
                 latched_vis_valid=self.state.latched_vis_valid[stream_idx_t] if self.state.latched_vis_valid is not None else None,
                 vis_tick=self.state.vis_tick[stream_idx_t] if self.state.vis_tick is not None else None,
                 h_spatial_mem=self.state.h_spatial_mem[stream_idx_t] if self.state.h_spatial_mem is not None else None,
+                prev_xy=self.state.prev_xy[stream_idx_t] if self.state.prev_xy is not None else None,
             )
         else:
             sub_state = self.state
@@ -8694,6 +9003,8 @@ class SquadPolicyWrapper:
                 self.state.vis_tick[stream_idx_t] = new_st.vis_tick.to(self.state.vis_tick.dtype)
             if self.state.h_spatial_mem is not None and new_st.h_spatial_mem is not None:
                 self.state.h_spatial_mem[stream_idx_t] = new_st.h_spatial_mem.to(self.state.h_spatial_mem.dtype)
+            if self.state.prev_xy is not None and new_st.prev_xy is not None:
+                self.state.prev_xy[stream_idx_t] = new_st.prev_xy.to(self.state.prev_xy.dtype)
         else:
             self.state = AgentState(
                 h_phys=new_st.h_phys.to(self.state.h_phys.dtype),
@@ -8745,6 +9056,11 @@ class SquadPolicyWrapper:
                     new_st.h_spatial_mem.to(self.state.h_spatial_mem.dtype)
                     if (self.state.h_spatial_mem is not None and new_st.h_spatial_mem is not None)
                     else self.state.h_spatial_mem
+                ),
+                prev_xy=(
+                    new_st.prev_xy.to(self.state.prev_xy.dtype)
+                    if (self.state.prev_xy is not None and new_st.prev_xy is not None)
+                    else self.state.prev_xy
                 ),
             )
 

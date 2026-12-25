@@ -205,6 +205,7 @@ from src.model import (
     compute_stance_mask,
     compute_static_cell_feats,
     directional_move_head_param_count,
+    proprio_slip_param_count,
     encode_factored_action,
     load_checkpoint,
     masked_categorical_kl,
@@ -12574,6 +12575,8 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += 32 * (int(cpu_agent.nav_obs_dim) + 1 + int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_dir_move_head", False)):
         expected_params_ref += directional_move_head_param_count(d_model=int(cpu_agent.d_model))
+    if bool(getattr(cpu_agent, "use_proprio_slip", False)):
+        expected_params_ref += proprio_slip_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_unit_bearing_enc", False)):
         expected_params_ref += UNIT_BEARING_DIM * int(cpu_agent.d_model)
     if bool(getattr(cpu_agent, "armed_relative_nav", False)):
@@ -12811,6 +12814,7 @@ def nano_audit(
             "ego_move_frame": bool(getattr(cpu_agent, "ego_move_frame", False)),
             "use_local_geo_skip": bool(getattr(cpu_agent, "use_local_geo_skip", False)),
             "use_dir_move_head": bool(getattr(cpu_agent, "use_dir_move_head", False)),
+            "use_proprio_slip": bool(getattr(cpu_agent, "use_proprio_slip", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),
