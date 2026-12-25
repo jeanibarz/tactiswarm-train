@@ -6703,7 +6703,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--swm-dynamic-afford",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Include approach-only alive agent disks (allies + enemies, self excluded) in SpatialWorldModelHead afford_blocked_8dir targets (default: False; 0 deployed params/latency)",
+        help="Include approach-only alive agent disks (allies + enemies, self excluded) and live breached-door tiles (for afford_blocked_8dir and in_enemy_los; static cache & _site_bfs stay Honest-View) in SpatialWorldModelHead targets (default: False; 0 deployed params/latency)",
     )
     p.add_argument(
         "--phys-lr-floor",
@@ -10065,6 +10065,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["swm_mem_grad_scale_resolved"] = float(swm_mem_grad_scale_f)
         if swm_dynamic_afford_arg:
             save_config["swm_dynamic_afford_resolved"] = True
+            save_config["swm_live_tiles_resolved"] = True
         if map_d4_sym_arg:
             save_config["map_d4_sym_resolved"] = True
         save_config["use_critic_macro_resolved"] = bool(use_critic_macro_active)
@@ -11102,6 +11103,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         pin_static_tiles_np: np.ndarray | None = (
             pin_static_tiles.numpy() if pin_static_tiles is not None else None
+        )
+        need_live_tiles_rollout = bool(use_spatial_wm_active and swm_dynamic_afford_arg)
+        buf_live_tiles_env: torch.Tensor | None = (
+            torch.zeros((t_len, n_envs, MAP_H, MAP_W), dtype=torch.uint8, device=device)
+            if need_live_tiles_rollout
+            else None
+        )
+        pin_live_tiles: torch.Tensor | None = (
+            torch.zeros((n_envs, MAP_H, MAP_W), dtype=torch.uint8, pin_memory=(device.type == "cuda"))
+            if (need_live_tiles_rollout and not use_cuda_sim)
+            else None
+        )
+        pin_live_tiles_np: np.ndarray | None = (
+            pin_live_tiles.numpy() if pin_live_tiles is not None else None
         )
         need_env_dims_rollout = bool(
             use_spatial_wm_active
@@ -15648,6 +15663,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             env.copy_static_tiles_to(cur_static_tiles_env)
                             static_tiles_dirty_rollout = False
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
+                    if (
+                        use_spatial_wm_active
+                        and run_jepa_this_update
+                        and buf_live_tiles_env is not None
+                    ):
+                        env.copy_live_tiles_to(buf_live_tiles_env[t])
                     if has_single_envs:
                         cuda_scr_jobs = _launch_scripted_d2h_gpu(obs)
                     _slice_learner_obs_gpu(
@@ -15729,6 +15750,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             cur_static_tiles_env.copy_(pin_static_tiles, non_blocking=True)
                             static_tiles_dirty_rollout = False
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
+                    if (
+                        use_spatial_wm_active
+                        and run_jepa_this_update
+                        and buf_live_tiles_env is not None
+                        and pin_live_tiles is not None
+                        and pin_live_tiles_np is not None
+                    ):
+                        env.get_batch_map_tiles(pin_live_tiles_np)
+                        buf_live_tiles_env[t].copy_(pin_live_tiles, non_blocking=False)
                     _slice_learner_obs_into_pinned(obs)
                     if need_sem_u and buf_self_cpu is not None:
                         np.copyto(buf_self_cpu[t], pin_self_np)
@@ -18428,6 +18458,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             team_size=team_size,
                             grid_size=spatial_wm_grid_active,
                             include_dynamic_agents=swm_dynamic_afford_arg,
+                            live_tiles_env=buf_live_tiles_env,
                         )
 
                 buf_ground_tgt: torch.Tensor | None = None

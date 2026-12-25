@@ -1061,6 +1061,8 @@ void ts_batch_observe_masked(
 /* Extract render snapshot & tile map for 60 FPS browser viewer */
 void ts_get_render_snapshot(const TSEnv *env, TSRenderSnapshot *snap);
 void ts_get_map_tiles(const TSEnv *env, uint8_t *out_tiles);
+/* Copy live env->tiles (incl. breached doors) for [n_envs, TS_MAP_CELLS]; leaves static cache untouched. */
+void ts_batch_get_map_tiles(const TSEnv *envs, int n_envs, uint8_t *out_tiles);
 void ts_get_stats(const TSEnv *env, TSEpisodeStats *out_stats);
 
 /* Human manual tactical hooks (R=reload, Space=vault, C=crouch toggle, F=weapon swap) */

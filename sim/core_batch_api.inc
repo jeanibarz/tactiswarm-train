@@ -602,6 +602,13 @@ void ts_get_map_tiles(const TSEnv *env, uint8_t *out_tiles) {
     memcpy(out_tiles, env->tiles, TS_MAP_CELLS);
 }
 
+void ts_batch_get_map_tiles(const TSEnv *envs, int n_envs, uint8_t *out_tiles) {
+    if (!envs || n_envs <= 0 || !out_tiles) return;
+    for (int e = 0; e < n_envs; ++e) {
+        memcpy(&out_tiles[(size_t)e * TS_MAP_CELLS], envs[e].tiles, TS_MAP_CELLS);
+    }
+}
+
 void ts_get_stats(const TSEnv *env, TSEpisodeStats *out_stats) {
     if (!env || !out_stats) return;
     *out_stats = env->stats;

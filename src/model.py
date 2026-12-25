@@ -1913,6 +1913,7 @@ def extract_spatial_wm_targets(
     time_chunk: int = 4,
     include_expanded_cell_sf: bool = False,
     include_dynamic_agents: bool = False,
+    live_tiles_env: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """GPU-vectorized target extraction for Phase R2 ``SpatialWorldModelHead`` (zero host sync).
 
@@ -1929,16 +1930,34 @@ def extract_spatial_wm_targets(
       - ``cell_static_feats`` ``(T, B, G*G, 14)`` float32: returned only when
         ``include_expanded_cell_sf=True`` for callers that require the expanded layout.
       - ``afford_blocked_8dir`` ``(T, B, 8)`` float32: exact ``r=0.65m`` swept-disk collision at
-        ``0.25m`` along ``aim + k*45 deg`` against ``static_tiles`` (Honest-View static geometry).
+        ``0.25m`` along ``aim + k*45 deg`` against ``static_tiles_env`` by default (or privileged
+        live ``env->tiles`` when ``live_tiles_env`` is provided, opening breached doors).
         When ``include_dynamic_agents=True``, also ORs in an approach-only ``min_sep = 2*r``
         (``1.30m``) check against other alive agents (allies and enemies) from ``global_state``,
         excluding self via closest alive same-team agent within ``1e-4 m^2`` and requiring
         ``d2_probe < d2_now`` so escape directions stay open on overlaps. Smoke is excluded (LOS
         only); ``global_state`` omits ``vault_ticks`` so rare mid-vault pass-throughs are ignored.
       - ``in_enemy_los`` ``(T, B)`` float32: symmetric unobstructed LOS within ``200.0m`` to any
-        alive enemy (static tiles + active ``TOK_SMOKE``).
+        alive enemy (``static_tiles_env`` or ``live_tiles_env`` when provided + active ``TOK_SMOKE``).
       - ``see_enemy_k`` ``(T, B, 3)`` & ``see_valid_k`` ``(T, B, 3)`` float32 for ``k in (1, 4, 8)``.
+
+    Note: ``live_tiles_env`` is privileged training-only ground-truth tile state (never fed into
+    Honest-View inputs or ``_site_bfs``). ``solid_mask``, ``clear_fov_mask``, and
+    ``cell_static_env`` always use ``static_tiles_env``; when ``live_tiles_env`` is supplied, only
+    ``vis_blk_env`` (``in_enemy_los``) and ``move_blk_env`` (``afford_blocked_8dir``) reflect live
+    tile changes such as breached doors.
     """
+    if live_tiles_env is not None:
+        if live_tiles_env.shape != static_tiles_env.shape:
+            raise ValueError(
+                f"live_tiles_env shape {tuple(live_tiles_env.shape)} must match "
+                f"static_tiles_env shape {tuple(static_tiles_env.shape)}"
+            )
+        if live_tiles_env.device != static_tiles_env.device or live_tiles_env.dtype != static_tiles_env.dtype:
+            raise ValueError(
+                f"live_tiles_env (dtype={live_tiles_env.dtype}, device={live_tiles_env.device}) "
+                f"must match static_tiles_env (dtype={static_tiles_env.dtype}, device={static_tiles_env.device})"
+            )
     t_len, bsz, _ = self_obs.shape
     device = self_obs.device
     g = int(grid_size)
@@ -1954,15 +1973,24 @@ def extract_spatial_wm_targets(
     #    Defer compute_static_cell_feats() until after the chunk loop so its (T, E, C, 14)
     #    allocation and pool temporaries never overlap with the visibility/FOV intermediates.
     perm_solid_env = (static_tiles_env == TILE_WALL) | (static_tiles_env == TILE_THIN_COVER)
-    vis_blk_env = perm_solid_env | (static_tiles_env == TILE_DOOR)
-    move_blk_env = vis_blk_env | (static_tiles_env == TILE_LOW_COVER)
     solid_env_g = (
         perm_solid_env.view(t_len, n_envs, g, cell_tiles_h, g, cell_tiles_w)
         .permute(0, 1, 2, 4, 3, 5)
         .reshape(t_len, n_envs, n_cells, cell_tiles_h * cell_tiles_w)
         .all(dim=-1)
     )  # (T, E, C)
-    del perm_solid_env
+    if live_tiles_env is None:
+        vis_blk_env = perm_solid_env | (static_tiles_env == TILE_DOOR)
+        move_blk_env = vis_blk_env | (static_tiles_env == TILE_LOW_COVER)
+        del perm_solid_env
+    else:
+        del perm_solid_env
+        vis_blk_env = (
+            (live_tiles_env == TILE_WALL)
+            | (live_tiles_env == TILE_THIN_COVER)
+            | (live_tiles_env == TILE_DOOR)
+        )
+        move_blk_env = vis_blk_env | (live_tiles_env == TILE_LOW_COVER)
     solid_mask = solid_env_g[:, env_idx, :]  # (T, B, C), fresh tensor from advanced indexing
 
     # 2. Strictly occluded alive enemies from global_state + TOK_ENEMY_VIS exclusion

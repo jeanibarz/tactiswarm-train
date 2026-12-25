@@ -28,6 +28,12 @@ static_assert(TS_NAV_OBS_DIM == 32, "CUDA TS_NAV_OBS_DIM must be 32");
 static_assert(sizeof(TSCommsEvent) == 24, "CUDA TSCommsEvent must be exactly 24 bytes");
 static_assert(sizeof(TSCommsStats) == 128, "CUDA TSCommsStats must be exactly 128 bytes");
 static_assert(sizeof(TSCommsState) == 7680, "CUDA TSCommsState must be exactly 7680 bytes");
+static_assert(
+    (offsetof(TSEnv, tiles) & 15u) == 0u &&
+    (sizeof(TSEnv) & 15u) == 0u &&
+    (TS_MAP_CELLS & 15u) == 0u,
+    "CUDA live-tile uint4 copy requires 16-byte alignment"
+);
 static_assert(sizeof(TSEnv) == 55424, "CUDA TSEnv must be exactly 55424 bytes");
 static_assert(sizeof(TSEnv) % 64 == 0, "CUDA TSEnv must be 64-byte aligned");
 static_assert(offsetof(TSEnv, spec) == 0, "TSEnv::spec must be at offset 0 for zero-D2H spec sync");
@@ -2519,6 +2525,20 @@ int ts_cuda_batch_compute_multimodal_obs(
     return 0;
 }
 
+__global__ void k_batch_copy_live_tiles(
+    const TSEnv *envs,
+    int n_envs,
+    uint8_t *out_tiles
+) {
+    const int e = blockIdx.x;
+    if (e >= n_envs) return;
+    const uint4 *src = reinterpret_cast<const uint4 *>(envs[e].tiles);
+    uint4 *dst = reinterpret_cast<uint4 *>(&out_tiles[(size_t)e * TS_MAP_CELLS]);
+    for (int k = threadIdx.x; k < (TS_MAP_CELLS / 16); k += blockDim.x) {
+        dst[k] = src[k];
+    }
+}
+
 int ts_cuda_copy_static_tiles_device(
     TSCudaBatch *b,
     uint8_t *d_out_tiles,
@@ -2548,6 +2568,24 @@ int ts_cuda_copy_static_tiles_device(
         ) != cudaSuccess) {
         return -2;
     }
+    return 0;
+}
+
+int ts_cuda_copy_live_tiles_device(
+    TSCudaBatch *b,
+    uint8_t *d_out_tiles,
+    void *cuda_stream
+) {
+    if (!b || !d_out_tiles) return -1;
+    if ((reinterpret_cast<uintptr_t>(d_out_tiles) & 15u) != 0u) return -1;
+    if (b->n_envs <= 0) return 0;
+    ScopedCudaDevice dev_guard(b->device_id);
+    if (!dev_guard.ok()) return -2;
+    cudaStream_t stream = to_stream(cuda_stream);
+    k_batch_copy_live_tiles<<<b->n_envs, 128, 0, stream>>>(
+        b->d_envs, b->n_envs, d_out_tiles
+    );
+    if (cudaGetLastError() != cudaSuccess) return -3;
     return 0;
 }
 

@@ -369,6 +369,13 @@ def load_cuda_lib() -> ctypes.CDLL:
     ]
     lib.ts_cuda_copy_static_tiles_device.restype = ctypes.c_int
 
+    lib.ts_cuda_copy_live_tiles_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_cuda_copy_live_tiles_device.restype = ctypes.c_int
+
     # Spatial R4: Honest-View Geometric SLAM Ledger & 16-Region Nav Cache BFS
     lib.ts_cuda_batch_update_slam_ledger.argtypes = [
         ctypes.c_void_p,
@@ -1298,6 +1305,37 @@ class TactiSwarmCudaVecEnv:
         if refresh:
             self._cache_initialized_static = True
             self._any_static_tiles_dirty = False
+        return out
+
+    def copy_live_tiles_to(self, out: torch.Tensor) -> torch.Tensor:
+        """Async zero-sync D2D copy of live ``[n_envs, MAP_H, MAP_W]`` uint8 tiles into ``out``.
+
+        Reads live ``env->tiles`` (including breached doors) without touching or dirtying
+        pre-breach ``d_static_tiles`` or ``d_site_bfs`` so Honest-View ``nav_obs`` stays isolated.
+        """
+        batch = self._ensure_open()
+        if (
+            out.shape != (self.n_envs, MAP_H, MAP_W)
+            or out.dtype != torch.uint8
+            or not out.is_cuda
+            or not out.is_contiguous()
+            or out.device != self.device
+        ):
+            raise ValueError(
+                f"out must be contiguous uint8 CUDA tensor on {self.device} with shape "
+                f"({self.n_envs}, {MAP_H}, {MAP_W}), got shape={tuple(out.shape)} "
+                f"dtype={out.dtype} device={out.device} contiguous={out.is_contiguous()}"
+            )
+        if (int(out.data_ptr()) & 15) != 0:
+            raise ValueError(
+                f"out data pointer must be 16-byte aligned for uint4 copy, got 0x{int(out.data_ptr()):x}"
+            )
+        rc = self._lib.ts_cuda_copy_live_tiles_device(
+            batch,
+            ctypes.c_void_p(int(out.data_ptr())),
+            self._stream_ptr(),
+        )
+        _check_rc(rc, "ts_cuda_copy_live_tiles_device")
         return out
 
     def get_env_state(self, env_idx: int = 0, out: np.ndarray | None = None) -> np.ndarray:

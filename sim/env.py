@@ -595,6 +595,13 @@ def load_lib() -> ctypes.CDLL:
     lib.ts_get_map_tiles.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
     lib.ts_get_map_tiles.restype = None
 
+    lib.ts_batch_get_map_tiles.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.ts_batch_get_map_tiles.restype = None
+
     lib.ts_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(TSEpisodeStats)]
     lib.ts_get_stats.restype = None
 
@@ -2241,6 +2248,27 @@ class TactiSwarmVecEnv:
         tiles = np.empty((MAP_H, MAP_W), dtype=np.uint8)
         self._lib.ts_get_map_tiles(self._env_ptr(env_idx), _u8_ptr(tiles))
         return tiles
+
+    def get_batch_map_tiles(self, out: np.ndarray | None = None) -> np.ndarray:
+        """Copy live ``(n_envs, MAP_H, MAP_W)`` uint8 tile maps (including breached doors).
+
+        Read-only snapshot of live ``env->tiles``; leaves pre-breach ``self._static_tiles``
+        and ``self._site_bfs`` untouched so Honest-View ``nav_obs`` remains isolated.
+        """
+        base = self._ensure_open()
+        if out is None:
+            out = np.empty((self.n_envs, MAP_H, MAP_W), dtype=np.uint8)
+        elif (
+            out.shape != (self.n_envs, MAP_H, MAP_W)
+            or out.dtype != np.uint8
+            or not out.flags.c_contiguous
+        ):
+            raise ValueError(
+                f"out must be C-contiguous uint8 ndarray with shape ({self.n_envs}, {MAP_H}, {MAP_W}), "
+                f"got shape={out.shape} dtype={out.dtype} c_contiguous={out.flags.c_contiguous}"
+            )
+        self._lib.ts_batch_get_map_tiles(ctypes.c_void_p(base), self.n_envs, _u8_ptr(out))
+        return out
 
     def get_logical_map_tiles(self, env_idx: int = 0) -> np.ndarray:
         """Return active logical ``(map_h, map_w)`` uint8 tile map cropped from ``(MAP_H, MAP_W)``."""
