@@ -1900,82 +1900,77 @@ class HorizonPyramidBottleneck(nn.Module):
             return True
         if self._forward_hooks or self._forward_pre_hooks:
             return True
-        enc = self.encoder
-        if enc._forward_hooks or enc._forward_pre_hooks:
+        mods = self._modules
+        enc = mods.get("encoder")
+        if enc is None or enc._forward_hooks or enc._forward_pre_hooks or type(enc) is not nn.Sequential:
             return True
-        if type(enc) is not nn.Sequential:
-            return True
-        for m in enc:
-            if m._forward_hooks or m._forward_pre_hooks:
+        for m in enc._modules.values():
+            if m is not None and (m._forward_hooks or m._forward_pre_hooks):
                 return True
-        for m in (
-            self.site_maj_5s_head,
-            self.enemy_intent_head,
-            self.tte_contact_head,
-            self.terminal_win_head,
-            self.to_actor,
+        for name in (
+            "site_maj_5s_head",
+            "enemy_intent_head",
+            "tte_contact_head",
+            "terminal_win_head",
+            "to_actor",
         ):
-            if m._forward_hooks or m._forward_pre_hooks:
+            m = mods.get(name)
+            if m is not None and (m._forward_hooks or m._forward_pre_hooks):
                 return True
         return False
 
     def _get_c99_packed(self) -> tuple[Any, ...] | None:
         """Pack and cache CPU fp32 ctypes pointers for all 15 bottleneck weight/bias tensors."""
-        enc = self.encoder
-        cached = self._c99_cache
+        mods = self._modules
+        enc = mods.get("encoder")
+        if enc is None:
+            self._c99_cache = None
+            return None
+        cached = self.__dict__.get("_c99_cache")
         if cached is not None:
             try:
+                (
+                    r_enc, r_e0, r_e1, r_e2, r_e3, r_e4,
+                    r_sm, r_ei, r_tc, r_tw, r_ta,
+                    p_e0w, p_e0b, p_e2w, p_e2b, p_lnw, p_lnb,
+                    p_smw, p_smb, p_eiw, p_eib, p_tcw, p_tcb,
+                    p_tww, p_twb, p_taw,
+                    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14,
+                    d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14,
+                ) = cached[0]
+                em = enc._modules
                 if (
-                    type(enc) is nn.Sequential
-                    and len(enc) == 5
-                    and type(enc[0]) is nn.Linear
-                    and type(enc[1]) is nn.SiLU
-                    and type(enc[2]) is nn.Linear
-                    and type(enc[3]) is nn.LayerNorm
-                    and type(enc[4]) is nn.SiLU
-                    and type(self.site_maj_5s_head) is nn.Linear
-                    and type(self.enemy_intent_head) is nn.Linear
-                    and type(self.tte_contact_head) is nn.Linear
-                    and type(self.terminal_win_head) is nn.Linear
-                    and type(self.to_actor) is nn.Linear
-                    and self.to_actor.bias is None
+                    enc is r_enc
+                    and len(em) == 5
+                    and em.get("0") is r_e0
+                    and em.get("1") is r_e1
+                    and em.get("2") is r_e2
+                    and em.get("3") is r_e3
+                    and em.get("4") is r_e4
+                    and mods.get("site_maj_5s_head") is r_sm
+                    and mods.get("enemy_intent_head") is r_ei
+                    and mods.get("tte_contact_head") is r_tc
+                    and mods.get("terminal_win_head") is r_tw
+                    and mods.get("to_actor") is r_ta
+                    and r_e0._parameters.get("weight") is p_e0w and p_e0w._version == v0 and p_e0w.data_ptr() == d0
+                    and r_e0._parameters.get("bias") is p_e0b and p_e0b._version == v1 and p_e0b.data_ptr() == d1
+                    and r_e2._parameters.get("weight") is p_e2w and p_e2w._version == v2 and p_e2w.data_ptr() == d2
+                    and r_e2._parameters.get("bias") is p_e2b and p_e2b._version == v3 and p_e2b.data_ptr() == d3
+                    and r_e3._parameters.get("weight") is p_lnw and p_lnw._version == v4 and p_lnw.data_ptr() == d4
+                    and r_e3._parameters.get("bias") is p_lnb and p_lnb._version == v5 and p_lnb.data_ptr() == d5
+                    and r_sm._parameters.get("weight") is p_smw and p_smw._version == v6 and p_smw.data_ptr() == d6
+                    and r_sm._parameters.get("bias") is p_smb and p_smb._version == v7 and p_smb.data_ptr() == d7
+                    and r_ei._parameters.get("weight") is p_eiw and p_eiw._version == v8 and p_eiw.data_ptr() == d8
+                    and r_ei._parameters.get("bias") is p_eib and p_eib._version == v9 and p_eib.data_ptr() == d9
+                    and r_tc._parameters.get("weight") is p_tcw and p_tcw._version == v10 and p_tcw.data_ptr() == d10
+                    and r_tc._parameters.get("bias") is p_tcb and p_tcb._version == v11 and p_tcb.data_ptr() == d11
+                    and r_tw._parameters.get("weight") is p_tww and p_tww._version == v12 and p_tww.data_ptr() == d12
+                    and r_tw._parameters.get("bias") is p_twb and p_twb._version == v13 and p_twb.data_ptr() == d13
+                    and r_ta._parameters.get("weight") is p_taw and p_taw._version == v14 and p_taw.data_ptr() == d14
+                    and r_ta._parameters.get("bias") is None
                 ):
-                    e0_w, e0_b = enc[0].weight, enc[0].bias
-                    e2_w, e2_b = enc[2].weight, enc[2].bias
-                    ln_w, ln_b = enc[3].weight, enc[3].bias
-                    sm_w, sm_b = self.site_maj_5s_head.weight, self.site_maj_5s_head.bias
-                    ei_w, ei_b = self.enemy_intent_head.weight, self.enemy_intent_head.bias
-                    tc_w, tc_b = self.tte_contact_head.weight, self.tte_contact_head.bias
-                    tw_w, tw_b = self.terminal_win_head.weight, self.terminal_win_head.bias
-                    ta_w = self.to_actor.weight
-                    if (
-                        e0_b is not None
-                        and e2_b is not None
-                        and ln_w is not None
-                        and ln_b is not None
-                        and sm_b is not None
-                        and ei_b is not None
-                        and tc_b is not None
-                        and tw_b is not None
-                        and cached[0]
-                        == (
-                            id(self),
-                            id(enc),
-                            id(enc[0]), id(enc[1]), id(enc[2]), id(enc[3]), id(enc[4]),
-                            id(self.site_maj_5s_head), id(self.enemy_intent_head),
-                            id(self.tte_contact_head), id(self.terminal_win_head), id(self.to_actor),
-                            e0_w.data_ptr(), e0_w._version, e0_b.data_ptr(), e0_b._version,
-                            e2_w.data_ptr(), e2_w._version, e2_b.data_ptr(), e2_b._version,
-                            ln_w.data_ptr(), ln_w._version, ln_b.data_ptr(), ln_b._version,
-                            sm_w.data_ptr(), sm_w._version, sm_b.data_ptr(), sm_b._version,
-                            ei_w.data_ptr(), ei_w._version, ei_b.data_ptr(), ei_b._version,
-                            tc_w.data_ptr(), tc_w._version, tc_b.data_ptr(), tc_b._version,
-                            tw_w.data_ptr(), tw_w._version, tw_b.data_ptr(), tw_b._version,
-                            ta_w.data_ptr(), ta_w._version,
-                        )
-                    ):
-                        return cached[1]
-            except (AttributeError, IndexError, TypeError):
+                    return cached[1]
+            except (AttributeError, IndexError, TypeError, ValueError):
                 self._c99_cache = None
                 return None
 
@@ -2059,22 +2054,19 @@ class HorizonPyramidBottleneck(nn.Module):
             return None
 
         key = (
-            id(self),
-            id(enc),
-            id(enc[0]), id(enc[1]), id(enc[2]), id(enc[3]), id(enc[4]),
-            id(self.site_maj_5s_head), id(self.enemy_intent_head),
-            id(self.tte_contact_head), id(self.terminal_win_head), id(self.to_actor),
-            e0_w.data_ptr(), e0_w._version, e0_b.data_ptr(), e0_b._version,
-            e2_w.data_ptr(), e2_w._version, e2_b.data_ptr(), e2_b._version,
-            ln_w.data_ptr(), ln_w._version, ln_b.data_ptr(), ln_b._version,
-            sm_w.data_ptr(), sm_w._version, sm_b.data_ptr(), sm_b._version,
-            ei_w.data_ptr(), ei_w._version, ei_b.data_ptr(), ei_b._version,
-            tc_w.data_ptr(), tc_w._version, tc_b.data_ptr(), tc_b._version,
-            tw_w.data_ptr(), tw_w._version, tw_b.data_ptr(), tw_b._version,
-            ta_w.data_ptr(), ta_w._version,
+            enc, enc[0], enc[1], enc[2], enc[3], enc[4],
+            self.site_maj_5s_head, self.enemy_intent_head,
+            self.tte_contact_head, self.terminal_win_head, self.to_actor,
+            e0_w, e0_b, e2_w, e2_b, ln_w, ln_b,
+            sm_w, sm_b, ei_w, ei_b, tc_w, tc_b,
+            tw_w, tw_b, ta_w,
+            e0_w._version, e0_b._version, e2_w._version, e2_b._version, ln_w._version, ln_b._version,
+            sm_w._version, sm_b._version, ei_w._version, ei_b._version, tc_w._version, tc_b._version,
+            tw_w._version, tw_b._version, ta_w._version,
+            e0_w.data_ptr(), e0_b.data_ptr(), e2_w.data_ptr(), e2_b.data_ptr(), ln_w.data_ptr(), ln_b.data_ptr(),
+            sm_w.data_ptr(), sm_b.data_ptr(), ei_w.data_ptr(), ei_b.data_ptr(), tc_w.data_ptr(), tc_b.data_ptr(),
+            tw_w.data_ptr(), tw_b.data_ptr(), ta_w.data_ptr(),
         )
-        if cached is not None and cached[0] == key:
-            return cached[1]
 
         if (
             tuple(e0_w.shape) != (self.hidden_dim, self.in_dim)

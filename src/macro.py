@@ -174,6 +174,69 @@ class BoundedMacroMinGRUCell(nn.Module):
             g = -torch.expm1(rho * torch.log1p(-g.clamp(min=0.0, max=1.0 - 1e-7)))
         return g
 
+    def __getstate__(self) -> dict[str, Any]:
+        st = self.__dict__.copy()
+        st["_cpu_fast"] = None
+        return st
+
+    def _get_cpu_fast(self) -> tuple[Any, ...] | None:
+        d = self.__dict__
+        if d.get("training", True):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods = self._modules
+        proj = mods.get("proj")
+        norm = mods.get("norm")
+        bgb = self._buffers.get("base_gate_bias")
+        cached = d.get("_cpu_fast")
+        if cached is not None:
+            r_proj, r_norm, r_bgb, r_params, data = cached
+            if (
+                proj is r_proj
+                and norm is r_norm
+                and bgb is r_bgb
+                and not r_proj._forward_hooks
+                and not r_proj._forward_pre_hooks
+                and not r_norm._forward_hooks
+                and not r_norm._forward_pre_hooks
+            ):
+                ok = True
+                for owner, attr, t, ver, ptr in r_params:
+                    cur = owner._buffers.get(attr) if attr == "base_gate_bias" else owner._parameters.get(attr)
+                    if cur is not t or t._version != ver or t.data_ptr() != ptr:
+                        ok = False
+                        break
+                if ok:
+                    return data
+        if (
+            bgb is None
+            or type(proj) is not nn.Linear
+            or type(norm) is not nn.LayerNorm
+            or proj._forward_hooks or proj._forward_pre_hooks
+            or norm._forward_hooks or norm._forward_pre_hooks
+        ):
+            d["_cpu_fast"] = None
+            return None
+        entries = (
+            (proj, "weight", proj.weight),
+            (proj, "bias", proj.bias),
+            (norm, "weight", norm.weight),
+            (norm, "bias", norm.bias),
+            (self, "base_gate_bias", bgb),
+        )
+        r_params = []
+        for owner, attr, t in entries:
+            if t is not None:
+                if t.device.type != "cpu" or t.dtype != torch.float32:
+                    d["_cpu_fast"] = None
+                    return None
+                r_params.append((owner, attr, t, t._version, t.data_ptr()))
+        data = (proj.weight, proj.bias, norm.normalized_shape, norm.weight, norm.bias, norm.eps, bgb, float(d["bound"]))
+        d["_cpu_fast"] = (proj, norm, bgb, tuple(r_params), data)
+        return data
+
     def step(
         self,
         x: torch.Tensor,
@@ -183,6 +246,24 @@ class BoundedMacroMinGRUCell(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Single-tick recurrence returning ``(z_macro, next_h_macro)`` with fp32 recurrent state."""
         in_dtype = x.dtype
+        rho = self.__dict__["clock_ratio"] if clock_ratio is None else float(clock_ratio)
+        if (
+            rho == 1.0
+            and not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and in_dtype == torch.float32
+            and h_prev.dtype == torch.float32
+            and x.device.type == "cpu"
+            and h_prev.device.type == "cpu"
+        ):
+            fast = self._get_cpu_fast()
+            if fast is not None:
+                pw, pb, n_sh, nw, nb, n_eps, bgb, b = fast
+                u_gate, cand = torch._C._nn.linear(x, pw, pb).chunk(2, dim=-1)
+                g = torch.sigmoid(bgb + b * torch.tanh(u_gate / b))
+                h = (1.0 - g) * h_prev + g * cand
+                return torch.layer_norm(h, n_sh, nw, nb, n_eps), h
         u_gate, cand = self.proj(x).chunk(2, dim=-1)
         g = self._bounded_gate(u_gate, clock_ratio=clock_ratio)
         # Keep recurrent state strictly fp32 so slow 160t/400t channels (g~0.0017) never underflow bf16 ULP
@@ -2401,11 +2482,11 @@ class SpatialGridMemory(nn.Module):
         nn_mod = torch.nn.modules.module
         if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
             return True
-        rn = self.read_net
-        if rn._forward_hooks or rn._forward_pre_hooks or type(rn) is not nn.Sequential:
+        rn = self._modules.get("read_net")
+        if rn is None or rn._forward_hooks or rn._forward_pre_hooks or type(rn) is not nn.Sequential:
             return True
-        for m in rn:
-            if m._forward_hooks or m._forward_pre_hooks:
+        for m in rn._modules.values():
+            if m is not None and (m._forward_hooks or m._forward_pre_hooks):
                 return True
         return False
 
@@ -2413,60 +2494,50 @@ class SpatialGridMemory(nn.Module):
         nn_mod = torch.nn.modules.module
         if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
             return True
-        wn = self.write_net
-        if wn._forward_hooks or wn._forward_pre_hooks or type(wn) is not nn.Sequential:
+        wn = self._modules.get("write_net")
+        if wn is None or wn._forward_hooks or wn._forward_pre_hooks or type(wn) is not nn.Sequential:
             return True
-        for m in wn:
-            if m._forward_hooks or m._forward_pre_hooks:
+        for m in wn._modules.values():
+            if m is not None and (m._forward_hooks or m._forward_pre_hooks):
                 return True
         return False
 
     def _get_c99_read_packed(self) -> tuple[Any, ...] | None:
         """Pack and cache CPU fp32 ctypes pointers for ``read_actor`` fused C99 call."""
-        rn = self.read_net
-        cached = self._c99_read_cache
+        d = self.__dict__
+        rn = self._modules.get("read_net")
+        if rn is None:
+            d["_c99_read_cache"] = None
+            return None
+        cached = d.get("_c99_read_cache")
         if cached is not None:
             try:
+                (
+                    r_rn, r_0, r_1, r_2, r_3,
+                    p_w0, p_b0, p_lnw, p_lnb, p_w1,
+                    v0, v1, v2, v3, v4,
+                    d0, d1, d2, d3, d4,
+                    r_fwd, r_lat,
+                ) = cached[0]
+                rm = rn._modules
                 if (
-                    type(rn) is nn.Sequential
-                    and len(rn) == 4
-                    and type(rn[0]) is nn.Linear
-                    and type(rn[1]) is nn.LayerNorm
-                    and type(rn[2]) is nn.SiLU
-                    and type(rn[3]) is nn.Linear
-                    and rn[3].bias is None
+                    rn is r_rn
+                    and len(rm) == 4
+                    and rm.get("0") is r_0
+                    and rm.get("1") is r_1
+                    and rm.get("2") is r_2
+                    and rm.get("3") is r_3
+                    and d.get("_fwd_flat_np") is r_fwd
+                    and d.get("_lat_flat_np") is r_lat
+                    and r_0._parameters.get("weight") is p_w0 and p_w0._version == v0 and p_w0.data_ptr() == d0
+                    and r_0._parameters.get("bias") is p_b0 and (p_b0 is None or (p_b0._version == v1 and p_b0.data_ptr() == d1))
+                    and r_1._parameters.get("weight") is p_lnw and (p_lnw is None or (p_lnw._version == v2 and p_lnw.data_ptr() == d2))
+                    and r_1._parameters.get("bias") is p_lnb and (p_lnb is None or (p_lnb._version == v3 and p_lnb.data_ptr() == d3))
+                    and r_3._parameters.get("weight") is p_w1 and p_w1._version == v4 and p_w1.data_ptr() == d4
                 ):
-                    l0_w = rn[0].weight
-                    l0_b = rn[0].bias
-                    ln_w = rn[1].weight
-                    ln_b = rn[1].bias
-                    l1_w = rn[3].weight
-                    if (
-                        cached[0]
-                        == (
-                            id(self),
-                            id(rn),
-                            id(rn[0]),
-                            id(rn[1]),
-                            id(rn[2]),
-                            id(rn[3]),
-                            l0_w.data_ptr(),
-                            l0_w._version,
-                            l0_b.data_ptr() if l0_b is not None else 0,
-                            l0_b._version if l0_b is not None else -1,
-                            ln_w.data_ptr() if ln_w is not None else 0,
-                            ln_w._version if ln_w is not None else -1,
-                            ln_b.data_ptr() if ln_b is not None else 0,
-                            ln_b._version if ln_b is not None else -1,
-                            l1_w.data_ptr(),
-                            l1_w._version,
-                            id(self._fwd_flat_np),
-                            id(self._lat_flat_np),
-                        )
-                    ):
-                        return cached[1]
-            except (AttributeError, IndexError, TypeError):
-                self._c99_read_cache = None
+                    return cached[1]
+            except (AttributeError, IndexError, TypeError, ValueError):
+                d["_c99_read_cache"] = None
                 return None
         if (
             type(rn) is not nn.Sequential
@@ -2523,27 +2594,12 @@ class SpatialGridMemory(nn.Module):
             return None
 
         key = (
-            id(self),
-            id(rn),
-            id(rn[0]),
-            id(rn[1]),
-            id(rn[2]),
-            id(rn[3]),
-            l0.weight.data_ptr(),
-            l0.weight._version,
-            l0.bias.data_ptr(),
-            l0.bias._version,
-            ln.weight.data_ptr(),
-            ln.weight._version,
-            ln.bias.data_ptr(),
-            ln.bias._version,
-            l1.weight.data_ptr(),
-            l1.weight._version,
-            id(fwd_np),
-            id(lat_np),
+            rn, rn[0], rn[1], rn[2], rn[3],
+            l0.weight, l0.bias, ln.weight, ln.bias, l1.weight,
+            l0.weight._version, l0.bias._version, ln.weight._version, ln.bias._version, l1.weight._version,
+            l0.weight.data_ptr(), l0.bias.data_ptr(), ln.weight.data_ptr(), ln.bias.data_ptr(), l1.weight.data_ptr(),
+            fwd_np, lat_np,
         )
-        if cached is not None and cached[0] == key:
-            return cached[1]
 
         w0_np = l0.weight.detach().numpy()
         b0_np = l0.bias.detach().numpy()
@@ -2568,47 +2624,40 @@ class SpatialGridMemory(nn.Module):
 
     def _get_c99_write_packed(self) -> tuple[Any, ...] | None:
         """Pack and cache CPU fp32 ctypes pointers for ``step_write_fast_cpu`` fused C99 call."""
-        wn = self.write_net
-        dl = self.decay_logit
-        cached = self._c99_write_cache
+        d = self.__dict__
+        wn = self._modules.get("write_net")
+        dl = self._parameters.get("decay_logit")
+        if wn is None or dl is None:
+            d["_c99_write_cache"] = None
+            return None
+        cached = d.get("_c99_write_cache")
         if cached is not None:
             try:
+                (
+                    r_wn, r_0, r_1, r_2, r_3,
+                    p_w0, p_b0, p_lnw, p_lnb, p_w1, p_b1, p_dl,
+                    v0, v1, v2, v3, v4, v5, v6,
+                    d0, d1, d2, d3, d4, d5, d6,
+                ) = cached[0]
+                wm = wn._modules
                 if (
-                    type(wn) is nn.Sequential
-                    and len(wn) == 4
-                    and type(wn[0]) is nn.Linear
-                    and type(wn[1]) is nn.LayerNorm
-                    and type(wn[2]) is nn.SiLU
-                    and type(wn[3]) is nn.Linear
+                    wn is r_wn
+                    and len(wm) == 4
+                    and wm.get("0") is r_0
+                    and wm.get("1") is r_1
+                    and wm.get("2") is r_2
+                    and wm.get("3") is r_3
+                    and dl is p_dl and p_dl._version == v6 and p_dl.data_ptr() == d6
+                    and r_0._parameters.get("weight") is p_w0 and p_w0._version == v0 and p_w0.data_ptr() == d0
+                    and r_0._parameters.get("bias") is p_b0 and p_b0._version == v1 and p_b0.data_ptr() == d1
+                    and r_1._parameters.get("weight") is p_lnw and p_lnw._version == v2 and p_lnw.data_ptr() == d2
+                    and r_1._parameters.get("bias") is p_lnb and p_lnb._version == v3 and p_lnb.data_ptr() == d3
+                    and r_3._parameters.get("weight") is p_w1 and p_w1._version == v4 and p_w1.data_ptr() == d4
+                    and r_3._parameters.get("bias") is p_b1 and p_b1._version == v5 and p_b1.data_ptr() == d5
                 ):
-                    l0_w, l0_b = wn[0].weight, wn[0].bias
-                    ln_w, ln_b = wn[1].weight, wn[1].bias
-                    l1_w, l1_b = wn[3].weight, wn[3].bias
-                    if (
-                        l0_b is not None
-                        and ln_w is not None
-                        and ln_b is not None
-                        and l1_b is not None
-                        and cached[0]
-                        == (
-                            id(self),
-                            id(wn),
-                            id(wn[0]),
-                            id(wn[1]),
-                            id(wn[2]),
-                            id(wn[3]),
-                            l0_w.data_ptr(), l0_w._version,
-                            l0_b.data_ptr(), l0_b._version,
-                            ln_w.data_ptr(), ln_w._version,
-                            ln_b.data_ptr(), ln_b._version,
-                            l1_w.data_ptr(), l1_w._version,
-                            l1_b.data_ptr(), l1_b._version,
-                            dl.data_ptr(), dl._version,
-                        )
-                    ):
-                        return cached[1]
-            except (AttributeError, IndexError, TypeError):
-                self._c99_write_cache = None
+                    return cached[1]
+            except (AttributeError, IndexError, TypeError, ValueError):
+                d["_c99_write_cache"] = None
                 return None
 
         if (
@@ -2652,22 +2701,13 @@ class SpatialGridMemory(nn.Module):
             self._c99_write_cache = None
             return None
         key = (
-            id(self),
-            id(wn),
-            id(wn[0]),
-            id(wn[1]),
-            id(wn[2]),
-            id(wn[3]),
-            l0.weight.data_ptr(), l0.weight._version,
-            l0.bias.data_ptr(), l0.bias._version,
-            ln.weight.data_ptr(), ln.weight._version,
-            ln.bias.data_ptr(), ln.bias._version,
-            l1.weight.data_ptr(), l1.weight._version,
-            l1.bias.data_ptr(), l1.bias._version,
-            dl.data_ptr(), dl._version,
+            wn, wn[0], wn[1], wn[2], wn[3],
+            l0.weight, l0.bias, ln.weight, ln.bias, l1.weight, l1.bias, dl,
+            l0.weight._version, l0.bias._version, ln.weight._version, ln.bias._version,
+            l1.weight._version, l1.bias._version, dl._version,
+            l0.weight.data_ptr(), l0.bias.data_ptr(), ln.weight.data_ptr(), ln.bias.data_ptr(),
+            l1.weight.data_ptr(), l1.bias.data_ptr(), dl.data_ptr(),
         )
-        if cached is not None and cached[0] == key:
-            return cached[1]
         w0_np = l0.weight.detach().numpy()
         b0_np = l0.bias.detach().numpy()
         ln_w_np = ln.weight.detach().numpy()

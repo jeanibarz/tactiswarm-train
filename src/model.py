@@ -607,6 +607,20 @@ def _resolve_callout_mask(
         sil = torch.ones((*lead, 1), dtype=torch.bool, device=callout_logits.device)
         return torch.cat([sil, m[..., 1:]], dim=-1)
     if self_obs is not None and int(self_obs.shape[-1]) > 66:
+        if (
+            self_obs.device.type == "cpu"
+            and callout_logits.device.type == "cpu"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self_obs.ndim == 2
+            and len(lead) == 1
+            and lead[0] == self_obs.shape[0]
+        ):
+            out = torch.empty((*lead, n_c), dtype=torch.bool)
+            out[:, 0] = True
+            if n_c > 1:
+                out[:, 1:] = (self_obs[:, 66] > 0.5).unsqueeze(-1)
+            return out
         comms_on = (self_obs[..., 66] > 0.5).to(device=callout_logits.device)
         if comms_on.shape != lead:
             comms_on = comms_on.reshape(lead)
@@ -614,6 +628,14 @@ def _resolve_callout_mask(
         rest = comms_on.unsqueeze(-1).expand(*lead, max(n_c - 1, 0))
         return torch.cat([sil, rest], dim=-1)
     return default_silent_callout_mask(lead, num_callout_acts=n_c, device=callout_logits.device)
+
+
+def _apply_resolved_callout_mask(
+    callout_logits: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Apply an already-resolved boolean callout validity mask with NaN-safe finite fill."""
+    return callout_logits.masked_fill(~mask, CALLOUT_MASK_FILL)
 
 
 def apply_callout_mask(
@@ -3251,6 +3273,37 @@ class TactiSwarmAgent(nn.Module):
         """Add zero-init call-kind embedding strictly to received-call tokens (slot 5, f11==0.5)."""
         if self.call_kind_emb is None:
             return ent
+        nn_mod = torch.nn.modules.module
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and ent.device.type == "cpu"
+            and tokens.device.type == "cpu"
+            and tokens.dtype == torch.float32
+            and token_mask.device.type == "cpu"
+            and not nn_mod._global_forward_hooks
+            and not nn_mod._global_forward_pre_hooks
+            and not self.call_kind_emb._forward_hooks
+            and not self.call_kind_emb._forward_pre_hooks
+        ):
+            tok_np = tokens.detach().numpy()
+            tm_np = token_mask.detach().numpy()
+            is_call_np = (
+                (tm_np > 0)
+                & (tok_np[..., 5] > 0.5)
+                & (tok_np[..., 11] > 0.25)
+                & (tok_np[..., 11] < 0.75)
+            )
+            if not is_call_np.any():
+                return ent
+            scale = float(max(1, self.num_callout_acts - 1))
+            kind_np = np.clip(np.rint(tok_np[..., 12][is_call_np] * scale), 0.0, scale).astype(np.int64)
+            emb_w = self.call_kind_emb.weight
+            emb_sel = torch.embedding(emb_w, torch.from_numpy(kind_np)).to(dtype=ent.dtype)
+            out = ent.clone()
+            out[torch.from_numpy(is_call_np)] += emb_sel
+            return out
         is_call = (
             token_mask.bool()
             & (tokens[..., 5] > 0.5)
@@ -3266,6 +3319,311 @@ class TactiSwarmAgent(nn.Module):
         )
         emb = self.call_kind_emb(kind_idx).to(dtype=ent.dtype)
         return ent + emb * is_call.unsqueeze(-1).to(dtype=ent.dtype)
+
+    @staticmethod
+    def _compile_cpu_seq(
+        mod: nn.Module | None,
+    ) -> tuple[
+        tuple[Any, ...],
+        list[Any],
+        list[tuple[Any, str, torch.Tensor, int, int]],
+        list[tuple[Any, tuple[tuple[str, Any], ...]]],
+    ] | None:
+        if mod is None or type(mod) is not nn.Sequential:
+            return None
+        if mod._forward_hooks or mod._forward_pre_hooks:
+            return None
+        ops: list[tuple[Any, ...]] = []
+        mods: list[Any] = [mod]
+        params: list[tuple[Any, str, torch.Tensor, int, int]] = []
+        children: list[tuple[str, Any]] = []
+        for key, sub in mod._modules.items():
+            if sub is None or sub._forward_hooks or sub._forward_pre_hooks:
+                return None
+            children.append((key, sub))
+            mods.append(sub)
+            st = type(sub)
+            if st is nn.Linear:
+                w, b = sub.weight, sub.bias
+                if w.device.type != "cpu" or w.dtype != torch.float32:
+                    return None
+                if b is not None and (b.device.type != "cpu" or b.dtype != torch.float32):
+                    return None
+                ops.append((0, w, b))
+                params.append((sub, "weight", w, w._version, w.data_ptr()))
+                if b is not None:
+                    params.append((sub, "bias", b, b._version, b.data_ptr()))
+            elif st is nn.LayerNorm:
+                w, b = sub.weight, sub.bias
+                if w is not None and (w.device.type != "cpu" or w.dtype != torch.float32):
+                    return None
+                if b is not None and (b.device.type != "cpu" or b.dtype != torch.float32):
+                    return None
+                ops.append((1, sub.normalized_shape, w, b, sub.eps))
+                if w is not None:
+                    params.append((sub, "weight", w, w._version, w.data_ptr()))
+                if b is not None:
+                    params.append((sub, "bias", b, b._version, b.data_ptr()))
+            elif st is nn.SiLU:
+                ops.append((2,))
+            else:
+                return None
+        return tuple(ops), mods, params, [(mod, tuple(children))]
+
+    @staticmethod
+    def _run_cpu_seq(ops: tuple[tuple[Any, ...], ...], x: torch.Tensor) -> torch.Tensor:
+        c_lin = torch._C._nn.linear
+        c_ln = torch.layer_norm
+        c_silu = torch._C._nn.silu
+        for op in ops:
+            kind = op[0]
+            if kind == 0:
+                x = c_lin(x, op[1], op[2])
+            elif kind == 1:
+                x = c_ln(x, op[1], op[2], op[3], op[4])
+            else:
+                x = c_silu(x)
+        return x
+
+    def __getstate__(self) -> dict[str, Any]:
+        st = self.__dict__.copy()
+        st["_cpu_enc_plan"] = None
+        st["_cpu_actor_plan"] = None
+        return st
+
+    def _get_cpu_enc_plan(self) -> tuple[Any, ...] | None:
+        """Cached version-checked CPU fp32 eval plan for ``encode_obs`` (``use_world_core=False``)."""
+        d = self.__dict__
+        if d.get("training", True) or d.get("use_world_core", False):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods_dict = self._modules
+        if mods_dict.get("armed_nav_proj") is not None:
+            return None
+        plan = d.get("_cpu_enc_plan")
+        if plan is not None:
+            r_mods, hook_mods, seq_children, r_params, enc_data = plan
+            ca_m = mods_dict.get("cross_attn_layers")
+            if (
+                mods_dict.get("self_encoder") is r_mods[0]
+                and mods_dict.get("nav_encoder") is r_mods[1]
+                and mods_dict.get("entity_encoder") is r_mods[2]
+                and mods_dict.get("fusion") is r_mods[3]
+                and mods_dict.get("ray_encoder") is r_mods[4]
+                and ca_m is r_mods[5]
+                and mods_dict.get("call_kind_emb") is r_mods[6]
+                and not self._forward_hooks
+                and not self._forward_pre_hooks
+                and len(ca_m._modules) == len(enc_data[5])
+            ):
+                ok = True
+                for m in hook_mods:
+                    if m is not None and (m._forward_hooks or m._forward_pre_hooks):
+                        ok = False
+                        break
+                if ok:
+                    for seq_m, exp_children in seq_children:
+                        sm = seq_m._modules
+                        if len(sm) != len(exp_children):
+                            ok = False
+                            break
+                        for key, exp_sub in exp_children:
+                            if sm.get(key) is not exp_sub:
+                                ok = False
+                                break
+                        if not ok:
+                            break
+                if ok:
+                    for a, b in zip(ca_m._modules.values(), enc_data[5]):
+                        if a is not b:
+                            ok = False
+                            break
+                if ok:
+                    for owner, attr, t, ver, ptr in r_params:
+                        if owner._parameters.get(attr) is not t or t._version != ver or t.data_ptr() != ptr:
+                            ok = False
+                            break
+                if ok:
+                    return enc_data
+        if self._forward_hooks or self._forward_pre_hooks:
+            d["_cpu_enc_plan"] = None
+            return None
+        se = mods_dict.get("self_encoder")
+        ne = mods_dict.get("nav_encoder")
+        ee = mods_dict.get("entity_encoder")
+        fu = mods_dict.get("fusion")
+        re = mods_dict.get("ray_encoder")
+        ca = mods_dict.get("cross_attn_layers")
+        ck = mods_dict.get("call_kind_emb")
+        se_p = self._compile_cpu_seq(se)
+        ee_p = self._compile_cpu_seq(ee)
+        fu_p = self._compile_cpu_seq(fu)
+        if se_p is None or ee_p is None or fu_p is None or ca is None:
+            d["_cpu_enc_plan"] = None
+            return None
+        ne_p = None
+        if d.get("use_nav_obs", False):
+            ne_p = self._compile_cpu_seq(ne)
+            if ne_p is None:
+                d["_cpu_enc_plan"] = None
+                return None
+        if re is None or re._forward_hooks or re._forward_pre_hooks:
+            d["_cpu_enc_plan"] = None
+            return None
+        ca_layers = tuple(ca._modules.values())
+        if ca._forward_hooks or ca._forward_pre_hooks:
+            d["_cpu_enc_plan"] = None
+            return None
+        for lay in ca_layers:
+            if lay is None or lay._forward_hooks or lay._forward_pre_hooks:
+                d["_cpu_enc_plan"] = None
+                return None
+        if ck is not None and (ck._forward_hooks or ck._forward_pre_hooks):
+            d["_cpu_enc_plan"] = None
+            return None
+        all_params: list[tuple[Any, str, torch.Tensor, int, int]] = []
+        all_params.extend(se_p[2])
+        all_params.extend(ee_p[2])
+        all_params.extend(fu_p[2])
+        if ne_p is not None:
+            all_params.extend(ne_p[2])
+        if ck is not None:
+            ck_w = ck._parameters.get("weight")
+            if ck_w is not None:
+                all_params.append((ck, "weight", ck_w, ck_w._version, ck_w.data_ptr()))
+        seq_children: list[tuple[Any, tuple[tuple[str, Any], ...]]] = []
+        seq_children.extend(se_p[3])
+        seq_children.extend(ee_p[3])
+        seq_children.extend(fu_p[3])
+        if ne_p is not None:
+            seq_children.extend(ne_p[3])
+        hook_mods: list[Any] = []
+        hook_mods.extend(se_p[1])
+        hook_mods.extend(ee_p[1])
+        hook_mods.extend(fu_p[1])
+        if ne_p is not None:
+            hook_mods.extend(ne_p[1])
+        hook_mods.append(re)
+        hook_mods.append(ca)
+        hook_mods.extend(ca_layers)
+        if ck is not None:
+            hook_mods.append(ck)
+        r_mods = (se, ne, ee, fu, re, ca, ck)
+        enc_data = (
+            se_p[0],
+            ne_p[0] if ne_p is not None else None,
+            ee_p[0],
+            fu_p[0],
+            re,
+            ca_layers,
+            ck,
+        )
+        d["_cpu_enc_plan"] = (r_mods, tuple(hook_mods), tuple(seq_children), tuple(all_params), enc_data)
+        return enc_data
+
+    def _get_cpu_actor_plan(self) -> tuple[Any, ...] | None:
+        """Cached version-checked CPU fp32 eval plan for ``actor_logits``."""
+        d = self.__dict__
+        if d.get("training", True) or d.get("use_world_core", False):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods_dict = self._modules
+        plan = d.get("_cpu_actor_plan")
+        if plan is not None:
+            r_mods, hook_mods, seq_children, r_params, act_data = plan
+            if (
+                mods_dict.get("actor_trunk") is r_mods[0]
+                and mods_dict.get("local_geo_skip") is r_mods[1]
+                and mods_dict.get("move_head") is r_mods[2]
+                and mods_dict.get("aim_head") is r_mods[3]
+                and mods_dict.get("stance_head") is r_mods[4]
+                and mods_dict.get("callout_head") is r_mods[5]
+            ):
+                ok = True
+                for m in hook_mods:
+                    if m._forward_hooks or m._forward_pre_hooks:
+                        ok = False
+                        break
+                if ok:
+                    for seq_m, exp_children in seq_children:
+                        sm = seq_m._modules
+                        if len(sm) != len(exp_children):
+                            ok = False
+                            break
+                        for key, exp_sub in exp_children:
+                            if sm.get(key) is not exp_sub:
+                                ok = False
+                                break
+                        if not ok:
+                            break
+                if ok:
+                    for owner, attr, t, ver, ptr in r_params:
+                        if owner._parameters.get(attr) is not t or t._version != ver or t.data_ptr() != ptr:
+                            ok = False
+                            break
+                if ok:
+                    return act_data
+        at = mods_dict.get("actor_trunk")
+        lg = mods_dict.get("local_geo_skip")
+        mh = mods_dict.get("move_head")
+        ah = mods_dict.get("aim_head")
+        sh = mods_dict.get("stance_head")
+        ch = mods_dict.get("callout_head")
+        at_p = self._compile_cpu_seq(at)
+        if at_p is None:
+            d["_cpu_actor_plan"] = None
+            return None
+        lg_p = None
+        if d.get("use_local_geo_skip", False) and lg is not None:
+            lg_p = self._compile_cpu_seq(lg)
+            if lg_p is None:
+                d["_cpu_actor_plan"] = None
+                return None
+        all_params: list[tuple[Any, str, torch.Tensor, int, int]] = []
+        all_params.extend(at_p[2])
+        if lg_p is not None:
+            all_params.extend(lg_p[2])
+        seq_children: list[tuple[Any, tuple[tuple[str, Any], ...]]] = list(at_p[3])
+        if lg_p is not None:
+            seq_children.extend(lg_p[3])
+        hook_mods: list[Any] = list(at_p[1])
+        if lg_p is not None:
+            hook_mods.extend(lg_p[1])
+        head_wb: list[tuple[torch.Tensor, torch.Tensor | None] | None] = []
+        for hm in (mh, ah, sh, ch):
+            if hm is None:
+                head_wb.append(None)
+                continue
+            if type(hm) is not nn.Linear or hm._forward_hooks or hm._forward_pre_hooks:
+                d["_cpu_actor_plan"] = None
+                return None
+            hook_mods.append(hm)
+            w, b = hm.weight, hm.bias
+            if w.device.type != "cpu" or w.dtype != torch.float32:
+                d["_cpu_actor_plan"] = None
+                return None
+            if b is not None and (b.device.type != "cpu" or b.dtype != torch.float32):
+                d["_cpu_actor_plan"] = None
+                return None
+            head_wb.append((w, b))
+            all_params.append((hm, "weight", w, w._version, w.data_ptr()))
+            if b is not None:
+                all_params.append((hm, "bias", b, b._version, b.data_ptr()))
+        r_mods = (at, lg, mh, ah, sh, ch)
+        act_data = (
+            at_p[0],
+            lg_p[0] if lg_p is not None else None,
+            head_wb[0],
+            head_wb[1],
+            head_wb[2],
+            head_wb[3],
+        )
+        d["_cpu_actor_plan"] = (r_mods, tuple(hook_mods), tuple(seq_children), tuple(all_params), act_data)
+        return act_data
 
     def predict_call_listener_logits(self, feat: torch.Tensor) -> torch.Tensor | None:
         """Training-only auxiliary listener head predicting active received callout kinds."""
@@ -3292,6 +3650,107 @@ class TactiSwarmAgent(nn.Module):
     ) -> torch.Tensor:
         """Encode observation batch ``(B, ...)`` into permutation-invariant representation ``h_t (B, D)``."""
         bsz = self_obs.shape[0]
+        if (
+            not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self_obs.device.type == "cpu"
+            and self_obs.dtype == torch.float32
+            and ray_obs.device.type == "cpu"
+            and ray_obs.dtype == torch.float32
+            and tokens.device.type == "cpu"
+            and tokens.dtype == torch.float32
+            and token_mask.device.type == "cpu"
+            and rule_card.device.type == "cpu"
+            and rule_card.dtype == torch.float32
+            and (nav_obs is None or nav_obs.device.type == "cpu")
+            and extra_stems is None
+            and visual_tokens is None
+            and visual_mask is None
+            and drop_base_stems is None
+            and audio_obs is None
+            and vis_obs is None
+            and bool(self._modules.get("cross_attn_layers"))
+        ):
+            enc_plan = self._get_cpu_enc_plan()
+            if enc_plan is not None:
+                se_ops, ne_ops, ee_ops, fu_ops, ray_enc, ca_layers, ck_emb = enc_plan
+                d = self.__dict__
+                use_s_rays = d.get("use_structured_rays", False)
+                n_rays = d.get("num_rays", NUM_RAYS)
+                r_fdim = d.get("ray_feat_dim", RAY_FEAT_DIM)
+                use_nav = d.get("use_nav_obs", False)
+                use_vf = d.get("use_voice_film", False)
+                use_ub = d.get("use_unit_bearing_enc", False)
+                n_call = d.get("num_callout_acts", NUM_CALLOUT_ACTS)
+                so_dim = d.get("self_obs_dim", SELF_OBS_DIM)
+                tok_dim = d.get("token_dim", TOKEN_DIM)
+                nav_dim = d.get("nav_obs_dim", NAV_OBS_DIM)
+                if self_obs.shape[-1] != so_dim:
+                    self_obs = self._adapt_self_obs(self_obs)
+                if tokens.shape[-1] != tok_dim:
+                    tokens = self._adapt_tokens(tokens)
+                if rule_card.ndim == 1:
+                    rule_card = rule_card.unsqueeze(0).expand(bsz, -1)
+                elif rule_card.shape[0] == 1 and bsz > 1:
+                    rule_card = rule_card.expand(bsz, -1)
+                ray_in = ray_obs.reshape(bsz, n_rays, r_fdim) if use_s_rays else ray_obs.reshape(bsz, -1)
+                ray_feat = ray_enc(ray_in)
+                if use_nav and ne_ops is not None:
+                    if nav_obs is None:
+                        nav_in = self_obs.new_zeros((bsz, nav_dim))
+                    else:
+                        nav_in = nav_obs.reshape(bsz, -1)
+                        if nav_in.shape[-1] != nav_dim:
+                            nav_in = self._adapt_nav_obs(nav_in)
+                        if nav_in.dtype != torch.float32:
+                            nav_in = nav_in.to(torch.float32)
+                    nav_feat = self._run_cpu_seq(ne_ops, nav_in)
+                    q_in = torch.cat((self_obs, ray_feat, nav_feat, rule_card), dim=-1)
+                else:
+                    q_in = torch.cat((self_obs, ray_feat, rule_card), dim=-1)
+                q = self._run_cpu_seq(se_ops, q_in)
+                if voice_film is not None and use_vf:
+                    q = _apply_cached_film(q, voice_film.attn_scale, voice_film.attn_shift)
+                tok_in = augment_tokens_with_unit_bearing(tokens, token_mask) if use_ub else tokens
+                ent = self._run_cpu_seq(ee_ops, tok_in)
+                if ck_emb is not None:
+                    tok_np = tokens.detach().numpy()
+                    tm_np = token_mask.detach().numpy()
+                    is_call_np = (
+                        (tm_np > 0)
+                        & (tok_np[..., 5] > 0.5)
+                        & (tok_np[..., 11] > 0.25)
+                        & (tok_np[..., 11] < 0.75)
+                    )
+                    if is_call_np.any():
+                        scale = float(max(1, n_call - 1))
+                        kind_np = np.clip(np.rint(tok_np[..., 12][is_call_np] * scale), 0.0, scale).astype(np.int64)
+                        emb_sel = torch.embedding(ck_emb.weight, torch.from_numpy(kind_np))
+                        if emb_sel.dtype != ent.dtype:
+                            emb_sel = emb_sel.to(dtype=ent.dtype)
+                        ent = ent.clone()
+                        ent[torch.from_numpy(is_call_np)] += emb_sel
+                tm_bool = token_mask if token_mask.dtype == torch.bool else token_mask.bool()
+                all_valid = (ent.shape[1] > 0) and bool(tm_bool.all())
+                if all_valid:
+                    mask_bool_3d = tm_bool.unsqueeze(-1)
+                    mask_f_3d = mask_bool_3d.to(torch.float32)
+                    for layer in ca_layers:
+                        q = layer(q, ent, mask_bool_3d, mask_f_3d, all_valid=True)
+                    mean_pool = ent.mean(dim=1)
+                    max_pool = ent.max(dim=1).values
+                else:
+                    mask_bool_3d = tm_bool.unsqueeze(-1)
+                    mask_f_3d = mask_bool_3d.to(torch.float32)
+                    for layer in ca_layers:
+                        q = layer(q, ent, mask_bool_3d, mask_f_3d, all_valid=False)
+                    tok_count = mask_f_3d.sum(dim=1)
+                    mean_pool = (ent * mask_f_3d).sum(dim=1) / tok_count.clamp_min(1.0)
+                    max_raw = ent.masked_fill(~mask_bool_3d, -1e9).max(dim=1).values
+                    max_pool = torch.where(tok_count > 0.0, max_raw, torch.zeros_like(max_raw))
+                return self._run_cpu_seq(fu_ops, torch.cat((q, mean_pool, max_pool), dim=-1))
+
         self_obs = self._adapt_self_obs(self_obs)
         tokens = self._adapt_tokens(tokens)
         if rule_card.ndim == 1:
@@ -3407,14 +3866,17 @@ class TactiSwarmAgent(nn.Module):
         Returns ``(z_phys, z_team, z_opp, next_state)`` (with ``prev_act`` carried until
         updated by ``update_state_action`` or ``act``).
         """
-        rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
+        d = self.__dict__
+        rho = d["clock_ratio"] if clock_ratio is None else float(clock_ratio)
         if not math.isfinite(rho) or rho <= 0.0:
             raise ValueError(f"clock_ratio must be finite and > 0, got {rho}")
         has_prev_f = state.has_prev.to(h_t.dtype).unsqueeze(-1)
-        if self.use_world_core:
-            assert self.world_core is not None and self.action_encoder is not None
-            e_act = self.action_encoder(state.prev_act, keep_mask=has_prev_f)
-            z_phys, z_team, z_opp, next_h_phys, next_h_social = self.world_core.step_temporal(
+        if d.get("use_world_core", False):
+            wc = self._modules["world_core"]
+            ae = self._modules["action_encoder"]
+            assert wc is not None and ae is not None
+            e_act = ae(state.prev_act, keep_mask=has_prev_f)
+            z_phys, z_team, z_opp, next_h_phys, next_h_social = wc.step_temporal(
                 h_t,
                 state.prev_h,
                 state.has_prev,
@@ -3423,26 +3885,28 @@ class TactiSwarmAgent(nn.Module):
                 state.h_social,
                 clock_ratio=rho,
                 voice_film=voice_film,
-                use_voice_film=self.use_voice_film,
+                use_voice_film=d.get("use_voice_film", False),
                 radio_vec=radio_vec,
             )
         else:
             dh = (h_t - state.prev_h) * has_prev_f
             if rho != 1.0:
                 dh = dh / rho
-            ctx_in = torch.cat([h_t, dh, state.prev_act], dim=-1)
-
-            z_phys, next_h_phys = self.phys_mingru.step(ctx_in, state.h_phys, clock_ratio=rho)
+            ctx_in = torch.cat((h_t, dh, state.prev_act), dim=-1)
+            mods = self._modules
+            use_vf = d.get("use_voice_film", False)
+            z_phys, next_h_phys = mods["phys_mingru"].step(ctx_in, state.h_phys, clock_ratio=rho)
             social_in = (
                 _apply_cached_film(ctx_in, voice_film.social_in_scale, voice_film.social_in_shift)
-                if (voice_film is not None and self.use_voice_film)
+                if (voice_film is not None and use_vf)
                 else ctx_in
             )
-            z_social, next_h_social = self.social_mingru.step(social_in, state.h_social, clock_ratio=rho)
-            if voice_film is not None and self.use_voice_film:
+            z_social, next_h_social = mods["social_mingru"].step(social_in, state.h_social, clock_ratio=rho)
+            if voice_film is not None and use_vf:
                 z_social = _apply_cached_film(z_social, voice_film.social_out_scale, voice_film.social_out_shift)
-            z_team = z_social[..., : self.team_dim]
-            z_opp = z_social[..., self.team_dim :]
+            team_dim = d["team_dim"]
+            z_team = z_social[..., :team_dim]
+            z_opp = z_social[..., team_dim:]
             if radio_vec is not None:
                 z_team = z_team + radio_vec
 
@@ -3501,16 +3965,22 @@ class TactiSwarmAgent(nn.Module):
         clock_ratio: float | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Advance Phase 4 Slice 4.2 ``macro_mingru`` (fed ``h_t (128)`` only)."""
-        if self.use_world_core and self.world_core is not None:
-            return self.world_core.step_macro(h_t, state.h_macro, clock_ratio=clock_ratio)
-        if not self.use_macro_mingru or self.macro_mingru is None:
+        d = self.__dict__
+        if d.get("use_world_core", False):
+            wc = self._modules.get("world_core")
+            if wc is not None:
+                return wc.step_macro(h_t, state.h_macro, clock_ratio=clock_ratio)
+        if not d.get("use_macro_mingru", False):
+            return None, None
+        mm = self._modules.get("macro_mingru")
+        if mm is None:
             return None, None
         h_prev = (
             state.h_macro
             if state.h_macro is not None
-            else h_t.new_zeros((h_t.shape[0], self.macro_dim))
+            else h_t.new_zeros((h_t.shape[0], d["macro_dim"]))
         )
-        return self.macro_mingru.step(h_t, h_prev, clock_ratio=clock_ratio)
+        return mm.step(h_t, h_prev, clock_ratio=clock_ratio)
 
     def unroll_macro_context(
         self,
@@ -3692,6 +4162,138 @@ class TactiSwarmAgent(nn.Module):
         forecast_residual: torch.Tensor | None = None,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
+        if (
+            not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and h_t.device.type == "cpu"
+            and h_t.dtype == torch.float32
+            and z_phys.dtype == torch.float32
+            and z_team.dtype == torch.float32
+            and z_opp.dtype == torch.float32
+            and (nav_obs is None or nav_obs.device.type == "cpu")
+            and (self_obs is None or self_obs.device.type == "cpu")
+            and (rule_card is None or rule_card.device.type == "cpu")
+        ):
+            act_plan = self._get_cpu_actor_plan()
+            if act_plan is not None:
+                at_ops, lg_ops, mh_wb, ah_wb, sh_wb, ch_wb = act_plan
+                d = self.__dict__
+                use_jepa = d.get("use_jepa", False)
+                use_mm = d.get("use_macro_mingru", False)
+                mm_dim = d.get("macro_dim", 0)
+                use_mgr = d.get("use_macro_manager", False)
+                use_mr = d.get("use_macro_radio", False)
+                use_hp = d.get("use_horizon_pyramid", False)
+                use_lg = d.get("use_local_geo_skip", False)
+                use_slam = d.get("use_slam_obs", False)
+                use_smem = d.get("use_spatial_mem", False)
+                use_vf = d.get("use_voice_film", False)
+                use_dmh = d.get("use_dir_move_head", False)
+                use_mmask = d.get("use_move_mask", False)
+                ego_mf = d.get("ego_move_frame", False)
+                use_smask = d.get("use_stance_mask", False)
+                n_st = d.get("num_stance_acts", NUM_STANCE_ACTS)
+                env_dyn = d.get("env_dynamic_movement", None)
+                use_ch = d.get("use_callout_head", False)
+                nav_dim = d.get("nav_obs_dim", NAV_OBS_DIM)
+                hp_mod = self._modules.get("horizon_pyramid_bottleneck")
+                if not (use_hp and hp_mod is not None and forecast_residual is None):
+                    c_lin = torch._C._nn.linear
+                    z_phys_in = z_phys.detach() if use_jepa else z_phys
+                    parts = [h_t, z_phys_in, z_team, z_opp]
+                    if use_mm:
+                        if z_macro is not None:
+                            zm = z_macro if z_macro.dtype == torch.float32 else z_macro.to(torch.float32)
+                        else:
+                            zm = h_t.new_zeros((*h_t.shape[:-1], mm_dim))
+                        parts.append(zm)
+                    if use_mgr:
+                        mgr_m = self._modules.get("macro_manager")
+                        if mgr_m is not None:
+                            if macro_option is not None:
+                                if self_obs is not None:
+                                    is_red = self_obs[..., 9] > 0.5
+                                else:
+                                    is_red = torch.zeros(h_t.shape[:-1], dtype=torch.bool)
+                                opt_emb = mgr_m.embed_option(macro_option, is_red)
+                                if opt_emb.dtype != torch.float32:
+                                    opt_emb = opt_emb.to(torch.float32)
+                            else:
+                                opt_emb = h_t.new_zeros((*h_t.shape[:-1], MACRO_OPTION_EMBED_DIM))
+                            parts.append(opt_emb)
+                    if use_mr:
+                        if macro_radio_vec is not None:
+                            mr = macro_radio_vec if macro_radio_vec.dtype == torch.float32 else macro_radio_vec.to(torch.float32)
+                        else:
+                            mr = h_t.new_zeros((*h_t.shape[:-1], MACRO_RADIO_DIM))
+                        parts.append(mr)
+                    feat = self._run_cpu_seq(at_ops, torch.cat(parts, dim=-1))
+                    if use_hp and hp_mod is not None and forecast_residual is not None:
+                        fc_res = forecast_residual if forecast_residual.dtype == torch.float32 else forecast_residual.to(torch.float32)
+                        feat = feat + fc_res
+                    if use_lg and lg_ops is not None and nav_obs is not None:
+                        nav_in = nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs)
+                        if nav_in.dtype != torch.float32:
+                            nav_in = nav_in.to(torch.float32)
+                        feat = feat + self._run_cpu_seq(lg_ops, nav_in)
+                    if use_slam and slam_obs is not None and self_obs is not None:
+                        slam_m = self._modules.get("slam_encoder")
+                        if slam_m is not None:
+                            sr = slam_m(slam_obs, self_obs, env_dims=env_dims)
+                            feat = feat + (sr if sr.dtype == torch.float32 else sr.to(torch.float32))
+                    if use_smem and spatial_mem is not None and self_obs is not None:
+                        sm_m = self._modules.get("spatial_mem")
+                        if sm_m is not None:
+                            mr_s = sm_m.read_actor(spatial_mem, self_obs, env_dims=env_dims)
+                            feat = feat + (mr_s if mr_s.dtype == torch.float32 else mr_s.to(torch.float32))
+                    if voice_film is not None and use_vf:
+                        feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
+                    move_logits = c_lin(feat, mh_wb[0], mh_wb[1])
+                    if use_dmh and ego_mf and nav_obs is not None:
+                        dmh_m = self._modules.get("dir_move_head")
+                        if dmh_m is not None:
+                            nav_dir = nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs)
+                            dd = dmh_m(feat, nav_dir, self_obs=self_obs, prev_act=prev_act)
+                            if dd.dtype != torch.float32:
+                                dd = dd.to(torch.float32)
+                            move_logits = torch.cat((move_logits[..., :1], move_logits[..., 1:] + dd), dim=-1)
+                    if use_mmask and ego_mf and not raw_move_logits:
+                        m_mask = (
+                            move_mask
+                            if move_mask is not None
+                            else (compute_move_mask(nav_obs, rule_card) if nav_obs is not None else None)
+                        )
+                        move_logits = apply_move_mask(move_logits, m_mask)
+                    stance_logits = c_lin(feat, sh_wb[0], sh_wb[1])
+                    if use_smask and not raw_stance_logits:
+                        if stance_mask is not None:
+                            mask = stance_mask
+                        elif self_obs is not None:
+                            if n_st == NUM_STANCE_ACTS and ammo_cqb is None:
+                                mask = compute_stance_mask(self_obs, rule_card)
+                            else:
+                                mask = compute_stance_mask(
+                                    self_obs,
+                                    rule_card,
+                                    num_stance_acts=n_st,
+                                    ammo_cqb=ammo_cqb,
+                                    dynamic_movement=env_dyn,
+                                )
+                        else:
+                            mask = None
+                        stance_logits = apply_stance_mask(stance_logits, mask)
+                    aim_logits = c_lin(feat, ah_wb[0], ah_wb[1])
+                    if not return_callout:
+                        return move_logits, aim_logits, stance_logits
+                    callout_logits: torch.Tensor | None = None
+                    if use_ch and ch_wb is not None:
+                        callout_logits = c_lin(feat, ch_wb[0], ch_wb[1])
+                        if not raw_callout_logits:
+                            cm = _resolve_callout_mask(callout_logits, callout_mask, self_obs)
+                            callout_logits = _apply_resolved_callout_mask(callout_logits, cm)
+                    return move_logits, aim_logits, stance_logits, callout_logits
+
         # When JEPA is enabled, detach z_phys into the actor so PPO never leaks policy bias
         # into the physics-identification context.
         z_phys_in = z_phys.detach() if self.use_jepa else z_phys
@@ -3805,7 +4407,7 @@ class TactiSwarmAgent(nn.Module):
             callout_logits = self.callout_head(feat)
             if not raw_callout_logits:
                 cm = _resolve_callout_mask(callout_logits, callout_mask, self_obs)
-                callout_logits = apply_callout_mask(callout_logits, cm)
+                callout_logits = _apply_resolved_callout_mask(callout_logits, cm)
         return move_logits, aim_logits, stance_logits, callout_logits
 
     def predict_belief_ghosts(
@@ -4187,174 +4789,210 @@ class TactiSwarmAgent(nn.Module):
         if self.use_macro_manager and self.macro_manager is not None:
             ts = int(team_size) if (team_size is not None and int(team_size) > 0 and bsz % int(team_size) == 0) else bsz
             e_sz = max(1, bsz // max(ts, 1))
-            so_team = self_obs.view(e_sz, ts, -1)
-            alive_team = so_team[..., 8] > 0.5
-            armed_a_env = (so_team[..., 23] > 0.5).any(dim=1)
-            armed_b_env = (so_team[..., 24] > 0.5).any(dim=1)
-            cur_armed_env = armed_a_env.long() + armed_b_env.long() * 2
-            cur_alive_env = alive_team.sum(dim=1).long()
-            has_prev_env = st.has_prev.view(e_sz, ts)[:, 0]
-            prev_opt_env = (
-                st.macro_option.view(e_sz, ts)[:, 0]
-                if st.macro_option is not None
-                else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
-            )
-            prev_timer_env = (
-                st.macro_timer.view(e_sz, ts)[:, 0]
-                if st.macro_timer is not None
-                else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
-            )
-            prev_armed_env = (
-                st.macro_prev_armed.view(e_sz, ts)[:, 0]
-                if st.macro_prev_armed is not None
-                else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
-            )
-            prev_alive_env = (
-                st.macro_prev_alive.view(e_sz, ts)[:, 0]
-                if st.macro_prev_alive is not None
-                else cur_alive_env
-            )
-
-            if active_opt is None:
-                any_alive_env = cur_alive_env > 0
-                trig_env = (
-                    compute_macro_triggers(
-                        has_prev_env,
-                        prev_timer_env,
-                        prev_armed_env,
-                        cur_armed_env,
-                        prev_alive_env,
-                        cur_alive_env,
-                        interval=MACRO_DECISION_INTERVAL,
+            _fast_macro_held = False
+            if (
+                active_opt is None
+                and e_sz == 1
+                and self_obs.device.type == "cpu"
+                and self_obs.dtype == torch.float32
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and st.macro_option is not None
+                and st.macro_timer is not None
+                and st.macro_prev_armed is not None
+                and st.macro_prev_alive is not None
+            ):
+                so_np = self_obs.detach().numpy()
+                cur_alive = int((so_np[:, 8] > 0.5).sum())
+                if cur_alive > 0:
+                    cur_armed = (1 if (so_np[:, 23] > 0.5).any() else 0) + (
+                        2 if (so_np[:, 24] > 0.5).any() else 0
                     )
-                    & any_alive_env
-                )
-                macro_triggered = trig_env
-                use_cpu_eager_skip = (self_obs.device.type == "cpu") and (not torch.compiler.is_compiling())
-                if (not use_cpu_eager_skip) or bool(trig_env.any()):
-                    mgr_parts = [h_t]
-                    if self.use_macro_mingru:
-                        mgr_parts.append(
-                            z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
-                        )
-                    if self.use_macro_radio:
-                        mgr_parts.append(
-                            mr_t if mr_t is not None else h_t.new_zeros((bsz, MACRO_RADIO_DIM))
-                        )
-                    mgr_feat = torch.cat(mgr_parts, dim=-1).view(e_sz, ts, -1)
-                    is_red_env = (so_team[..., 9] > 0.5).any(dim=1)
-                    cf_logit_bias: torch.Tensor | None = None
-                    if self.use_macro_counterfactual and self.macro_cf_planner is not None:
-                        cf_parts = [h_t, z_opp, z_team]
-                        if self.use_macro_mingru:
-                            cf_parts.append(
-                                z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
-                            )
-                        if self.use_horizon_pyramid:
-                            cf_parts.append(
-                                fc_out["z_lat"] if fc_out is not None else h_t.new_zeros((bsz, self.pyramid_dim))
-                            )
-                        cf_full = torch.cat(cf_parts, dim=-1).view(e_sz, ts, -1)
-                        slot_ids_cf = torch.arange(ts, device=h_t.device, dtype=torch.long).unsqueeze(0).expand(e_sz, ts)
-                        masked_cf = torch.where(alive_team, slot_ids_cf, torch.full_like(slot_ids_cf, ts))
-                        cap_slot_cf = masked_cf.argmin(dim=1).clamp(0, max(ts - 1, 0))
-                        b_cf = torch.arange(e_sz, device=h_t.device, dtype=torch.long)
-                        cf_cap_in = cf_full[b_cf, cap_slot_cf]
-                        if use_cpu_eager_skip:
-                            trig_idx_cf = torch.nonzero(trig_env, as_tuple=False).squeeze(-1)
-                            cf_sub = self.macro_cf_planner(cf_cap_in[trig_idx_cf], is_red_env[trig_idx_cf])
-                            cf_logit_bias = cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS))
-                            if cf_sub["macro_logit_bias"] is not None:
-                                cf_logit_bias[trig_idx_cf] = cf_sub["macro_logit_bias"].to(dtype=cf_logit_bias.dtype)
-                            cf_cap_out = {
-                                "cf_q_probs": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS, self.cf_q_bins)),
-                                "cf_q_expected": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
-                                "cf_q_entropy": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
-                                "cf_win_probs": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
-                                "cf_opp_intent_probs": cf_cap_in.new_zeros((e_sz, self.macro_cf_planner.num_opp_intents)),
-                            }
-                            cf_cap_out["cf_q_probs"][trig_idx_cf] = cf_sub["q_probs"].to(dtype=cf_cap_in.dtype)
-                            cf_cap_out["cf_q_expected"][trig_idx_cf] = cf_sub["q_expected"].to(dtype=cf_cap_in.dtype)
-                            cf_cap_out["cf_q_entropy"][trig_idx_cf] = cf_sub["q_entropy"].to(dtype=cf_cap_in.dtype)
-                            cf_cap_out["cf_win_probs"][trig_idx_cf] = cf_sub["win_probs"].to(dtype=cf_cap_in.dtype)
-                            cf_cap_out["cf_opp_intent_probs"][trig_idx_cf] = cf_sub["opp_intent_probs"].to(dtype=cf_cap_in.dtype)
-                        else:
-                            cf_sub = self.macro_cf_planner(cf_cap_in, is_red_env)
-                            cf_logit_bias = cf_sub["macro_logit_bias"]
-                            cf_cap_out = {
-                                "cf_q_probs": cf_sub["q_probs"],
-                                "cf_q_expected": cf_sub["q_expected"],
-                                "cf_q_entropy": cf_sub["q_entropy"],
-                                "cf_win_probs": cf_sub["win_probs"],
-                                "cf_opp_intent_probs": cf_sub["opp_intent_probs"],
-                            }
-                    opt_env, macro_logp, macro_cap_feat, macro_switched = self.macro_manager.select_team_options(
-                        mgr_feat,
-                        alive_team,
-                        is_red_env,
-                        trig_env,
-                        prev_opt_env,
-                        deterministic=deterministic_macro,
-                        temperature=macro_temperature,
-                        logit_bias=cf_logit_bias,
-                    )
-                    # Only count a switch after t == 0 (t == 0 is initial selection, not a mid-episode switch)
-                    macro_switched = macro_switched & has_prev_env
-                    active_opt = opt_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz)
-                    next_timer_env = torch.where(
-                        trig_env,
-                        torch.ones_like(prev_timer_env),
-                        torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env),
-                    )
-                    next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
-                    next_state.macro_option = active_opt.detach()
-                    next_state.macro_timer = next_timer_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
-                    next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
-                    next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
-                else:
-                    # Eager CPU fast path (39/40 non-decision ticks): hold latched option with zero manager forward!
-                    if (
-                        st.macro_option is not None
-                        and st.macro_timer is not None
-                        and st.macro_prev_armed is not None
-                        and st.macro_prev_alive is not None
-                        and bool(any_alive_env.all())
-                    ):
+                    hp = bool(st.has_prev[0].item())
+                    pt = int(st.macro_timer[0].item())
+                    pa = int(st.macro_prev_armed[0].item())
+                    pal = int(st.macro_prev_alive[0].item())
+                    if hp and pt < MACRO_DECISION_INTERVAL and cur_armed == pa and cur_alive >= pal:
                         active_opt = st.macro_option
+                        macro_triggered = torch.zeros((1,), dtype=torch.bool)
                         next_state.macro_option = st.macro_option
                         next_state.macro_timer = st.macro_timer + 1
-                        # Since trig_env is False and any_alive_env is True, cur_armed_env == prev_armed_env
                         next_state.macro_prev_armed = st.macro_prev_armed
                         next_state.macro_prev_alive = (
                             st.macro_prev_alive
-                            if bool((cur_alive_env == prev_alive_env).all())
-                            else cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                            if cur_alive == pal
+                            else torch.full((bsz,), cur_alive, dtype=torch.long)
                         )
-                    else:
-                        active_opt = (
-                            st.macro_option
-                            if st.macro_option is not None
-                            else prev_opt_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz)
+                        _fast_macro_held = True
+            if not _fast_macro_held:
+                so_team = self_obs.view(e_sz, ts, -1)
+                alive_team = so_team[..., 8] > 0.5
+                armed_a_env = (so_team[..., 23] > 0.5).any(dim=1)
+                armed_b_env = (so_team[..., 24] > 0.5).any(dim=1)
+                cur_armed_env = armed_a_env.long() + armed_b_env.long() * 2
+                cur_alive_env = alive_team.sum(dim=1).long()
+                has_prev_env = st.has_prev.view(e_sz, ts)[:, 0]
+                prev_opt_env = (
+                    st.macro_option.view(e_sz, ts)[:, 0]
+                    if st.macro_option is not None
+                    else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
+                )
+                prev_timer_env = (
+                    st.macro_timer.view(e_sz, ts)[:, 0]
+                    if st.macro_timer is not None
+                    else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
+                )
+                prev_armed_env = (
+                    st.macro_prev_armed.view(e_sz, ts)[:, 0]
+                    if st.macro_prev_armed is not None
+                    else torch.zeros((e_sz,), dtype=torch.long, device=self_obs.device)
+                )
+                prev_alive_env = (
+                    st.macro_prev_alive.view(e_sz, ts)[:, 0]
+                    if st.macro_prev_alive is not None
+                    else cur_alive_env
+                )
+
+                if active_opt is None:
+                    any_alive_env = cur_alive_env > 0
+                    trig_env = (
+                        compute_macro_triggers(
+                            has_prev_env,
+                            prev_timer_env,
+                            prev_armed_env,
+                            cur_armed_env,
+                            prev_alive_env,
+                            cur_alive_env,
+                            interval=MACRO_DECISION_INTERVAL,
                         )
-                        next_timer_env = torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env)
+                        & any_alive_env
+                    )
+                    macro_triggered = trig_env
+                    use_cpu_eager_skip = (self_obs.device.type == "cpu") and (not torch.compiler.is_compiling())
+                    if (not use_cpu_eager_skip) or bool(trig_env.any()):
+                        mgr_parts = [h_t]
+                        if self.use_macro_mingru:
+                            mgr_parts.append(
+                                z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
+                            )
+                        if self.use_macro_radio:
+                            mgr_parts.append(
+                                mr_t if mr_t is not None else h_t.new_zeros((bsz, MACRO_RADIO_DIM))
+                            )
+                        mgr_feat = torch.cat(mgr_parts, dim=-1).view(e_sz, ts, -1)
+                        is_red_env = (so_team[..., 9] > 0.5).any(dim=1)
+                        cf_logit_bias: torch.Tensor | None = None
+                        if self.use_macro_counterfactual and self.macro_cf_planner is not None:
+                            cf_parts = [h_t, z_opp, z_team]
+                            if self.use_macro_mingru:
+                                cf_parts.append(
+                                    z_macro if z_macro is not None else h_t.new_zeros((bsz, self.macro_dim))
+                                )
+                            if self.use_horizon_pyramid:
+                                cf_parts.append(
+                                    fc_out["z_lat"] if fc_out is not None else h_t.new_zeros((bsz, self.pyramid_dim))
+                                )
+                            cf_full = torch.cat(cf_parts, dim=-1).view(e_sz, ts, -1)
+                            slot_ids_cf = torch.arange(ts, device=h_t.device, dtype=torch.long).unsqueeze(0).expand(e_sz, ts)
+                            masked_cf = torch.where(alive_team, slot_ids_cf, torch.full_like(slot_ids_cf, ts))
+                            cap_slot_cf = masked_cf.argmin(dim=1).clamp(0, max(ts - 1, 0))
+                            b_cf = torch.arange(e_sz, device=h_t.device, dtype=torch.long)
+                            cf_cap_in = cf_full[b_cf, cap_slot_cf]
+                            if use_cpu_eager_skip:
+                                trig_idx_cf = torch.nonzero(trig_env, as_tuple=False).squeeze(-1)
+                                cf_sub = self.macro_cf_planner(cf_cap_in[trig_idx_cf], is_red_env[trig_idx_cf])
+                                cf_logit_bias = cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS))
+                                if cf_sub["macro_logit_bias"] is not None:
+                                    cf_logit_bias[trig_idx_cf] = cf_sub["macro_logit_bias"].to(dtype=cf_logit_bias.dtype)
+                                cf_cap_out = {
+                                    "cf_q_probs": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS, self.cf_q_bins)),
+                                    "cf_q_expected": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
+                                    "cf_q_entropy": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
+                                    "cf_win_probs": cf_cap_in.new_zeros((e_sz, MACRO_NUM_OPTIONS)),
+                                    "cf_opp_intent_probs": cf_cap_in.new_zeros((e_sz, self.macro_cf_planner.num_opp_intents)),
+                                }
+                                cf_cap_out["cf_q_probs"][trig_idx_cf] = cf_sub["q_probs"].to(dtype=cf_cap_in.dtype)
+                                cf_cap_out["cf_q_expected"][trig_idx_cf] = cf_sub["q_expected"].to(dtype=cf_cap_in.dtype)
+                                cf_cap_out["cf_q_entropy"][trig_idx_cf] = cf_sub["q_entropy"].to(dtype=cf_cap_in.dtype)
+                                cf_cap_out["cf_win_probs"][trig_idx_cf] = cf_sub["win_probs"].to(dtype=cf_cap_in.dtype)
+                                cf_cap_out["cf_opp_intent_probs"][trig_idx_cf] = cf_sub["opp_intent_probs"].to(dtype=cf_cap_in.dtype)
+                            else:
+                                cf_sub = self.macro_cf_planner(cf_cap_in, is_red_env)
+                                cf_logit_bias = cf_sub["macro_logit_bias"]
+                                cf_cap_out = {
+                                    "cf_q_probs": cf_sub["q_probs"],
+                                    "cf_q_expected": cf_sub["q_expected"],
+                                    "cf_q_entropy": cf_sub["q_entropy"],
+                                    "cf_win_probs": cf_sub["win_probs"],
+                                    "cf_opp_intent_probs": cf_sub["opp_intent_probs"],
+                                }
+                        opt_env, macro_logp, macro_cap_feat, macro_switched = self.macro_manager.select_team_options(
+                            mgr_feat,
+                            alive_team,
+                            is_red_env,
+                            trig_env,
+                            prev_opt_env,
+                            deterministic=deterministic_macro,
+                            temperature=macro_temperature,
+                            logit_bias=cf_logit_bias,
+                        )
+                        # Only count a switch after t == 0 (t == 0 is initial selection, not a mid-episode switch)
+                        macro_switched = macro_switched & has_prev_env
+                        active_opt = opt_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz)
+                        next_timer_env = torch.where(
+                            trig_env,
+                            torch.ones_like(prev_timer_env),
+                            torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env),
+                        )
                         next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
                         next_state.macro_option = active_opt.detach()
                         next_state.macro_timer = next_timer_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
                         next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
                         next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
-            else:
-                any_alive_env = cur_alive_env > 0
-                next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
-                next_state.macro_option = active_opt.long().detach()
-                next_state.macro_timer = (
-                    torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env)
-                    .unsqueeze(1)
-                    .expand(e_sz, ts)
-                    .reshape(bsz)
-                    .detach()
-                )
-                next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
-                next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                    else:
+                        # Eager CPU fast path (39/40 non-decision ticks): hold latched option with zero manager forward!
+                        if (
+                            st.macro_option is not None
+                            and st.macro_timer is not None
+                            and st.macro_prev_armed is not None
+                            and st.macro_prev_alive is not None
+                            and bool(any_alive_env.all())
+                        ):
+                            active_opt = st.macro_option
+                            next_state.macro_option = st.macro_option
+                            next_state.macro_timer = st.macro_timer + 1
+                            # Since trig_env is False and any_alive_env is True, cur_armed_env == prev_armed_env
+                            next_state.macro_prev_armed = st.macro_prev_armed
+                            next_state.macro_prev_alive = (
+                                st.macro_prev_alive
+                                if bool((cur_alive_env == prev_alive_env).all())
+                                else cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                            )
+                        else:
+                            active_opt = (
+                                st.macro_option
+                                if st.macro_option is not None
+                                else prev_opt_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz)
+                            )
+                            next_timer_env = torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env)
+                            next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
+                            next_state.macro_option = active_opt.detach()
+                            next_state.macro_timer = next_timer_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                            next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                            next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                else:
+                    any_alive_env = cur_alive_env > 0
+                    next_armed_env = torch.where(any_alive_env, cur_armed_env, prev_armed_env)
+                    next_state.macro_option = active_opt.long().detach()
+                    next_state.macro_timer = (
+                        torch.where(any_alive_env, prev_timer_env + 1, prev_timer_env)
+                        .unsqueeze(1)
+                        .expand(e_sz, ts)
+                        .reshape(bsz)
+                        .detach()
+                    )
+                    next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
+                    next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
 
         callout_logits: torch.Tensor | None = None
         if self.use_callout_head and self.callout_head is not None:
@@ -4576,7 +5214,7 @@ class TactiSwarmAgent(nn.Module):
             raw_move_logits=(temperature != 1.0),
             ammo_cqb=ammo_cqb,
             callout_mask=callout_mask,
-            raw_callout_logits=(temperature != 1.0),
+            raw_callout_logits=True if (self.use_callout_head and self.callout_head is not None) else (temperature != 1.0),
             env_dims=env_dims,
         )
         m_raw = out["move_logits"]
@@ -4605,8 +5243,10 @@ class TactiSwarmAgent(nn.Module):
                 out["stance_logits"] = masked_raw_s
                 out["act_logits"] = masked_raw_s
             if c_logits_f is not None and cm is not None:
-                c_logits_f = apply_callout_mask(c_logits_f * inv_t, cm)
-                out["callout_logits"] = apply_callout_mask(out["callout_logits"], cm)
+                c_logits_f = _apply_resolved_callout_mask(c_logits_f * inv_t, cm)
+                out["callout_logits"] = _apply_resolved_callout_mask(out["callout_logits"], cm)
+        elif c_raw is not None and cm is not None:
+            out["callout_logits"] = _apply_resolved_callout_mask(c_raw, cm)
 
         callout: torch.Tensor | None = None
         if deterministic:

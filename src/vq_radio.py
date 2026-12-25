@@ -34,6 +34,9 @@ import torch.nn.functional as F
 
 from sim.contract import RULE_COMMS_BLACKOUT, RULE_PROXIMITY_RADIO
 
+_C_LINEAR = torch._C._nn.linear
+_C_LAYER_NORM = torch.layer_norm
+
 VQ_NUM_GROUNDED = 24
 VQ_NUM_EMERGENT = 8
 VQ_NUM_CODES = 32
@@ -1051,8 +1054,178 @@ class SemanticallyAnchoredVQRadio(nn.Module):
 
         self.codebook.copy_(init_cb.to(device=dev, dtype=dt))
 
+    def __getstate__(self) -> dict[str, Any]:
+        st = self.__dict__.copy()
+        st["_cpu_fast_tx"] = None
+        st["_cpu_fast_rx"] = None
+        return st
+
+    def _get_cpu_fast_tx(self) -> tuple[Any, ...] | None:
+        d = self.__dict__
+        if d.get("training", True):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods = self._modules
+        tp = mods.get("tx_proj")
+        cb = self._parameters.get("codebook")
+        cached = d.get("_cpu_fast_tx")
+        if cached is not None:
+            r_mods, r_params, data = cached
+            tm = r_mods[0]._modules
+            if (
+                tp is r_mods[0]
+                and len(tm) == 4
+                and tm.get("0") is r_mods[1]
+                and tm.get("1") is r_mods[2]
+                and tm.get("2") is r_mods[3]
+                and tm.get("3") is r_mods[4]
+                and cb is r_params[-1][2]
+            ):
+                ok = True
+                for m in r_mods:
+                    if m._forward_hooks or m._forward_pre_hooks:
+                        ok = False
+                        break
+                if ok:
+                    for owner, attr, t, ver, ptr in r_params:
+                        if owner._parameters.get(attr) is not t or t._version != ver or t.data_ptr() != ptr:
+                            ok = False
+                            break
+                if ok:
+                    return data
+        if (
+            cb is None
+            or cb.device.type != "cpu"
+            or cb.dtype != torch.float32
+            or type(tp) is not nn.Sequential
+            or len(tp) != 4
+            or type(tp[0]) is not nn.Linear
+            or type(tp[1]) is not nn.SiLU
+            or type(tp[2]) is not nn.Linear
+            or type(tp[3]) is not nn.LayerNorm
+        ):
+            d["_cpu_fast_tx"] = None
+            return None
+        t0, t1, t2, t3 = tp[0], tp[1], tp[2], tp[3]
+        r_mods = (tp, t0, t1, t2, t3)
+        if any(m._forward_hooks or m._forward_pre_hooks for m in r_mods):
+            d["_cpu_fast_tx"] = None
+            return None
+        entries = (
+            (t0, "weight", t0.weight), (t0, "bias", t0.bias),
+            (t2, "weight", t2.weight), (t2, "bias", t2.bias),
+            (t3, "weight", t3.weight), (t3, "bias", t3.bias),
+            (self, "codebook", cb),
+        )
+        r_params = []
+        for owner, attr, t in entries:
+            if t is not None:
+                if t.device.type != "cpu" or t.dtype != torch.float32:
+                    d["_cpu_fast_tx"] = None
+                    return None
+                r_params.append((owner, attr, t, t._version, t.data_ptr()))
+        data = (t0.weight, t0.bias, t2.weight, t2.bias, t3.normalized_shape, t3.weight, t3.bias, t3.eps, cb)
+        d["_cpu_fast_tx"] = (r_mods, tuple(r_params), data)
+        return data
+
+    def _get_cpu_fast_rx(self) -> tuple[Any, ...] | None:
+        d = self.__dict__
+        if d.get("training", True):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods = self._modules
+        cached = d.get("_cpu_fast_rx")
+        if cached is not None:
+            r_mods, r_params, data = cached
+            if (
+                mods.get("rx_q") is r_mods[0]
+                and mods.get("rx_k") is r_mods[1]
+                and mods.get("rx_v") is r_mods[2]
+                and mods.get("rx_out") is r_mods[3]
+                and mods.get("rx_norm") is r_mods[4]
+            ):
+                ok = True
+                for m in r_mods:
+                    if m._forward_hooks or m._forward_pre_hooks:
+                        ok = False
+                        break
+                if ok:
+                    for owner, attr, t, ver, ptr in r_params:
+                        if owner._parameters.get(attr) is not t or t._version != ver or t.data_ptr() != ptr:
+                            ok = False
+                            break
+                if ok:
+                    return data
+        rq = mods.get("rx_q")
+        rk = mods.get("rx_k")
+        rv = mods.get("rx_v")
+        ro = mods.get("rx_out")
+        rn = mods.get("rx_norm")
+        if (
+            type(rq) is not nn.Linear
+            or type(rk) is not nn.Linear
+            or type(rv) is not nn.Linear
+            or type(ro) is not nn.Linear
+            or type(rn) is not nn.LayerNorm
+        ):
+            d["_cpu_fast_rx"] = None
+            return None
+        r_mods = (rq, rk, rv, ro, rn)
+        if any(m._forward_hooks or m._forward_pre_hooks for m in r_mods):
+            d["_cpu_fast_rx"] = None
+            return None
+        entries = (
+            (rq, "weight", rq.weight), (rq, "bias", rq.bias),
+            (rk, "weight", rk.weight), (rk, "bias", rk.bias),
+            (rv, "weight", rv.weight), (rv, "bias", rv.bias),
+            (ro, "weight", ro.weight), (ro, "bias", ro.bias),
+            (rn, "weight", rn.weight), (rn, "bias", rn.bias),
+        )
+        r_params = []
+        for owner, attr, t in entries:
+            if t is not None:
+                if t.device.type != "cpu" or t.dtype != torch.float32:
+                    d["_cpu_fast_rx"] = None
+                    return None
+                r_params.append((owner, attr, t, t._version, t.data_ptr()))
+        data = (
+            d["scale"],
+            rq.weight, rq.bias, rk.weight, rk.bias, rv.weight, rv.bias,
+            ro.weight, ro.bias, rn.normalized_shape, rn.weight, rn.bias, rn.eps,
+        )
+        d["_cpu_fast_rx"] = (r_mods, tuple(r_params), data)
+        return data
+
     def transmit(self, h_t: torch.Tensor, z_team: torch.Tensor) -> dict[str, torch.Tensor]:
         """Encode ``(h_t, z_team)`` into a quantized discrete radio message with STE."""
+        if (
+            not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and h_t.device.type == "cpu"
+            and h_t.dtype == torch.float32
+            and z_team.dtype == torch.float32
+        ):
+            fast = self._get_cpu_fast_tx()
+            if fast is not None:
+                t0w, t0b, t2w, t2b, t3sh, t3w, t3b, t3e, cb = fast
+                x = torch.cat((h_t, z_team), dim=-1)
+                x = torch._C._nn.silu(_C_LINEAR(x, t0w, t0b))
+                x = _C_LINEAR(x, t2w, t2b)
+                z_e = _C_LAYER_NORM(x, t3sh, t3w, t3b, t3e)
+                dists_sq = (z_e.unsqueeze(-2) - cb).square().sum(dim=-1)
+                code_ids = dists_sq.argmin(dim=-1)
+                e_q = torch.embedding(cb, code_ids)
+                return {
+                    "z_e": z_e,
+                    "z_q": e_q,
+                    "code_ids": code_ids,
+                    "dists_sq": dists_sq,
+                }
         z_e = self.tx_proj(torch.cat([h_t, z_team], dim=-1))  # (*, 16)
         dists_sq = (z_e.unsqueeze(-2) - self.codebook).pow(2).sum(dim=-1)  # (*, 32)
         code_ids = dists_sq.argmin(dim=-1)  # (*,)
@@ -1071,6 +1244,33 @@ class SemanticallyAnchoredVQRadio(nn.Module):
         prev_emb: torch.Tensor, # (N, S, 16)
         radio_mask: torch.Tensor,  # (N, A, S)
     ) -> torch.Tensor:
+        if (
+            not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and h_t.device.type == "cpu"
+            and h_t.dtype == torch.float32
+            and prev_emb.dtype == torch.float32
+            and radio_mask.device.type == "cpu"
+        ):
+            fast = self._get_cpu_fast_rx()
+            if fast is not None:
+                sc, rqw, rqb, rkw, rkb, rvw, rvb, row, rob, rnsh, rnw, rnb, rne = fast
+                mask_bool = radio_mask if radio_mask.dtype == torch.bool else radio_mask.to(torch.bool)
+                mask_f = mask_bool.to(torch.float32)
+                q = _C_LINEAR(h_t, rqw, rqb)
+                k = _C_LINEAR(prev_emb, rkw, rkb)
+                v = _C_LINEAR(prev_emb, rvw, rvb)
+                scores = torch.bmm(q, k.transpose(1, 2)) * sc
+                scores = scores.masked_fill(~mask_bool, -1e9)
+                attn = F.softmax(scores, dim=-1) * mask_f
+                attn_ctx = torch.bmm(attn, v)
+                count = mask_f.sum(dim=-1, keepdim=True)
+                mean_pool = torch.bmm(mask_f, prev_emb) / count.clamp_min(1.0)
+                pooled = torch.cat((attn_ctx, mean_pool, count * (1.0 / 12.0)), dim=-1)
+                r_t = _C_LAYER_NORM(_C_LINEAR(pooled, row, rob), rnsh, rnw, rnb, rne)
+                return r_t * (count > 0.0).to(torch.float32)
+
         mask_bool = radio_mask.to(device=h_t.device, dtype=torch.bool)  # (N, A, S)
         mask_f = mask_bool.to(h_t.dtype)                                # (N, A, S)
 

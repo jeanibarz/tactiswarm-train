@@ -44,6 +44,10 @@ from src.macro import BoundedMacroMinGRUCell, MACRO_MINGRU_DIM, MacroVQRadio
 from src.voice_to_weights import VoiceFiLMParams
 from src.vq_radio import SemanticallyAnchoredVQRadio
 
+_C_LINEAR = torch._C._nn.linear
+_C_LAYER_NORM = torch.layer_norm
+_C_SILU = torch._C._nn.silu
+
 CANONICAL_ACTION_DIM: int = 32
 BASE_TICK_DT: float = 0.05  # 20 Hz reference tick period (seconds)
 UNIT_BEARING_DIM: int = 4
@@ -69,25 +73,30 @@ def augment_tokens_with_unit_bearing(tokens: torch.Tensor, token_mask: torch.Ten
         base = tok_np.shape[-1]
         out_np = np.empty((*tok_np.shape[:-1], base + UNIT_BEARING_DIM), dtype=np.float32)
         out_np[..., :base] = tok_np
+        z0 = np.float32(0.0)
+        o1 = np.float32(1.0)
+        eps = np.float32(1e-10)
+        c8 = np.float32(8.0)
+        c40 = np.float32(40.0)
         rx = tok_np[..., 8]
         ry = tok_np[..., 9]
         fin = (tm_np > 0) & np.isfinite(rx) & np.isfinite(ry)
-        rx_f = np.where(fin, rx, 0.0).astype(np.float32, copy=False)
-        ry_f = np.where(fin, ry, 0.0).astype(np.float32, copy=False)
+        rx_f = np.where(fin, rx, z0)
+        ry_f = np.where(fin, ry, z0)
         d2 = rx_f * rx_f + ry_f * ry_f
-        valid = fin & np.isfinite(d2) & (d2 > 1e-10)
-        safe_rx_0 = np.where(valid, rx_f, 0.0).astype(np.float32, copy=False)
-        safe_ry_0 = np.where(valid, ry_f, 0.0).astype(np.float32, copy=False)
-        safe_rx_1 = np.where(valid, rx_f, 1.0).astype(np.float32, copy=False)
-        safe_d2 = np.where(valid, d2, 1.0).astype(np.float32, copy=False)
-        inv_d = np.where(valid, 1.0 / np.sqrt(np.maximum(safe_d2, 1e-10)), 0.0).astype(np.float32, copy=False)
-        phi = np.where(valid, np.arctan2(safe_ry_0, safe_rx_1), 0.0).astype(np.float32, copy=False)
-        p8 = 8.0 * phi
-        p40 = 40.0 * phi
+        valid = fin & np.isfinite(d2) & (d2 > eps)
+        safe_rx_0 = np.where(valid, rx_f, z0)
+        safe_ry_0 = np.where(valid, ry_f, z0)
+        safe_rx_1 = np.where(valid, rx_f, o1)
+        safe_d2 = np.where(valid, d2, o1)
+        inv_d = np.where(valid, o1 / np.sqrt(np.maximum(safe_d2, eps)), z0)
+        phi = np.where(valid, np.arctan2(safe_ry_0, safe_rx_1), z0)
+        p8 = c8 * phi
+        p40 = c40 * phi
         out_np[..., base] = safe_rx_0 * inv_d
         out_np[..., base + 1] = safe_ry_0 * inv_d
-        out_np[..., base + 2] = p8 / (1.0 + np.abs(p8))
-        out_np[..., base + 3] = p40 / (1.0 + np.abs(p40))
+        out_np[..., base + 2] = p8 / (o1 + np.abs(p8))
+        out_np[..., base + 3] = p40 / (o1 + np.abs(p40))
         return torch.from_numpy(out_np)
 
     rx = tokens[..., 8].float()
@@ -278,6 +287,71 @@ class MinGRUCell(nn.Module):
                     off += sz_i
         self.norm = nn.LayerNorm(hidden_dim)
 
+    def __getstate__(self) -> dict[str, Any]:
+        st = self.__dict__.copy()
+        st["_cpu_fast"] = None
+        return st
+
+    def _get_cpu_fast(self) -> tuple[Any, ...] | None:
+        d = self.__dict__
+        if d.get("training", True):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods = self._modules
+        proj = mods.get("proj")
+        norm = mods.get("norm")
+        if proj is None or norm is None:
+            return None
+        cached = d.get("_cpu_fast")
+        if cached is not None:
+            (r_proj, r_norm, pw, pb, nw, nb, pv0, pv1, nv0, nv1, pd0, pd1, nd0, nd1, data) = cached
+            if (
+                proj is r_proj
+                and norm is r_norm
+                and not r_proj._forward_hooks
+                and not r_proj._forward_pre_hooks
+                and not r_norm._forward_hooks
+                and not r_norm._forward_pre_hooks
+                and r_proj._parameters.get("weight") is pw and pw._version == pv0 and pw.data_ptr() == pd0
+                and r_proj._parameters.get("bias") is pb and (pb is None or (pb._version == pv1 and pb.data_ptr() == pd1))
+                and r_norm._parameters.get("weight") is nw and (nw is None or (nw._version == nv0 and nw.data_ptr() == nd0))
+                and r_norm._parameters.get("bias") is nb and (nb is None or (nb._version == nv1 and nb.data_ptr() == nd1))
+            ):
+                return data
+        if (
+            type(proj) is not nn.Linear
+            or type(norm) is not nn.LayerNorm
+            or proj._forward_hooks
+            or proj._forward_pre_hooks
+            or norm._forward_hooks
+            or norm._forward_pre_hooks
+        ):
+            d["_cpu_fast"] = None
+            return None
+        pw, pb = proj.weight, proj.bias
+        nw, nb = norm.weight, norm.bias
+        if (
+            pw.device.type != "cpu"
+            or pw.dtype != torch.float32
+            or (pb is not None and (pb.device.type != "cpu" or pb.dtype != torch.float32))
+            or (nw is not None and (nw.device.type != "cpu" or nw.dtype != torch.float32))
+            or (nb is not None and (nb.device.type != "cpu" or nb.dtype != torch.float32))
+        ):
+            d["_cpu_fast"] = None
+            return None
+        data = (pw, pb, norm.normalized_shape, nw, nb, norm.eps)
+        d["_cpu_fast"] = (
+            proj, norm, pw, pb, nw, nb,
+            pw._version, pb._version if pb is not None else -1,
+            nw._version if nw is not None else -1, nb._version if nb is not None else -1,
+            pw.data_ptr(), pb.data_ptr() if pb is not None else 0,
+            nw.data_ptr() if nw is not None else 0, nb.data_ptr() if nb is not None else 0,
+            data,
+        )
+        return data
+
     def step(
         self,
         x: torch.Tensor,
@@ -286,7 +360,24 @@ class MinGRUCell(nn.Module):
         clock_ratio: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         in_dtype = x.dtype
-        rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
+        rho = self.__dict__["clock_ratio"] if clock_ratio is None else float(clock_ratio)
+        if (
+            rho == 1.0
+            and not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and in_dtype == torch.float32
+            and h_prev.dtype == torch.float32
+            and x.device.type == "cpu"
+            and h_prev.device.type == "cpu"
+        ):
+            fast = self._get_cpu_fast()
+            if fast is not None:
+                pw, pb, n_shape, nw, nb, n_eps = fast
+                gate_logit, cand = _C_LINEAR(x, pw, pb).chunk(2, dim=-1)
+                g = torch.sigmoid(gate_logit)
+                h = (1.0 - g) * h_prev + g * cand
+                return _C_LAYER_NORM(h, n_shape, nw, nb, n_eps), h
         gate_logit, cand = self.proj(x).chunk(2, dim=-1)
         if rho == 1.0 and in_dtype == torch.float32 and h_prev.dtype == torch.float32 and gate_logit.dtype == torch.float32:
             g = torch.sigmoid(gate_logit)
@@ -373,13 +464,146 @@ class MaskedCrossAttentionBlock(nn.Module):
             _layer_init(nn.Linear(ffn_dim, d_model), std=1.0),
         )
 
+    def __getstate__(self) -> dict[str, Any]:
+        st = self.__dict__.copy()
+        st["_cpu_fast"] = None
+        return st
+
+    def _get_cpu_fast(self) -> tuple[Any, ...] | None:
+        d = self.__dict__
+        if d.get("training", True):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods = self._modules
+        cached = d.get("_cpu_fast")
+        if cached is not None:
+            r_mods, r_params, data = cached
+            fm = r_mods[5]._modules
+            if (
+                mods.get("q_norm") is r_mods[0]
+                and mods.get("q_proj") is r_mods[1]
+                and mods.get("kv_proj") is r_mods[2]
+                and mods.get("out_proj") is r_mods[3]
+                and mods.get("ffn_norm") is r_mods[4]
+                and mods.get("ffn") is r_mods[5]
+                and len(fm) == 3
+                and fm.get("0") is r_mods[6]
+                and fm.get("1") is r_mods[7]
+                and fm.get("2") is r_mods[8]
+            ):
+                ok = True
+                for m in r_mods:
+                    if m._forward_hooks or m._forward_pre_hooks:
+                        ok = False
+                        break
+                if ok:
+                    for owner, attr, t, ver, ptr in r_params:
+                        if owner._parameters.get(attr) is not t or t._version != ver or t.data_ptr() != ptr:
+                            ok = False
+                            break
+                if ok:
+                    return data
+        qn = mods.get("q_norm")
+        qp = mods.get("q_proj")
+        kvp = mods.get("kv_proj")
+        op = mods.get("out_proj")
+        fn = mods.get("ffn_norm")
+        ffn = mods.get("ffn")
+        if (
+            type(qn) is not nn.LayerNorm
+            or type(qp) is not nn.Linear
+            or type(kvp) is not nn.Linear
+            or type(op) is not nn.Linear
+            or type(fn) is not nn.LayerNorm
+            or type(ffn) is not nn.Sequential
+            or len(ffn) != 3
+            or type(ffn[0]) is not nn.Linear
+            or type(ffn[1]) is not nn.SiLU
+            or type(ffn[2]) is not nn.Linear
+        ):
+            d["_cpu_fast"] = None
+            return None
+        f0, f1, f2 = ffn[0], ffn[1], ffn[2]
+        all_mods = (qn, qp, kvp, op, fn, ffn, f0, f1, f2)
+        if any(m._forward_hooks or m._forward_pre_hooks for m in all_mods):
+            d["_cpu_fast"] = None
+            return None
+        entries = (
+            (qn, "weight", qn.weight), (qn, "bias", qn.bias),
+            (qp, "weight", qp.weight), (qp, "bias", qp.bias),
+            (kvp, "weight", kvp.weight), (kvp, "bias", kvp.bias),
+            (op, "weight", op.weight), (op, "bias", op.bias),
+            (fn, "weight", fn.weight), (fn, "bias", fn.bias),
+            (f0, "weight", f0.weight), (f0, "bias", f0.bias),
+            (f2, "weight", f2.weight), (f2, "bias", f2.bias),
+        )
+        r_params = []
+        for owner, attr, t in entries:
+            if t is not None:
+                if t.device.type != "cpu" or t.dtype != torch.float32:
+                    d["_cpu_fast"] = None
+                    return None
+                r_params.append((owner, attr, t, t._version, t.data_ptr()))
+        data = (
+            d["num_heads"], d["head_dim"], d["attn_dim"], d["scale"],
+            qn.normalized_shape, qn.weight, qn.bias, qn.eps,
+            qp.weight, qp.bias, kvp.weight, kvp.bias, op.weight, op.bias,
+            fn.normalized_shape, fn.weight, fn.bias, fn.eps,
+            f0.weight, f0.bias, f2.weight, f2.bias,
+        )
+        d["_cpu_fast"] = (all_mods, tuple(r_params), data)
+        return data
+
     def forward(
         self,
         q: torch.Tensor,
         entities: torch.Tensor,
         mask_bool_3d: torch.Tensor,
         mask_f_3d: torch.Tensor,
+        *,
+        all_valid: bool = False,
     ) -> torch.Tensor:
+        if (
+            not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and q.device.type == "cpu"
+            and q.dtype == torch.float32
+            and entities.dtype == torch.float32
+        ):
+            fast = self._get_cpu_fast()
+            if fast is not None:
+                (
+                    nh, hd, ad, sc,
+                    qn_sh, qn_w, qn_b, qn_e,
+                    qp_w, qp_b, kv_w, kv_b, op_w, op_b,
+                    fn_sh, fn_w, fn_b, fn_e,
+                    f0_w, f0_b, f2_w, f2_b,
+                ) = fast
+                bsz, n_tok, _ = entities.shape
+                qn = _C_LAYER_NORM(q, qn_sh, qn_w, qn_b, qn_e)
+                kv = _C_LINEAR(entities, kv_w, kv_b)
+                if all_valid:
+                    qh = _C_LINEAR(qn, qp_w, qp_b).view(bsz, nh, 1, hd)
+                    kv_v = kv.view(bsz, n_tok, 2, nh, hd)
+                    ctx = F.scaled_dot_product_attention(
+                        qh, kv_v[:, :, 0].transpose(1, 2), kv_v[:, :, 1].transpose(1, 2)
+                    ).reshape(bsz, ad)
+                else:
+                    qh = _C_LINEAR(qn, qp_w, qp_b).view(bsz, 1, nh, hd)
+                    k_raw, v_raw = kv.chunk(2, dim=-1)
+                    kh = k_raw.view(bsz, n_tok, nh, hd)
+                    vh = v_raw.view(bsz, n_tok, nh, hd)
+                    scores = (kh * qh).sum(dim=-1) * sc
+                    scores = scores.masked_fill(~mask_bool_3d, -1e9)
+                    attn = F.softmax(scores, dim=1) * mask_f_3d
+                    ctx = (vh * attn.unsqueeze(-1)).sum(dim=1).reshape(bsz, ad)
+                q = q + _C_LINEAR(ctx, op_w, op_b)
+                fn = _C_LAYER_NORM(q, fn_sh, fn_w, fn_b, fn_e)
+                return q + _C_LINEAR(_C_SILU(_C_LINEAR(fn, f0_w, f0_b)), f2_w, f2_b)
+
         bsz, n_tok, _ = entities.shape
         q_n = self.q_norm(q)
 
@@ -510,7 +734,112 @@ class StructuredRayMLP(nn.Module):
         self.win_proj = _layer_init(nn.Linear(33, self.win_hidden))
         self.out_proj = _layer_init(nn.Linear(r * self.win_hidden, self.out_dim))
 
+    def __getstate__(self) -> dict[str, Any]:
+        st = self.__dict__.copy()
+        st["_cpu_fast"] = None
+        return st
+
+    def _get_cpu_fast(self) -> tuple[Any, ...] | None:
+        d = self.__dict__
+        if d.get("training", True):
+            return None
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return None
+        mods = self._modules
+        bufs = self._buffers
+        cached = d.get("_cpu_fast")
+        if cached is not None:
+            r_mods, r_params, data = cached
+            if mods.get("win_proj") is r_mods[0] and mods.get("out_proj") is r_mods[1]:
+                if (
+                    not r_mods[0]._forward_hooks
+                    and not r_mods[0]._forward_pre_hooks
+                    and not r_mods[1]._forward_hooks
+                    and not r_mods[1]._forward_pre_hooks
+                    and bufs.get("edges_lo") is data[3]
+                    and bufs.get("edges_hi") is data[4]
+                    and bufs.get("diff_mat") is data[5]
+                    and bufs.get("ray_angles") is data[6]
+                    and bufs.get("win_idx") is data[7]
+                ):
+                    ok = True
+                    for is_buf, owner, attr, t, ver, ptr in r_params:
+                        cur = owner._buffers.get(attr) if is_buf else owner._parameters.get(attr)
+                        if cur is not t or t._version != ver or t.data_ptr() != ptr:
+                            ok = False
+                            break
+                    if ok:
+                        return data
+        wp = mods.get("win_proj")
+        op = mods.get("out_proj")
+        if (
+            type(wp) is not nn.Linear
+            or type(op) is not nn.Linear
+            or wp._forward_hooks or wp._forward_pre_hooks
+            or op._forward_hooks or op._forward_pre_hooks
+        ):
+            d["_cpu_fast"] = None
+            return None
+        elo = bufs.get("edges_lo")
+        ehi = bufs.get("edges_hi")
+        dm = bufs.get("diff_mat")
+        ra = bufs.get("ray_angles")
+        wi = bufs.get("win_idx")
+        if any(x is None or x.device.type != "cpu" for x in (elo, ehi, dm, ra, wi)):
+            d["_cpu_fast"] = None
+            return None
+        entries = (
+            (False, wp, "weight", wp.weight), (False, wp, "bias", wp.bias),
+            (False, op, "weight", op.weight), (False, op, "bias", op.bias),
+            (True, self, "edges_lo", elo), (True, self, "edges_hi", ehi),
+            (True, self, "diff_mat", dm), (True, self, "ray_angles", ra),
+            (True, self, "win_idx", wi),
+        )
+        r_params = []
+        for idx, (is_buf, owner, attr, t) in enumerate(entries):
+            if t is not None:
+                if t.device.type != "cpu" or (idx < 8 and t.dtype != torch.float32):
+                    d["_cpu_fast"] = None
+                    return None
+                r_params.append((is_buf, owner, attr, t, t._version, t.data_ptr()))
+        data = (
+            d["num_rays"], d["ray_feat_dim"], d["win_hidden"],
+            elo, ehi, dm, ra, wi, wp.weight, wp.bias, op.weight, op.bias,
+        )
+        d["_cpu_fast"] = ((wp, op), tuple(r_params), data)
+        return data
+
     def forward(self, ray_obs: torch.Tensor) -> torch.Tensor:
+        d = self.__dict__
+        if (
+            not d.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and ray_obs.device.type == "cpu"
+            and ray_obs.dtype == torch.float32
+        ):
+            fast = self._get_cpu_fast()
+            if fast is not None:
+                r_sz, f_dim, w_hid, elo, ehi, dm, ra, wi, ww, wb, ow, ob = fast
+                if ray_obs.ndim >= 2 and ray_obs.shape[-1] == f_dim and ray_obs.shape[-2] == r_sz:
+                    x = ray_obs
+                else:
+                    x = ray_obs.reshape(*ray_obs.shape[:-1], r_sz, f_dim)
+                lead = x.shape[:-2]
+                depth = x[..., 0]
+                ht = x[..., 1].unsqueeze(-1)
+                oh = ((ht >= elo) & (ht < ehi)).to(torch.float32)
+                diffs = torch.matmul(depth, dm).reshape(*lead, r_sz, 2)
+                if len(lead) == 1:
+                    angles = ra.expand(lead[0], r_sz, 1)
+                else:
+                    angles = ra.view((1,) * len(lead) + (r_sz, 1)).expand(*lead, r_sz, 1)
+                per_ray = torch.cat((depth.unsqueeze(-1), oh, diffs, angles), dim=-1)
+                win = per_ray.index_select(-2, wi).reshape(*lead, r_sz, 33)
+                h = _C_SILU(_C_LINEAR(win, ww, wb)).reshape(*lead, r_sz * w_hid)
+                return _C_SILU(_C_LINEAR(h, ow, ob))
+
         if (
             ray_obs.ndim >= 2
             and ray_obs.shape[-1] == self.ray_feat_dim
