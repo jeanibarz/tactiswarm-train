@@ -2336,6 +2336,12 @@ class MultiGameWorldModel(nn.Module):
                 "TactiSwarmAgent(use_proprio_slip=True) because generic GamePolicyHead "
                 "cannot carry proprio_slip_skip weights without silent weight drop"
             )
+        if bool(getattr(agent, "revisit_local_ring", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(revisit_local_ring=True) because generic GamePolicyHead "
+                "cannot carry revisit_mem weights without silent weight drop"
+            )
         if bool(getattr(agent, "use_revisit_mem", False)):
             raise NotImplementedError(
                 "MultiGameWorldModel.bind_tactiswarm_agent does not support "
@@ -2430,6 +2436,7 @@ class MultiGameWorldModel(nn.Module):
                 "use_dir_move_head": bool(getattr(agent, "use_dir_move_head", False)),
                 "use_proprio_slip": bool(getattr(agent, "use_proprio_slip", False)),
                 "use_revisit_mem": bool(getattr(agent, "use_revisit_mem", False)),
+                "revisit_local_ring": bool(getattr(agent, "revisit_local_ring", False)),
                 "use_armed_ego_compass": bool(getattr(agent, "use_armed_ego_compass", False)),
                 "use_armed_site_canon": bool(getattr(agent, "use_armed_site_canon", False)),
                 "use_armed_site_mask": bool(getattr(agent, "use_armed_site_mask", False)),
@@ -2595,6 +2602,7 @@ class MultiGameWorldModel(nn.Module):
             use_dir_move_head=bool(ec.get("use_dir_move_head", False)),
             use_proprio_slip=bool(ec.get("use_proprio_slip", False)),
             use_revisit_mem=bool(ec.get("use_revisit_mem", False)),
+            revisit_local_ring=bool(ec.get("revisit_local_ring", False)),
             use_armed_ego_compass=bool(ec.get("use_armed_ego_compass", False)),
             use_armed_site_canon=bool(ec.get("use_armed_site_canon", False)),
             use_armed_site_mask=bool(ec.get("use_armed_site_mask", False)),

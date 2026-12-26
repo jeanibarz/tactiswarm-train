@@ -3086,16 +3086,24 @@ _REVISIT_WORLD_MAT_NP = np.stack(
 )  # (8, 2)
 
 
+REVISIT_MEM_OFFSETS_5X5: tuple[float, ...] = (-16.0, -6.0, 0.0, 6.0, 16.0)
+REVISIT_MEM_OFFSETS_7X7: tuple[float, ...] = (-16.0, -6.0, -2.0, 0.0, 2.0, 6.0, 16.0)
+REVISIT_MEM_5X5_TO_7X7_IDX: tuple[int, ...] = (0, 1, 3, 5, 6)
+
+
 def revisit_grid_memory_param_count(
     d_model: int = 128,
     mem_dim: int = REVISIT_MEM_DIM,
     hidden_dim: int = REVISIT_MEM_HIDDEN_DIM,
+    *,
+    local_ring: bool = False,
 ) -> int:
-    """Exact parameter count of ``RevisitGridMemory`` (8,448 for ``d_model=128, mem_dim=5, hidden_dim=32``)."""
+    """Exact parameter count of ``RevisitGridMemory`` (8,448 for 5x5, 12,288 for 7x7 ``local_ring`` at ``d_model=128``)."""
     dm = int(d_model)
     md = int(mem_dim)
     hd = int(hidden_dim)
-    read_in = 25 * md + 8
+    n_pts = 49 if local_ring else 25
+    read_in = n_pts * md + 8
     return (read_in * hd + hd) + (2 * hd) + (hd * dm)
 
 
@@ -3289,12 +3297,14 @@ class RevisitGridMemory(nn.Module):
       - ch2, ch3: world-frame directional realized-slip vector (30 s half-life, charge 0.25*slip_mag)
       - ch4: scalar realized-slip magnitude (30 s half-life, never cancels on opposing wall jams)
 
-    Reads sample a heading-aligned 5x5 foveated stencil at ``(-16, -6, 0, +6, +16)`` m in
-    channel-major ``(5, 25)`` layout (reusing C99 ``ts_bilinear_stencil_sample`` on CPU), rotate
-    ``(ch2, ch3)`` and ``gmean[2:4]`` into the agent's heading frame ``(slip_fwd, slip_lat)``, and
-    pass 133 C4-invariant (approx. SO(2)-invariant) features (``25*5 + 8``) through a Single-Zero
-    Boundary MLP (only final linear weight zero-initialized, bias-free) for exact ``0.0`` step-0
-    logit diff on checkpoint upgrade.
+    Reads sample a heading-aligned 5x5 foveated stencil at ``(-16, -6, 0, +6, +16)`` m (or,
+    with ``local_ring=True``, a 7x7 stencil at ``(-16, -6, -2, 0, +2, +6, +16)`` m closing the
+    +/-6 m dead zone to detect tight +/-2 m doorway/hallway loops) in channel-major ``(5, n_pts)``
+    layout (reusing C99 ``ts_bilinear_stencil_sample`` on CPU), rotate ``(ch2, ch3)`` and
+    ``gmean[2:4]`` into the agent's heading frame ``(slip_fwd, slip_lat)``, and pass C4-invariant
+    (approx. SO(2)-invariant) features (``n_pts*5 + 8``) through a Single-Zero Boundary MLP (only
+    final linear weight zero-initialized, bias-free) for exact ``0.0`` step-0 logit diff on
+    checkpoint upgrade.
     """
 
     def __init__(
@@ -3303,6 +3313,8 @@ class RevisitGridMemory(nn.Module):
         grid_size: int = REVISIT_MEM_GRID,
         mem_dim: int = REVISIT_MEM_DIM,
         hidden_dim: int = REVISIT_MEM_HIDDEN_DIM,
+        *,
+        local_ring: bool = False,
     ) -> None:
         super().__init__()
         if int(mem_dim) != REVISIT_MEM_DIM:
@@ -3312,6 +3324,7 @@ class RevisitGridMemory(nn.Module):
         self.num_cells = self.grid_size * self.grid_size
         self.mem_dim = int(mem_dim)
         self.hidden_dim = int(hidden_dim)
+        self.local_ring = bool(local_ring)
 
         gammas = [0.5 ** (1.0 / (_REVISIT_TICK_HZ * hl)) for hl in REVISIT_MEM_HALF_LIVES_S]
         self._base_gamma_np = np.asarray(gammas, dtype=np.float32)
@@ -3319,13 +3332,18 @@ class RevisitGridMemory(nn.Module):
         self.register_buffer("base_gamma", torch.tensor(gammas, dtype=torch.float32), persistent=False)
         self.register_buffer("base_alpha", torch.tensor(REVISIT_MEM_ALPHAS, dtype=torch.float32), persistent=False)
 
-        offs = torch.tensor([-16.0, -6.0, 0.0, 6.0, 16.0], dtype=torch.float32)
+        if not self.local_ring:
+            offs = torch.tensor([-16.0, -6.0, 0.0, 6.0, 16.0], dtype=torch.float32)
+        else:
+            offs = torch.tensor([-16.0, -6.0, -2.0, 0.0, 2.0, 6.0, 16.0], dtype=torch.float32)
+        self.stencil_side = int(offs.shape[0])
+        self.num_stencil_pts = self.stencil_side * self.stencil_side  # 25 (5x5) or 49 (7x7)
         fwd, lat = torch.meshgrid(offs, offs, indexing="ij")
-        self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)  # (5, 5, 2)
+        self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)  # (K, K, 2)
         self._fwd_flat_np = fwd.reshape(-1).numpy().copy()
         self._lat_flat_np = lat.reshape(-1).numpy().copy()
 
-        read_in_dim = 25 * self.mem_dim + 8  # 133 for mem_dim=5
+        read_in_dim = self.num_stencil_pts * self.mem_dim + 8  # 133 (5x5) or 253 (7x7)
         self.read_net = nn.Sequential(
             _ortho_init(nn.Linear(read_in_dim, self.hidden_dim)),
             nn.LayerNorm(self.hidden_dim),
@@ -3820,7 +3838,7 @@ class RevisitGridMemory(nn.Module):
         *,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
-        """Heading-aligned 5x5 foveated read + SO(2)-invariant slip rotation -> ``(*lead, d_model)``."""
+        """Heading-aligned 5x5 or 7x7 foveated read + SO(2)-invariant slip rotation -> ``(*lead, d_model)``."""
         if h_mem.ndim >= 3 and h_mem.shape[-2] == self.grid_size and h_mem.shape[-3] == self.grid_size:
             lead = h_mem.shape[:-3]
         else:
@@ -3899,8 +3917,8 @@ class RevisitGridMemory(nn.Module):
             so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
             raw_np = _bilinear_stencil_feats_cpu(
                 mem_np, so_np, self._fwd_flat_np, self._lat_flat_np, include_max=True, env_dims=dims_np
-            )  # (B, 5*25 + 5 + 5) channel-major (CHW) layout; freshly allocated, rotate in-place
-            n_pts = 25
+            )  # (B, 5*n_pts + 5 + 5) channel-major (CHW) layout; freshly allocated, rotate in-place
+            n_pts = self.num_stencil_pts
             n_st = n_pts * self.mem_dim
             ca_r = so_np[:, 4]
             sa_r = so_np[:, 5]
@@ -3944,8 +3962,8 @@ class RevisitGridMemory(nn.Module):
         ca = ca_raw / h_norm
         sa = sa_raw / h_norm
 
-        fwd = self.stencil_offsets[..., 0]  # (5, 5)
-        lat = self.stencil_offsets[..., 1]  # (5, 5)
+        fwd = self.stencil_offsets[..., 0]  # (K, K)
+        lat = self.stencil_offsets[..., 1]  # (K, K)
         dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
         dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
         dims_t = _normalize_env_dims_torch(env_dims, lead, device=mem_grid.device)
@@ -3958,12 +3976,13 @@ class RevisitGridMemory(nn.Module):
             dims_v = dims_t.reshape(bsz, 1, 1)
             wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
             wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
-        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 5, 5, 2)
+        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, K, K, 2)
 
         sampled_nchw = F.grid_sample(
             mem_nchw, grid, mode="bilinear", padding_mode="zeros", align_corners=False
-        )  # (B, 5, 5, 5) channel-major (matching C99 ts_bilinear_stencil_sample)
-        sampled_chw = sampled_nchw.reshape(bsz, self.mem_dim, 25)
+        )  # (B, 5, K, K) channel-major (matching C99 ts_bilinear_stencil_sample)
+        n_pts = self.num_stencil_pts
+        sampled_chw = sampled_nchw.reshape(bsz, self.mem_dim, n_pts)
         sx = sampled_chw[:, 2, :]
         sy = sampled_chw[:, 3, :]
         ca_u = ca.unsqueeze(-1)
@@ -3977,7 +3996,7 @@ class RevisitGridMemory(nn.Module):
                 sampled_chw[:, 4, :],
             ),
             dim=1,
-        ).reshape(bsz, 25 * self.mem_dim)
+        ).reshape(bsz, n_pts * self.mem_dim)
 
         g_mean = mem_nchw.mean(dim=(-2, -1))  # (B, 5)
         g_max = mem_nchw.amax(dim=(-2, -1))   # (B, 5)

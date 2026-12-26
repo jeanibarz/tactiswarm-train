@@ -12986,7 +12986,10 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
     if bool(getattr(cpu_agent, "use_proprio_slip", False)):
         expected_params_ref += proprio_slip_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_revisit_mem", False)):
-        expected_params_ref += revisit_grid_memory_param_count(d_model=int(cpu_agent.d_model))
+        expected_params_ref += revisit_grid_memory_param_count(
+            d_model=int(cpu_agent.d_model),
+            local_ring=bool(getattr(cpu_agent, "revisit_local_ring", False)),
+        )
     if bool(getattr(cpu_agent, "use_armed_ego_compass", False)):
         expected_params_ref += armed_ego_compass_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_grid_prop", False)):
@@ -13232,6 +13235,7 @@ def nano_audit(
             "use_dir_move_head": bool(getattr(cpu_agent, "use_dir_move_head", False)),
             "use_proprio_slip": bool(getattr(cpu_agent, "use_proprio_slip", False)),
             "use_revisit_mem": bool(getattr(cpu_agent, "use_revisit_mem", False)),
+            "revisit_local_ring": bool(getattr(cpu_agent, "revisit_local_ring", False)),
             "use_armed_ego_compass": bool(getattr(cpu_agent, "use_armed_ego_compass", False)),
             "use_armed_site_canon": bool(getattr(cpu_agent, "use_armed_site_canon", False)),
             "use_armed_site_mask": bool(getattr(cpu_agent, "use_armed_site_mask", False)),

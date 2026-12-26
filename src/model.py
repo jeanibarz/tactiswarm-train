@@ -110,6 +110,7 @@ from src.macro import (
     GridPropPlanner,
     unroll_gp_ever_clr,
     update_gp_ever_clr,
+    REVISIT_MEM_5X5_TO_7X7_IDX,
     REVISIT_MEM_CELLS,
     REVISIT_MEM_DIM,
     REVISIT_MEM_GRID,
@@ -3202,6 +3203,7 @@ class TactiSwarmAgent(nn.Module):
         strip_cf_decoders: bool = False,
         use_proprio_slip: bool = False,
         use_revisit_mem: bool = False,
+        revisit_local_ring: bool = False,
         use_armed_ego_compass: bool = False,
         use_armed_site_canon: bool = False,
         use_armed_site_mask: bool = False,
@@ -3209,6 +3211,8 @@ class TactiSwarmAgent(nn.Module):
         nav_split_tile_flags: bool = False,
     ) -> None:
         super().__init__()
+        if bool(revisit_local_ring) and not bool(use_revisit_mem):
+            raise ValueError("revisit_local_ring=True requires use_revisit_mem=True")
         if bool(use_armed_ego_compass) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
             raise ValueError(
                 f"use_armed_ego_compass requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
@@ -3313,6 +3317,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_dir_move_head = bool(use_dir_move_head)
         self.use_proprio_slip = bool(use_proprio_slip)
         self.use_revisit_mem = bool(use_revisit_mem)
+        self.revisit_local_ring = bool(revisit_local_ring)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_armed_site_canon = bool(use_armed_site_canon)
         self.use_armed_site_mask = bool(use_armed_site_mask)
@@ -3781,7 +3786,9 @@ class TactiSwarmAgent(nn.Module):
         # Created strictly last so legacy RNG order is bit-identical when False.
         # Parameter-free causal write + Single-Zero Boundary read_net (0.0 step-0 logit diff on upgrade).
         if self.use_revisit_mem:
-            self.revisit_mem: RevisitGridMemory | None = RevisitGridMemory(d_model=d_model)
+            self.revisit_mem: RevisitGridMemory | None = RevisitGridMemory(
+                d_model=d_model, local_ring=self.revisit_local_ring
+            )
         else:
             self.revisit_mem = None
 
@@ -7558,6 +7565,7 @@ class TactiSwarmAgent(nn.Module):
             "use_dir_move_head": self.use_dir_move_head,
             "use_proprio_slip": self.use_proprio_slip,
             "use_revisit_mem": self.use_revisit_mem,
+            "revisit_local_ring": self.revisit_local_ring,
             "use_armed_ego_compass": self.use_armed_ego_compass,
             "use_armed_site_canon": self.use_armed_site_canon,
             "use_armed_site_mask": self.use_armed_site_mask,
@@ -8507,6 +8515,7 @@ def upgrade_agent_checkpoint(
         "use_dir_move_head",
         "use_proprio_slip",
         "use_revisit_mem",
+        "revisit_local_ring",
         "use_armed_ego_compass",
         "use_armed_site_canon",
         "use_armed_site_mask",
@@ -8587,6 +8596,8 @@ def upgrade_agent_checkpoint(
         raise ValueError("use_dir_move_head requires use_nav_obs=True and ego_move_frame=True")
     if dst_cfg["use_dir_move_head"] and dst_cfg["nav_obs_dim"] < 26:
         raise ValueError(f"use_dir_move_head requires nav_obs_dim >= 26, got {dst_cfg['nav_obs_dim']}")
+    if dst_cfg["revisit_local_ring"] and not dst_cfg["use_revisit_mem"]:
+        raise ValueError("revisit_local_ring=True requires use_revisit_mem=True")
     if dst_cfg["use_unit_bearing_enc"] and dst_cfg["token_dim"] < 10:
         raise ValueError(f"use_unit_bearing_enc requires token_dim >= 10, got {dst_cfg['token_dim']}")
     if src_cfg["use_macro_mingru"] and dst_cfg["macro_dim"] != src_cfg["macro_dim"]:
@@ -8704,6 +8715,7 @@ def upgrade_agent_checkpoint(
         "use_dir_move_head",
         "use_proprio_slip",
         "use_revisit_mem",
+        "revisit_local_ring",
         "use_armed_ego_compass",
         "use_armed_site_canon",
         "use_armed_site_mask",
@@ -9014,6 +9026,40 @@ def upgrade_agent_checkpoint(
                         )
             spliced_weight_keys.update({"call_listener_head.weight", "call_listener_head.bias"})
 
+    if (
+        src_cfg["use_revisit_mem"]
+        and not src_cfg["revisit_local_ring"]
+        and dst_cfg["revisit_local_ring"]
+    ):
+        assert upgraded.revisit_mem is not None
+        rm_lin = upgraded.revisit_mem.read_net[0]
+        assert isinstance(rm_lin, nn.Linear)
+        w_key = "revisit_mem.read_net.0.weight"
+        src_w = src_sd[w_key]
+        md = int(upgraded.revisit_mem.mem_dim)
+        old_n = 25
+        new_n = 49
+        if tuple(src_w.shape) != (int(rm_lin.out_features), old_n * md + 8):
+            raise RuntimeError(f"Unexpected {w_key} shape during 5x5->7x7 upgrade: {tuple(src_w.shape)}")
+        with torch.no_grad():
+            rm_lin.weight.zero_()
+            src_t = src_w.to(device=rm_lin.weight.device, dtype=rm_lin.weight.dtype)
+            for c in range(md):
+                src_base = c * old_n
+                dst_base = c * new_n
+                for r_old, r_new in enumerate(REVISIT_MEM_5X5_TO_7X7_IDX):
+                    for k_old, k_new in enumerate(REVISIT_MEM_5X5_TO_7X7_IDX):
+                        rm_lin.weight[:, dst_base + r_new * 7 + k_new].copy_(
+                            src_t[:, src_base + r_old * 5 + k_old]
+                        )
+            rm_lin.weight[:, md * new_n :].copy_(src_t[:, md * old_n :])
+        spliced_weight_keys.add(w_key)
+        spliced_tensors[w_key] = [
+            f"remap(5x5->7x7 x{md} ch)",
+            "new(+/-2m cols)<-zero",
+            f"global[{md * new_n}:{md * new_n + 8}]<-src[{md * old_n}:{md * old_n + 8}]",
+        ]
+
     # Copy all matching unchanged tensors strictly.
     dst_after_splice = upgraded.state_dict()
     for k, v in src_sd.items():
@@ -9272,6 +9318,7 @@ def build_agent_from_payload(
         "use_dir_move_head",
         "use_proprio_slip",
         "use_revisit_mem",
+        "revisit_local_ring",
         "use_armed_ego_compass",
         "use_armed_site_canon",
         "use_armed_site_mask",
