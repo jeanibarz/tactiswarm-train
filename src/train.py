@@ -977,6 +977,7 @@ def compute_step_shaping(
     geo_dist_next: np.ndarray | None = None,
     approach_shaping_mode: str = "euclidean",
     approach_pbrs_gamma: float = 0.995,
+    approach_pbrs_cap: float = 1.5,
     geo_ab_prev: np.ndarray | None = None,
     geo_ab_next: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -989,7 +990,14 @@ def compute_step_shaping(
           (``target_id in (3, 4)``) and ``same_target`` (0 penalty for flanking/off-angles).
         * When ``approach_shaping_mode == "geodesic_pbrs"``, uses exact Ng-et-al PBRS
           ``gamma * Phi(s') - Phi(s)`` over training-only geodesic BFS site distances
-          ``geo_ab_prev`` / ``geo_ab_next`` with ``Phi(terminal_or_dead) = 0``.
+          ``geo_ab_prev`` / ``geo_ab_next`` with ``Phi(d) = max(0, cap - max(d, floor))``
+          and ``Phi(terminal_or_dead) = 0``.
+        * When ``approach_shaping_mode == "geodesic_prog"``, uses exact undiscounted
+          telescoping geodesic progress ``d_geo(s) - d_geo(s')`` on ``valid_step``
+          (zero living tax, zero death cliff, zero cap clipping on 96–128 m maps; uses
+          ``0.18`` red pre-plant perimeter floor and ``0.0`` red armed-site floor to match
+          ``geodesic_pbrs`` since BFS distance is ``0`` at the site edge; note: not exact
+          discounted Ng-et-al PBRS when ``gamma < 1``).
         * Crosshair alignment + aligned fire trigger toward visible enemy.
       - ``retake_bonus`` goes into un-annealed ``REW_SITE_PROG``:
         * Monotonic high-watermark distance reduction for alive Red post-plant outside the
@@ -1001,15 +1009,19 @@ def compute_step_shaping(
     if (geo_ab_prev is None) != (geo_ab_next is None):
         raise ValueError("geo_ab_prev and geo_ab_next must both be provided or both be None")
     mode = str(approach_shaping_mode).strip().lower()
-    if mode not in ("euclidean", "geodesic_pbrs"):
+    if mode not in ("euclidean", "geodesic_pbrs", "geodesic_prog"):
         raise ValueError(
-            f"approach_shaping_mode must be 'euclidean' or 'geodesic_pbrs', got {approach_shaping_mode!r}"
+            "approach_shaping_mode must be 'euclidean', 'geodesic_pbrs', or 'geodesic_prog', "
+            f"got {approach_shaping_mode!r}"
         )
     gamma_c = float(approach_pbrs_gamma)
     if not math.isfinite(gamma_c) or not (0.0 <= gamma_c <= 1.0):
         raise ValueError(f"approach_pbrs_gamma must be finite and in [0, 1], got {approach_pbrs_gamma}")
-    if mode == "geodesic_pbrs" and approach_shaping != 0.0 and (geo_ab_prev is None or geo_ab_next is None):
-        raise ValueError("geo_ab_prev and geo_ab_next are required when approach_shaping_mode='geodesic_pbrs'")
+    cap_c = float(approach_pbrs_cap)
+    if not math.isfinite(cap_c) or cap_c <= 0.0:
+        raise ValueError(f"approach_pbrs_cap must be finite and > 0, got {approach_pbrs_cap}")
+    if mode in ("geodesic_pbrs", "geodesic_prog") and approach_shaping != 0.0 and (geo_ab_prev is None or geo_ab_next is None):
+        raise ValueError(f"geo_ab_prev and geo_ab_next are required when approach_shaping_mode={mode!r}")
     use_geo = geo_dist_prev is not None and geo_dist_next is not None
 
     n = so_prev.shape[0]
@@ -1052,10 +1064,10 @@ def compute_step_shaping(
             floor = np.where(red_perim_role, np.float32(0.18), np.float32(0.0))
             d_prev_safe = np.where(d_geo_prev_fin, d_geo_prev, np.float32(0.0))
             d_next_safe = np.where(d_geo_next_fin, d_geo_next, np.float32(0.0))
-            # Non-negative potential Phi(d) = max(0, 1.5 - max(d, floor)) >= 0 (1.5 > max 64x64 BFS 88/64=1.375)
+            # Non-negative potential Phi(d) = max(0, cap - max(d, floor)) >= 0 (default cap=1.5 > max 64x64 BFS 88/64=1.375)
             # so Phi(terminal_or_dead) = 0 never pays a positive suicide bonus and AFK strictly pays <= 0.
-            phi_prev = np.maximum(np.float32(0.0), np.float32(1.5) - np.maximum(d_prev_safe, floor))
-            phi_next = np.maximum(np.float32(0.0), np.float32(1.5) - np.maximum(d_next_safe, floor))
+            phi_prev = np.maximum(np.float32(0.0), np.float32(cap_c) - np.maximum(d_prev_safe, floor))
+            phi_next = np.maximum(np.float32(0.0), np.float32(cap_c) - np.maximum(d_next_safe, floor))
 
             is_term_or_dead = done_b | (~alive_next)
             nonterm_ok = (
@@ -1068,6 +1080,33 @@ def compute_step_shaping(
                 np.where(term_ok, -phi_prev, np.float32(0.0)),
             )
             combat_shaping += (np.float32(approach_shaping) * pbrs_step).astype(np.float32)
+        elif mode == "geodesic_prog":
+            assert geo_ab_prev is not None and geo_ab_next is not None
+            da_prev, db_prev = _geo_ab_to_float_np(geo_ab_prev, n)
+            da_next, db_next = _geo_ab_to_float_np(geo_ab_next, n)
+            d_geo_prev = _select_site_geo_np(da_prev, db_prev, tgt_prev)
+            d_geo_next = _select_site_geo_np(da_next, db_next, tgt_next)
+            geo_ok = valid_step & same_target & np.isfinite(d_geo_prev) & np.isfinite(d_geo_next)
+            d_gp = np.where(geo_ok, d_geo_prev, np.float32(0.0))
+            d_gn = np.where(geo_ok, d_geo_next, np.float32(0.0))
+            full_mask = geo_ok & ((is_blue & (~armed_prev)) | (is_red & red_chan))
+            red_perim_mask = geo_ok & is_red & (~armed_prev) & (~red_chan)
+            if use_geo and retake_shaping != 0.0:
+                red_armed_mask = np.zeros_like(geo_ok)
+            else:
+                red_armed_mask = geo_ok & is_red & same_armed
+            prog_full = d_gp - d_gn
+            prog_perim = np.maximum(d_gp, np.float32(0.18)) - np.maximum(d_gn, np.float32(0.18))
+            prog_armed = d_gp - d_gn  # BFS distance is 0 at site edge (matches geodesic_pbrs)
+            combat_shaping += np.where(
+                full_mask,
+                np.float32(approach_shaping) * prog_full,
+                np.where(
+                    red_perim_mask,
+                    np.float32(approach_shaping) * prog_perim,
+                    np.where(red_armed_mask, np.float32(approach_shaping) * prog_armed, np.float32(0.0)),
+                ),
+            ).astype(np.float32)
         else:
             # Blue pre-plant + Red channeling get full telescoping progress.
             # Red pre-plant idle uses telescoping clamp max(d, 0.14): pulls Red out of spawn
@@ -1252,6 +1291,7 @@ def compute_step_shaping_gpu(
     geo_dist_seq: torch.Tensor | None = None,
     approach_shaping_mode: str = "euclidean",
     approach_pbrs_gamma: float = 0.995,
+    approach_pbrs_cap: float = 1.5,
     geo_ab_seq: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Vectorized GPU rollout shaping matching :func:`compute_step_shaping` to ``< 1e-6``.
@@ -1265,23 +1305,33 @@ def compute_step_shaping_gpu(
         min_armed_dist: ``(B,)`` float32 carry-in high-watermark armed distance.
         geo_dist_seq: optional ``(T + 1, B)`` float32 training-only geodesic BFS distance to
             armed site (``nan`` where unarmed/dead/unreachable).
-        approach_shaping_mode: ``"euclidean"`` (default) or ``"geodesic_pbrs"``.
+        approach_shaping_mode: ``"euclidean"`` (default), ``"geodesic_pbrs"``, or ``"geodesic_prog"``.
         approach_pbrs_gamma: discount factor used in Ng-et-al PBRS ``gamma * Phi(s') - Phi(s)``.
+        approach_pbrs_cap: potential cap ``C`` in ``Phi(d) = max(0, C - max(d, floor))``
+            for ``geodesic_pbrs`` (validated finite and ``> 0`` in all modes; default ``1.5``
+            for 64x64 maps; use e.g. ``2.75`` on 96-128 m maps). ``geodesic_prog`` uses
+            ``0.18`` red pre-plant perimeter floor and ``0.0`` red armed-site floor to match
+            ``geodesic_pbrs``.
         geo_ab_seq: optional ``(T + 1, B, 2)`` uint8 or float32 geodesic BFS distances to Sites A/B
-            (required when ``approach_shaping_mode == "geodesic_pbrs"`` and ``approach_shaping != 0``).
+            (required when ``approach_shaping_mode`` is ``"geodesic_pbrs"`` or ``"geodesic_prog"``
+            and ``approach_shaping != 0``).
     Returns:
         ``(combat_shaping [T, B], retake_bonus [T, B], updated_min_armed_dist [B])``.
     """
     mode = str(approach_shaping_mode).strip().lower()
-    if mode not in ("euclidean", "geodesic_pbrs"):
+    if mode not in ("euclidean", "geodesic_pbrs", "geodesic_prog"):
         raise ValueError(
-            f"approach_shaping_mode must be 'euclidean' or 'geodesic_pbrs', got {approach_shaping_mode!r}"
+            "approach_shaping_mode must be 'euclidean', 'geodesic_pbrs', or 'geodesic_prog', "
+            f"got {approach_shaping_mode!r}"
         )
     gamma_c = float(approach_pbrs_gamma)
     if not math.isfinite(gamma_c) or not (0.0 <= gamma_c <= 1.0):
         raise ValueError(f"approach_pbrs_gamma must be finite and in [0, 1], got {approach_pbrs_gamma}")
-    if mode == "geodesic_pbrs" and approach_shaping != 0.0 and geo_ab_seq is None:
-        raise ValueError("geo_ab_seq is required when approach_shaping_mode='geodesic_pbrs'")
+    cap_c = float(approach_pbrs_cap)
+    if not math.isfinite(cap_c) or cap_c <= 0.0:
+        raise ValueError(f"approach_pbrs_cap must be finite and > 0, got {approach_pbrs_cap}")
+    if mode in ("geodesic_pbrs", "geodesic_prog") and approach_shaping != 0.0 and geo_ab_seq is None:
+        raise ValueError(f"geo_ab_seq is required when approach_shaping_mode={mode!r}")
     use_geo = geo_dist_seq is not None
     t_len = int(done_seq.shape[0])
     bsz = int(done_seq.shape[1])
@@ -1339,8 +1389,8 @@ def compute_step_shaping_gpu(
             floor = torch.where(red_perim_role, torch.full_like(d_geo_prev, 0.18), zero_tb)
             d_prev_safe = torch.where(d_geo_prev_fin, d_geo_prev, zero_tb)
             d_next_safe = torch.where(d_geo_next_fin, d_geo_next, zero_tb)
-            phi_prev = (1.5 - torch.maximum(d_prev_safe, floor)).clamp_min(0.0)
-            phi_next = (1.5 - torch.maximum(d_next_safe, floor)).clamp_min(0.0)
+            phi_prev = (float(cap_c) - torch.maximum(d_prev_safe, floor)).clamp_min(0.0)
+            phi_next = (float(cap_c) - torch.maximum(d_next_safe, floor)).clamp_min(0.0)
 
             is_term_or_dead = done_b | (~alive_next)
             nonterm_ok = (
@@ -1353,6 +1403,38 @@ def compute_step_shaping_gpu(
                 torch.where(term_ok, -phi_prev, zero_tb),
             )
             combat_shaping = combat_shaping + float(approach_shaping) * pbrs_step
+        elif mode == "geodesic_prog":
+            assert geo_ab_seq is not None
+            if geo_ab_seq.ndim != 3 or geo_ab_seq.shape[0] < (t_len + 1) or geo_ab_seq.shape[1] != bsz or geo_ab_seq.shape[2] != 2:
+                raise ValueError(
+                    f"geo_ab_seq must have shape (>={t_len + 1}, {bsz}, 2), got {tuple(geo_ab_seq.shape)}"
+                )
+            da_all, db_all = _geo_ab_to_float_torch(geo_ab_seq[: t_len + 1], device)
+            d_geo_all = _select_site_geo_torch(da_all, db_all, tgt_all)
+            d_geo_prev = d_geo_all[:t_len]
+            d_geo_next = d_geo_all[1 : t_len + 1]
+            geo_ok = valid_step & same_target & torch.isfinite(d_geo_prev) & torch.isfinite(d_geo_next)
+            zero_tb = torch.zeros_like(d_geo_prev)
+            d_gp = torch.where(geo_ok, d_geo_prev, zero_tb)
+            d_gn = torch.where(geo_ok, d_geo_next, zero_tb)
+            full_mask = geo_ok & ((is_blue & (~armed_prev)) | (is_red & red_chan))
+            red_perim_mask = geo_ok & is_red & (~armed_prev) & (~red_chan)
+            if use_geo and retake_shaping != 0.0:
+                red_armed_mask = torch.zeros_like(geo_ok)
+            else:
+                red_armed_mask = geo_ok & is_red & same_armed
+            prog_full = d_gp - d_gn
+            prog_perim = d_gp.clamp_min(0.18) - d_gn.clamp_min(0.18)
+            prog_armed = d_gp - d_gn  # BFS distance is 0 at site edge (matches geodesic_pbrs)
+            combat_shaping = combat_shaping + torch.where(
+                full_mask,
+                float(approach_shaping) * prog_full,
+                torch.where(
+                    red_perim_mask,
+                    float(approach_shaping) * prog_perim,
+                    torch.where(red_armed_mask, float(approach_shaping) * prog_armed, zero_tb),
+                ),
+            )
         else:
             full_mask = valid_step & same_target & ((is_blue & (~armed_prev)) | (is_red & red_chan))
             red_perim_mask = valid_step & same_target & is_red & (~armed_prev) & (~red_chan)
@@ -6528,9 +6610,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--approach-shaping-mode",
         type=str,
         default="euclidean",
-        choices=("euclidean", "geodesic_pbrs"),
-        help="Approach shaping geometry: euclidean (legacy straight-line progress) or geodesic_pbrs "
-        "(exact Ng-et-al PBRS over training-only geodesic BFS site distances)",
+        choices=("euclidean", "geodesic_pbrs", "geodesic_prog"),
+        help="Approach shaping geometry: euclidean (legacy straight-line progress), geodesic_pbrs "
+        "(exact Ng-et-al PBRS over training-only geodesic BFS site distances), or geodesic_prog "
+        "(undiscounted telescoping geodesic progress with 0.18 red perimeter / 0.0 red armed floors, "
+        "zero living tax / death cliff / cap clipping)",
+    )
+    p.add_argument(
+        "--approach-pbrs-cap",
+        type=float,
+        default=1.5,
+        help="Potential cap C in Phi(d)=max(0, C - max(d, floor)) for geodesic_pbrs "
+        "(validated finite and > 0 in all modes; default: 1.5 for 64x64 maps; e.g. 2.75 covers "
+        "all nav_train 96-128m maps)",
     )
     p.add_argument(
         "--retake-shaping",
@@ -8258,9 +8350,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"--caps-stance-weight must be finite and >= 0.0, got {caps_stance_weight_f}"
             )
         approach_shaping_mode = str(getattr(args, "approach_shaping_mode", "euclidean")).strip().lower()
-        if approach_shaping_mode not in ("euclidean", "geodesic_pbrs"):
+        if approach_shaping_mode not in ("euclidean", "geodesic_pbrs", "geodesic_prog"):
             raise ValueError(
-                f"--approach-shaping-mode must be 'euclidean' or 'geodesic_pbrs', got {approach_shaping_mode!r}"
+                "--approach-shaping-mode must be 'euclidean', 'geodesic_pbrs', or 'geodesic_prog', "
+                f"got {approach_shaping_mode!r}"
+            )
+        approach_pbrs_cap = float(getattr(args, "approach_pbrs_cap", 1.5))
+        if not math.isfinite(approach_pbrs_cap) or approach_pbrs_cap <= 0.0:
+            raise ValueError(
+                f"--approach-pbrs-cap must be finite and > 0, got {getattr(args, 'approach_pbrs_cap', None)!r}"
             )
         t3_osc_penalty = float(getattr(args, "t3_osc_penalty", 0.0) or 0.0)
         if not math.isfinite(t3_osc_penalty) or t3_osc_penalty < 0.0:
@@ -10182,6 +10280,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         save_config: dict[str, Any] = dict(vars(args))
         save_config["approach_shaping_mode"] = approach_shaping_mode
+        save_config["approach_pbrs_cap"] = approach_pbrs_cap
         save_config["life_value"] = life_value
         if gamma_vec_tuple is not None:
             save_config["gamma_vec"] = list(gamma_vec_tuple)
@@ -10713,7 +10812,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         he_credit_preset = str(getattr(args, "he_credit_preset", "legacy") or "legacy").strip().lower()
         he_credit_kwargs: dict[str, Any] = {}
         use_bfs_retake_active = bool(getattr(args, "use_bfs_retake", False)) and (retake_shaping_w != 0.0)
-        use_geo_approach_active = (approach_shaping_mode == "geodesic_pbrs") and (approach_shaping_w != 0.0)
+        use_geo_approach_active = (
+            approach_shaping_mode in ("geodesic_pbrs", "geodesic_prog")
+        ) and (approach_shaping_w != 0.0)
         retake_bank: Any = None
         gs_prev_retake_buf: np.ndarray | None = (
             np.empty((n_envs, 16), dtype=np.float32) if retake_bank_active else None
@@ -18396,6 +18497,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         geo_dist_seq=buf_geo,
                         approach_shaping_mode=approach_shaping_mode,
                         approach_pbrs_gamma=approach_pbrs_gamma,
+                        approach_pbrs_cap=approach_pbrs_cap,
                         geo_ab_seq=buf_geo_ab,
                     )
                     buf_rew[:, :, REW_COMBAT].add_(shaping_gpu)
