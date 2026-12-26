@@ -7232,6 +7232,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Nav loop T9 (#1011 Backlog #4): add SO(2)-equivariant 16x16x5 episodic revisit & realized-slip spatial memory (parameter-free causal write, zero-init read_net; 4s/45s/30s half-lives)",
     )
     p.add_argument(
+        "--use-armed-ego-compass",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop T29 (#1011): add honest-view D4 x Z_2(A<->B)-equivariant armed-site ego compass [dist, fwd, right, active, in_site] from self_obs only (zero-init pre-SiLU actor_trunk projection; compatible with --nav-bfs-dropout-prob and TS_RULE_TEAM_COMMS)",
+    )
+    p.add_argument(
         "--dir-move-lr-mult",
         type=float,
         default=8.0,
@@ -8598,6 +8604,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_dir_move_head_arg = bool(getattr(args, "use_dir_move_head", False))
         use_proprio_slip_arg = bool(getattr(args, "use_proprio_slip", False))
         use_revisit_mem_arg = bool(getattr(args, "use_revisit_mem", False))
+        use_armed_ego_compass_arg = bool(getattr(args, "use_armed_ego_compass", False))
         use_structured_rays_arg = bool(getattr(args, "use_structured_rays", False))
         use_nav_obs_arg = bool(
             getattr(args, "use_nav_obs", False)
@@ -8892,6 +8899,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_dir_move_head": bool(getattr(agent, "use_dir_move_head", False) or use_dir_move_head_arg),
                     "use_proprio_slip": bool(getattr(agent, "use_proprio_slip", False) or use_proprio_slip_arg),
                     "use_revisit_mem": bool(getattr(agent, "use_revisit_mem", False) or use_revisit_mem_arg),
+                    "use_armed_ego_compass": bool(
+                        getattr(agent, "use_armed_ego_compass", False) or use_armed_ego_compass_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9023,6 +9033,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_revisit_mem_arg and not bool(getattr(agent, "use_revisit_mem", False)):
                     raise ValueError(
                         "--resume with --use-revisit-mem requires a checkpoint trained with use_revisit_mem=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_armed_ego_compass_arg and not bool(getattr(agent, "use_armed_ego_compass", False)):
+                    raise ValueError(
+                        "--resume with --use-armed-ego-compass requires a checkpoint trained with use_armed_ego_compass=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
@@ -9241,6 +9256,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_dir_move_head": bool(getattr(agent, "use_dir_move_head", False) or use_dir_move_head_arg),
                     "use_proprio_slip": bool(getattr(agent, "use_proprio_slip", False) or use_proprio_slip_arg),
                     "use_revisit_mem": bool(getattr(agent, "use_revisit_mem", False) or use_revisit_mem_arg),
+                    "use_armed_ego_compass": bool(
+                        getattr(agent, "use_armed_ego_compass", False) or use_armed_ego_compass_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9373,6 +9391,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-revisit-mem requires a checkpoint trained with use_revisit_mem=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_armed_ego_compass_arg and not bool(getattr(agent, "use_armed_ego_compass", False)):
+                    raise ValueError(
+                        "--init-from with --use-armed-ego-compass requires a checkpoint trained with use_armed_ego_compass=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
                     raise ValueError(
                         "--init-from with --use-callout-head requires a checkpoint trained with use_callout_head=True "
@@ -9476,6 +9499,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_dir_move_head=use_dir_move_head_arg,
                 use_proprio_slip=use_proprio_slip_arg,
                 use_revisit_mem=use_revisit_mem_arg,
+                use_armed_ego_compass=use_armed_ego_compass_arg,
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
                 use_spatial_mem=use_spatial_mem_arg,
@@ -9545,6 +9569,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_dir_move_head_active = bool(getattr(agent, "use_dir_move_head", False))
         use_proprio_slip_active = bool(getattr(agent, "use_proprio_slip", False))
         use_revisit_mem_active = bool(getattr(agent, "use_revisit_mem", False))
+        use_armed_ego_compass_active = bool(getattr(agent, "use_armed_ego_compass", False))
         need_prev_xy_active = bool(use_proprio_slip_active or use_revisit_mem_active)
         use_unit_bearing_enc_active = bool(getattr(agent, "use_unit_bearing_enc", False))
         use_nav_obs_active = bool(
@@ -10115,6 +10140,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_proprio_slip_resolved"] = bool(use_proprio_slip_active)
         save_config["use_revisit_mem"] = bool(use_revisit_mem_active)
         save_config["use_revisit_mem_resolved"] = bool(use_revisit_mem_active)
+        save_config["use_armed_ego_compass"] = bool(use_armed_ego_compass_active)
+        save_config["use_armed_ego_compass_resolved"] = bool(use_armed_ego_compass_active)
         save_config["use_unit_bearing_enc"] = bool(use_unit_bearing_enc_active)
         save_config["use_unit_bearing_enc_resolved"] = bool(use_unit_bearing_enc_active)
         save_config["armed_relative_nav"] = bool(armed_relative_nav_active)
@@ -14127,7 +14154,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"n_envs={n_envs} team_size={team_size} squads={n_squads} streams={n_streams} opponent={args.opponent} "
             f"{part_banner}jepa={args.use_jepa}(every={jepa_every}) {sem_banner}vq_radio={use_vq_radio_active} "
             f"voice_film={use_voice_film_active} nav_obs={use_nav_obs_active} "
-            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} unit_bearing={use_unit_bearing_enc_active} "
+            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} armed_ego_compass={use_armed_ego_compass_active} unit_bearing={use_unit_bearing_enc_active} "
             f"stance_mask={use_stance_mask_static} critic=v{critic.critic_version}(vn={critic.use_value_norm}) "
             f"amp={use_amp} compile={use_compile}({compile_mode}) async_eval={use_async_eval} omp={target_omp} "
             f"mutator_mix={args.mutator_mix} "

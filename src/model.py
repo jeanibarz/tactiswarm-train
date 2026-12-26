@@ -2677,6 +2677,115 @@ def compute_proprio_slip_features(
     )
 
 
+# ---------------------------------------------------------------------------
+# Honest-View Armed-Site Ego Compass (Turn 29, #1011)
+# ---------------------------------------------------------------------------
+ARMED_EGO_COMPASS_DIM = 5
+_SO_AIM_COS_IDX = 4
+_SO_AIM_SIN_IDX = 5
+_SO_SITE_A_DX_IDX = 17
+_SO_SITE_A_DY_IDX = 18
+_SO_SITE_B_DX_IDX = 20
+_SO_SITE_B_DY_IDX = 21
+_SO_IN_SITE_IDX = 30
+_ARMED_EGO_COMPASS_EPS = 1e-4
+
+
+def armed_ego_compass_param_count(
+    in_dim: int = ARMED_EGO_COMPASS_DIM,
+    d_model: int = 128,
+) -> int:
+    """Exact parameter count of ``TactiSwarmAgent.armed_compass_proj`` (bias-free)."""
+    return int(in_dim) * int(d_model)
+
+
+def _compute_armed_ego_compass_features_cpu_np(self_obs: torch.Tensor) -> np.ndarray:
+    """Fast CPU NumPy path for ``compute_armed_ego_compass_features`` on ``(..., D)`` float32 tensors."""
+    so = self_obs.detach().numpy()
+    if so.dtype != np.float32:
+        so = so.astype(np.float32, copy=False)
+    lead = so.shape[:-1]
+    out = np.zeros((*lead, ARMED_EGO_COMPASS_DIM), dtype=np.float32)
+    if so.shape[-1] <= _SO_IN_SITE_IDX or out.size == 0:
+        return out
+
+    arm_a = so[..., _SO_ARMED_A_IDX] > np.float32(0.5)
+    arm_b = (so[..., _SO_ARMED_B_IDX] > np.float32(0.5)) & (~arm_a)
+    active = arm_a | arm_b
+    if not bool(active.any()):
+        return out
+
+    dx = np.where(arm_a, so[..., _SO_SITE_A_DX_IDX], np.where(arm_b, so[..., _SO_SITE_B_DX_IDX], np.float32(0.0)))
+    dy = np.where(arm_a, so[..., _SO_SITE_A_DY_IDX], np.where(arm_b, so[..., _SO_SITE_B_DY_IDX], np.float32(0.0)))
+    dist = np.hypot(dx, dy)
+    inv_d = np.float32(1.0) / np.maximum(dist, np.float32(_ARMED_EGO_COMPASS_EPS))
+    ux = dx * inv_d
+    uy = dy * inv_d
+    ca = so[..., _SO_AIM_COS_IDX]
+    sa = so[..., _SO_AIM_SIN_IDX]
+    # Matches sim/core_sensors.inc and sim/core_obs.inc ego frame (+y = south).
+    fwd = ux * ca + uy * sa
+    right = -ux * sa + uy * ca
+    target_in_site = np.where(arm_a, np.float32(1.0), np.float32(-1.0))
+    in_site = (np.abs(so[..., _SO_IN_SITE_IDX] - target_in_site) < np.float32(0.5)) & active
+
+    out[..., 0] = np.where(active, dist, np.float32(0.0))
+    out[..., 1] = np.where(active, fwd, np.float32(0.0))
+    out[..., 2] = np.where(active, right, np.float32(0.0))
+    out[..., 3] = np.where(active, np.float32(1.0), np.float32(0.0))
+    out[..., 4] = np.where(in_site, np.float32(1.0), np.float32(0.0))
+    return out
+
+
+def compute_armed_ego_compass_features(self_obs: torch.Tensor) -> torch.Tensor:
+    """Honest-view ego-frame armed-site compass, ``[..., 5]``, from ``self_obs`` only.
+
+    Returns ``[dist, fwd, right, active, in_site]`` with exact zeros when no site is armed
+    (or agent is dead, or defender K6 does not know a site is armed). Reads zero bytes of
+    ``nav_obs`` (compatible with ``--nav-bfs-dropout-prob``) and is ``D4 x Z_2(A<->B)``
+    equivariant whenever at most one site flag is set (if K6 reports both sites armed, A wins
+    to match ``sim/core_sensors.inc``): swapping A<->B is bit-identical, rotating leaves
+    ``[dist, fwd, right]`` invariant, and reflecting flips ``right`` to match mirrored ego
+    move actions.
+    """
+    out_dtype = self_obs.dtype if self_obs.is_floating_point() else torch.float32
+    lead = self_obs.shape[:-1]
+    if self_obs.shape[-1] <= _SO_IN_SITE_IDX or self_obs.numel() == 0:
+        return self_obs.new_zeros((*lead, ARMED_EGO_COMPASS_DIM), dtype=out_dtype)
+
+    so = self_obs.float() if self_obs.dtype != torch.float32 else self_obs
+    arm_a = so[..., _SO_ARMED_A_IDX] > 0.5
+    arm_b = (so[..., _SO_ARMED_B_IDX] > 0.5) & (~arm_a)
+    active = arm_a | arm_b
+    zero = torch.zeros_like(so[..., 0])
+    one = torch.ones_like(so[..., 0])
+
+    dx = torch.where(arm_a, so[..., _SO_SITE_A_DX_IDX], torch.where(arm_b, so[..., _SO_SITE_B_DX_IDX], zero))
+    dy = torch.where(arm_a, so[..., _SO_SITE_A_DY_IDX], torch.where(arm_b, so[..., _SO_SITE_B_DY_IDX], zero))
+    dist = torch.hypot(dx, dy)
+    inv_d = 1.0 / dist.clamp_min(_ARMED_EGO_COMPASS_EPS)
+    ux = dx * inv_d
+    uy = dy * inv_d
+    ca = so[..., _SO_AIM_COS_IDX]
+    sa = so[..., _SO_AIM_SIN_IDX]
+    fwd = ux * ca + uy * sa
+    right = -ux * sa + uy * ca
+    target_in_site = torch.where(arm_a, one, -one)
+    in_site = ((so[..., _SO_IN_SITE_IDX] - target_in_site).abs() < 0.5) & active
+
+    out = torch.stack(
+        (
+            torch.where(active, dist, zero),
+            torch.where(active, fwd, zero),
+            torch.where(active, right, zero),
+            torch.where(active, one, zero),
+            torch.where(in_site, one, zero),
+        ),
+        dim=-1,
+    )
+    return out.to(dtype=out_dtype) if out.dtype != out_dtype else out
+
+
 class TactiSwarmAgent(nn.Module):
     """Scale-Agnostic Nano Tactical Swarm Agent (deployed policy + JEPA + Belief Ghosts).
 
@@ -2753,8 +2862,13 @@ class TactiSwarmAgent(nn.Module):
         strip_cf_decoders: bool = False,
         use_proprio_slip: bool = False,
         use_revisit_mem: bool = False,
+        use_armed_ego_compass: bool = False,
     ) -> None:
         super().__init__()
+        if bool(use_armed_ego_compass) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
+            raise ValueError(
+                f"use_armed_ego_compass requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
+            )
         if bool(armed_relative_nav) and (
             not bool(use_nav_obs) or bool(use_world_core) or int(nav_obs_dim) < 26
         ):
@@ -2837,6 +2951,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_dir_move_head = bool(use_dir_move_head)
         self.use_proprio_slip = bool(use_proprio_slip)
         self.use_revisit_mem = bool(use_revisit_mem)
+        self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_unit_bearing_enc = bool(use_unit_bearing_enc)
         self.num_stance_acts = int(num_stance_acts)
         self.armed_relative_nav = bool(armed_relative_nav)
@@ -3303,6 +3418,19 @@ class TactiSwarmAgent(nn.Module):
             self.revisit_mem: RevisitGridMemory | None = RevisitGridMemory(d_model=d_model)
         else:
             self.revisit_mem = None
+
+        # 17. Honest-view D4 x Z_2(A<->B)-equivariant armed-site ego compass (Turn 29, #1011).
+        # Created strictly last so legacy RNG order is bit-identical when False.
+        # Bias-free zero-init Linear(5, d_model) injected pre-SiLU inside actor_trunk:
+        # 0.0 step-0 logit diff on upgrade, exact zero on inactive/dead ticks forever, and
+        # nonlinear gating with walls/rays/history via actor_trunk's SiLU.
+        if self.use_armed_ego_compass:
+            self.armed_compass_proj: nn.Linear | None = nn.Linear(
+                ARMED_EGO_COMPASS_DIM, d_model, bias=False
+            )
+            nn.init.zeros_(self.armed_compass_proj.weight)
+        else:
+            self.armed_compass_proj = None
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -3883,6 +4011,7 @@ class TactiSwarmAgent(nn.Module):
                 and mods_dict.get("aim_head") is r_mods[4]
                 and mods_dict.get("stance_head") is r_mods[5]
                 and mods_dict.get("callout_head") is r_mods[6]
+                and mods_dict.get("armed_compass_proj") is r_mods[7]
             ):
                 ok = True
                 for m in hook_mods:
@@ -3911,6 +4040,7 @@ class TactiSwarmAgent(nn.Module):
         at = mods_dict.get("actor_trunk")
         lg = mods_dict.get("local_geo_skip")
         ps = mods_dict.get("proprio_slip_skip")
+        ac = mods_dict.get("armed_compass_proj")
         mh = mods_dict.get("move_head")
         ah = mods_dict.get("aim_head")
         sh = mods_dict.get("stance_head")
@@ -3919,6 +4049,22 @@ class TactiSwarmAgent(nn.Module):
         if at_p is None:
             d["_cpu_actor_plan"] = None
             return None
+        ac_wb: tuple[torch.Tensor, torch.Tensor | None] | None = None
+        if d.get("use_armed_ego_compass", False) and ac is not None:
+            if (
+                type(ac) is not nn.Linear
+                or ac._forward_hooks
+                or ac._forward_pre_hooks
+                or len(at_p[0]) != 2
+                or at_p[0][0][0] != 0
+                or at_p[0][1][0] != 2
+                or ac.weight.device.type != "cpu"
+                or ac.weight.dtype != torch.float32
+                or (ac.bias is not None and (ac.bias.device.type != "cpu" or ac.bias.dtype != torch.float32))
+            ):
+                d["_cpu_actor_plan"] = None
+                return None
+            ac_wb = (ac.weight, ac.bias)
         lg_p = None
         if d.get("use_local_geo_skip", False) and lg is not None:
             lg_p = self._compile_cpu_seq(lg)
@@ -3976,6 +4122,11 @@ class TactiSwarmAgent(nn.Module):
             hook_mods.extend(lg_p[1])
         if ps_p is not None:
             hook_mods.extend(ps_p[1])
+        if ac_wb is not None and ac is not None:
+            hook_mods.append(ac)
+            all_params.append((ac, "weight", ac_wb[0], ac_wb[0]._version, ac_wb[0].data_ptr()))
+            if ac_wb[1] is not None:
+                all_params.append((ac, "bias", ac_wb[1], ac_wb[1]._version, ac_wb[1].data_ptr()))
         head_wb: list[tuple[torch.Tensor, torch.Tensor | None] | None] = []
         for hm in (mh, ah, sh, ch):
             if hm is None:
@@ -3996,7 +4147,7 @@ class TactiSwarmAgent(nn.Module):
             all_params.append((hm, "weight", w, w._version, w.data_ptr()))
             if b is not None:
                 all_params.append((hm, "bias", b, b._version, b.data_ptr()))
-        r_mods = (at, lg, ps, mh, ah, sh, ch)
+        r_mods = (at, lg, ps, mh, ah, sh, ch, ac)
         act_data = (
             at_p[0],
             lg_p[0] if lg_p is not None else None,
@@ -4006,6 +4157,7 @@ class TactiSwarmAgent(nn.Module):
             head_wb[2],
             head_wb[3],
             ps_c99,
+            ac_wb,
         )
         d["_cpu_actor_plan"] = (r_mods, tuple(hook_mods), tuple(seq_children), tuple(all_params), act_data)
         return act_data
@@ -4729,7 +4881,7 @@ class TactiSwarmAgent(nn.Module):
         ):
             act_plan = self._get_cpu_actor_plan()
             if act_plan is not None:
-                at_ops, lg_ops, ps_ops, mh_wb, ah_wb, sh_wb, ch_wb, ps_c99 = act_plan
+                at_ops, lg_ops, ps_ops, mh_wb, ah_wb, sh_wb, ch_wb, ps_c99, ac_wb = act_plan
                 d = self.__dict__
                 use_jepa = d.get("use_jepa", False)
                 use_mm = d.get("use_macro_mingru", False)
@@ -4739,6 +4891,7 @@ class TactiSwarmAgent(nn.Module):
                 use_hp = d.get("use_horizon_pyramid", False)
                 use_lg = d.get("use_local_geo_skip", False)
                 use_ps = d.get("use_proprio_slip", False)
+                use_aec = d.get("use_armed_ego_compass", False)
                 use_slam = d.get("use_slam_obs", False)
                 use_smem = d.get("use_spatial_mem", False)
                 use_rmem = d.get("use_revisit_mem", False)
@@ -4782,7 +4935,17 @@ class TactiSwarmAgent(nn.Module):
                         else:
                             mr = h_t.new_zeros((*h_t.shape[:-1], MACRO_RADIO_DIM))
                         parts.append(mr)
-                    feat = self._run_cpu_seq(at_ops, torch.cat(parts, dim=-1))
+                    if use_aec and ac_wb is not None and self_obs is not None:
+                        pre = c_lin(torch.cat(parts, dim=-1), at_ops[0][1], at_ops[0][2])
+                        if self_obs.ndim == 2 and self_obs.dtype == torch.float32:
+                            aec_in = torch.from_numpy(_compute_armed_ego_compass_features_cpu_np(self_obs))
+                        else:
+                            aec_in = compute_armed_ego_compass_features(self_obs)
+                            if aec_in.dtype != torch.float32:
+                                aec_in = aec_in.to(torch.float32)
+                        feat = torch._C._nn.silu(pre + c_lin(aec_in, ac_wb[0], ac_wb[1]))
+                    else:
+                        feat = self._run_cpu_seq(at_ops, torch.cat(parts, dim=-1))
                     if use_hp and hp_mod is not None and forecast_residual is not None:
                         fc_res = forecast_residual if forecast_residual.dtype == torch.float32 else forecast_residual.to(torch.float32)
                         feat = feat + fc_res
@@ -4963,7 +5126,18 @@ class TactiSwarmAgent(nn.Module):
                 else h_t.new_zeros((*h_t.shape[:-1], MACRO_RADIO_DIM))
             )
             parts.append(mr)
-        feat = self.actor_trunk(torch.cat(parts, dim=-1))
+        if (
+            self.use_armed_ego_compass
+            and self.armed_compass_proj is not None
+            and self_obs is not None
+        ):
+            trunk_pre = self.actor_trunk[0](torch.cat(parts, dim=-1))
+            aec_in = compute_armed_ego_compass_features(self_obs)
+            if aec_in.dtype != trunk_pre.dtype:
+                aec_in = aec_in.to(dtype=trunk_pre.dtype)
+            feat = self.actor_trunk[1](trunk_pre + self.armed_compass_proj(aec_in))
+        else:
+            feat = self.actor_trunk(torch.cat(parts, dim=-1))
         if self.use_horizon_pyramid and self.horizon_pyramid_bottleneck is not None:
             if forecast_residual is not None:
                 fc_res = forecast_residual
@@ -6625,6 +6799,7 @@ class TactiSwarmAgent(nn.Module):
             "use_dir_move_head": self.use_dir_move_head,
             "use_proprio_slip": self.use_proprio_slip,
             "use_revisit_mem": self.use_revisit_mem,
+            "use_armed_ego_compass": self.use_armed_ego_compass,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -7545,6 +7720,7 @@ def upgrade_agent_checkpoint(
         "use_dir_move_head",
         "use_proprio_slip",
         "use_revisit_mem",
+        "use_armed_ego_compass",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -7737,6 +7913,7 @@ def upgrade_agent_checkpoint(
         "use_dir_move_head",
         "use_proprio_slip",
         "use_revisit_mem",
+        "use_armed_ego_compass",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -8089,6 +8266,10 @@ def upgrade_agent_checkpoint(
             assert upgraded.armed_nav_proj is not None
             nn.init.zeros_(upgraded.armed_nav_proj.weight)
 
+        if not src_cfg["use_armed_ego_compass"] and dst_cfg["use_armed_ego_compass"]:
+            assert upgraded.armed_compass_proj is not None
+            nn.init.zeros_(upgraded.armed_compass_proj.weight)
+
         if not src_cfg["use_callout_head"] and dst_cfg["use_callout_head"]:
             assert upgraded.callout_head is not None
             nn.init.zeros_(upgraded.callout_head.weight)
@@ -8288,6 +8469,7 @@ def build_agent_from_payload(
         "use_dir_move_head",
         "use_proprio_slip",
         "use_revisit_mem",
+        "use_armed_ego_compass",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",

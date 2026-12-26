@@ -203,6 +203,7 @@ from src.model import (
     TactiSwarmAgent,
     UNIT_BEARING_DIM,
     apply_stance_mask,
+    armed_ego_compass_param_count,
     armed_relative_nav_features,
     compute_stance_mask,
     compute_static_cell_feats,
@@ -12671,6 +12672,8 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += proprio_slip_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_revisit_mem", False)):
         expected_params_ref += revisit_grid_memory_param_count(d_model=int(cpu_agent.d_model))
+    if bool(getattr(cpu_agent, "use_armed_ego_compass", False)):
+        expected_params_ref += armed_ego_compass_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_unit_bearing_enc", False)):
         expected_params_ref += UNIT_BEARING_DIM * int(cpu_agent.d_model)
     if bool(getattr(cpu_agent, "armed_relative_nav", False)):
@@ -12910,6 +12913,7 @@ def nano_audit(
             "use_dir_move_head": bool(getattr(cpu_agent, "use_dir_move_head", False)),
             "use_proprio_slip": bool(getattr(cpu_agent, "use_proprio_slip", False)),
             "use_revisit_mem": bool(getattr(cpu_agent, "use_revisit_mem", False)),
+            "use_armed_ego_compass": bool(getattr(cpu_agent, "use_armed_ego_compass", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),
