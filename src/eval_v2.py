@@ -9666,6 +9666,81 @@ def _step_bout16(
     return n_stuck, n_osc, n_stuck_tr, n_osc_tr
 
 
+@dataclass
+class _Loop64State:
+    """Per-agent state of the 64-tick looping-bout detector (``--sections spatial``).
+
+    Catches wide looping trajectories (e.g. ~2 m radius circles) missed by the 16-tick
+    oscillation detector. The ``win_*`` rings hold the last 64 ticks, indexed by ``tick % 64``.
+    ``streak`` counts ticks since the start (or last hit / death reset), allowing up to
+    16 non-moving ticks per window (``mv_count >= 48``).
+    """
+
+    streak: np.ndarray
+    win_pre_x: np.ndarray
+    win_pre_y: np.ndarray
+    win_disp: np.ndarray
+    win_move: np.ndarray
+    win_combat: np.ndarray
+
+    @classmethod
+    def zeros(cls, n_envs: int, n_agents: int) -> "_Loop64State":
+        shape = (n_envs, n_agents)
+        ring = (64, n_envs, n_agents)
+        return cls(
+            streak=np.zeros(shape, dtype=np.int32),
+            win_pre_x=np.zeros(ring, dtype=np.float64),
+            win_pre_y=np.zeros(ring, dtype=np.float64),
+            win_disp=np.zeros(ring, dtype=np.float64),
+            win_move=np.zeros(ring, dtype=bool),
+            win_combat=np.zeros(ring, dtype=bool),
+        )
+
+
+def _step_loop64(
+    st: _Loop64State,
+    t: int,
+    active_move: np.ndarray,
+    pre_x: np.ndarray,
+    pre_y: np.ndarray,
+    post_x: np.ndarray,
+    post_y: np.ndarray,
+    disp: np.ndarray,
+    is_combat: np.ndarray,
+    alive: np.ndarray | None = None,
+) -> tuple[int, int]:
+    """Advance the 64-tick loop bout detector by tick ``t``; return ``(loop_bouts, loop_transit_bouts)``.
+
+    A bout triggers once 64 ticks have accumulated since start (or the previous hit / death reset)
+    with at least 48 ``active_move`` ticks, net displacement ``< 3.0 m``, and path length
+    ``>= 6.0 m``. A hit resets ``streak`` so a continuous loop counts one bout per 64 ticks.
+    A bout is **transit** when none of its 64 window ticks was a combat tick, and **combat** otherwise.
+    """
+    slot = t % 64
+    st.win_pre_x[slot] = pre_x
+    st.win_pre_y[slot] = pre_y
+    st.win_disp[slot] = disp
+    st.win_move[slot] = active_move
+    st.win_combat[slot] = is_combat
+    if alive is not None:
+        st.streak = np.where(alive, st.streak + 1, 0)
+    else:
+        st.streak = st.streak + 1
+    n_loop = n_loop_tr = 0
+    if bool((st.streak >= 64).any()):
+        oldest = (t + 1) % 64
+        net_64 = np.hypot(post_x - st.win_pre_x[oldest], post_y - st.win_pre_y[oldest])
+        path_64 = st.win_disp.sum(axis=0)
+        mv_count = st.win_move.sum(axis=0)
+        transit_64 = ~st.win_combat.any(axis=0)
+        loop_hit = (st.streak >= 64) & (mv_count >= 48) & (net_64 < 3.0) & (path_64 >= 6.0)
+        if bool(loop_hit.any()):
+            n_loop = int(loop_hit.sum())
+            n_loop_tr = int((loop_hit & transit_64).sum())
+            st.streak = np.where(loop_hit, 0, st.streak)
+    return n_loop, n_loop_tr
+
+
 def _cmd_move_dot_aim_np(
     cmd_move: np.ndarray,
     ca: np.ndarray,
@@ -10448,6 +10523,7 @@ def _run_spatial_rollout(
         # Snag & N0a navigability / cover-preservation counters
         snag_streak = np.zeros((n_total, n_tracked), dtype=np.int32)
         bout16 = _Bout16State.zeros(n_total, n_tracked)
+        loop64 = _Loop64State.zeros(n_total, n_tracked)
         cmd_move_ticks = 0
         cmd_move_combat_ticks = 0
         cmd_move_transit_ticks = 0
@@ -10461,6 +10537,8 @@ def _run_spatial_rollout(
         osc_16t_bouts = 0
         stuck_16t_transit_bouts = 0
         osc_16t_transit_bouts = 0
+        loop_64t_bouts = 0
+        loop_64t_transit_bouts = 0
         ally_jam_snag_ticks = 0
         pre_alive_ticks = 0
         cover_hold_ticks = 0
@@ -10480,6 +10558,7 @@ def _run_spatial_rollout(
         learner_cover_blocks = 0
         learner_vaults = 0
         match_vaults_performed = 0
+        match_doors_breached = 0
         cause_ticks: dict[str, int] = {c: 0 for c in _SNAG_CAUSES}
         cause_combat_ticks: dict[str, int] = {c: 0 for c in _SNAG_CAUSES}
         cause_transit_ticks: dict[str, int] = {c: 0 for c in _SNAG_CAUSES}
@@ -11289,6 +11368,20 @@ def _run_spatial_rollout(
             osc_16t_bouts += n_os
             stuck_16t_transit_bouts += n_st_tr
             osc_16t_transit_bouts += n_os_tr
+            n_l64, n_l64_tr = _step_loop64(
+                loop64,
+                t,
+                active_move_tr,
+                pre_x_tr,
+                pre_y_tr,
+                post_x_tr,
+                post_y_tr,
+                disp_tr,
+                is_combat_tr,
+                alive=both_alive_tr,
+            )
+            loop_64t_bouts += n_l64
+            loop_64t_transit_bouts += n_l64_tr
 
             if _ht_pending_step:
                 for e_p, a_p, h_vec, aim8_l, w8_l, cmd_l, cmd_ok in _ht_pending_step:
@@ -11377,6 +11470,7 @@ def _run_spatial_rollout(
                 else:
                     learner_cover_blocks += int(st_ep.cover_blocks_red)
                 match_vaults_performed += int(st_ep.vaults_performed)
+                match_doors_breached += int(st_ep.doors_breached)
             done |= newly
             if done.all():
                 break
@@ -11391,6 +11485,7 @@ def _run_spatial_rollout(
             else:
                 learner_cover_blocks += int(st_ep.cover_blocks_red)
             match_vaults_performed += int(st_ep.vaults_performed)
+            match_doors_breached += int(st_ep.doors_breached)
 
         # Finalize snag summary
         snag_4t_rate = float(snag_4t_ticks / cmd_move_ticks) if cmd_move_ticks > 0 else 0.0
@@ -11424,6 +11519,12 @@ def _run_spatial_rollout(
             "osc_16t_transit_bouts_per_round": round(
                 float(osc_16t_transit_bouts / max(n_team_rounds, 1)), 4
             ),
+            "loop_64t_bouts_per_round": round(
+                float(loop_64t_bouts / max(n_team_rounds, 1)), 4
+            ),
+            "loop_64t_transit_bouts_per_round": round(
+                float(loop_64t_transit_bouts / max(n_team_rounds, 1)), 4
+            ),
             "ally_jam_snag_share": round(ally_jam_snag_share, 6),
             "combat_snag_4t_rate": (
                 round(float(snag_4t_combat_ticks / cmd_move_combat_ticks), 6)
@@ -11450,6 +11551,8 @@ def _run_spatial_rollout(
             "osc_16t_bouts": int(osc_16t_bouts),
             "stuck_16t_transit_bouts": int(stuck_16t_transit_bouts),
             "osc_16t_transit_bouts": int(osc_16t_transit_bouts),
+            "loop_64t_bouts": int(loop_64t_bouts),
+            "loop_64t_transit_bouts": int(loop_64t_transit_bouts),
             "ally_jam_snag_ticks": int(ally_jam_snag_ticks),
             "by_cause": by_cause,
         }
@@ -11813,6 +11916,8 @@ def _run_spatial_rollout(
             "worst_map_snag_4t_map": worst_snag_key,
             "worst_map_vel_bp": worst_map_vel_bp,
             "worst_map_vel_bp_map": worst_bp_key,
+            "match_doors_breached": int(match_doors_breached),
+            "match_doors_breached_per_round": round(float(match_doors_breached / max(n_total, 1)), 4),
         }
         if ablate_nav_bfs and is_neural:
             out_res["ablate_nav_bfs"] = True
@@ -14801,11 +14906,21 @@ def format_report(rep: dict[str, Any]) -> str:
             f"{bp['pure_transit_frac']*100:.0f}%"
         )
         if "stuck_16t_transit_bouts_per_round" in sn:
+            loop64_part = ""
+            if "loop_64t_transit_bouts_per_round" in sn:
+                loop64_part = (
+                    f" loop64/r={sn.get('loop_64t_bouts_per_round', sn['loop_64t_transit_bouts_per_round']):.2f} "
+                    f"(transit {sn['loop_64t_transit_bouts_per_round']:.2f})"
+                )
+            doors_part = ""
+            if "match_doors_breached_per_round" in sp:
+                doors_part = f" doors/r={sp['match_doors_breached_per_round']:.2f}"
             lines.append(
                 f"  nav16: stuck16/r={sn['stuck_16t_bouts_per_round']:.2f} "
                 f"(transit {sn['stuck_16t_transit_bouts_per_round']:.2f}) "
                 f"osc16/r={sn['osc_16t_bouts_per_round']:.2f} "
                 f"(transit {sn['osc_16t_transit_bouts_per_round']:.2f})"
+                f"{loop64_part}{doors_part}"
             )
         if bg.get("enabled"):
             oe = bg.get("occluded_err_m")
