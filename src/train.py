@@ -980,6 +980,7 @@ def compute_step_shaping(
     approach_pbrs_cap: float = 1.5,
     geo_ab_prev: np.ndarray | None = None,
     geo_ab_next: np.ndarray | None = None,
+    nav_bfs_drop: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute zero-exploit side-symmetric combat shaping & monotonic Red retake shaping.
 
@@ -998,6 +999,9 @@ def compute_step_shaping(
           ``0.18`` red pre-plant perimeter floor and ``0.0`` red armed-site floor to match
           ``geodesic_pbrs`` since BFS distance is ``0`` at the site edge; note: not exact
           discounted Ng-et-al PBRS when ``gamma < 1``).
+        * When ``nav_bfs_drop`` is provided, masks privileged geodesic approach shaping
+          (``geodesic_pbrs`` / ``geodesic_prog``) to ``0.0`` on rows where ``nav_bfs_drop``
+          is ``True`` (leaves ``euclidean`` mode, ``aim_shaping``, and ``retake_bonus`` untouched).
         * Crosshair alignment + aligned fire trigger toward visible enemy.
       - ``retake_bonus`` goes into un-annealed ``REW_SITE_PROG``:
         * Monotonic high-watermark distance reduction for alive Red post-plant outside the
@@ -1025,6 +1029,12 @@ def compute_step_shaping(
     use_geo = geo_dist_prev is not None and geo_dist_next is not None
 
     n = so_prev.shape[0]
+    keep_geo: np.ndarray | None = None
+    if nav_bfs_drop is not None:
+        bfs_drop_b = np.asarray(nav_bfs_drop, dtype=bool)
+        if bfs_drop_b.shape != (n,):
+            raise ValueError(f"nav_bfs_drop must have shape ({n},), got {bfs_drop_b.shape}")
+        keep_geo = ~bfs_drop_b
     combat_shaping = np.zeros(n, dtype=np.float32)
     retake_bonus = np.zeros(n, dtype=np.float32)
     alive_prev = so_prev[:, 8] > 0.5
@@ -1074,6 +1084,9 @@ def compute_step_shaping(
                 alive_prev & (~is_term_or_dead) & same_target & d_geo_prev_fin & d_geo_next_fin & role_active
             )
             term_ok = alive_prev & is_term_or_dead & d_geo_prev_fin & role_active
+            if keep_geo is not None:
+                nonterm_ok = nonterm_ok & keep_geo
+                term_ok = term_ok & keep_geo
             pbrs_step = np.where(
                 nonterm_ok,
                 np.float32(gamma_c) * phi_next - phi_prev,
@@ -1087,6 +1100,8 @@ def compute_step_shaping(
             d_geo_prev = _select_site_geo_np(da_prev, db_prev, tgt_prev)
             d_geo_next = _select_site_geo_np(da_next, db_next, tgt_next)
             geo_ok = valid_step & same_target & np.isfinite(d_geo_prev) & np.isfinite(d_geo_next)
+            if keep_geo is not None:
+                geo_ok = geo_ok & keep_geo
             d_gp = np.where(geo_ok, d_geo_prev, np.float32(0.0))
             d_gn = np.where(geo_ok, d_geo_next, np.float32(0.0))
             full_mask = geo_ok & ((is_blue & (~armed_prev)) | (is_red & red_chan))
@@ -1293,6 +1308,7 @@ def compute_step_shaping_gpu(
     approach_pbrs_gamma: float = 0.995,
     approach_pbrs_cap: float = 1.5,
     geo_ab_seq: torch.Tensor | None = None,
+    nav_bfs_drop_seq: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Vectorized GPU rollout shaping matching :func:`compute_step_shaping` to ``< 1e-6``.
 
@@ -1315,6 +1331,10 @@ def compute_step_shaping_gpu(
         geo_ab_seq: optional ``(T + 1, B, 2)`` uint8 or float32 geodesic BFS distances to Sites A/B
             (required when ``approach_shaping_mode`` is ``"geodesic_pbrs"`` or ``"geodesic_prog"``
             and ``approach_shaping != 0``).
+        nav_bfs_drop_seq: optional ``(>=T, B)`` bool mask of ticks where oracle BFS channels were
+            dropped; when given, masks privileged geodesic approach shaping (``geodesic_pbrs`` /
+            ``geodesic_prog``) to ``0.0`` on dropped ticks (leaves ``euclidean``, ``aim_shaping``,
+            and ``retake_bonus`` untouched).
     Returns:
         ``(combat_shaping [T, B], retake_bonus [T, B], updated_min_armed_dist [B])``.
     """
@@ -1336,6 +1356,13 @@ def compute_step_shaping_gpu(
     t_len = int(done_seq.shape[0])
     bsz = int(done_seq.shape[1])
     device = so_seq.device
+    keep_geo: torch.Tensor | None = None
+    if nav_bfs_drop_seq is not None:
+        if nav_bfs_drop_seq.ndim != 2 or nav_bfs_drop_seq.shape[0] < t_len or nav_bfs_drop_seq.shape[1] != bsz:
+            raise ValueError(
+                f"nav_bfs_drop_seq must have shape (>={t_len}, {bsz}), got {tuple(nav_bfs_drop_seq.shape)}"
+            )
+        keep_geo = ~nav_bfs_drop_seq[:t_len].to(device=device, dtype=torch.bool)
     combat_shaping = torch.zeros((t_len, bsz), dtype=torch.float32, device=device)
     retake_bonus = torch.zeros((t_len, bsz), dtype=torch.float32, device=device)
     if t_len == 0:
@@ -1397,6 +1424,9 @@ def compute_step_shaping_gpu(
                 alive_prev & (~is_term_or_dead) & same_target & d_geo_prev_fin & d_geo_next_fin & role_active
             )
             term_ok = alive_prev & is_term_or_dead & d_geo_prev_fin & role_active
+            if keep_geo is not None:
+                nonterm_ok = nonterm_ok & keep_geo
+                term_ok = term_ok & keep_geo
             pbrs_step = torch.where(
                 nonterm_ok,
                 float(gamma_c) * phi_next - phi_prev,
@@ -1414,6 +1444,8 @@ def compute_step_shaping_gpu(
             d_geo_prev = d_geo_all[:t_len]
             d_geo_next = d_geo_all[1 : t_len + 1]
             geo_ok = valid_step & same_target & torch.isfinite(d_geo_prev) & torch.isfinite(d_geo_next)
+            if keep_geo is not None:
+                geo_ok = geo_ok & keep_geo
             zero_tb = torch.zeros_like(d_geo_prev)
             d_gp = torch.where(geo_ok, d_geo_prev, zero_tb)
             d_gn = torch.where(geo_ok, d_geo_next, zero_tb)
@@ -6631,6 +6663,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "all nav_train 96-128m maps)",
     )
     p.add_argument(
+        "--approach-shaping-mask-bfs-drop",
+        action="store_true",
+        default=False,
+        help="Mask privileged geodesic approach shaping (geodesic_pbrs / geodesic_prog) to 0.0 on "
+        "rollout ticks where --nav-bfs-dropout-prob masked nav_obs[16:26] to TS_BFS_UNREACHABLE "
+        "(no effect in euclidean mode or when BFS dropout is off; leaves retake_shaping separate)",
+    )
+    p.add_argument(
         "--retake-shaping",
         type=float,
         default=None,
@@ -8388,6 +8428,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(
                 f"--approach-pbrs-cap must be finite and > 0, got {getattr(args, 'approach_pbrs_cap', None)!r}"
             )
+        approach_shaping_mask_bfs_drop = bool(getattr(args, "approach_shaping_mask_bfs_drop", False))
         t3_osc_penalty = float(getattr(args, "t3_osc_penalty", 0.0) or 0.0)
         if not math.isfinite(t3_osc_penalty) or t3_osc_penalty < 0.0:
             raise ValueError(f"--t3-osc-penalty must be a finite value >= 0, got {t3_osc_penalty!r}")
@@ -10328,6 +10369,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config: dict[str, Any] = dict(vars(args))
         save_config["approach_shaping_mode"] = approach_shaping_mode
         save_config["approach_pbrs_cap"] = approach_pbrs_cap
+        save_config["approach_shaping_mask_bfs_drop"] = approach_shaping_mask_bfs_drop
         save_config["life_value"] = life_value
         if gamma_vec_tuple is not None:
             save_config["gamma_vec"] = list(gamma_vec_tuple)
@@ -10864,6 +10906,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_geo_approach_active = (
             approach_shaping_mode in ("geodesic_pbrs", "geodesic_prog")
         ) and (approach_shaping_w != 0.0)
+        mask_geo_on_bfs_drop_active = bool(
+            approach_shaping_mask_bfs_drop and use_geo_approach_active and nav_bfs_dropout_enabled
+        )
+        save_config["approach_shaping_mask_bfs_drop_active"] = mask_geo_on_bfs_drop_active
+        if mask_geo_on_bfs_drop_active:
+            print(
+                f"[ApproachShaping] mode={approach_shaping_mode} w={approach_shaping_w:g}: "
+                "masking privileged geodesic shaping on nav_bfs_drop=1 rollouts"
+            )
+        elif approach_shaping_mask_bfs_drop:
+            print(
+                "[ApproachShaping] warning: --approach-shaping-mask-bfs-drop has no effect "
+                f"(mode={approach_shaping_mode}, w={approach_shaping_w:g}, "
+                f"nav_bfs_dropout_enabled={nav_bfs_dropout_enabled})"
+            )
         retake_bank: Any = None
         gs_prev_retake_buf: np.ndarray | None = (
             np.empty((n_envs, 16), dtype=np.float32) if retake_bank_active else None
@@ -11660,6 +11717,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         nav_bfs_drop_alive_t: torch.Tensor | None = (
             torch.zeros((), dtype=torch.float32, device=device)
             if nav_bfs_dropout_enabled
+            else None
+        )
+        buf_nav_bfs_drop: torch.Tensor | None = (
+            torch.zeros((t_len, n_streams), dtype=torch.bool, device=device)
+            if mask_geo_on_bfs_drop_active
             else None
         )
 
@@ -16243,6 +16305,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             nav_bfs_drop_mask, last_done_streams_t, cur_nav_bfs_drop_p
                         )
                     apply_nav_bfs_unreachable_mask_(buf_nav[t], nav_bfs_drop_mask)
+                    if buf_nav_bfs_drop is not None:
+                        buf_nav_bfs_drop[t].copy_(nav_bfs_drop_mask)
                 if t3_buf_posture_np is not None and t3_posture_env_np is not None:
                     env.get_agent_posture(out=t3_posture_env_np)  # pre-step, like buf_self[t]
                     t3_buf_posture_np[t] = t3_posture_env_np[stream_to_env_np, stream_agent_slot_np]
@@ -18548,6 +18612,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         approach_pbrs_gamma=approach_pbrs_gamma,
                         approach_pbrs_cap=approach_pbrs_cap,
                         geo_ab_seq=buf_geo_ab,
+                        nav_bfs_drop_seq=buf_nav_bfs_drop,
                     )
                     buf_rew[:, :, REW_COMBAT].add_(shaping_gpu)
                     buf_rew[:, :, REW_SITE_PROG].add_(retake_gpu)
