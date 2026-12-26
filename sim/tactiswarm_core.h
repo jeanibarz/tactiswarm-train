@@ -1412,6 +1412,29 @@ int ts_revisit_mem_read_actor_cpu(
     float *out_actor
 );
 
+/* Turn 31 (#1011 Priority 2): fused CPU B=5 kernel for GridPropPlanner min-plus Bellman
+ * propagation + heading-aligned ring/gradient readout + bias-free Linear(21->hid)->SiLU->Linear.
+ * Thread-safe and re-entrant; zero heap allocations; inactive/dead rows emit exact 0.0f. */
+int ts_grid_prop_cpu(
+    const float *self_obs,
+    int so_stride,
+    const float *revisit_bhwc,
+    const float *slam_bhwc,
+    const float *env_dims,
+    int bsz,
+    int g_sz,
+    int num_steps,
+    const float *cost_w,
+    float cost_bias,
+    float w_orth,
+    float w_diag,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *w1,
+    float *out_actor
+);
+
 /* Nav Loop T19 (#1011 Backlog #2): fused CPU B=5 kernel for proprioceptive slip features
  * (realized Δpos * 20 Hz vs prev_act) + bias-free Linear(10->hid)->SiLU->Linear(hid->d_model)
  * + optional residual add (out_feat[b,d] = (in_feat ? in_feat[b,d] : 0) + mlp(slip)).

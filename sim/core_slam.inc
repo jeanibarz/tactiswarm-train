@@ -1634,4 +1634,231 @@ int ts_proprio_slip_skip_cpu(
     return 0;
 }
 
+/* Turn 31 (#1011 Priority 2): fused CPU B=5 kernel for GridPropPlanner min-plus Bellman
+ * propagation on up to 16x16 grids + heading-aligned ring/gradient readout + bias-free
+ * Linear(21->hid)->SiLU->Linear(hid->d_model). Zero heap allocations, thread-safe,
+ * re-entrant; inactive/dead rows emit exact 0.0f. */
+static inline int ts_gp_clamp_floor(float raw, int g_sz) {
+    /* Clamp out-of-bounds/non-finite coords before float->int to avoid UB and x0+1 overflow. */
+    const float safe = isfinite(raw) ? clampf(raw, -2.0f, (float)g_sz + 1.0f) : -2.0f;
+    return (int)floorf(safe);
+}
+
+static inline float ts_gp_sample_border(const float *u, float gx, float gy, int g_sz) {
+    const float fx_raw = gx - 0.5f;
+    const float fy_raw = gy - 0.5f;
+    const float fx = isfinite(fx_raw) ? clampf(fx_raw, -2.0f, (float)g_sz + 1.0f) : -2.0f;
+    const float fy = isfinite(fy_raw) ? clampf(fy_raw, -2.0f, (float)g_sz + 1.0f) : -2.0f;
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    const float wx = fx - (float)x0;
+    const float wy = fy - (float)y0;
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+    const int gm = g_sz - 1;
+    if (x0 < 0) x0 = 0; else if (x0 > gm) x0 = gm;
+    if (y0 < 0) y0 = 0; else if (y0 > gm) y0 = gm;
+    if (x1 < 0) x1 = 0; else if (x1 > gm) x1 = gm;
+    if (y1 < 0) y1 = 0; else if (y1 > gm) y1 = gm;
+    const float v00 = u[y0 * g_sz + x0];
+    const float v01 = u[y0 * g_sz + x1];
+    const float v10 = u[y1 * g_sz + x0];
+    const float v11 = u[y1 * g_sz + x1];
+    const float top = v00 * (1.0f - wx) + v01 * wx;
+    const float bot = v10 * (1.0f - wx) + v11 * wx;
+    return top * (1.0f - wy) + bot * wy;
+}
+
+int ts_grid_prop_cpu(
+    const float *self_obs,
+    int so_stride,
+    const float *revisit_bhwc,  /* nullable: [bsz, g_sz*g_sz, 5] */
+    const float *slam_bhwc,     /* nullable: [bsz, g_sz*g_sz, 3] */
+    const float *env_dims,      /* nullable: [bsz] */
+    int bsz,
+    int g_sz,
+    int num_steps,
+    const float *cost_w,        /* [7] */
+    float cost_bias,
+    float w_orth,
+    float w_diag,
+    int hid_dim,
+    int d_model,
+    const float *w0,            /* [hid_dim, 21] */
+    const float *w1,            /* [d_model, hid_dim] */
+    float *out_actor            /* [bsz, d_model] */
+) {
+    if (!self_obs || !cost_w || !w0 || !w1 || !out_actor) return -1;
+    if (bsz <= 0 || so_stride <= 30 || g_sz <= 0 || g_sz > 16 || num_steps <= 0 || num_steps > 64) return -1;
+    if (hid_dim <= 0 || hid_dim > 128 || d_model <= 0 || d_model > 512) return -1;
+
+    static const float GP_COS[8] = {
+        1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f
+    };
+    static const float GP_SIN[8] = {
+        0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f
+    };
+    const int n_cells = g_sz * g_sz;
+    const int pad_w = g_sz + 2;
+    const float neg_inf = -48.0f;
+    const float pos_scale = 64.0f;
+    const float inv_wo = 1.0f / (w_orth > 1e-3f ? w_orth : 1e-3f);
+    const float inv_gsz = 1.0f / (float)g_sz;
+
+    float c_buf[256];
+    float co_buf[256];
+    float cd_buf[256];
+    float u_cur[256];
+    float u_nxt[256];
+    float u_pad[324]; /* 18 * 18 */
+    float feat_buf[21];
+    float hid_buf[128];
+
+    const float cw0 = cost_w[0], cw1 = cost_w[1], cw2 = cost_w[2];
+    const float cw3 = cost_w[3], cw4 = cost_w[4], cw5 = cost_w[5], cw6 = cost_w[6];
+
+    for (int b = 0; b < bsz; ++b) {
+        const float *so = &self_obs[(size_t)b * (size_t)so_stride];
+        float *out_b = &out_actor[(size_t)b * (size_t)d_model];
+        const int alive = (so[8] > 0.5f) ? 1 : 0;
+        const int arm_a = (so[23] > 0.5f) ? 1 : 0;
+        const int arm_b = (so[24] > 0.5f && !arm_a) ? 1 : 0;
+        if (!alive || (!arm_a && !arm_b)) {
+            memset(out_b, 0, (size_t)d_model * sizeof(float));
+            continue;
+        }
+
+        const float dx = arm_a ? so[17] : so[20];
+        const float dy = arm_a ? so[18] : so[21];
+        const float dim = (env_dims != NULL && env_dims[b] > 1e-6f) ? env_dims[b] : pos_scale;
+        const float inv_cell = (float)g_sz / dim;
+        const float ego_xm = so[0] * pos_scale;
+        const float ego_ym = so[1] * pos_scale;
+        const float goal_xm = ego_xm + dx * pos_scale;
+        const float goal_ym = ego_ym + dy * pos_scale;
+        const float ego_gx = ego_xm * inv_cell;
+        const float ego_gy = ego_ym * inv_cell;
+        int goal_ix = ts_gp_clamp_floor(goal_xm * inv_cell, g_sz);
+        int goal_iy = ts_gp_clamp_floor(goal_ym * inv_cell, g_sz);
+        if (goal_ix < 0) goal_ix = 0; else if (goal_ix >= g_sz) goal_ix = g_sz - 1;
+        if (goal_iy < 0) goal_iy = 0; else if (goal_iy >= g_sz) goal_iy = g_sz - 1;
+        const int goal_idx = goal_iy * g_sz + goal_ix;
+
+        const float *rm_b = (revisit_bhwc != NULL) ? &revisit_bhwc[(size_t)b * (size_t)n_cells * 5u] : NULL;
+        const float *sl_b = (slam_bhwc != NULL) ? &slam_bhwc[(size_t)b * (size_t)n_cells * 3u] : NULL;
+        for (int idx = 0; idx < n_cells; ++idx) {
+            float cr = cost_bias;
+            if (rm_b != NULL) {
+                const float *r = &rm_b[idx * 5];
+                cr += cw0 * r[0] + cw1 * r[1] + cw2 * r[4];
+            }
+            if (sl_b != NULL) {
+                const float *s = &sl_b[idx * 3];
+                const float sc = ts_clamp_f32(s[1], 0.0f, 1.0f);
+                const float wall_only = s[2] * (1.0f - sc);
+                cr += cw3 * s[0] + cw4 * s[1] + cw5 * s[2] + cw6 * wall_only;
+            }
+            if (!isfinite(cr)) cr = cost_bias;
+            const float sp = (cr > 20.0f) ? cr : log1pf(expf(cr < -40.0f ? -40.0f : cr));
+            const float cv = sp + 0.25f;
+            c_buf[idx] = cv;
+            co_buf[idx] = w_orth * cv;
+            cd_buf[idx] = w_diag * cv;
+            u_cur[idx] = (idx == goal_idx) ? 0.0f : neg_inf;
+        }
+
+        const int pad_cells = pad_w * pad_w;
+        for (int i = 0; i < pad_cells; ++i) u_pad[i] = neg_inf;
+        for (int step = 0; step < num_steps; ++step) {
+            for (int y = 0; y < g_sz; ++y) {
+                memcpy(&u_pad[(y + 1) * pad_w + 1], &u_cur[y * g_sz], (size_t)g_sz * sizeof(float));
+            }
+            for (int y = 0; y < g_sz; ++y) {
+                const float *r0 = &u_pad[y * pad_w];
+                const float *r1 = &u_pad[(y + 1) * pad_w];
+                const float *r2 = &u_pad[(y + 2) * pad_w];
+                const int row_off = y * g_sz;
+                for (int x = 0; x < g_sz; ++x) {
+                    const int idx = row_off + x;
+                    if (idx == goal_idx) {
+                        u_nxt[idx] = 0.0f;
+                        continue;
+                    }
+                    const float mo1 = (r0[x + 1] > r2[x + 1]) ? r0[x + 1] : r2[x + 1];
+                    const float mo2 = (r1[x] > r1[x + 2]) ? r1[x] : r1[x + 2];
+                    const float m_orth = (mo1 > mo2) ? mo1 : mo2;
+                    const float md1 = (r0[x] > r0[x + 2]) ? r0[x] : r0[x + 2];
+                    const float md2 = (r2[x] > r2[x + 2]) ? r2[x] : r2[x + 2];
+                    const float m_diag = (md1 > md2) ? md1 : md2;
+                    const float vo = m_orth - co_buf[idx];
+                    const float vd = m_diag - cd_buf[idx];
+                    float cand = (vo > vd) ? vo : vd;
+                    if (cand < neg_inf) cand = neg_inf;
+                    u_nxt[idx] = cand;
+                }
+            }
+            memcpy(u_cur, u_nxt, (size_t)n_cells * sizeof(float));
+        }
+
+        const float ca_r = so[4], sa_r = so[5];
+        const float hn = hypotf(ca_r, sa_r);
+        const float inv_hn = 1.0f / (hn > 1e-6f ? hn : 1e-6f);
+        const float ca = ca_r * inv_hn;
+        const float sa = sa_r * inv_hn;
+
+        int ego_ix = ts_gp_clamp_floor(ego_gx, g_sz);
+        int ego_iy = ts_gp_clamp_floor(ego_gy, g_sz);
+        if (ego_ix < 0) ego_ix = 0; else if (ego_ix >= g_sz) ego_ix = g_sz - 1;
+        if (ego_iy < 0) ego_iy = 0; else if (ego_iy >= g_sz) ego_iy = g_sz - 1;
+        const float u_ego = ts_gp_sample_border(u_cur, ego_gx, ego_gy, g_sz);
+        const float c_ego = c_buf[ego_iy * g_sz + ego_ix];
+
+        float raw_logits[8];
+        float max_l = -1e30f;
+        for (int k = 0; k < 8; ++k) {
+            const float ddx = GP_COS[k] * ca - GP_SIN[k] * sa;
+            const float ddy = GP_COS[k] * sa + GP_SIN[k] * ca;
+            const float u1 = ts_gp_sample_border(u_cur, ego_gx + ddx, ego_gy + ddy, g_sz);
+            const float u2 = ts_gp_sample_border(u_cur, ego_gx + 2.0f * ddx, ego_gy + 2.0f * ddy, g_sz);
+            const float diff1 = (u1 - u_ego) * inv_wo;
+            const float diff2 = (u2 - u_ego) * inv_wo;
+            feat_buf[k] = ts_clamp_f32(diff1, -8.0f, 8.0f) * 0.25f;
+            feat_buf[8 + k] = ts_clamp_f32(diff2, -8.0f, 8.0f) * 0.25f;
+            const float lv = 2.0f * diff1;
+            raw_logits[k] = lv;
+            if (lv > max_l) max_l = lv;
+        }
+        float p_sum = 0.0f;
+        float g_fwd = 0.0f;
+        float g_lat = 0.0f;
+        float probs[8];
+        for (int k = 0; k < 8; ++k) {
+            const float e = expf(raw_logits[k] - max_l);
+            probs[k] = e;
+            p_sum += e;
+        }
+        const float inv_ps = 1.0f / (p_sum > 1e-6f ? p_sum : 1e-6f);
+        for (int k = 0; k < 8; ++k) {
+            const float pk = probs[k] * inv_ps;
+            g_fwd += pk * GP_COS[k];
+            g_lat += pk * GP_SIN[k];
+        }
+        feat_buf[16] = ts_clamp_f32(c_ego * inv_wo, 0.0f, 8.0f) * 0.25f;
+        feat_buf[17] = ts_clamp_f32((-u_ego * inv_wo) * inv_gsz, 0.0f, 4.0f);
+        feat_buf[18] = g_fwd;
+        feat_buf[19] = g_lat;
+        feat_buf[20] = 1.0f;
+
+        for (int o = 0; o < hid_dim; ++o) {
+            const float *w_row = &w0[(size_t)o * 21u];
+            hid_buf[o] = ts_silu_f32(ts_dot_f32_8(w_row, feat_buf, 21));
+        }
+        for (int d = 0; d < d_model; ++d) {
+            const float *w_row = &w1[(size_t)d * (size_t)hid_dim];
+            out_b[d] = ts_dot_f32_8(w_row, hid_buf, hid_dim);
+        }
+    }
+    return 0;
+}
+
 #endif /* !TS_CUDA_CORE_ONLY */

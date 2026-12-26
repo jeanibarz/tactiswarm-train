@@ -4922,7 +4922,10 @@ class _CompiledEvalRunner:
         self.use_spatial_mem = bool(getattr(agent, "use_spatial_mem", False))
         self.use_revisit_mem = bool(getattr(agent, "use_revisit_mem", False))
         self.use_proprio_slip = bool(getattr(agent, "use_proprio_slip", False))
-        self.need_env_dims = bool(self.use_slam_obs or self.use_spatial_mem or self.use_revisit_mem)
+        self.use_grid_prop = bool(getattr(agent, "use_grid_prop", False))
+        self.need_env_dims = bool(
+            self.use_slam_obs or self.use_spatial_mem or self.use_revisit_mem or self.use_grid_prop
+        )
         self.need_rc_phys = bool(self.use_vq_radio or self.use_macro_radio)
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
         self.amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else nullcontext()
@@ -7244,6 +7247,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Nav loop T30 (#1011): canonicalize post-plant single-site self_obs, nav_obs, and BOMB/NOT_HERE/ROTATE callout payloads into [armed, other] slots inside the actor (Z_2(A<->B) invariance under non-overlapping sites & TS_RULE_TEAM_COMMS, zero extra params, compatible with --nav-bfs-dropout-prob and --use-armed-ego-compass)",
     )
     p.add_argument(
+        "--use-grid-prop",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop T31 (#1011): add honest-view D4 x Z_2(A<->B)-equivariant 16x16 2D min-plus Bellman planner over revisit_mem (+ optional slam_obs) seeded at K6-known armed site (+7,162 params @ d_model=128, bias-free Single-Zero Boundary, zero nav_obs oracle)",
+    )
+    p.add_argument(
         "--dir-move-lr-mult",
         type=float,
         default=8.0,
@@ -7915,15 +7924,16 @@ def clip_disjoint_grad_norms_(
 def collect_r4_unbraked_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
     """Collect new Phase R4 / macro parameters that must stay unbraked under KL-adaptive LR.
 
-    Includes ``slam_encoder``, ``spatial_mem``, ``macro_manager``, ``macro_mingru``
-    (including WorldCore's ``world_core.macro_mingru``), ``macro_cf_planner``, and
-    ``horizon_pyramid_bottleneck`` encoder/summary heads — while keeping
+    Includes ``slam_encoder``, ``spatial_mem``, ``revisit_mem``, ``grid_prop``,
+    ``macro_manager``, ``macro_mingru`` (including WorldCore's ``world_core.macro_mingru``),
+    ``macro_cf_planner``, and ``horizon_pyramid_bottleneck`` encoder/summary heads — while keeping
     ``horizon_pyramid_bottleneck.to_actor`` in ``core_params`` under KL-adaptive LR braking.
     """
     mods: list[nn.Module | None] = [
         getattr(agent, "slam_encoder", None),
         getattr(agent, "spatial_mem", None),
         getattr(agent, "revisit_mem", None),
+        getattr(agent, "grid_prop", None),
         getattr(agent, "macro_manager", None),
         getattr(agent, "macro_mingru", None),
         getattr(agent, "macro_cf_planner", None),
@@ -8612,6 +8622,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_revisit_mem_arg = bool(getattr(args, "use_revisit_mem", False))
         use_armed_ego_compass_arg = bool(getattr(args, "use_armed_ego_compass", False))
         use_armed_site_canon_arg = bool(getattr(args, "use_armed_site_canon", False))
+        use_grid_prop_arg = bool(getattr(args, "use_grid_prop", False))
         use_structured_rays_arg = bool(getattr(args, "use_structured_rays", False))
         use_nav_obs_arg = bool(
             getattr(args, "use_nav_obs", False)
@@ -8912,6 +8923,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
+                    "use_grid_prop": bool(
+                        getattr(agent, "use_grid_prop", False) or use_grid_prop_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9053,6 +9067,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
                     raise ValueError(
                         "--resume with --use-armed-site-canon requires a checkpoint trained with use_armed_site_canon=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_grid_prop_arg and not bool(getattr(agent, "use_grid_prop", False)):
+                    raise ValueError(
+                        "--resume with --use-grid-prop requires a checkpoint trained with use_grid_prop=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
@@ -9277,6 +9296,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
+                    "use_grid_prop": bool(
+                        getattr(agent, "use_grid_prop", False) or use_grid_prop_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9419,6 +9441,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-armed-site-canon requires a checkpoint trained with use_armed_site_canon=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_grid_prop_arg and not bool(getattr(agent, "use_grid_prop", False)):
+                    raise ValueError(
+                        "--init-from with --use-grid-prop requires a checkpoint trained with use_grid_prop=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
                     raise ValueError(
                         "--init-from with --use-callout-head requires a checkpoint trained with use_callout_head=True "
@@ -9524,6 +9551,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_revisit_mem=use_revisit_mem_arg,
                 use_armed_ego_compass=use_armed_ego_compass_arg,
                 use_armed_site_canon=use_armed_site_canon_arg,
+                use_grid_prop=use_grid_prop_arg,
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
                 use_spatial_mem=use_spatial_mem_arg,
@@ -9595,6 +9623,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_revisit_mem_active = bool(getattr(agent, "use_revisit_mem", False))
         use_armed_ego_compass_active = bool(getattr(agent, "use_armed_ego_compass", False))
         use_armed_site_canon_active = bool(getattr(agent, "use_armed_site_canon", False))
+        use_grid_prop_active = bool(getattr(agent, "use_grid_prop", False))
         need_prev_xy_active = bool(use_proprio_slip_active or use_revisit_mem_active)
         use_unit_bearing_enc_active = bool(getattr(agent, "use_unit_bearing_enc", False))
         use_nav_obs_active = bool(
@@ -10169,6 +10198,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_armed_ego_compass_resolved"] = bool(use_armed_ego_compass_active)
         save_config["use_armed_site_canon"] = bool(use_armed_site_canon_active)
         save_config["use_armed_site_canon_resolved"] = bool(use_armed_site_canon_active)
+        save_config["use_grid_prop"] = bool(use_grid_prop_active)
+        save_config["use_grid_prop_resolved"] = bool(use_grid_prop_active)
         save_config["use_unit_bearing_enc"] = bool(use_unit_bearing_enc_active)
         save_config["use_unit_bearing_enc_resolved"] = bool(use_unit_bearing_enc_active)
         save_config["armed_relative_nav"] = bool(armed_relative_nav_active)
@@ -11253,6 +11284,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             or use_slam_obs_active
             or use_spatial_mem_active
             or use_revisit_mem_active
+            or use_grid_prop_active
             or use_horizon_pyramid_active
         )
         buf_term_gs_env: torch.Tensor | None = (
@@ -12106,6 +12138,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             use_slot_slam = bool(getattr(slot_model, "use_slam_obs", False))
             use_slot_smem = bool(getattr(slot_model, "use_spatial_mem", False))
             use_slot_rmem = bool(getattr(slot_model, "use_revisit_mem", False))
+            use_slot_gp = bool(getattr(slot_model, "use_grid_prop", False))
             use_slot_ps = bool(getattr(slot_model, "use_proprio_slip", False))
             use_slot_pxy = bool(use_slot_ps or use_slot_rmem)
             opp_rr_view = env_radio_range_t.narrow(0, opp_env_start, n_opp_envs)
@@ -12225,7 +12258,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 oenv_dims_s = (
                     oenv_dims_t.unsqueeze(1).expand(n_opp_envs, team_size).reshape(n_opp_streams)
-                    if ((use_slot_slam or use_slot_smem or use_slot_rmem) and oenv_dims_t is not None)
+                    if ((use_slot_slam or use_slot_smem or use_slot_rmem or use_slot_gp) and oenv_dims_t is not None)
                     else None
                 )
                 with amp_ctx:
@@ -12665,7 +12698,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             env_dims_s_t = (
                 env_dims_env_t.index_select(0, stream_to_env_t)
-                if ((use_slam_obs_active or use_spatial_mem_active or use_revisit_mem_active) and env_dims_env_t is not None)
+                if (
+                    (use_slam_obs_active or use_spatial_mem_active or use_revisit_mem_active or use_grid_prop_active)
+                    and env_dims_env_t is not None
+                )
                 else None
             )
 
@@ -13900,6 +13936,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ema_has_revisit_mem_static = bool(
                 use_revisit_mem_active and getattr(ema_agent, "use_revisit_mem", False)
             )
+            ema_has_grid_prop_static = bool(
+                use_grid_prop_active and getattr(ema_agent, "use_grid_prop", False)
+            )
             ema_has_proprio_slip_static = bool(
                 use_proprio_slip_active and getattr(ema_agent, "use_proprio_slip", False)
             )
@@ -13999,7 +14038,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         .expand(t_len, c_q_i, team_size)
                         .reshape(t_len, c_b_i)
                         if (
-                            (ema_has_slam_static or ema_has_spatial_mem_static or ema_has_revisit_mem_static)
+                            (
+                                ema_has_slam_static
+                                or ema_has_spatial_mem_static
+                                or ema_has_revisit_mem_static
+                                or ema_has_grid_prop_static
+                            )
                             and c_env_dims_sq is not None
                         )
                         else None
@@ -14181,7 +14225,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"n_envs={n_envs} team_size={team_size} squads={n_squads} streams={n_streams} opponent={args.opponent} "
             f"{part_banner}jepa={args.use_jepa}(every={jepa_every}) {sem_banner}vq_radio={use_vq_radio_active} "
             f"voice_film={use_voice_film_active} nav_obs={use_nav_obs_active} "
-            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} armed_ego_compass={use_armed_ego_compass_active} armed_site_canon={use_armed_site_canon_active} unit_bearing={use_unit_bearing_enc_active} "
+            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} armed_ego_compass={use_armed_ego_compass_active} armed_site_canon={use_armed_site_canon_active} grid_prop={use_grid_prop_active} unit_bearing={use_unit_bearing_enc_active} "
             f"stance_mask={use_stance_mask_static} critic=v{critic.critic_version}(vn={critic.use_value_norm}) "
             f"amp={use_amp} compile={use_compile}({compile_mode}) async_eval={use_async_eval} omp={target_omp} "
             f"mutator_mix={args.mutator_mix} "
@@ -16359,7 +16403,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 env_dims=(
                                     cur_swm_env_dims_env.index_select(0, stream_to_env_t)
                                     if (
-                                        (use_slam_obs_active or use_spatial_mem_active or use_revisit_mem_active)
+                                        (
+                                            use_slam_obs_active
+                                            or use_spatial_mem_active
+                                            or use_revisit_mem_active
+                                            or use_grid_prop_active
+                                        )
                                         and cur_swm_env_dims_env is not None
                                     )
                                     else None
@@ -16975,6 +17024,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             getattr(slot_model, "use_slam_obs", False)
                             or getattr(slot_model, "use_spatial_mem", False)
                             or getattr(slot_model, "use_revisit_mem", False)
+                            or getattr(slot_model, "use_grid_prop", False)
                         ):
                             if cur_swm_env_dims_env is not None:
                                 oenv_dims_sub_t: torch.Tensor | None = cur_swm_env_dims_env.index_select(

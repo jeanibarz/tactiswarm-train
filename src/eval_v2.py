@@ -183,6 +183,7 @@ from src.horizon_pyramid import (
 )
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, mask_ally_tokens
 from src.macro import (
+    grid_prop_param_count,
     revisit_grid_memory_param_count,
     MACRO_NUM_OPTIONS,
     MACRO_RADIO_DIM,
@@ -12674,6 +12675,8 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += revisit_grid_memory_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_armed_ego_compass", False)):
         expected_params_ref += armed_ego_compass_param_count(d_model=int(cpu_agent.d_model))
+    if bool(getattr(cpu_agent, "use_grid_prop", False)):
+        expected_params_ref += grid_prop_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "use_unit_bearing_enc", False)):
         expected_params_ref += UNIT_BEARING_DIM * int(cpu_agent.d_model)
     if bool(getattr(cpu_agent, "armed_relative_nav", False)):
@@ -12915,6 +12918,7 @@ def nano_audit(
             "use_revisit_mem": bool(getattr(cpu_agent, "use_revisit_mem", False)),
             "use_armed_ego_compass": bool(getattr(cpu_agent, "use_armed_ego_compass", False)),
             "use_armed_site_canon": bool(getattr(cpu_agent, "use_armed_site_canon", False)),
+            "use_grid_prop": bool(getattr(cpu_agent, "use_grid_prop", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),

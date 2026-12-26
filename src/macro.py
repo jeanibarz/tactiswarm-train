@@ -3995,3 +3995,536 @@ class RevisitGridMemory(nn.Module):
             out = out * alive_f
         return out.reshape(*lead, self.d_model)
 
+
+# ---------------------------------------------------------------------------
+# Turn 31 (#1011 Priority 2) — Honest-View 2D Min-Plus Bellman Grid Propagation
+# ---------------------------------------------------------------------------
+GRID_PROP_GRID = REVISIT_MEM_GRID  # 16
+GRID_PROP_STEPS = 16
+GRID_PROP_U_INF = 48.0
+GRID_PROP_COST_IN_DIM = 7  # [v_fast, v_long, slip_mag, slam_vis, slam_clr, slam_wall, slam_wall*(1-slam_clr)]
+GRID_PROP_FEAT_DIM = 21    # 8*2 relative U rings + c_ego + dist_norm + grad_fwd + grad_lat + active
+GRID_PROP_HIDDEN_DIM = 48
+_GP_SO_SITE_A_DX = 17
+_GP_SO_SITE_A_DY = 18
+_GP_SO_SITE_B_DX = 20
+_GP_SO_SITE_B_DY = 21
+_GP_SO_ARMED_A = 23
+_GP_SO_ARMED_B = 24
+_GP_SO_IN_SITE = 30
+_GP_ANGLES = tuple(k * (math.pi / 4.0) for k in range(8))
+_GP_COS_NP = np.asarray([math.cos(a) for a in _GP_ANGLES], dtype=np.float32)
+_GP_SIN_NP = np.asarray([math.sin(a) for a in _GP_ANGLES], dtype=np.float32)
+
+
+def grid_prop_param_count(
+    d_model: int = 128,
+    hidden_dim: int = GRID_PROP_HIDDEN_DIM,
+) -> int:
+    """Exact parameter count of ``GridPropPlanner`` (7,162 for ``d_model=128, hidden_dim=48``)."""
+    cost_params = GRID_PROP_COST_IN_DIM + 1 + 2  # cost_w + cost_bias + log_w_orth + log_w_diag
+    read_params = GRID_PROP_FEAT_DIM * int(hidden_dim) + int(hidden_dim) * int(d_model)
+    return int(cost_params + read_params)
+
+
+def _bilinear_sample_single_ch_np(
+    u: np.ndarray,
+    gx: np.ndarray,
+    gy: np.ndarray,
+    g_sz: int,
+) -> np.ndarray:
+    """Bilinear sample ``u (N, G, G)`` at cell-center coords ``gx, gy (N, P)`` with border clamp."""
+    n_act, _ = gx.shape
+    fx = gx - np.float32(0.5)
+    fy = gy - np.float32(0.5)
+    fx = np.where(np.isfinite(fx), np.clip(fx, np.float32(-2.0), np.float32(g_sz + 1.0)), np.float32(-2.0))
+    fy = np.where(np.isfinite(fy), np.clip(fy, np.float32(-2.0), np.float32(g_sz + 1.0)), np.float32(-2.0))
+    x0 = np.floor(fx).astype(np.int32)
+    y0 = np.floor(fy).astype(np.int32)
+    wx = fx - x0.astype(np.float32)
+    wy = fy - y0.astype(np.float32)
+    # Match F.grid_sample(..., padding_mode="border", align_corners=False) by clamping indices
+    # so out-of-bounds query points never create spurious cliffs on the map perimeter.
+    x0c = np.clip(x0, 0, g_sz - 1)
+    y0c = np.clip(y0, 0, g_sz - 1)
+    x1c = np.clip(x0 + 1, 0, g_sz - 1)
+    y1c = np.clip(y0 + 1, 0, g_sz - 1)
+    bi = np.arange(n_act, dtype=np.int32)[:, None]
+    v00 = u[bi, y0c, x0c]
+    v01 = u[bi, y0c, x1c]
+    v10 = u[bi, y1c, x0c]
+    v11 = u[bi, y1c, x1c]
+    top = v00 * (np.float32(1.0) - wx) + v01 * wx
+    bot = v10 * (np.float32(1.0) - wx) + v11 * wx
+    return (top * (np.float32(1.0) - wy) + bot * wy).astype(np.float32, copy=False)
+
+
+class GridPropPlanner(nn.Module):
+    """Honest-view, D4-equivariant, Z_2(A<->B)-invariant 2D min-plus Bellman planner (Turn 31, #1011).
+
+    Computes a non-vanishing additive cost-to-go field ``U(x, y)`` over the ``16x16`` ego map
+    from the K6-known armed site using ONLY honest-view agent memory:
+      - ``revisit_mem`` (optional ``(*, 256, 5)``): ``visit_fast``, ``visit_long``, ``slip_mag``
+      - ``slam_obs`` (optional ``(*, 16, 16, 3)``): ``slam_vis``, ``slam_clr``, ``slam_wall``,
+        plus ``slam_wall * (1 - slam_clr)`` to distinguish solid walls from doorways
+
+    Per-cell step cost ``c(x, y) = softplus(bias + w . feats) + 0.25`` is strictly positive and
+    initialized so open cells cost ~1.25, high-slip / dead-end revisit cells cost higher, and
+    ray-observed solid walls carry a high soft barrier cost (~9.8 at init). ``K=16`` iterations of
+    isotropic 8-neighbor min-plus relaxation propagate a bounded-horizon (``U >= -48.0``)
+    soft-cost field around walls and dead-ends at 64m/96m/112m/128m via ``env_dims``.
+
+    Reads 21 heading-aligned features (8-dir relative ``U`` at 1- and 2-cell radii, ``c_ego``,
+    scaled ``-U_ego``, smooth detour-gradient unit vector ``(grad_fwd, grad_lat)``, and
+    ``active``) through a bias-free Single-Zero Boundary MLP (ONLY final weight zero-init):
+      - exact ``0.0`` step-0 logit diff on checkpoint upgrade
+      - exact ``0.0`` residual forever on pre-plant, unknown-K6, and dead ticks
+      - exact ``Z_2(A<->B)`` invariance when at most one site is flagged armed (A-first tie-break
+        matching ``armed_ego_compass`` if both flags are ever set)
+      - zero oracle leakage (reads zero bytes of ``nav_obs``).
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        grid_size: int = GRID_PROP_GRID,
+        num_steps: int = GRID_PROP_STEPS,
+        hidden_dim: int = GRID_PROP_HIDDEN_DIM,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.grid_size = int(grid_size)
+        self.num_steps = int(num_steps)
+        self.hidden_dim = int(hidden_dim)
+
+        # Interpretable isotropic positive step-cost weights:
+        # [v_fast, v_long, slip_mag, slam_vis, slam_clr, slam_wall, slam_wall*(1-slam_clr)]
+        self.cost_w = nn.Parameter(
+            torch.tensor([2.0, 0.4, 4.0, 0.0, -0.3, 1.0, 8.0], dtype=torch.float32)
+        )
+        self.cost_bias = nn.Parameter(torch.tensor(0.55, dtype=torch.float32))
+        self.log_w_orth = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.log_w_diag = nn.Parameter(torch.tensor(math.log(math.sqrt(2.0)), dtype=torch.float32))
+
+        angles = torch.tensor(_GP_ANGLES, dtype=torch.float32)
+        self.register_buffer("dir_cos", torch.cos(angles), persistent=False)
+        self.register_buffer("dir_sin", torch.sin(angles), persistent=False)
+
+        self.read_net = nn.Sequential(
+            _ortho_init(nn.Linear(GRID_PROP_FEAT_DIM, self.hidden_dim, bias=False)),
+            nn.SiLU(),
+            nn.Linear(self.hidden_dim, self.d_model, bias=False),
+        )
+        nn.init.zeros_(self.read_net[2].weight)
+
+    def _run_cpu_np(
+        self,
+        so_np: np.ndarray,
+        revisit_np: np.ndarray | None,
+        slam_np: np.ndarray | None,
+        dims_np: np.ndarray | None,
+    ) -> np.ndarray:
+        bsz = int(so_np.shape[0])
+        g_sz = self.grid_size
+        out_feats = np.zeros((bsz, GRID_PROP_FEAT_DIM), dtype=np.float32)
+        if bsz == 0 or so_np.shape[1] <= _GP_SO_IN_SITE:
+            return out_feats
+
+        alive = so_np[:, 8] > np.float32(0.5)
+        arm_a = so_np[:, _GP_SO_ARMED_A] > np.float32(0.5)
+        arm_b = (so_np[:, _GP_SO_ARMED_B] > np.float32(0.5)) & (~arm_a)
+        active = alive & (arm_a | arm_b)
+        if not bool(active.any()):
+            return out_feats
+
+        idx = np.flatnonzero(active)
+        n_act = int(idx.shape[0])
+        so_a = so_np[idx]
+        aa = arm_a[idx]
+
+        dx = np.where(aa, so_a[:, _GP_SO_SITE_A_DX], so_a[:, _GP_SO_SITE_B_DX]).astype(np.float32, copy=False)
+        dy = np.where(aa, so_a[:, _GP_SO_SITE_A_DY], so_a[:, _GP_SO_SITE_B_DY]).astype(np.float32, copy=False)
+        pos_scale = np.float32(OBS_POS_SCALE)
+        if dims_np is None:
+            dims_a = np.full((n_act,), pos_scale, dtype=np.float32)
+        else:
+            dims_a = dims_np.reshape(-1)[idx].astype(np.float32, copy=False)
+        inv_cell = np.float32(g_sz) / np.maximum(dims_a, np.float32(1e-6))
+
+        ego_xm = so_a[:, 0] * pos_scale
+        ego_ym = so_a[:, 1] * pos_scale
+        goal_xm = ego_xm + dx * pos_scale
+        goal_ym = ego_ym + dy * pos_scale
+
+        ego_gx = ego_xm * inv_cell
+        ego_gy = ego_ym * inv_cell
+        goal_x_raw = goal_xm * inv_cell
+        goal_y_raw = goal_ym * inv_cell
+        goal_ix = np.clip(
+            np.floor(np.where(np.isfinite(goal_x_raw), np.clip(goal_x_raw, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+            0,
+            g_sz - 1,
+        )
+        goal_iy = np.clip(
+            np.floor(np.where(np.isfinite(goal_y_raw), np.clip(goal_y_raw, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+            0,
+            g_sz - 1,
+        )
+
+        cw = self.cost_w.detach().cpu().float().numpy().astype(np.float32, copy=False)
+        cb = np.float32(float(self.cost_bias.detach().item()))
+        w_o = np.float32(math.exp(max(-1.3863, min(1.3863, float(self.log_w_orth.detach().item())))))
+        w_d = np.float32(math.exp(max(-1.3863, min(1.3863, float(self.log_w_diag.detach().item())))))
+
+        c_raw = np.full((n_act, g_sz, g_sz), cb, dtype=np.float32)
+        if revisit_np is not None:
+            rm_a = revisit_np[idx].reshape(n_act, g_sz, g_sz, REVISIT_MEM_DIM)
+            c_raw = c_raw + cw[0] * rm_a[..., 0] + cw[1] * rm_a[..., 1] + cw[2] * rm_a[..., 4]
+        if slam_np is not None:
+            sl_a = slam_np[idx].reshape(n_act, g_sz, g_sz, SLAM_CHANNELS)
+            sv = sl_a[..., 0]
+            sc = sl_a[..., 1]
+            sw = sl_a[..., 2]
+            wall_only = sw * (np.float32(1.0) - np.clip(sc, np.float32(0.0), np.float32(1.0)))
+            c_raw = c_raw + cw[3] * sv + cw[4] * sc + cw[5] * sw + cw[6] * wall_only
+        c_raw = np.where(np.isfinite(c_raw), c_raw, cb)
+
+        # Numerically stable softplus(c_raw) + 0.25
+        c = np.where(
+            c_raw > np.float32(20.0),
+            c_raw,
+            np.log1p(np.exp(np.minimum(c_raw, np.float32(20.0)))),
+        ).astype(np.float32, copy=False) + np.float32(0.25)
+        co = w_o * c
+        cd = w_d * c
+
+        neg_inf = np.float32(-GRID_PROP_U_INF)
+        u = np.full((n_act, g_sz, g_sz), neg_inf, dtype=np.float32)
+        goal_mask = np.zeros((n_act, g_sz, g_sz), dtype=bool)
+        bi = np.arange(n_act, dtype=np.int32)
+        u[bi, goal_iy, goal_ix] = np.float32(0.0)
+        goal_mask[bi, goal_iy, goal_ix] = True
+
+        u_pad = np.full((n_act, g_sz + 2, g_sz + 2), neg_inf, dtype=np.float32)
+        for _ in range(self.num_steps):
+            u_pad[:, 1:-1, 1:-1] = u
+            m_orth = np.maximum(
+                np.maximum(u_pad[:, :-2, 1:-1], u_pad[:, 2:, 1:-1]),
+                np.maximum(u_pad[:, 1:-1, :-2], u_pad[:, 1:-1, 2:]),
+            )
+            m_diag = np.maximum(
+                np.maximum(u_pad[:, :-2, :-2], u_pad[:, :-2, 2:]),
+                np.maximum(u_pad[:, 2:, :-2], u_pad[:, 2:, 2:]),
+            )
+            cand = np.maximum(m_orth - co, m_diag - cd)
+            np.maximum(cand, neg_inf, out=cand)
+            u = cand
+            u[goal_mask] = np.float32(0.0)
+
+        ca_r = so_a[:, 4]
+        sa_r = so_a[:, 5]
+        inv_hn = np.float32(1.0) / np.maximum(np.hypot(ca_r, sa_r), np.float32(1e-6))
+        ca = ca_r * inv_hn
+        sa = sa_r * inv_hn
+
+        # Heading-aligned sample points at radii 1 and 2 cells (+ ego center)
+        ego_ix = np.clip(
+            np.floor(np.where(np.isfinite(ego_gx), np.clip(ego_gx, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+            0,
+            g_sz - 1,
+        )
+        ego_iy = np.clip(
+            np.floor(np.where(np.isfinite(ego_gy), np.clip(ego_gy, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+            0,
+            g_sz - 1,
+        )
+        u_ego = _bilinear_sample_single_ch_np(u, ego_gx[:, None], ego_gy[:, None], g_sz)[:, 0]
+        c_ego = c[bi, ego_iy, ego_ix]
+
+        fwd_u = _GP_COS_NP[None, :]  # (1, 8)
+        lat_u = _GP_SIN_NP[None, :]
+        dir_dx = fwd_u * ca[:, None] - lat_u * sa[:, None]  # (N, 8)
+        dir_dy = fwd_u * sa[:, None] + lat_u * ca[:, None]
+
+        gx1 = ego_gx[:, None] + dir_dx
+        gy1 = ego_gy[:, None] + dir_dy
+        gx2 = ego_gx[:, None] + np.float32(2.0) * dir_dx
+        gy2 = ego_gy[:, None] + np.float32(2.0) * dir_dy
+        u1 = _bilinear_sample_single_ch_np(u, gx1, gy1, g_sz)
+        u2 = _bilinear_sample_single_ch_np(u, gx2, gy2, g_sz)
+
+        inv_wo = np.float32(1.0) / np.maximum(w_o, np.float32(1e-3))
+        d1 = np.clip((u1 - u_ego[:, None]) * inv_wo, np.float32(-8.0), np.float32(8.0)) * np.float32(0.25)
+        d2 = np.clip((u2 - u_ego[:, None]) * inv_wo, np.float32(-8.0), np.float32(8.0)) * np.float32(0.25)
+
+        logits = np.float32(2.0) * ((u1 - u_ego[:, None]) * inv_wo)
+        logits = logits - np.max(logits, axis=-1, keepdims=True)
+        probs = np.exp(logits)
+        probs = probs / np.maximum(np.sum(probs, axis=-1, keepdims=True), np.float32(1e-6))
+        grad_fwd = np.sum(probs * fwd_u, axis=-1)
+        grad_lat = np.sum(probs * lat_u, axis=-1)
+
+        feats_a = np.empty((n_act, GRID_PROP_FEAT_DIM), dtype=np.float32)
+        feats_a[:, 0:8] = d1
+        feats_a[:, 8:16] = d2
+        feats_a[:, 16] = np.clip(c_ego * inv_wo, np.float32(0.0), np.float32(8.0)) * np.float32(0.25)
+        feats_a[:, 17] = np.clip((-u_ego * inv_wo) / np.float32(g_sz), np.float32(0.0), np.float32(4.0))
+        feats_a[:, 18] = grad_fwd
+        feats_a[:, 19] = grad_lat
+        feats_a[:, 20] = np.float32(1.0)
+        out_feats[idx] = feats_a
+        return out_feats
+
+    def forward(
+        self,
+        self_obs: torch.Tensor,
+        *,
+        revisit_mem: torch.Tensor | None = None,
+        slam_obs: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> torch.Tensor:
+        """Compute honest-view grid-propagation residual ``(*lead, d_model)``."""
+        lead = self_obs.shape[:-1]
+        bsz = int(math.prod(lead)) if lead else 1
+        w_l0 = self.read_net[0].weight
+        out_dtype = w_l0.dtype if isinstance(w_l0, torch.Tensor) else torch.float32
+        if bsz == 0 or self_obs.shape[-1] <= _GP_SO_IN_SITE:
+            return self_obs.new_zeros((*lead, self.d_model), dtype=out_dtype)
+
+        so_flat = self_obs.reshape(bsz, self_obs.shape[-1])
+        rm_flat = (
+            revisit_mem.reshape(bsz, self.grid_size, self.grid_size, REVISIT_MEM_DIM)
+            if revisit_mem is not None
+            else None
+        )
+        sl_flat = (
+            slam_obs.reshape(bsz, self.grid_size, self.grid_size, SLAM_CHANNELS)
+            if slam_obs is not None
+            else None
+        )
+
+        if (
+            so_flat.device.type == "cpu"
+            and (rm_flat is None or rm_flat.device.type == "cpu")
+            and (sl_flat is None or sl_flat.device.type == "cpu")
+            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not self.training
+        ):
+            dims_np = _normalize_env_dims_np(env_dims, lead)
+            if (
+                bsz > 0
+                and 0 < self.grid_size <= 16
+                and 0 < self.num_steps <= 64
+                and 0 < self.hidden_dim <= 128
+                and 0 < self.d_model <= 512
+                and so_flat.dtype == torch.float32
+                and so_flat.is_contiguous()
+                and so_flat.shape[-1] > _GP_SO_IN_SITE
+                and out_dtype == torch.float32
+                and (rm_flat is None or (rm_flat.dtype == torch.float32 and rm_flat.is_contiguous()))
+                and (sl_flat is None or (sl_flat.dtype == torch.float32 and sl_flat.is_contiguous()))
+            ):
+                rn = self._modules["read_net"]
+                l0, l2 = rn._modules["0"], rn._modules["2"]
+                if not (rn._forward_hooks or rn._forward_pre_hooks or l0._forward_hooks or l2._forward_hooks):
+                    lib = _get_c99_fast_lib()
+                    if lib is not None and hasattr(lib, "ts_grid_prop_cpu"):
+                        cw_t = self.cost_w
+                        w0_t = l0.weight
+                        w1_t = l2.weight
+                        if (
+                            cw_t.device.type == "cpu" and cw_t.dtype == torch.float32 and cw_t.is_contiguous()
+                            and w0_t.device.type == "cpu" and w0_t.dtype == torch.float32 and w0_t.is_contiguous()
+                            and w1_t.device.type == "cpu" and w1_t.dtype == torch.float32 and w1_t.is_contiguous()
+                        ):
+                            w_o_f = float(math.exp(max(-1.3863, min(1.3863, float(self.log_w_orth.detach().item())))))
+                            w_d_f = float(math.exp(max(-1.3863, min(1.3863, float(self.log_w_diag.detach().item())))))
+                            cb_f = float(self.cost_bias.detach().item())
+                            dims_c = np.ascontiguousarray(dims_np.reshape(-1), dtype=np.float32) if dims_np is not None else None
+                            dims_ptr = int(dims_c.ctypes.data) if dims_c is not None else 0
+                            out_t = torch.empty((bsz, self.d_model), dtype=torch.float32)
+                            rc = lib.ts_grid_prop_cpu(
+                                so_flat.data_ptr(),
+                                int(so_flat.shape[1]),
+                                rm_flat.data_ptr() if rm_flat is not None else 0,
+                                sl_flat.data_ptr() if sl_flat is not None else 0,
+                                dims_ptr,
+                                bsz,
+                                self.grid_size,
+                                self.num_steps,
+                                cw_t.data_ptr(),
+                                cb_f,
+                                w_o_f,
+                                w_d_f,
+                                self.hidden_dim,
+                                self.d_model,
+                                w0_t.data_ptr(),
+                                w1_t.data_ptr(),
+                                out_t.data_ptr(),
+                            )
+                            if rc == 0:
+                                return out_t.reshape(*lead, self.d_model)
+            so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
+            rm_np = (
+                (rm_flat.detach().numpy() if rm_flat.dtype == torch.float32 else rm_flat.detach().float().numpy())
+                if rm_flat is not None
+                else None
+            )
+            sl_np = (
+                (sl_flat.detach().numpy() if sl_flat.dtype == torch.float32 else sl_flat.detach().float().numpy())
+                if sl_flat is not None
+                else None
+            )
+            feats = torch.from_numpy(self._run_cpu_np(so_np, rm_np, sl_np, dims_np))
+            if out_dtype == torch.float32:
+                rn = self._modules["read_net"]
+                l0, l2 = rn._modules["0"], rn._modules["2"]
+                if not (rn._forward_hooks or rn._forward_pre_hooks or l0._forward_hooks or l2._forward_hooks):
+                    h = F.silu(torch._C._nn.linear(feats, l0.weight, l0.bias))
+                    out = torch._C._nn.linear(h, l2.weight, l2.bias)
+                    return out.reshape(*lead, self.d_model)
+            return self.read_net(feats.to(dtype=out_dtype)).reshape(*lead, self.d_model)
+
+        so = so_flat.float() if so_flat.dtype != torch.float32 else so_flat
+        alive = so[:, 8] > 0.5
+        arm_a = so[:, _GP_SO_ARMED_A] > 0.5
+        arm_b = (so[:, _GP_SO_ARMED_B] > 0.5) & (~arm_a)
+        active = alive & (arm_a | arm_b)
+        dims_t = _normalize_env_dims_torch(env_dims, lead, device=so.device)
+
+        # In eager mode (not torch.compile), compact strictly to active rows so pre-plant/dead
+        # ticks pay zero Bellman relaxation memory and compute (S3; one host sync via nonzero).
+        compact_idx: torch.Tensor | None = None
+        if not torch.compiler.is_compiling():
+            act_idx = torch.nonzero(active, as_tuple=False).squeeze(-1)
+            if act_idx.numel() == 0:
+                return so_flat.new_zeros((*lead, self.d_model), dtype=out_dtype)
+            if act_idx.numel() < bsz:
+                compact_idx = act_idx
+                so = so.index_select(0, act_idx)
+                arm_a = arm_a.index_select(0, act_idx)
+                arm_b = arm_b.index_select(0, act_idx)
+                active = active.index_select(0, act_idx)
+                if rm_flat is not None:
+                    rm_flat = rm_flat.index_select(0, act_idx)
+                if sl_flat is not None:
+                    sl_flat = sl_flat.index_select(0, act_idx)
+                if dims_t is not None:
+                    dims_t = dims_t.reshape(bsz).index_select(0, act_idx)
+
+        n_run = int(so.shape[0])
+        g_sz = self.grid_size
+
+        dx = torch.where(arm_a, so[:, _GP_SO_SITE_A_DX], torch.where(arm_b, so[:, _GP_SO_SITE_B_DX], torch.zeros_like(so[:, 0])))
+        dy = torch.where(arm_a, so[:, _GP_SO_SITE_A_DY], torch.where(arm_b, so[:, _GP_SO_SITE_B_DY], torch.zeros_like(so[:, 0])))
+        pos_scale = float(OBS_POS_SCALE)
+        if dims_t is None:
+            inv_cell = torch.full((n_run,), float(g_sz) / pos_scale, device=so.device, dtype=torch.float32)
+        else:
+            inv_cell = float(g_sz) / dims_t.reshape(n_run).float().clamp_min(1e-6)
+
+        ego_xm = so[:, 0] * pos_scale
+        ego_ym = so[:, 1] * pos_scale
+        goal_xm = ego_xm + dx * pos_scale
+        goal_ym = ego_ym + dy * pos_scale
+        ego_gx = ego_xm * inv_cell
+        ego_gy = ego_ym * inv_cell
+        goal_ix = (goal_xm * inv_cell).floor().long().clamp(0, g_sz - 1)
+        goal_iy = (goal_ym * inv_cell).floor().long().clamp(0, g_sz - 1)
+        goal_flat = goal_iy * g_sz + goal_ix
+        goal_mask = F.one_hot(goal_flat, g_sz * g_sz).bool().reshape(n_run, g_sz, g_sz)
+
+        cw = self.cost_w.float()
+        cb_t = self.cost_bias.float()
+        c_raw = cb_t.expand(n_run, g_sz, g_sz)
+        bad_cell = torch.zeros((n_run, g_sz, g_sz), dtype=torch.bool, device=so.device)
+        if rm_flat is not None:
+            rm_raw = rm_flat.float()
+            bad_cell = bad_cell | (~torch.isfinite(rm_raw[..., [0, 1, 4]]).all(dim=-1))
+            rm_f = torch.nan_to_num(rm_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            c_raw = c_raw + cw[0] * rm_f[..., 0] + cw[1] * rm_f[..., 1] + cw[2] * rm_f[..., 4]
+        if sl_flat is not None:
+            sl_raw = sl_flat.float()
+            bad_cell = bad_cell | (~torch.isfinite(sl_raw[..., :3]).all(dim=-1))
+            sl_f = torch.nan_to_num(sl_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            sv, sc, sw = sl_f[..., 0], sl_f[..., 1], sl_f[..., 2]
+            wall_only = sw * (1.0 - sc.clamp(0.0, 1.0))
+            c_raw = c_raw + cw[3] * sv + cw[4] * sc + cw[5] * sw + cw[6] * wall_only
+        c_raw = torch.where(torch.isfinite(c_raw) & (~bad_cell), c_raw, cb_t)
+
+        c = F.softplus(c_raw) + 0.25
+        w_o = torch.exp(self.log_w_orth.float().clamp(-1.3863, 1.3863))
+        w_d = torch.exp(self.log_w_diag.float().clamp(-1.3863, 1.3863))
+        co = w_o * c
+        cd = w_d * c
+
+        u_inf = float(GRID_PROP_U_INF)
+        neg_inf = -u_inf
+        zero = torch.zeros_like(c)
+        u = torch.where(goal_mask, zero, torch.full_like(c, neg_inf))
+        for _ in range(self.num_steps):
+            u_pad = F.pad(u, (1, 1, 1, 1), value=neg_inf)
+            m_orth = torch.maximum(
+                torch.maximum(u_pad[:, :-2, 1:-1], u_pad[:, 2:, 1:-1]),
+                torch.maximum(u_pad[:, 1:-1, :-2], u_pad[:, 1:-1, 2:]),
+            )
+            m_diag = torch.maximum(
+                torch.maximum(u_pad[:, :-2, :-2], u_pad[:, :-2, 2:]),
+                torch.maximum(u_pad[:, 2:, :-2], u_pad[:, 2:, 2:]),
+            )
+            cand = torch.maximum(m_orth - co, m_diag - cd).clamp_min(neg_inf)
+            u = torch.where(goal_mask, zero, cand)
+
+        ca_raw = so[:, 4]
+        sa_raw = so[:, 5]
+        h_norm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
+        ca = ca_raw / h_norm
+        sa = sa_raw / h_norm
+
+        fwd_u = self.dir_cos.unsqueeze(0)  # (1, 8)
+        lat_u = self.dir_sin.unsqueeze(0)
+        dir_dx = fwd_u * ca.unsqueeze(-1) - lat_u * sa.unsqueeze(-1)  # (N, 8)
+        dir_dy = fwd_u * sa.unsqueeze(-1) + lat_u * ca.unsqueeze(-1)
+
+        px = torch.cat(
+            (ego_gx.unsqueeze(-1), ego_gx.unsqueeze(-1) + dir_dx, ego_gx.unsqueeze(-1) + 2.0 * dir_dx),
+            dim=-1,
+        )
+        py = torch.cat(
+            (ego_gy.unsqueeze(-1), ego_gy.unsqueeze(-1) + dir_dy, ego_gy.unsqueeze(-1) + 2.0 * dir_dy),
+            dim=-1,
+        )
+        inv_g = 2.0 / float(g_sz)
+        grid = torch.stack((px * inv_g - 1.0, py * inv_g - 1.0), dim=-1).unsqueeze(1)  # (N, 1, 17, 2)
+        u_samp = F.grid_sample(
+            u.unsqueeze(1), grid, mode="bilinear", padding_mode="border", align_corners=False
+        ).reshape(n_run, 17)
+        u_ego = u_samp[:, 0:1]
+        u1 = u_samp[:, 1:9]
+        u2 = u_samp[:, 9:17]
+
+        ego_ix = ego_gx.floor().long().clamp(0, g_sz - 1)
+        ego_iy = ego_gy.floor().long().clamp(0, g_sz - 1)
+        bi = torch.arange(n_run, device=so.device)
+        c_ego = c[bi, ego_iy, ego_ix].unsqueeze(-1)
+
+        inv_wo = 1.0 / w_o.clamp_min(1e-3)
+        d1 = ((u1 - u_ego) * inv_wo).clamp(-8.0, 8.0) * 0.25
+        d2 = ((u2 - u_ego) * inv_wo).clamp(-8.0, 8.0) * 0.25
+        probs = F.softmax(2.0 * ((u1 - u_ego) * inv_wo), dim=-1)
+        grad_fwd = (probs * fwd_u).sum(dim=-1, keepdim=True)
+        grad_lat = (probs * lat_u).sum(dim=-1, keepdim=True)
+        c_feat = (c_ego * inv_wo).clamp(0.0, 8.0) * 0.25
+        dist_feat = ((-u_ego * inv_wo) / float(g_sz)).clamp(0.0, 4.0)
+        act_f = active.to(dtype=torch.float32).unsqueeze(-1)
+
+        feats = torch.cat((d1, d2, c_feat, dist_feat, grad_fwd, grad_lat, act_f), dim=-1) * act_f
+        out_run = self.read_net(feats.to(dtype=out_dtype)) * act_f.to(dtype=out_dtype)
+        if compact_idx is not None:
+            out_full = out_run.new_zeros((bsz, self.d_model))
+            out_full.index_copy_(0, compact_idx, out_run)
+            return out_full.reshape(*lead, self.d_model)
+        return out_run.reshape(*lead, self.d_model)
+

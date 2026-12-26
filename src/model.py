@@ -103,6 +103,11 @@ from src.macro import (
     MacroRadioBusState,
     MacroRadioChannel,
     MacroVQRadio,
+    GRID_PROP_FEAT_DIM,
+    GRID_PROP_GRID,
+    GRID_PROP_HIDDEN_DIM,
+    GRID_PROP_STEPS,
+    GridPropPlanner,
     REVISIT_MEM_CELLS,
     REVISIT_MEM_DIM,
     REVISIT_MEM_GRID,
@@ -3073,6 +3078,7 @@ class TactiSwarmAgent(nn.Module):
         use_revisit_mem: bool = False,
         use_armed_ego_compass: bool = False,
         use_armed_site_canon: bool = False,
+        use_grid_prop: bool = False,
     ) -> None:
         super().__init__()
         if bool(use_armed_ego_compass) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
@@ -3082,6 +3088,10 @@ class TactiSwarmAgent(nn.Module):
         if bool(use_armed_site_canon) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
             raise ValueError(
                 f"use_armed_site_canon requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
+            )
+        if bool(use_grid_prop) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
+            raise ValueError(
+                f"use_grid_prop requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
             )
         if bool(armed_relative_nav) and (
             not bool(use_nav_obs) or bool(use_world_core) or int(nav_obs_dim) < 26
@@ -3167,6 +3177,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_revisit_mem = bool(use_revisit_mem)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_armed_site_canon = bool(use_armed_site_canon)
+        self.use_grid_prop = bool(use_grid_prop)
         self.use_unit_bearing_enc = bool(use_unit_bearing_enc)
         self.num_stance_acts = int(num_stance_acts)
         self.armed_relative_nav = bool(armed_relative_nav)
@@ -3646,6 +3657,15 @@ class TactiSwarmAgent(nn.Module):
             nn.init.zeros_(self.armed_compass_proj.weight)
         else:
             self.armed_compass_proj = None
+
+        # 18. Honest-view D4 x Z_2(A<->B)-equivariant 2D min-plus Bellman planner (Turn 31, #1011).
+        # Created strictly last so legacy RNG order is bit-identical when False.
+        # Bias-free Single-Zero Boundary read_net (0.0 step-0 logit diff on upgrade; exact zero on
+        # pre-plant, unknown-K6, and dead ticks forever).
+        if self.use_grid_prop:
+            self.grid_prop: GridPropPlanner | None = GridPropPlanner(d_model=d_model)
+        else:
+            self.grid_prop = None
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -5148,6 +5168,7 @@ class TactiSwarmAgent(nn.Module):
                 use_slam = d.get("use_slam_obs", False)
                 use_smem = d.get("use_spatial_mem", False)
                 use_rmem = d.get("use_revisit_mem", False)
+                use_gp = d.get("use_grid_prop", False)
                 use_vf = d.get("use_voice_film", False)
                 use_dmh = d.get("use_dir_move_head", False)
                 use_mmask = d.get("use_move_mask", False)
@@ -5325,6 +5346,16 @@ class TactiSwarmAgent(nn.Module):
                         if rm_m is not None:
                             rr_s = rm_m.read_actor(revisit_mem, self_obs, env_dims=env_dims)
                             feat = feat + (rr_s if rr_s.dtype == torch.float32 else rr_s.to(torch.float32))
+                    if use_gp and self_obs is not None:
+                        gp_m = self._modules.get("grid_prop")
+                        if gp_m is not None:
+                            gp_s = gp_m(
+                                self_obs,
+                                revisit_mem=revisit_mem if use_rmem else None,
+                                slam_obs=slam_obs if use_slam else None,
+                                env_dims=env_dims,
+                            )
+                            feat = feat + (gp_s if gp_s.dtype == torch.float32 else gp_s.to(torch.float32))
                     if voice_film is not None and use_vf:
                         feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
                     move_logits = c_lin(feat, mh_wb[0], mh_wb[1])
@@ -5485,6 +5516,16 @@ class TactiSwarmAgent(nn.Module):
             if rmem_res.dtype != feat.dtype:
                 rmem_res = rmem_res.to(dtype=feat.dtype)
             feat = feat + rmem_res
+        if self.use_grid_prop and self.grid_prop is not None and self_obs is not None:
+            gp_res = self.grid_prop(
+                self_obs,
+                revisit_mem=revisit_mem if self.use_revisit_mem else None,
+                slam_obs=slam_obs if self.use_slam_obs else None,
+                env_dims=env_dims,
+            )
+            if gp_res.dtype != feat.dtype:
+                gp_res = gp_res.to(dtype=feat.dtype)
+            feat = feat + gp_res
         if voice_film is not None and self.use_voice_film:
             feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
         move_logits = self.move_head(feat)
@@ -7095,6 +7136,7 @@ class TactiSwarmAgent(nn.Module):
             "use_revisit_mem": self.use_revisit_mem,
             "use_armed_ego_compass": self.use_armed_ego_compass,
             "use_armed_site_canon": self.use_armed_site_canon,
+            "use_grid_prop": self.use_grid_prop,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -8020,6 +8062,7 @@ def upgrade_agent_checkpoint(
         "use_revisit_mem",
         "use_armed_ego_compass",
         "use_armed_site_canon",
+        "use_grid_prop",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -8214,6 +8257,7 @@ def upgrade_agent_checkpoint(
         "use_revisit_mem",
         "use_armed_ego_compass",
         "use_armed_site_canon",
+        "use_grid_prop",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -8570,6 +8614,10 @@ def upgrade_agent_checkpoint(
             assert upgraded.armed_compass_proj is not None
             nn.init.zeros_(upgraded.armed_compass_proj.weight)
 
+        if not src_cfg["use_grid_prop"] and dst_cfg["use_grid_prop"]:
+            assert upgraded.grid_prop is not None
+            nn.init.zeros_(upgraded.grid_prop.read_net[2].weight)
+
         if not src_cfg["use_callout_head"] and dst_cfg["use_callout_head"]:
             assert upgraded.callout_head is not None
             nn.init.zeros_(upgraded.callout_head.weight)
@@ -8771,6 +8819,7 @@ def build_agent_from_payload(
         "use_revisit_mem",
         "use_armed_ego_compass",
         "use_armed_site_canon",
+        "use_grid_prop",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
@@ -9685,6 +9734,7 @@ class SquadPolicyWrapper:
             getattr(self.agent, "use_slam_obs", False)
             or getattr(self.agent, "use_spatial_mem", False)
             or getattr(self.agent, "use_revisit_mem", False)
+            or getattr(self.agent, "use_grid_prop", False)
         )
         ed_raw = (env_dims if env_dims is not None else getattr(obs, "env_dims", None)) if need_ed else None
         if ed_raw is not None:
