@@ -963,6 +963,7 @@ def load_lib() -> ctypes.CDLL:
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_void_p,
+        ctypes.c_void_p,
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,

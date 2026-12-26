@@ -4925,6 +4925,7 @@ class _CompiledEvalRunner:
         self.use_revisit_mem = bool(getattr(agent, "use_revisit_mem", False))
         self.use_proprio_slip = bool(getattr(agent, "use_proprio_slip", False))
         self.use_grid_prop = bool(getattr(agent, "use_grid_prop", False))
+        self.use_gp_clr = bool(self.use_grid_prop and self.use_slam_obs)
         self.need_env_dims = bool(
             self.use_slam_obs or self.use_spatial_mem or self.use_revisit_mem or self.use_grid_prop
         )
@@ -5031,6 +5032,7 @@ class _CompiledEvalRunner:
         use_slam_obs_static = self.use_slam_obs
         use_spatial_mem_static = self.use_spatial_mem
         use_revisit_mem_static = self.use_revisit_mem
+        use_gp_clr_static = self.use_gp_clr
         use_proprio_slip_static = self.use_proprio_slip
         need_prev_xy_static = bool(use_proprio_slip_static or use_revisit_mem_static)
         need_env_dims_static = self.need_env_dims
@@ -5071,6 +5073,7 @@ class _CompiledEvalRunner:
             env_dims_env_t: torch.Tensor | None,
             prev_xy: torch.Tensor | None = None,
             h_revisit_mem: torch.Tensor | None = None,
+            h_gp_clr: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_t = rc_env_t.unsqueeze(1).expand(n_envs, ts, RULE_CARD_DIM).reshape(n_streams, RULE_CARD_DIM)
             st = AgentState(
@@ -5086,6 +5089,7 @@ class _CompiledEvalRunner:
                 macro_prev_alive=macro_prev_alive if use_macro_manager_static else None,
                 h_spatial_mem=h_spatial_mem if use_spatial_mem_static else None,
                 h_revisit_mem=h_revisit_mem if use_revisit_mem_static else None,
+                h_gp_clr=h_gp_clr if use_gp_clr_static else None,
                 prev_xy=prev_xy if need_prev_xy_static else None,
             )
             so_3d = so_t.view(n_envs, ts, SELF_OBS_DIM)
@@ -5242,6 +5246,9 @@ class _CompiledEvalRunner:
             if use_revisit_mem_static:
                 assert ns.h_revisit_mem is not None
                 res.append(ns.h_revisit_mem.float())
+            if use_gp_clr_static:
+                assert ns.h_gp_clr is not None
+                res.append(ns.h_gp_clr.float())
             if need_prev_xy_static:
                 assert ns.prev_xy is not None
                 res.append(ns.prev_xy.float())
@@ -5393,6 +5400,7 @@ class _CompiledEvalRunner:
             self.gpu_env_dims,
             cur_st.prev_xy if (self.use_proprio_slip or self.use_revisit_mem) else None,
             cur_st.h_revisit_mem if self.use_revisit_mem else None,
+            cur_st.h_gp_clr if self.use_gp_clr else None,
         )
         idx = 0
         acts_t = step_out[idx]; idx += 1
@@ -5433,6 +5441,8 @@ class _CompiledEvalRunner:
             dst_st.h_spatial_mem.copy_(step_out[idx]); idx += 1
         if self.use_revisit_mem and dst_st.h_revisit_mem is not None:
             dst_st.h_revisit_mem.copy_(step_out[idx]); idx += 1
+        if self.use_gp_clr and dst_st.h_gp_clr is not None:
+            dst_st.h_gp_clr.copy_(step_out[idx]); idx += 1
         if (self.use_proprio_slip or self.use_revisit_mem) and dst_st.prev_xy is not None:
             dst_st.prev_xy.copy_(step_out[idx]); idx += 1
         self.parity = nxt_parity
@@ -9657,6 +9667,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_armed_site_canon_active = bool(getattr(agent, "use_armed_site_canon", False))
         use_armed_site_mask_active = bool(getattr(agent, "use_armed_site_mask", False))
         use_grid_prop_active = bool(getattr(agent, "use_grid_prop", False))
+        use_gp_clr_active = bool(use_grid_prop_active and bool(getattr(agent, "use_slam_obs", False)))
         jepa_mask_armed_flips_arg = bool(getattr(args, "jepa_mask_armed_flips", False))
         if jepa_mask_armed_flips_arg:
             if not (bool(args.use_jepa) and getattr(agent, "use_jepa", True)):
@@ -11591,6 +11602,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if (retake_preserve_state_active and use_revisit_mem_active)
             else None
         )
+        buf_rst_h_gp_clr: torch.Tensor | None = (
+            torch.zeros((t_len, n_streams, SLAM_GRID * SLAM_GRID), dtype=torch.float32, device=device)
+            if (retake_preserve_state_active and use_gp_clr_active)
+            else None
+        )
         last_rst_h_phys: torch.Tensor | None = (
             torch.zeros((n_streams, agent.phys_dim), dtype=torch.float32, device=device)
             if retake_preserve_state_active
@@ -11624,6 +11640,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         last_rst_h_revisit_mem: torch.Tensor | None = (
             torch.zeros((n_streams, REVISIT_MEM_CELLS, REVISIT_MEM_DIM), dtype=torch.float32, device=device)
             if (retake_preserve_state_active and use_revisit_mem_active)
+            else None
+        )
+        last_rst_h_gp_clr: torch.Tensor | None = (
+            torch.zeros((n_streams, SLAM_GRID * SLAM_GRID), dtype=torch.float32, device=device)
+            if (retake_preserve_state_active and use_gp_clr_active)
             else None
         )
         last_rst_dirty = False
@@ -12185,6 +12206,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             use_slot_smem = bool(getattr(slot_model, "use_spatial_mem", False))
             use_slot_rmem = bool(getattr(slot_model, "use_revisit_mem", False))
             use_slot_gp = bool(getattr(slot_model, "use_grid_prop", False))
+            use_slot_gp_clr = bool(use_slot_gp and use_slot_slam)
             use_slot_ps = bool(getattr(slot_model, "use_proprio_slip", False))
             use_slot_pxy = bool(use_slot_ps or use_slot_rmem)
             opp_rr_view = env_radio_range_t.narrow(0, opp_env_start, n_opp_envs)
@@ -12226,6 +12248,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 oenv_dims_t: torch.Tensor | None = None,
                 prev_xy: torch.Tensor | None = None,
                 h_revisit_mem: torch.Tensor | None = None,
+                h_gp_clr: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 rc_t = rc_env_t.unsqueeze(1).expand(n_opp_envs, team_size, RULE_CARD_DIM).reshape(
                     n_opp_streams, RULE_CARD_DIM
@@ -12243,6 +12266,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     macro_prev_alive=macro_prev_alive if use_slot_macro_mgr else None,
                     h_spatial_mem=h_spatial_mem if use_slot_smem else None,
                     h_revisit_mem=h_revisit_mem if use_slot_rmem else None,
+                    h_gp_clr=h_gp_clr if use_slot_gp_clr else None,
                     prev_xy=prev_xy if use_slot_pxy else None,
                 )
                 rc_phys = gs_env_t[:, 112:128]
@@ -12439,6 +12463,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_slot_rmem:
                     assert ns.h_revisit_mem is not None and h_revisit_mem is not None
                     res.append(torch.where(sm_3d, ns.h_revisit_mem.float(), h_revisit_mem))
+                if use_slot_gp_clr:
+                    assert ns.h_gp_clr is not None and h_gp_clr is not None
+                    res.append(torch.where(sm_2d, ns.h_gp_clr.float(), h_gp_clr))
                 if use_slot_pxy:
                     assert ns.prev_xy is not None and prev_xy is not None
                     res.append(torch.where(sm_2d, ns.prev_xy.float(), prev_xy))
@@ -12554,7 +12581,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         uniform_mb = (n_streams % n_mb == 0) and (not use_squad_grouped_mb or (n_squads % n_mb == 0))
         ppo_compile_mode = (
-            ("default" if (use_spatial_mem_active or use_revisit_mem_active or use_pyr_outside_static) else compile_mode)
+            ("default" if (use_spatial_mem_active or use_revisit_mem_active or use_gp_clr_active or use_pyr_outside_static) else compile_mode)
             if uniform_mb
             else "default"
         )
@@ -12652,6 +12679,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             callout_mask_t: torch.Tensor | None = None,
             prev_xy: torch.Tensor | None = None,
             h_revisit_mem: torch.Tensor | None = None,
+            h_gp_clr: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_sq = rc_env_t.index_select(0, squad_to_env_t) if has_dual_envs else rc_env_t
             gs_sq = gs_env_t.index_select(0, squad_to_env_t) if has_dual_envs else gs_env_t
@@ -12679,6 +12707,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 macro_prev_alive=macro_prev_alive if use_macro_manager_active else None,
                 h_spatial_mem=h_spatial_mem if use_spatial_mem_active else None,
                 h_revisit_mem=h_revisit_mem if use_revisit_mem_active else None,
+                h_gp_clr=h_gp_clr if use_gp_clr_active else None,
                 prev_xy=prev_xy if need_prev_xy_active else None,
             )
             rc_phys = gs_sq[:, 112:128]
@@ -12915,6 +12944,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_revisit_mem_active:
                 assert ns.h_revisit_mem is not None
                 res.append(ns.h_revisit_mem.float())
+            if use_gp_clr_active:
+                assert ns.h_gp_clr is not None
+                res.append(ns.h_gp_clr.float())
             if use_callout_head_active:
                 c_act_t = out.get("callout_act")
                 res.append(torch.zeros_like(stance) if c_act_t is None else c_act_t.long())
@@ -13092,6 +13124,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_prev_xy: torch.Tensor | None = None,
                 init_h_revisit_mem: torch.Tensor | None = None,
                 mb_rst_h_revisit_mem: torch.Tensor | None = None,
+                init_h_gp_clr: torch.Tensor | None = None,
+                mb_rst_h_gp_clr: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 mb_b = mb_self.shape[1]
                 tb = t_len * mb_b
@@ -13109,6 +13143,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     vis_tick=init_vis_tick,
                     h_spatial_mem=init_h_spatial_mem,
                     h_revisit_mem=init_h_revisit_mem,
+                    h_gp_clr=init_h_gp_clr,
                 )
 
                 with amp_ctx:
@@ -13232,6 +13267,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if (use_slam_obs_active and mb_slam_u8 is not None)
                         else None
                     )
+                    gp_clr_seq: torch.Tensor | None = None
+                    if use_gp_clr_active and mb_slam_f is not None:
+                        gp_clr_seq, _ = agent.unroll_gp_clr(
+                            mb_slam_f,
+                            mb_self,
+                            mb_done_prev,
+                            mb_init,
+                            restore_h_clr=mb_rst_h_gp_clr if retake_preserve_state_active else None,
+                        )
 
                     live_mradio_vec: torch.Tensor | None = None
                     mr_tx_mb: dict[str, torch.Tensor] | None = None
@@ -13325,6 +13369,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             slam_obs=mb_slam_f,
                             spatial_mem=spatial_mem_seq,
                             revisit_mem=revisit_mem_seq,
+                            gp_ever_clr=gp_clr_seq,
                             prev_act=mb_prev_act,
                             callout_mask=mb_callout_mask,
                             return_callout=True,
@@ -13349,6 +13394,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             slam_obs=mb_slam_f,
                             spatial_mem=spatial_mem_seq,
                             revisit_mem=revisit_mem_seq,
+                            gp_ever_clr=gp_clr_seq,
                             prev_act=mb_prev_act,
                             env_dims=mb_swm_env_dims,
                             forecast_summary=(fc_mb_out["summary"] if fc_mb_out is not None else None),
@@ -13989,6 +14035,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ema_has_grid_prop_static = bool(
                 use_grid_prop_active and getattr(ema_agent, "use_grid_prop", False)
             )
+            ema_has_gp_clr_static = bool(ema_has_grid_prop_static and ema_has_slam_static)
             ema_has_proprio_slip_static = bool(
                 use_proprio_slip_active and getattr(ema_agent, "use_proprio_slip", False)
             )
@@ -14027,6 +14074,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 c_prev_xy: torch.Tensor | None = None,
                 init_h_revisit_mem: torch.Tensor | None = None,
                 c_rst_h_revisit_mem: torch.Tensor | None = None,
+                init_h_gp_clr: torch.Tensor | None = None,
+                c_rst_h_gp_clr: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 c_b_i = c_self.shape[1]
                 c_q_i = c_rc_sq.shape[1]
@@ -14045,6 +14094,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     h_macro=init_hm,
                     h_spatial_mem=init_h_spatial_mem,
                     h_revisit_mem=init_h_revisit_mem,
+                    h_gp_clr=init_h_gp_clr,
                 )
                 with amp_ctx:
                     ema_h = ema_agent.encode_obs(
@@ -14125,6 +14175,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if (ema_has_slam_static and c_slam_u8 is not None)
                         else None
                     )
+                    ema_gp_clr: torch.Tensor | None = None
+                    if ema_has_gp_clr_static and ema_slam_f is not None:
+                        ema_gp_clr, _ = ema_agent.unroll_gp_clr(
+                            ema_slam_f,
+                            c_self,
+                            c_done_prev,
+                            c_init_st,
+                            restore_h_clr=c_rst_h_gp_clr if retake_preserve_state_active else None,
+                        )
                     ema_mr: torch.Tensor | None = None
                     if (
                         ema_has_macro_radio_static
@@ -14153,6 +14212,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         slam_obs=ema_slam_f,
                         spatial_mem=ema_sm,
                         revisit_mem=ema_rm,
+                        gp_ever_clr=ema_gp_clr,
                         prev_act=c_prev_act,
                         env_dims=c_env_dims_f,
                         prev_xy=c_prev_xy if ema_need_prev_xy_static else None,
@@ -14929,6 +14989,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if src_state.h_revisit_mem is not None
                 else None
             )
+            hgc_np = (
+                src_state.h_gp_clr.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+                if src_state.h_gp_clr is not None
+                else None
+            )
             pxy_np = (
                 src_state.prev_xy.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
                 if src_state.prev_xy is not None
@@ -14957,6 +15022,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     snap_d[pfx + "h_spatial_mem"] = np.ascontiguousarray(hsm_np[lo:hi])
                 if hrm_np is not None:
                     snap_d[pfx + "h_revisit_mem"] = np.ascontiguousarray(hrm_np[lo:hi])
+                if hgc_np is not None:
+                    snap_d[pfx + "h_gp_clr"] = np.ascontiguousarray(hgc_np[lo:hi])
                 if pxy_np is not None:
                     snap_d[pfx + "prev_xy"] = np.ascontiguousarray(pxy_np[lo:hi])
 
@@ -15001,6 +15068,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             rst_h_macro: torch.Tensor | None = None,
             rst_h_spatial_mem: torch.Tensor | None = None,
             rst_h_revisit_mem: torch.Tensor | None = None,
+            rst_h_gp_clr: torch.Tensor | None = None,
         ) -> bool:
             if not entries:
                 return False
@@ -15071,6 +15139,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 ("macro_prev_alive", None),
                 ("h_spatial_mem", rst_h_spatial_mem),
                 ("h_revisit_mem", rst_h_revisit_mem),
+                ("h_gp_clr", rst_h_gp_clr),
                 ("prev_xy", None),
             ):
                 dst_f = getattr(dst_state, attr_name, None)
@@ -15836,6 +15905,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     buf_rst_h_spatial_mem.zero_()
                 if buf_rst_h_revisit_mem is not None:
                     buf_rst_h_revisit_mem.zero_()
+                if buf_rst_h_gp_clr is not None:
+                    buf_rst_h_gp_clr.zero_()
             if buf_raw_winner_np is not None:
                 buf_raw_winner_np.fill(-2)
             if buf_raw_reason_np is not None:
@@ -16059,6 +16130,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     last_rst_h_revisit_mem.dtype
                                 )
                             )
+                        if last_rst_h_gp_clr is not None:
+                            last_rst_h_gp_clr.mul_(
+                                keep_rst.reshape(-1, *([1] * (last_rst_h_gp_clr.ndim - 1))).to(
+                                    last_rst_h_gp_clr.dtype
+                                )
+                            )
                         _copy_agent_state_(learner_state, learner_state.reset_where(drop_rst))
                     buf_rst_h_phys[t].copy_(last_rst_h_phys)
                     buf_rst_h_social[t].copy_(last_rst_h_social)
@@ -16077,6 +16154,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     if buf_rst_h_revisit_mem is not None and last_rst_h_revisit_mem is not None:
                         buf_rst_h_revisit_mem[t].copy_(last_rst_h_revisit_mem)
                         last_rst_h_revisit_mem.zero_()
+                    if buf_rst_h_gp_clr is not None and last_rst_h_gp_clr is not None:
+                        buf_rst_h_gp_clr[t].copy_(last_rst_h_gp_clr)
+                        last_rst_h_gp_clr.zero_()
                     last_rst_dirty = False
                 buf_alive[t].copy_(buf_self[t, :, 8] > 0.5)
                 if (
@@ -16215,6 +16295,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             buf_callout_mask[t] if (use_callout_head_active and buf_callout_mask is not None) else None,
                             learner_state.prev_xy if need_prev_xy_active else None,
                             learner_state.h_revisit_mem if use_revisit_mem_active else None,
+                            learner_state.h_gp_clr if use_gp_clr_active else None,
                         )
                         s_i = 0
                         move_t = step_out[s_i]; s_i += 1
@@ -16294,6 +16375,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if use_revisit_mem_active:
                             assert dst_state.h_revisit_mem is not None
                             dst_state.h_revisit_mem.copy_(step_out[s_i]); s_i += 1
+                        if use_gp_clr_active:
+                            assert dst_state.h_gp_clr is not None
+                            dst_state.h_gp_clr.copy_(step_out[s_i]); s_i += 1
                         learner_state = dst_state
                         state_parity = nxt_parity
                         last_alive_h.copy_(new_last_h)
@@ -16584,6 +16668,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             vis_tick=ns.vis_tick,
                             h_spatial_mem=ns.h_spatial_mem.float() if ns.h_spatial_mem is not None else None,
                             h_revisit_mem=ns.h_revisit_mem.float() if ns.h_revisit_mem is not None else None,
+                            h_gp_clr=ns.h_gp_clr.float() if ns.h_gp_clr is not None else None,
                             prev_xy=ns.prev_xy.float() if ns.prev_xy is not None else None,
                         )
                         move_t = out["move_dir"].long()
@@ -16799,6 +16884,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             )
                             use_slot_smem_c = bool(getattr(slot_model_c, "use_spatial_mem", False))
                             use_slot_rmem_c = bool(getattr(slot_model_c, "use_revisit_mem", False))
+                            use_slot_gp_clr_c = bool(
+                                getattr(slot_model_c, "use_grid_prop", False)
+                                and getattr(slot_model_c, "use_slam_obs", False)
+                            )
                             use_slot_ps_c = bool(getattr(slot_model_c, "use_proprio_slip", False))
                             use_slot_pxy_c = bool(use_slot_ps_c or use_slot_rmem_c)
                             with torch.no_grad():
@@ -16840,6 +16929,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_env_dims_t,
                                     opp_state.prev_xy if use_slot_pxy_c else None,
                                     opp_state.h_revisit_mem if use_slot_rmem_c else None,
+                                    opp_state.h_gp_clr if use_slot_gp_clr_c else None,
                                 )
                                 oi = 0
                                 o_acts_t = o_step_out[oi]; oi += 1
@@ -16884,6 +16974,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     dst_ost.h_spatial_mem.copy_(o_step_out[oi]); oi += 1
                                 if use_slot_rmem_c and dst_ost.h_revisit_mem is not None:
                                     dst_ost.h_revisit_mem.copy_(o_step_out[oi]); oi += 1
+                                if use_slot_gp_clr_c and dst_ost.h_gp_clr is not None:
+                                    dst_ost.h_gp_clr.copy_(o_step_out[oi]); oi += 1
                                 if use_slot_pxy_c and dst_ost.prev_xy is not None:
                                     dst_ost.prev_xy.copy_(o_step_out[oi]); oi += 1
                                 opp_state = dst_ost
@@ -18122,6 +18214,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             rst_h_macro=last_rst_h_macro,
                             rst_h_spatial_mem=last_rst_h_spatial_mem,
                             rst_h_revisit_mem=last_rst_h_revisit_mem,
+                            rst_h_gp_clr=last_rst_h_gp_clr,
                         ):
                             last_rst_dirty = True
                     need_done_env_gpu = (
@@ -18565,6 +18658,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             if (use_revisit_mem_active and chunk_init_state.h_revisit_mem is not None)
                             else None,
                             buf_rst_h_revisit_mem[:, s_lo:s_hi] if buf_rst_h_revisit_mem is not None else None,
+                            chunk_init_state.h_gp_clr[s_lo:s_hi]
+                            if (use_gp_clr_active and chunk_init_state.h_gp_clr is not None)
+                            else None,
+                            buf_rst_h_gp_clr[:, s_lo:s_hi] if buf_rst_h_gp_clr is not None else None,
                         )
                         buf_ema_m[:, s_lo:s_hi].copy_(em_l)
                         buf_ema_a[:, s_lo:s_hi].copy_(ea_l)
@@ -19164,6 +19261,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     mb_rst_h_revisit_mem = (
                         buf_rst_h_revisit_mem[:, mb_idx_t] if buf_rst_h_revisit_mem is not None else None
                     )
+                    init_h_gp_clr = (
+                        chunk_init_state.h_gp_clr[mb_idx_t]
+                        if (use_gp_clr_active and chunk_init_state.h_gp_clr is not None)
+                        else None
+                    )
+                    mb_rst_h_gp_clr = (
+                        buf_rst_h_gp_clr[:, mb_idx_t] if buf_rst_h_gp_clr is not None else None
+                    )
                     if aux_win is not None:
                         mb_aux_h_det = aux_win["h_det"][:, mb_idx_t]
                         mb_aux_init_hm = aux_win["init_h_macro"][mb_idx_t]
@@ -19319,6 +19424,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_prev_xy,
                         init_h_revisit_mem,
                         mb_rst_h_revisit_mem,
+                        init_h_gp_clr,
+                        mb_rst_h_gp_clr,
                     )
                     out_i = 0
                     loss = fwd_out[out_i]; out_i += 1

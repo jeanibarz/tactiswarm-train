@@ -1674,6 +1674,7 @@ int ts_grid_prop_cpu(
     int so_stride,
     const float *revisit_bhwc,  /* nullable: [bsz, g_sz*g_sz, 5] */
     const float *slam_bhwc,     /* nullable: [bsz, g_sz*g_sz, 3] */
+    const float *ever_clr_bhw,  /* nullable: [bsz, g_sz*g_sz] persistent max_t slam_clr */
     const float *env_dims,      /* nullable: [bsz] */
     int bsz,
     int g_sz,
@@ -1700,7 +1701,7 @@ int ts_grid_prop_cpu(
     };
     const int n_cells = g_sz * g_sz;
     const int pad_w = g_sz + 2;
-    const float neg_inf = -48.0f;
+    const float neg_inf = -96.0f;
     const float pos_scale = 64.0f;
     const float inv_wo = 1.0f / (w_orth > 1e-3f ? w_orth : 1e-3f);
     const float inv_gsz = 1.0f / (float)g_sz;
@@ -1746,6 +1747,7 @@ int ts_grid_prop_cpu(
 
         const float *rm_b = (revisit_bhwc != NULL) ? &revisit_bhwc[(size_t)b * (size_t)n_cells * 5u] : NULL;
         const float *sl_b = (slam_bhwc != NULL) ? &slam_bhwc[(size_t)b * (size_t)n_cells * 3u] : NULL;
+        const float *ec_b = (ever_clr_bhw != NULL) ? &ever_clr_bhw[(size_t)b * (size_t)n_cells] : NULL;
         for (int idx = 0; idx < n_cells; ++idx) {
             float cr = cost_bias;
             if (rm_b != NULL) {
@@ -1755,7 +1757,9 @@ int ts_grid_prop_cpu(
             if (sl_b != NULL) {
                 const float *s = &sl_b[idx * 3];
                 const float sc = ts_clamp_f32(s[1], 0.0f, 1.0f);
-                const float wall_only = s[2] * (1.0f - sc);
+                const float ec = (ec_b != NULL && isfinite(ec_b[idx])) ? ts_clamp_f32(ec_b[idx], 0.0f, 1.0f) : 0.0f;
+                const float sc_eff = (ec > sc) ? ec : sc;
+                const float wall_only = s[2] * (1.0f - sc_eff);
                 cr += cw3 * s[0] + cw4 * s[1] + cw5 * s[2] + cw6 * wall_only;
             }
             if (!isfinite(cr)) cr = cost_bias;

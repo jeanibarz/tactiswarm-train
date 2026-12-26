@@ -1420,6 +1420,7 @@ int ts_grid_prop_cpu(
     int so_stride,
     const float *revisit_bhwc,
     const float *slam_bhwc,
+    const float *ever_clr_bhw,
     const float *env_dims,
     int bsz,
     int g_sz,

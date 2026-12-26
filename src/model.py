@@ -108,6 +108,8 @@ from src.macro import (
     GRID_PROP_HIDDEN_DIM,
     GRID_PROP_STEPS,
     GridPropPlanner,
+    unroll_gp_ever_clr,
+    update_gp_ever_clr,
     REVISIT_MEM_CELLS,
     REVISIT_MEM_DIM,
     REVISIT_MEM_GRID,
@@ -944,6 +946,8 @@ class AgentState:
     h_spatial_mem: torch.Tensor | None = None       # (B, 64, 4) float32
     # Nav loop T9 (#1011 Backlog #4) optional 16x16x5 episodic revisit & realized-slip memory
     h_revisit_mem: torch.Tensor | None = None       # (B, 256, 5) float32
+    # Nav loop T33 (#1011) optional persistent max_t(slam_clr) envelope for GridPropPlanner
+    h_gp_clr: torch.Tensor | None = None            # (B, 256) float32
     # Nav loop T8/T9 (#1011) optional previous world (x, y) meters for realized Δpos velocity
     prev_xy: torch.Tensor | None = None             # (B, 2) float32
 
@@ -980,6 +984,11 @@ class AgentState:
                 if self.h_revisit_mem is not None
                 else None
             ),
+            h_gp_clr=(
+                self.h_gp_clr * (~m).float().view(-1, 1).to(self.h_gp_clr.dtype)
+                if self.h_gp_clr is not None
+                else None
+            ),
             prev_xy=(
                 self.prev_xy * (~m).to(self.prev_xy.dtype).unsqueeze(-1)
                 if self.prev_xy is not None
@@ -1004,6 +1013,7 @@ class AgentState:
             vis_tick=self.vis_tick.detach() if self.vis_tick is not None else None,
             h_spatial_mem=self.h_spatial_mem.detach() if self.h_spatial_mem is not None else None,
             h_revisit_mem=self.h_revisit_mem.detach() if self.h_revisit_mem is not None else None,
+            h_gp_clr=self.h_gp_clr.detach() if self.h_gp_clr is not None else None,
             prev_xy=self.prev_xy.detach() if self.prev_xy is not None else None,
         )
 
@@ -4023,6 +4033,11 @@ class TactiSwarmAgent(nn.Module):
                 if self.use_revisit_mem
                 else None
             ),
+            h_gp_clr=(
+                torch.zeros((batch_size, GRID_PROP_GRID * GRID_PROP_GRID), device=device, dtype=torch.float32)
+                if (self.use_grid_prop and self.use_slam_obs)
+                else None
+            ),
             prev_xy=(
                 torch.zeros((batch_size, 2), device=device, dtype=torch.float32)
                 if (self.use_proprio_slip or self.use_revisit_mem)
@@ -5024,6 +5039,35 @@ class TactiSwarmAgent(nn.Module):
             env_dims=env_dims,
         )
 
+    def unroll_gp_clr(
+        self,
+        slam_obs_seq: torch.Tensor,
+        self_obs_seq: torch.Tensor,
+        done_prev_seq: torch.Tensor,
+        init_state: AgentState,
+        *,
+        restore_h_clr: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Exact causal scan for ``GridPropPlanner`` persistent ``slam_clr`` envelope (Turn 33, #1011)."""
+        if not (self.use_grid_prop and self.use_slam_obs):
+            return None, None
+        init_h_clr = (
+            init_state.h_gp_clr
+            if init_state.h_gp_clr is not None
+            else torch.zeros(
+                (slam_obs_seq.shape[1], GRID_PROP_GRID * GRID_PROP_GRID),
+                device=slam_obs_seq.device,
+                dtype=torch.float32,
+            )
+        )
+        return unroll_gp_ever_clr(
+            slam_obs_seq,
+            self_obs_seq,
+            done_prev_seq,
+            init_h_clr,
+            restore_h_clr=restore_h_clr,
+        )
+
     def step_macro_context(
         self,
         h_t: torch.Tensor,
@@ -5220,6 +5264,7 @@ class TactiSwarmAgent(nn.Module):
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
         revisit_mem: torch.Tensor | None = None,
+        gp_ever_clr: torch.Tensor | None = None,
         prev_act: torch.Tensor | None = None,
         ammo_cqb: bool | None = None,
         callout_mask: torch.Tensor | None = None,
@@ -5448,6 +5493,7 @@ class TactiSwarmAgent(nn.Module):
                                 self_obs,
                                 revisit_mem=revisit_mem if use_rmem else None,
                                 slam_obs=slam_obs if use_slam else None,
+                                ever_clr=gp_ever_clr if use_slam else None,
                                 env_dims=env_dims,
                             )
                             feat = feat + (gp_s if gp_s.dtype == torch.float32 else gp_s.to(torch.float32))
@@ -5616,6 +5662,7 @@ class TactiSwarmAgent(nn.Module):
                 self_obs,
                 revisit_mem=revisit_mem if self.use_revisit_mem else None,
                 slam_obs=slam_obs if self.use_slam_obs else None,
+                ever_clr=gp_ever_clr if self.use_slam_obs else None,
                 env_dims=env_dims,
             )
             if gp_res.dtype != feat.dtype:
@@ -6053,6 +6100,24 @@ class TactiSwarmAgent(nn.Module):
             )
             next_state.h_revisit_mem = next_h_revisit_mem
 
+        # Nav loop T33 (#1011): persistent monotone max_t(slam_clr) envelope for GridPropPlanner
+        next_h_gp_clr: torch.Tensor | None = None
+        if self.use_grid_prop and self.use_slam_obs:
+            prev_gp_clr = (
+                st.h_gp_clr
+                if st.h_gp_clr is not None
+                else torch.zeros(
+                    (bsz, GRID_PROP_GRID * GRID_PROP_GRID),
+                    device=self_obs.device,
+                    dtype=torch.float32,
+                )
+            )
+            if slam_obs is not None:
+                next_h_gp_clr = update_gp_ever_clr(prev_gp_clr, slam_obs, self_obs)
+            else:
+                next_h_gp_clr = prev_gp_clr * (self_obs[..., 8] > 0.5).to(dtype=prev_gp_clr.dtype).unsqueeze(-1)
+            next_state.h_gp_clr = next_h_gp_clr
+
         # Slice 4.3b: 1 Hz 4-bit Macro VQ-Radio receive & transmit
         mr_t = macro_radio_vec
         if (
@@ -6302,6 +6367,7 @@ class TactiSwarmAgent(nn.Module):
                 slam_obs=slam_obs,
                 spatial_mem=next_h_spatial_mem,
                 revisit_mem=next_h_revisit_mem,
+                gp_ever_clr=(next_h_gp_clr if slam_obs is not None else None),
                 prev_act=(
                     st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
                     if (self.use_dir_move_head or self.use_proprio_slip)
@@ -6336,6 +6402,7 @@ class TactiSwarmAgent(nn.Module):
                 slam_obs=slam_obs,
                 spatial_mem=next_h_spatial_mem,
                 revisit_mem=next_h_revisit_mem,
+                gp_ever_clr=(next_h_gp_clr if slam_obs is not None else None),
                 prev_act=(
                     st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1)
                     if (self.use_dir_move_head or self.use_proprio_slip)
@@ -9560,6 +9627,7 @@ class SquadPolicyWrapper:
                 vis_tick=self.state.vis_tick[stream_idx_t] if self.state.vis_tick is not None else None,
                 h_spatial_mem=self.state.h_spatial_mem[stream_idx_t] if self.state.h_spatial_mem is not None else None,
                 h_revisit_mem=self.state.h_revisit_mem[stream_idx_t] if self.state.h_revisit_mem is not None else None,
+                h_gp_clr=self.state.h_gp_clr[stream_idx_t] if self.state.h_gp_clr is not None else None,
                 prev_xy=self.state.prev_xy[stream_idx_t] if self.state.prev_xy is not None else None,
             )
         else:
@@ -10010,6 +10078,8 @@ class SquadPolicyWrapper:
                 self.state.h_spatial_mem[stream_idx_t] = new_st.h_spatial_mem.to(self.state.h_spatial_mem.dtype)
             if self.state.h_revisit_mem is not None and new_st.h_revisit_mem is not None:
                 self.state.h_revisit_mem[stream_idx_t] = new_st.h_revisit_mem.to(self.state.h_revisit_mem.dtype)
+            if self.state.h_gp_clr is not None and new_st.h_gp_clr is not None:
+                self.state.h_gp_clr[stream_idx_t] = new_st.h_gp_clr.to(self.state.h_gp_clr.dtype)
             if self.state.prev_xy is not None and new_st.prev_xy is not None:
                 self.state.prev_xy[stream_idx_t] = new_st.prev_xy.to(self.state.prev_xy.dtype)
         else:
@@ -10068,6 +10138,11 @@ class SquadPolicyWrapper:
                     new_st.h_revisit_mem.to(self.state.h_revisit_mem.dtype)
                     if (self.state.h_revisit_mem is not None and new_st.h_revisit_mem is not None)
                     else self.state.h_revisit_mem
+                ),
+                h_gp_clr=(
+                    new_st.h_gp_clr.to(self.state.h_gp_clr.dtype)
+                    if (self.state.h_gp_clr is not None and new_st.h_gp_clr is not None)
+                    else self.state.h_gp_clr
                 ),
                 prev_xy=(
                     new_st.prev_xy.to(self.state.prev_xy.dtype)

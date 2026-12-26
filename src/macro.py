@@ -4001,8 +4001,8 @@ class RevisitGridMemory(nn.Module):
 # ---------------------------------------------------------------------------
 GRID_PROP_GRID = REVISIT_MEM_GRID  # 16
 GRID_PROP_STEPS = 16
-GRID_PROP_U_INF = 48.0
-GRID_PROP_COST_IN_DIM = 7  # [v_fast, v_long, slip_mag, slam_vis, slam_clr, slam_wall, slam_wall*(1-slam_clr)]
+GRID_PROP_U_INF = 96.0
+GRID_PROP_COST_IN_DIM = 7  # [v_fast, v_long, slip_mag, slam_vis, slam_clr, slam_wall, slam_wall*(1-sc_eff)]
 GRID_PROP_FEAT_DIM = 21    # 8*2 relative U rings + c_ego + dist_norm + grad_fwd + grad_lat + active
 GRID_PROP_HIDDEN_DIM = 48
 _GP_SO_SITE_A_DX = 17
@@ -4015,6 +4015,62 @@ _GP_SO_IN_SITE = 30
 _GP_ANGLES = tuple(k * (math.pi / 4.0) for k in range(8))
 _GP_COS_NP = np.asarray([math.cos(a) for a in _GP_ANGLES], dtype=np.float32)
 _GP_SIN_NP = np.asarray([math.sin(a) for a in _GP_ANGLES], dtype=np.float32)
+
+
+def update_gp_ever_clr(
+    prev_clr: torch.Tensor,
+    slam_obs: torch.Tensor,
+    self_obs: torch.Tensor,
+) -> torch.Tensor:
+    """Parameter-free monotone geometric clearance envelope ``max_t(slam_clr)`` for ``GridPropPlanner``.
+
+    ``slam_obs[..., 1]`` decays with a 3.45 s half-life (``TS_SLAM_DECAY_CLEARED = 0.990``) to
+    represent enemy-clearance freshness, while ``slam_obs[..., 2]`` never decays. Retaining
+    ``max_t(slam_clr)`` (reset to 0 on ``done`` and dead ticks) keeps doorways and corridors open
+    without changing ``slam_obs`` or ``SlamActorEncoder``.
+    """
+    lead = slam_obs.shape[:-3] if slam_obs.ndim >= 4 else prev_clr.shape[:-1]
+    n_cells = int(prev_clr.shape[-1])
+    clr_cur = slam_obs[..., 1].reshape(*lead, n_cells).float()
+    clr_clean = torch.nan_to_num(clr_cur, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+    prev_clean = torch.nan_to_num(prev_clr.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+    alive_f = (self_obs[..., 8] > 0.5).to(dtype=torch.float32).unsqueeze(-1)
+    return torch.maximum(prev_clean, clr_clean) * alive_f
+
+
+def unroll_gp_ever_clr(
+    slam_obs_seq: torch.Tensor,
+    self_obs_seq: torch.Tensor,
+    done_prev_seq: torch.Tensor,
+    init_clr: torch.Tensor,
+    *,
+    restore_h_clr: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact causal T-step scan for ``GridPropPlanner`` persistent ``slam_clr`` envelope."""
+    t_len = int(slam_obs_seq.shape[0])
+    n_cells = int(init_clr.shape[-1])
+    bsz = int(init_clr.shape[0])
+    clr_seq = torch.nan_to_num(
+        slam_obs_seq[..., 1].reshape(t_len, bsz, n_cells).float(),
+        nan=0.0,
+        posinf=1.0,
+        neginf=0.0,
+    ).clamp(0.0, 1.0)
+    alive_seq = (self_obs_seq[..., 8] > 0.5).to(dtype=torch.float32).unsqueeze(-1)
+    done_f = done_prev_seq.bool().unsqueeze(-1)
+    cur = torch.nan_to_num(init_clr.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+    rst_f = (
+        torch.nan_to_num(restore_h_clr.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+        if restore_h_clr is not None
+        else None
+    )
+    outs: list[torch.Tensor] = []
+    for t in range(t_len):
+        rst_t = rst_f[t] if rst_f is not None else torch.zeros_like(cur)
+        base = torch.where(done_f[t], rst_t, cur)
+        cur = torch.maximum(base, clr_seq[t]) * alive_seq[t]
+        outs.append(cur)
+    return torch.stack(outs, dim=0), cur
 
 
 def grid_prop_param_count(
@@ -4066,12 +4122,13 @@ class GridPropPlanner(nn.Module):
     from the K6-known armed site using ONLY honest-view agent memory:
       - ``revisit_mem`` (optional ``(*, 256, 5)``): ``visit_fast``, ``visit_long``, ``slip_mag``
       - ``slam_obs`` (optional ``(*, 16, 16, 3)``): ``slam_vis``, ``slam_clr``, ``slam_wall``,
-        plus ``slam_wall * (1 - slam_clr)`` to distinguish solid walls from doorways
+        plus ``slam_wall * (1 - max(slam_clr, ever_clr))`` to distinguish solid walls from doorways
+        without letting ``TS_SLAM_DECAY_CLEARED`` (3.45 s half-life) reseal previously cleared corridors
 
     Per-cell step cost ``c(x, y) = softplus(bias + w . feats) + 0.25`` is strictly positive and
     initialized so open cells cost ~1.25, high-slip / dead-end revisit cells cost higher, and
     ray-observed solid walls carry a high soft barrier cost (~9.8 at init). ``K=16`` iterations of
-    isotropic 8-neighbor min-plus relaxation propagate a bounded-horizon (``U >= -48.0``)
+    isotropic 8-neighbor min-plus relaxation propagate a bounded-horizon (``U >= -96.0``)
     soft-cost field around walls and dead-ends at 64m/96m/112m/128m via ``env_dims``.
 
     Reads 21 heading-aligned features (8-dir relative ``U`` at 1- and 2-cell radii, ``c_ego``,
@@ -4123,6 +4180,7 @@ class GridPropPlanner(nn.Module):
         revisit_np: np.ndarray | None,
         slam_np: np.ndarray | None,
         dims_np: np.ndarray | None,
+        ever_clr_np: np.ndarray | None = None,
     ) -> np.ndarray:
         bsz = int(so_np.shape[0])
         g_sz = self.grid_size
@@ -4185,7 +4243,16 @@ class GridPropPlanner(nn.Module):
             sv = sl_a[..., 0]
             sc = sl_a[..., 1]
             sw = sl_a[..., 2]
-            wall_only = sw * (np.float32(1.0) - np.clip(sc, np.float32(0.0), np.float32(1.0)))
+            sc_eff = np.clip(sc, np.float32(0.0), np.float32(1.0))
+            if ever_clr_np is not None:
+                ec_raw = ever_clr_np[idx].reshape(n_act, g_sz, g_sz)
+                ec_safe = np.where(
+                    np.isfinite(ec_raw),
+                    np.clip(ec_raw, np.float32(0.0), np.float32(1.0)),
+                    np.float32(0.0),
+                )
+                sc_eff = np.maximum(sc_eff, ec_safe)
+            wall_only = sw * (np.float32(1.0) - sc_eff)
             c_raw = c_raw + cw[3] * sv + cw[4] * sc + cw[5] * sw + cw[6] * wall_only
         c_raw = np.where(np.isfinite(c_raw), c_raw, cb)
 
@@ -4281,6 +4348,7 @@ class GridPropPlanner(nn.Module):
         *,
         revisit_mem: torch.Tensor | None = None,
         slam_obs: torch.Tensor | None = None,
+        ever_clr: torch.Tensor | None = None,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
         """Compute honest-view grid-propagation residual ``(*lead, d_model)``."""
@@ -4302,11 +4370,17 @@ class GridPropPlanner(nn.Module):
             if slam_obs is not None
             else None
         )
+        ec_flat = (
+            ever_clr.reshape(bsz, self.grid_size, self.grid_size)
+            if ever_clr is not None
+            else None
+        )
 
         if (
             so_flat.device.type == "cpu"
             and (rm_flat is None or rm_flat.device.type == "cpu")
             and (sl_flat is None or sl_flat.device.type == "cpu")
+            and (ec_flat is None or ec_flat.device.type == "cpu")
             and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
@@ -4325,6 +4399,7 @@ class GridPropPlanner(nn.Module):
                 and out_dtype == torch.float32
                 and (rm_flat is None or (rm_flat.dtype == torch.float32 and rm_flat.is_contiguous()))
                 and (sl_flat is None or (sl_flat.dtype == torch.float32 and sl_flat.is_contiguous()))
+                and (ec_flat is None or (ec_flat.dtype == torch.float32 and ec_flat.is_contiguous()))
             ):
                 rn = self._modules["read_net"]
                 l0, l2 = rn._modules["0"], rn._modules["2"]
@@ -4350,6 +4425,7 @@ class GridPropPlanner(nn.Module):
                                 int(so_flat.shape[1]),
                                 rm_flat.data_ptr() if rm_flat is not None else 0,
                                 sl_flat.data_ptr() if sl_flat is not None else 0,
+                                ec_flat.data_ptr() if ec_flat is not None else 0,
                                 dims_ptr,
                                 bsz,
                                 self.grid_size,
@@ -4377,7 +4453,12 @@ class GridPropPlanner(nn.Module):
                 if sl_flat is not None
                 else None
             )
-            feats = torch.from_numpy(self._run_cpu_np(so_np, rm_np, sl_np, dims_np))
+            ec_np = (
+                (ec_flat.detach().numpy() if ec_flat.dtype == torch.float32 else ec_flat.detach().float().numpy())
+                if ec_flat is not None
+                else None
+            )
+            feats = torch.from_numpy(self._run_cpu_np(so_np, rm_np, sl_np, dims_np, ever_clr_np=ec_np))
             if out_dtype == torch.float32:
                 rn = self._modules["read_net"]
                 l0, l2 = rn._modules["0"], rn._modules["2"]
@@ -4411,6 +4492,8 @@ class GridPropPlanner(nn.Module):
                     rm_flat = rm_flat.index_select(0, act_idx)
                 if sl_flat is not None:
                     sl_flat = sl_flat.index_select(0, act_idx)
+                if ec_flat is not None:
+                    ec_flat = ec_flat.index_select(0, act_idx)
                 if dims_t is not None:
                     dims_t = dims_t.reshape(bsz).index_select(0, act_idx)
 
@@ -4450,7 +4533,12 @@ class GridPropPlanner(nn.Module):
             bad_cell = bad_cell | (~torch.isfinite(sl_raw[..., :3]).all(dim=-1))
             sl_f = torch.nan_to_num(sl_raw, nan=0.0, posinf=0.0, neginf=0.0)
             sv, sc, sw = sl_f[..., 0], sl_f[..., 1], sl_f[..., 2]
-            wall_only = sw * (1.0 - sc.clamp(0.0, 1.0))
+            sc_eff = sc.clamp(0.0, 1.0)
+            if ec_flat is not None:
+                ec_raw = ec_flat.float()
+                ec_safe = torch.where(torch.isfinite(ec_raw), ec_raw.clamp(0.0, 1.0), torch.zeros_like(sc_eff))
+                sc_eff = torch.maximum(sc_eff, ec_safe)
+            wall_only = sw * (1.0 - sc_eff)
             c_raw = c_raw + cw[3] * sv + cw[4] * sc + cw[5] * sw + cw[6] * wall_only
         c_raw = torch.where(torch.isfinite(c_raw) & (~bad_cell), c_raw, cb_t)
 
