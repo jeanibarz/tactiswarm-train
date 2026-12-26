@@ -4342,6 +4342,222 @@ class GridPropPlanner(nn.Module):
         out_feats[idx] = feats_a
         return out_feats
 
+    @torch.no_grad()
+    def compute_fields(
+        self,
+        self_obs: torch.Tensor | np.ndarray,
+        *,
+        revisit_mem: torch.Tensor | np.ndarray | None = None,
+        slam_obs: torch.Tensor | np.ndarray | None = None,
+        ever_clr: torch.Tensor | np.ndarray | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Read-only diagnostic extraction of step-cost ``c``, potential ``U``, goal/ego cells, and 21-D ``feats``.
+
+        Never called from ``forward()`` (zero ``deployed.pt`` overhead). Accepts Torch tensors or
+        NumPy arrays of leading shape ``(*lead, D)`` without mutating inputs, and returns detached
+        CPU NumPy arrays matching ``ts_grid_prop_cpu`` / ``_run_cpu_np`` semantics. Inactive rows
+        (dead, pre-plant, or unknown K6) carry ``active=False``, ``c=0``, ``u=-GRID_PROP_U_INF``,
+        ``goal_ix=goal_iy=ego_ix=ego_iy=-1``, and ``feats=0``.
+        """
+        def _to_np_f32(x: torch.Tensor | np.ndarray) -> np.ndarray:
+            if isinstance(x, torch.Tensor):
+                return np.asarray(x.detach().cpu().float().numpy(), dtype=np.float32)
+            return np.asarray(x, dtype=np.float32)
+
+        so_arr = _to_np_f32(self_obs)
+        lead = tuple(int(d) for d in so_arr.shape[:-1])
+        bsz = int(math.prod(lead)) if lead else 1
+        g_sz = self.grid_size
+        neg_inf = np.float32(-GRID_PROP_U_INF)
+
+        active_full = np.zeros((bsz,), dtype=bool)
+        c_full = np.zeros((bsz, g_sz, g_sz), dtype=np.float32)
+        u_full = np.full((bsz, g_sz, g_sz), neg_inf, dtype=np.float32)
+        goal_ix_full = np.full((bsz,), -1, dtype=np.int32)
+        goal_iy_full = np.full((bsz,), -1, dtype=np.int32)
+        ego_ix_full = np.full((bsz,), -1, dtype=np.int32)
+        ego_iy_full = np.full((bsz,), -1, dtype=np.int32)
+        out_feats = np.zeros((bsz, GRID_PROP_FEAT_DIM), dtype=np.float32)
+
+        if bsz == 0 or so_arr.shape[-1] <= _GP_SO_IN_SITE:
+            return {
+                "active": active_full.reshape(lead),
+                "c": c_full.reshape(*lead, g_sz, g_sz),
+                "u": u_full.reshape(*lead, g_sz, g_sz),
+                "goal_ix": goal_ix_full.reshape(lead),
+                "goal_iy": goal_iy_full.reshape(lead),
+                "ego_ix": ego_ix_full.reshape(lead),
+                "ego_iy": ego_iy_full.reshape(lead),
+                "feats": out_feats.reshape(*lead, GRID_PROP_FEAT_DIM),
+            }
+
+        so_np = so_arr.reshape(bsz, so_arr.shape[-1])
+        rm_np = _to_np_f32(revisit_mem).reshape(bsz, g_sz, g_sz, REVISIT_MEM_DIM) if revisit_mem is not None else None
+        sl_np = _to_np_f32(slam_obs).reshape(bsz, g_sz, g_sz, SLAM_CHANNELS) if slam_obs is not None else None
+        ec_np = _to_np_f32(ever_clr).reshape(bsz, g_sz, g_sz) if ever_clr is not None else None
+        dims_np = _normalize_env_dims_np(env_dims, lead)
+
+        alive = so_np[:, 8] > np.float32(0.5)
+        arm_a = so_np[:, _GP_SO_ARMED_A] > np.float32(0.5)
+        arm_b = (so_np[:, _GP_SO_ARMED_B] > np.float32(0.5)) & (~arm_a)
+        active = alive & (arm_a | arm_b)
+        active_full[:] = active
+
+        if bool(active.any()):
+            idx = np.flatnonzero(active)
+            n_act = int(idx.shape[0])
+            so_a = so_np[idx]
+            aa = arm_a[idx]
+
+            dx = np.where(aa, so_a[:, _GP_SO_SITE_A_DX], so_a[:, _GP_SO_SITE_B_DX]).astype(np.float32, copy=False)
+            dy = np.where(aa, so_a[:, _GP_SO_SITE_A_DY], so_a[:, _GP_SO_SITE_B_DY]).astype(np.float32, copy=False)
+            pos_scale = np.float32(OBS_POS_SCALE)
+            if dims_np is None:
+                dims_a = np.full((n_act,), pos_scale, dtype=np.float32)
+            else:
+                dims_a = dims_np.reshape(-1)[idx].astype(np.float32, copy=False)
+            inv_cell = np.float32(g_sz) / np.maximum(dims_a, np.float32(1e-6))
+
+            ego_xm = so_a[:, 0] * pos_scale
+            ego_ym = so_a[:, 1] * pos_scale
+            goal_xm = ego_xm + dx * pos_scale
+            goal_ym = ego_ym + dy * pos_scale
+
+            ego_gx = ego_xm * inv_cell
+            ego_gy = ego_ym * inv_cell
+            goal_x_raw = goal_xm * inv_cell
+            goal_y_raw = goal_ym * inv_cell
+            goal_ix = np.clip(
+                np.floor(np.where(np.isfinite(goal_x_raw), np.clip(goal_x_raw, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+                0,
+                g_sz - 1,
+            )
+            goal_iy = np.clip(
+                np.floor(np.where(np.isfinite(goal_y_raw), np.clip(goal_y_raw, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+                0,
+                g_sz - 1,
+            )
+
+            cw = self.cost_w.detach().cpu().float().numpy().astype(np.float32, copy=False)
+            cb = np.float32(float(self.cost_bias.detach().item()))
+            w_o = np.float32(math.exp(max(-1.3863, min(1.3863, float(self.log_w_orth.detach().item())))))
+            w_d = np.float32(math.exp(max(-1.3863, min(1.3863, float(self.log_w_diag.detach().item())))))
+
+            c_raw = np.full((n_act, g_sz, g_sz), cb, dtype=np.float32)
+            if rm_np is not None:
+                rm_a = rm_np[idx]
+                c_raw = c_raw + cw[0] * rm_a[..., 0] + cw[1] * rm_a[..., 1] + cw[2] * rm_a[..., 4]
+            if sl_np is not None:
+                sl_a = sl_np[idx]
+                sv = sl_a[..., 0]
+                sc = sl_a[..., 1]
+                sw = sl_a[..., 2]
+                sc_eff = np.clip(sc, np.float32(0.0), np.float32(1.0))
+                if ec_np is not None:
+                    ec_raw = ec_np[idx]
+                    ec_safe = np.where(
+                        np.isfinite(ec_raw),
+                        np.clip(ec_raw, np.float32(0.0), np.float32(1.0)),
+                        np.float32(0.0),
+                    )
+                    sc_eff = np.maximum(sc_eff, ec_safe)
+                wall_only = sw * (np.float32(1.0) - sc_eff)
+                c_raw = c_raw + cw[3] * sv + cw[4] * sc + cw[5] * sw + cw[6] * wall_only
+            c_raw = np.where(np.isfinite(c_raw), c_raw, cb)
+
+            c = np.where(
+                c_raw > np.float32(20.0),
+                c_raw,
+                np.log1p(np.exp(np.minimum(c_raw, np.float32(20.0)))),
+            ).astype(np.float32, copy=False) + np.float32(0.25)
+            co = w_o * c
+            cd = w_d * c
+
+            u = np.full((n_act, g_sz, g_sz), neg_inf, dtype=np.float32)
+            goal_mask = np.zeros((n_act, g_sz, g_sz), dtype=bool)
+            bi = np.arange(n_act, dtype=np.int32)
+            u[bi, goal_iy, goal_ix] = np.float32(0.0)
+            goal_mask[bi, goal_iy, goal_ix] = True
+
+            u_pad = np.full((n_act, g_sz + 2, g_sz + 2), neg_inf, dtype=np.float32)
+            for _ in range(self.num_steps):
+                u_pad[:, 1:-1, 1:-1] = u
+                m_orth = np.maximum(
+                    np.maximum(u_pad[:, :-2, 1:-1], u_pad[:, 2:, 1:-1]),
+                    np.maximum(u_pad[:, 1:-1, :-2], u_pad[:, 1:-1, 2:]),
+                )
+                m_diag = np.maximum(
+                    np.maximum(u_pad[:, :-2, :-2], u_pad[:, :-2, 2:]),
+                    np.maximum(u_pad[:, 2:, :-2], u_pad[:, 2:, 2:]),
+                )
+                cand = np.maximum(m_orth - co, m_diag - cd)
+                np.maximum(cand, neg_inf, out=cand)
+                u = cand
+                u[goal_mask] = np.float32(0.0)
+
+            ca_r = so_a[:, 4]
+            sa_r = so_a[:, 5]
+            inv_hn = np.float32(1.0) / np.maximum(np.hypot(ca_r, sa_r), np.float32(1e-6))
+            ca = ca_r * inv_hn
+            sa = sa_r * inv_hn
+
+            ego_ix = np.clip(
+                np.floor(np.where(np.isfinite(ego_gx), np.clip(ego_gx, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+                0,
+                g_sz - 1,
+            )
+            ego_iy = np.clip(
+                np.floor(np.where(np.isfinite(ego_gy), np.clip(ego_gy, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
+                0,
+                g_sz - 1,
+            )
+            u_ego = _bilinear_sample_single_ch_np(u, ego_gx[:, None], ego_gy[:, None], g_sz)[:, 0]
+            c_ego = c[bi, ego_iy, ego_ix]
+
+            fwd_u = _GP_COS_NP[None, :]
+            lat_u = _GP_SIN_NP[None, :]
+            dir_dx = fwd_u * ca[:, None] - lat_u * sa[:, None]
+            dir_dy = fwd_u * sa[:, None] + lat_u * ca[:, None]
+            u1 = _bilinear_sample_single_ch_np(u, ego_gx[:, None] + dir_dx, ego_gy[:, None] + dir_dy, g_sz)
+            u2 = _bilinear_sample_single_ch_np(u, ego_gx[:, None] + np.float32(2.0) * dir_dx, ego_gy[:, None] + np.float32(2.0) * dir_dy, g_sz)
+
+            inv_wo = np.float32(1.0) / np.maximum(w_o, np.float32(1e-3))
+            d1 = np.clip((u1 - u_ego[:, None]) * inv_wo, np.float32(-8.0), np.float32(8.0)) * np.float32(0.25)
+            d2 = np.clip((u2 - u_ego[:, None]) * inv_wo, np.float32(-8.0), np.float32(8.0)) * np.float32(0.25)
+            logits = np.float32(2.0) * ((u1 - u_ego[:, None]) * inv_wo)
+            logits = logits - np.max(logits, axis=-1, keepdims=True)
+            probs = np.exp(logits)
+            probs = probs / np.maximum(np.sum(probs, axis=-1, keepdims=True), np.float32(1e-6))
+
+            feats_a = np.empty((n_act, GRID_PROP_FEAT_DIM), dtype=np.float32)
+            feats_a[:, 0:8] = d1
+            feats_a[:, 8:16] = d2
+            feats_a[:, 16] = np.clip(c_ego * inv_wo, np.float32(0.0), np.float32(8.0)) * np.float32(0.25)
+            feats_a[:, 17] = np.clip((-u_ego * inv_wo) / np.float32(g_sz), np.float32(0.0), np.float32(4.0))
+            feats_a[:, 18] = np.sum(probs * fwd_u, axis=-1)
+            feats_a[:, 19] = np.sum(probs * lat_u, axis=-1)
+            feats_a[:, 20] = np.float32(1.0)
+
+            c_full[idx] = c
+            u_full[idx] = u
+            goal_ix_full[idx] = goal_ix
+            goal_iy_full[idx] = goal_iy
+            ego_ix_full[idx] = ego_ix
+            ego_iy_full[idx] = ego_iy
+            out_feats[idx] = feats_a
+
+        return {
+            "active": active_full.reshape(lead),
+            "c": c_full.reshape(*lead, g_sz, g_sz),
+            "u": u_full.reshape(*lead, g_sz, g_sz),
+            "goal_ix": goal_ix_full.reshape(lead),
+            "goal_iy": goal_iy_full.reshape(lead),
+            "ego_ix": ego_ix_full.reshape(lead),
+            "ego_iy": ego_iy_full.reshape(lead),
+            "feats": out_feats.reshape(*lead, GRID_PROP_FEAT_DIM),
+        }
+
     def forward(
         self,
         self_obs: torch.Tensor,

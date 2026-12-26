@@ -10482,7 +10482,7 @@ def _run_spatial_rollout(
         occ_unm_fov_sum = 0.0
         occ_msk_fov_sum = 0.0
         occ_fov_frac_sum = 0.0
-        occ_topk_viol = {"samples": 0, "oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
+        occ_topk_viol = {"samples": 0, "oob": 0, "logical_oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
         # Per-sample occluded records for exact O(1) LOEO priors + decayed ENEMY_MEM NLL
         occ_rec_ep: list[int] = []
         occ_rec_mid: list[int] = []
@@ -10632,8 +10632,8 @@ def _run_spatial_rollout(
         set_match_err_sum = 0.0
         set_match_cnt = 0
 
-        viol_all = {"samples": 0, "oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
-        viol_conf = {"samples": 0, "oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
+        viol_all = {"samples": 0, "oob": 0, "logical_oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
+        viol_conf = {"samples": 0, "oob": 0, "logical_oob": 0, "solid": 0, "clear_fov": 0, "on_vis": 0}
 
         done = np.zeros(n_total, dtype=bool)
         move = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
@@ -10938,6 +10938,7 @@ def _run_spatial_rollout(
                     e_i = int(e_int)
                     l_team = int(learner_team_arr[e_i])
                     mid = int(env_map_ids[e_i])
+                    dw_e, dh_e = map_dims(mid)
                     en_base = ts if l_team == 0 else 0
                     en_sl = slice(en_base, en_base + ts)
                     en_xy_norm = gs_ag[e_i, en_sl, 0:2].astype(np.float64)
@@ -11098,6 +11099,7 @@ def _run_spatial_rollout(
                                 gx = ego_x + float(tk_rel[k_i, 0]) * float(OBS_POS_SCALE)
                                 gy = ego_y + float(tk_rel[k_i, 1]) * float(OBS_POS_SCALE)
                                 is_oob = gx < 0.0 or gx >= float(MAP_W) or gy < 0.0 or gy >= float(MAP_H)
+                                is_logical_oob = gx < 0.0 or gx >= float(dw_e) or gy < 0.0 or gy >= float(dh_e)
                                 is_sol = False
                                 is_cfov = False
                                 if not is_oob:
@@ -11124,6 +11126,8 @@ def _run_spatial_rollout(
                                     d2_v = (vis_world_xy[:, 0] - gx) ** 2 + (vis_world_xy[:, 1] - gy) ** 2
                                     is_onv = bool((d2_v <= (0.03 * 64.0) ** 2).any())
                                 occ_topk_viol["samples"] += 1
+                                if is_logical_oob:
+                                    occ_topk_viol["logical_oob"] += 1
                                 if is_oob:
                                     occ_topk_viol["oob"] += 1
                                 elif is_sol:
@@ -11335,6 +11339,7 @@ def _run_spatial_rollout(
                             is_cf = bool(g_conf[k_i] > 0.5)
 
                             is_oob = gx < 0.0 or gx >= float(MAP_W) or gy < 0.0 or gy >= float(MAP_H)
+                            is_logical_oob = gx < 0.0 or gx >= float(dw_e) or gy < 0.0 or gy >= float(dh_e)
                             is_solid = False
                             is_clear_fov = False
                             if not is_oob:
@@ -11365,6 +11370,8 @@ def _run_spatial_rollout(
                                 is_on_vis = bool((d2_v <= (0.03 * 64.0) ** 2).any())
 
                             viol_all["samples"] += 1
+                            if is_logical_oob:
+                                viol_all["logical_oob"] += 1
                             if is_oob:
                                 viol_all["oob"] += 1
                             elif is_solid:
@@ -11376,6 +11383,8 @@ def _run_spatial_rollout(
 
                             if is_cf:
                                 viol_conf["samples"] += 1
+                                if is_logical_oob:
+                                    viol_conf["logical_oob"] += 1
                                 if is_oob:
                                     viol_conf["oob"] += 1
                                 elif is_solid:
@@ -11755,17 +11764,20 @@ def _run_spatial_rollout(
                 return {
                     "samples": 0,
                     "oob_rate": 0.0,
+                    "logical_oob_rate": 0.0,
                     "solid_rate": 0.0,
                     "clear_fov_rate": 0.0,
                     "any_violation_rate": 0.0,
                     "on_visible_enemy_rate": 0.0,
                 }
             oob_r = float(vd["oob"] / n_s)
+            loob_r = float(vd.get("logical_oob", 0) / n_s)
             sol_r = float(vd["solid"] / n_s)
             fov_r = float(vd["clear_fov"] / n_s)
             return {
                 "samples": n_s,
                 "oob_rate": oob_r,
+                "logical_oob_rate": loob_r,
                 "solid_rate": sol_r,
                 "clear_fov_rate": fov_r,
                 "any_violation_rate": float((vd["oob"] + vd["solid"] + vd["clear_fov"]) / n_s),
@@ -11798,10 +11810,15 @@ def _run_spatial_rollout(
                 # Exact per-(map_id, team) side-mean spatial prior on the exact same occluded samples
                 sm_x = np.empty(n_occ, dtype=np.float64)
                 sm_y = np.empty(n_occ, dtype=np.float64)
+                arr_dw = np.empty(n_occ, dtype=np.float64)
+                arr_dh = np.empty(n_occ, dtype=np.float64)
                 for m_id in unique_mids:
                     m_mask = arr_mid == m_id
+                    dw_m, dh_m = map_dims(m_id)
                     if bool(m_mask.any()):
                         pm_occ_err[m_id] = round(float(pred_err[m_mask].mean()), 4)
+                        arr_dw[m_mask] = float(dw_m)
+                        arr_dh[m_mask] = float(dh_m)
                     for tm_i in (0, 1):
                         g_mask = m_mask & (arr_tm == tm_i)
                         if bool(g_mask.any()):
@@ -11811,6 +11828,9 @@ def _run_spatial_rollout(
                 side_mean_err_m = float(np.hypot(sm_x - arr_gx, sm_y - arr_gy).mean())
                 map_center_err_m = float(
                     np.hypot((0.5 * float(MAP_W)) - arr_gx, (0.5 * float(MAP_H)) - arr_gy).mean()
+                )
+                logical_map_center_err_m = float(
+                    np.hypot((0.5 * arr_dw) - arr_gx, (0.5 * arr_dh) - arr_gy).mean()
                 )
                 eff_mx = np.where(arr_mh, arr_mx, sm_x)
                 eff_my = np.where(arr_mh, arr_my, sm_y)
@@ -11829,6 +11849,7 @@ def _run_spatial_rollout(
                 set_matched_err_m = None
                 side_mean_err_m = None
                 map_center_err_m = None
+                logical_map_center_err_m = None
                 enemy_mem_err_m = None
                 enemy_mem_hit_only_err_m = None
                 enemy_mem_coverage = 0.0
@@ -11844,6 +11865,9 @@ def _run_spatial_rollout(
                 "set_matched_err_conf_m": round(set_matched_err_m, 4) if set_matched_err_m is not None else None,
                 "side_mean_err_m": round(side_mean_err_m, 4) if side_mean_err_m is not None else None,
                 "map_center_err_m": round(map_center_err_m, 4) if map_center_err_m is not None else None,
+                "logical_map_center_err_m": (
+                    round(logical_map_center_err_m, 4) if logical_map_center_err_m is not None else None
+                ),
                 "enemy_mem_err_m": round(enemy_mem_err_m, 4) if enemy_mem_err_m is not None else None,
                 "enemy_mem_hit_only_err_m": (
                     round(enemy_mem_hit_only_err_m, 4) if enemy_mem_hit_only_err_m is not None else None
