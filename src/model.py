@@ -3000,6 +3000,88 @@ def canonicalize_armed_site_obs(
     return so_out, nv_out
 
 
+def compute_armed_flip_seq(self_obs_seq: torch.Tensor) -> torch.Tensor:
+    """Return ``(T, ...)`` bool mask True at ``t`` when ``(armed_a, armed_b)`` changes on ``t -> t+1``.
+
+    Matches ``done_seq`` indexing in :meth:`TactiSwarmAgent.compute_jepa_losses`: the final row
+    ``t = T - 1`` is always ``False``. Strictly reads the agent's own K6-masked armed flags
+    (``self_obs[..., 23]`` and ``self_obs[..., 24]``), so it catches ``0->A``, ``0->B``,
+    ``A<->B``, and disarming transitions without oracle leakage. Out-of-place, branchless,
+    zero host sync, and ``torch.compile``-safe.
+    """
+    if self_obs_seq.ndim < 2 or self_obs_seq.shape[-1] <= _SO_ARMED_B_IDX:
+        raise ValueError(
+            f"compute_armed_flip_seq requires ndim >= 2 and last dim >= {_SO_ARMED_B_IDX + 1}, "
+            f"got shape {tuple(self_obs_seq.shape)}"
+        )
+    arm_a = self_obs_seq[..., _SO_ARMED_A_IDX] > 0.5
+    arm_b = self_obs_seq[..., _SO_ARMED_B_IDX] > 0.5
+    if self_obs_seq.shape[0] <= 1:
+        return torch.zeros_like(arm_a, dtype=torch.bool)
+    flips = (arm_a[:-1] != arm_a[1:]) | (arm_b[:-1] != arm_b[1:])
+    tail = torch.zeros_like(arm_a[-1:], dtype=torch.bool)
+    return torch.cat((flips, tail), dim=0)
+
+
+# World-frame site delta & armed-flag slots masked from self_encoder on K6-armed ticks by
+# --use-armed-site-mask (Z_2(A<->B)-equivariant: {17<->20, 18<->21, 23<->24} maps onto itself;
+# preserves plant_prog [19,22], defuse_prog [25], fuse_norm [26], tick/alive [27:30], and in_site [30]).
+_SO_ARMED_MASK_IDXS = (17, 18, 20, 21, 23, 24)
+
+
+def _mask_armed_site_self_obs_cpu_np(self_obs: torch.Tensor) -> torch.Tensor:
+    """Fast CPU NumPy path for ``mask_armed_site_self_obs`` (exact zero-copy if no armed row)."""
+    if self_obs.shape[-1] <= _SO_IN_SITE_IDX or self_obs.numel() == 0:
+        return self_obs
+    so_np = self_obs.detach().numpy()
+    am = (so_np[..., _SO_ARMED_A_IDX] > 0.5) | (so_np[..., _SO_ARMED_B_IDX] > 0.5)
+    if not bool(am.any()):
+        return self_obs
+    so_c = np.array(so_np, copy=True)
+    for idx in _SO_ARMED_MASK_IDXS:
+        so_c[..., idx][am] = 0.0
+    return torch.from_numpy(so_c)
+
+
+def mask_armed_site_self_obs(self_obs: torch.Tensor) -> torch.Tensor:
+    """Zero world-frame site deltas ``[17,18,20,21]`` and armed flags ``[23,24]`` on K6-armed ticks.
+
+    Intended strictly for the ``self_encoder`` input inside ``encode_obs`` (and ``stems["proprio"]``
+    when ``use_world_core=True``) so legacy world-frame site weights cannot fight
+    ``armed_ego_compass`` / ``GridPropPlanner`` / ``armed_site_canon``. Caller tensors and
+    downstream honest-view consumers (``armed_ego_compass``, ``GridPropPlanner``,
+    ``armed_relative_nav_features``, ``canonicalize_armed_site_obs``, masks, critic) keep unmasked
+    ``self_obs``. Strictly ``Z_2(A<->B)``-equivariant (NOT invariant alone: ``in_site[30]``,
+    ``plant_prog[19,22]``, and ``nav_obs`` still carry site identity unless paired with
+    ``use_armed_site_canon=True``). Pre-plant, dead, and unknown-K6 ticks pass through
+    bit-identically. Zero extra params, out-of-place, zero CUDA host sync, and ``torch.compile``-safe.
+    """
+    if self_obs.shape[-1] <= _SO_IN_SITE_IDX or self_obs.numel() == 0:
+        return self_obs
+    am = (self_obs[..., _SO_ARMED_A_IDX] > 0.5) | (self_obs[..., _SO_ARMED_B_IDX] > 0.5)
+    if (
+        self_obs.device.type == "cpu"
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not bool(am.any())
+    ):
+        return self_obs
+    am_1 = am.unsqueeze(-1)
+    z2 = torch.zeros_like(self_obs[..., 17:19])
+    return torch.cat(
+        (
+            self_obs[..., :17],
+            torch.where(am_1, z2, self_obs[..., 17:19]),
+            self_obs[..., 19:20],
+            torch.where(am_1, z2, self_obs[..., 20:22]),
+            self_obs[..., 22:23],
+            torch.where(am_1, z2, self_obs[..., 23:25]),
+            self_obs[..., 25:],
+        ),
+        dim=-1,
+    )
+
+
 class TactiSwarmAgent(nn.Module):
     """Scale-Agnostic Nano Tactical Swarm Agent (deployed policy + JEPA + Belief Ghosts).
 
@@ -3078,6 +3160,7 @@ class TactiSwarmAgent(nn.Module):
         use_revisit_mem: bool = False,
         use_armed_ego_compass: bool = False,
         use_armed_site_canon: bool = False,
+        use_armed_site_mask: bool = False,
         use_grid_prop: bool = False,
     ) -> None:
         super().__init__()
@@ -3088,6 +3171,10 @@ class TactiSwarmAgent(nn.Module):
         if bool(use_armed_site_canon) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
             raise ValueError(
                 f"use_armed_site_canon requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
+            )
+        if bool(use_armed_site_mask) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
+            raise ValueError(
+                f"use_armed_site_mask requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
             )
         if bool(use_grid_prop) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
             raise ValueError(
@@ -3177,6 +3264,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_revisit_mem = bool(use_revisit_mem)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_armed_site_canon = bool(use_armed_site_canon)
+        self.use_armed_site_mask = bool(use_armed_site_mask)
         self.use_grid_prop = bool(use_grid_prop)
         self.use_unit_bearing_enc = bool(use_unit_bearing_enc)
         self.num_stance_acts = int(num_stance_acts)
@@ -4463,6 +4551,7 @@ class TactiSwarmAgent(nn.Module):
                 r_fdim = d.get("ray_feat_dim", RAY_FEAT_DIM)
                 use_nav = d.get("use_nav_obs", False)
                 use_asc = d.get("use_armed_site_canon", False)
+                use_asm = d.get("use_armed_site_mask", False)
                 use_vf = d.get("use_voice_film", False)
                 use_ub = d.get("use_unit_bearing_enc", False)
                 n_call = d.get("num_callout_acts", NUM_CALLOUT_ACTS)
@@ -4501,11 +4590,13 @@ class TactiSwarmAgent(nn.Module):
                         assert nav_in_c is not None
                         nav_in = nav_in_c
                     nav_feat = self._run_cpu_seq(ne_ops, nav_in)
-                    q_in = torch.cat((self_obs, ray_feat, nav_feat, rule_card), dim=-1)
+                    so_se = _mask_armed_site_self_obs_cpu_np(self_obs) if use_asm else self_obs
+                    q_in = torch.cat((so_se, ray_feat, nav_feat, rule_card), dim=-1)
                 else:
                     if use_asc:
                         self_obs, _ = _canonicalize_armed_site_obs_cpu_np(self_obs, None)
-                    q_in = torch.cat((self_obs, ray_feat, rule_card), dim=-1)
+                    so_se = _mask_armed_site_self_obs_cpu_np(self_obs) if use_asm else self_obs
+                    q_in = torch.cat((so_se, ray_feat, rule_card), dim=-1)
                 q = self._run_cpu_seq(se_ops, q_in)
                 if voice_film is not None and use_vf:
                     q = _apply_cached_film(q, voice_film.attn_scale, voice_film.attn_shift)
@@ -4686,7 +4777,9 @@ class TactiSwarmAgent(nn.Module):
         if self.use_world_core:
             assert self.stems is not None and self.world_core is not None
             base_inputs: dict[str, torch.Tensor] = {
-                "proprio": self_obs,
+                "proprio": (
+                    mask_armed_site_self_obs(self_obs) if self.use_armed_site_mask else self_obs
+                ),
                 "ray": ray_obs,
                 "rule": rule_card,
             }
@@ -4747,9 +4840,11 @@ class TactiSwarmAgent(nn.Module):
                 nav_feat = self.nav_encoder[1](nav_pre)
             else:
                 nav_feat = self.nav_encoder(nav_in)
-            q_in = torch.cat([self_obs, ray_feat, nav_feat, rule_card], dim=-1)
+            so_se = mask_armed_site_self_obs(self_obs) if self.use_armed_site_mask else self_obs
+            q_in = torch.cat([so_se, ray_feat, nav_feat, rule_card], dim=-1)
         else:
-            q_in = torch.cat([self_obs, ray_feat, rule_card], dim=-1)
+            so_se = mask_armed_site_self_obs(self_obs) if self.use_armed_site_mask else self_obs
+            q_in = torch.cat([so_se, ray_feat, rule_card], dim=-1)
 
         q = self.self_encoder(q_in)  # (B, D)
         if voice_film is not None and self.use_voice_film:
@@ -6686,6 +6781,7 @@ class TactiSwarmAgent(nn.Module):
         dyn_weight: float = 1.0,
         sigreg_weight: float = 0.05,
         belief_weight: float = 0.5,
+        armed_flip_seq: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute Mini-JEPA dynamics + SIGReg/TC-LeWM + Belief Ghost supervision losses.
 
@@ -6698,9 +6794,16 @@ class TactiSwarmAgent(nn.Module):
             alive_seq: optional ``(T, B)`` bool mask of active alive agents.
             ghost_targets: optional ``(T, B, K, 2)`` privileged relative enemy coords in ``[-1, 1]``.
             ghost_valid: optional ``(T, B, K)`` float/bool mask for present ghost targets.
+            armed_flip_seq: optional ``(T, B)`` bool True when ``(armed_a, armed_b)`` changes on
+                transition ``t -> t+1`` (masks discontinuous plant/K6-discovery jumps out of dynamics
+                rollout targets only, leaving SIGReg and Belief Ghost unaffected).
         """
         t_len, bsz, _ = z_seq.shape
         dtype = z_seq.dtype
+        if armed_flip_seq is not None and tuple(armed_flip_seq.shape) != (t_len, bsz):
+            raise ValueError(
+                f"armed_flip_seq shape {tuple(armed_flip_seq.shape)} != {(t_len, bsz)}"
+            )
 
         if alive_seq is None:
             alive_f = torch.ones((t_len, bsz), device=z_seq.device, dtype=dtype)
@@ -6743,6 +6846,8 @@ class TactiSwarmAgent(nn.Module):
             weight_sum = 0.0
             for k in range(h):
                 valid = valid * (~done_seq[k : k + n_starts].bool()).to(dtype) * alive_f[k + 1 : k + 1 + n_starts]
+                if armed_flip_seq is not None:
+                    valid = valid * (~armed_flip_seq[k : k + n_starts].bool()).to(dtype)
                 mask = valid.reshape(-1)
                 denom = mask.sum().clamp_min(1.0)
 
@@ -7136,6 +7241,7 @@ class TactiSwarmAgent(nn.Module):
             "use_revisit_mem": self.use_revisit_mem,
             "use_armed_ego_compass": self.use_armed_ego_compass,
             "use_armed_site_canon": self.use_armed_site_canon,
+            "use_armed_site_mask": self.use_armed_site_mask,
             "use_grid_prop": self.use_grid_prop,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
@@ -7968,7 +8074,9 @@ def upgrade_agent_checkpoint(
     """Upgrade ``src_agent`` to a superset configuration with exact step-0 logit parity (Slice CT-1).
 
     Exception: enabling ``use_armed_site_canon=True`` intentionally canonicalizes B-armed ticks
-    into ``[armed, other]`` slots at step 0 (pre-plant, dead, and A-armed ticks remain exact).
+    into ``[armed, other]`` slots at step 0 (pre-plant, dead, and A-armed ticks remain exact), and
+    enabling ``use_armed_site_mask=True`` intentionally zeros ``self_obs[17,18,20,21,23,24]`` inside
+    ``self_encoder`` on K6-armed ticks at step 0 (pre-plant, dead, and unknown-K6 ticks remain exact).
 
     Applies named semantic block column splicing across all four cross-coupled matrices
     (``self_encoder[0]``, ``actor_trunk[0]``, ``macro_radio.tx_encoder[0]``, and
@@ -8062,6 +8170,7 @@ def upgrade_agent_checkpoint(
         "use_revisit_mem",
         "use_armed_ego_compass",
         "use_armed_site_canon",
+        "use_armed_site_mask",
         "use_grid_prop",
         "use_unit_bearing_enc",
         "armed_relative_nav",
@@ -8257,6 +8366,7 @@ def upgrade_agent_checkpoint(
         "use_revisit_mem",
         "use_armed_ego_compass",
         "use_armed_site_canon",
+        "use_armed_site_mask",
         "use_grid_prop",
         "use_unit_bearing_enc",
         "armed_relative_nav",
@@ -8819,6 +8929,7 @@ def build_agent_from_payload(
         "use_revisit_mem",
         "use_armed_ego_compass",
         "use_armed_site_canon",
+        "use_armed_site_mask",
         "use_grid_prop",
         "use_unit_bearing_enc",
         "num_stance_acts",

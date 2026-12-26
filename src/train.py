@@ -196,6 +196,7 @@ from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, evaluat
 from src.model import (
     ACTION_OH_DIM,
     STANCE_MASK_FILL,
+    _SO_ARMED_B_IDX,
     AgentState,
     CTDECritic,
     SquadPolicyWrapper,
@@ -203,6 +204,7 @@ from src.model import (
     apply_move_mask,
     apply_stance_mask,
     armed_relative_nav_features,
+    compute_armed_flip_seq,
     gate_vq_radio_by_team_comms,
     compute_call_listener_loss,
     compute_callout_ppo_terms,
@@ -6703,6 +6705,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--jepa-coef", type=float, default=0.15)
     p.add_argument("--jepa-horizon", type=int, default=3)
     p.add_argument(
+        "--jepa-mask-armed-flips",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop T32 (#1011): mask JEPA multi-step dynamics transitions crossing (armed_a, armed_b) K6 flips during PPO training (default off; leaves SIGReg, Belief Ghost, spatial WM, and BC warmstart unchanged)",
+    )
+    p.add_argument(
         "--jepa-every",
         type=int,
         default=1,
@@ -7245,6 +7253,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Nav loop T30 (#1011): canonicalize post-plant single-site self_obs, nav_obs, and BOMB/NOT_HERE/ROTATE callout payloads into [armed, other] slots inside the actor (Z_2(A<->B) invariance under non-overlapping sites & TS_RULE_TEAM_COMMS, zero extra params, compatible with --nav-bfs-dropout-prob and --use-armed-ego-compass)",
+    )
+    p.add_argument(
+        "--use-armed-site-mask",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop T32 (#1011): zero world-frame site deltas [17,18,20,21] and armed flags [23,24] strictly inside self_encoder on K6-armed ticks (Z_2(A<->B)-equivariant; pair with --use-armed-site-canon for invariance; zero extra params; leaves armed_ego_compass, GridPropPlanner, armed_relative_nav, masks, and critic unmasked)",
     )
     p.add_argument(
         "--use-grid-prop",
@@ -8622,6 +8636,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_revisit_mem_arg = bool(getattr(args, "use_revisit_mem", False))
         use_armed_ego_compass_arg = bool(getattr(args, "use_armed_ego_compass", False))
         use_armed_site_canon_arg = bool(getattr(args, "use_armed_site_canon", False))
+        use_armed_site_mask_arg = bool(getattr(args, "use_armed_site_mask", False))
         use_grid_prop_arg = bool(getattr(args, "use_grid_prop", False))
         use_structured_rays_arg = bool(getattr(args, "use_structured_rays", False))
         use_nav_obs_arg = bool(
@@ -8923,6 +8938,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
+                    "use_armed_site_mask": bool(
+                        getattr(agent, "use_armed_site_mask", False) or use_armed_site_mask_arg
+                    ),
                     "use_grid_prop": bool(
                         getattr(agent, "use_grid_prop", False) or use_grid_prop_arg
                     ),
@@ -9067,6 +9085,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
                     raise ValueError(
                         "--resume with --use-armed-site-canon requires a checkpoint trained with use_armed_site_canon=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_armed_site_mask_arg and not bool(getattr(agent, "use_armed_site_mask", False)):
+                    raise ValueError(
+                        "--resume with --use-armed-site-mask requires a checkpoint trained with use_armed_site_mask=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_grid_prop_arg and not bool(getattr(agent, "use_grid_prop", False)):
@@ -9296,6 +9319,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
+                    "use_armed_site_mask": bool(
+                        getattr(agent, "use_armed_site_mask", False) or use_armed_site_mask_arg
+                    ),
                     "use_grid_prop": bool(
                         getattr(agent, "use_grid_prop", False) or use_grid_prop_arg
                     ),
@@ -9441,6 +9467,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-armed-site-canon requires a checkpoint trained with use_armed_site_canon=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_armed_site_mask_arg and not bool(getattr(agent, "use_armed_site_mask", False)):
+                    raise ValueError(
+                        "--init-from with --use-armed-site-mask requires a checkpoint trained with use_armed_site_mask=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_grid_prop_arg and not bool(getattr(agent, "use_grid_prop", False)):
                     raise ValueError(
                         "--init-from with --use-grid-prop requires a checkpoint trained with use_grid_prop=True "
@@ -9551,6 +9582,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_revisit_mem=use_revisit_mem_arg,
                 use_armed_ego_compass=use_armed_ego_compass_arg,
                 use_armed_site_canon=use_armed_site_canon_arg,
+                use_armed_site_mask=use_armed_site_mask_arg,
                 use_grid_prop=use_grid_prop_arg,
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
@@ -9623,7 +9655,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_revisit_mem_active = bool(getattr(agent, "use_revisit_mem", False))
         use_armed_ego_compass_active = bool(getattr(agent, "use_armed_ego_compass", False))
         use_armed_site_canon_active = bool(getattr(agent, "use_armed_site_canon", False))
+        use_armed_site_mask_active = bool(getattr(agent, "use_armed_site_mask", False))
         use_grid_prop_active = bool(getattr(agent, "use_grid_prop", False))
+        jepa_mask_armed_flips_arg = bool(getattr(args, "jepa_mask_armed_flips", False))
+        if jepa_mask_armed_flips_arg:
+            if not (bool(args.use_jepa) and getattr(agent, "use_jepa", True)):
+                raise ValueError("--jepa-mask-armed-flips requires active Mini-JEPA training (--use-jepa)")
+            if int(agent.self_obs_dim) <= _SO_ARMED_B_IDX:
+                raise ValueError(
+                    f"--jepa-mask-armed-flips requires self_obs_dim >= {_SO_ARMED_B_IDX + 1}, got {agent.self_obs_dim}"
+                )
+        jepa_mask_armed_flips_active = jepa_mask_armed_flips_arg
         need_prev_xy_active = bool(use_proprio_slip_active or use_revisit_mem_active)
         use_unit_bearing_enc_active = bool(getattr(agent, "use_unit_bearing_enc", False))
         use_nav_obs_active = bool(
@@ -10198,6 +10240,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_armed_ego_compass_resolved"] = bool(use_armed_ego_compass_active)
         save_config["use_armed_site_canon"] = bool(use_armed_site_canon_active)
         save_config["use_armed_site_canon_resolved"] = bool(use_armed_site_canon_active)
+        save_config["use_armed_site_mask"] = bool(use_armed_site_mask_active)
+        save_config["use_armed_site_mask_resolved"] = bool(use_armed_site_mask_active)
         save_config["use_grid_prop"] = bool(use_grid_prop_active)
         save_config["use_grid_prop_resolved"] = bool(use_grid_prop_active)
         save_config["use_unit_bearing_enc"] = bool(use_unit_bearing_enc_active)
@@ -10210,6 +10254,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["jepa_every_resolved"] = int(jepa_every)
         save_config["jepa_every_scale_resolved"] = str(jepa_every_scale)
         save_config["jepa_coef_eff_resolved"] = float(jepa_coef_eff)
+        if jepa_mask_armed_flips_active:
+            save_config["jepa_mask_armed_flips_resolved"] = True
         save_config["use_spatial_wm_resolved"] = bool(use_spatial_wm_active)
         save_config["spatial_wm_grid_resolved"] = int(spatial_wm_grid_active)
         save_config["use_slam_obs_resolved"] = bool(use_slam_obs_active)
@@ -12896,6 +12942,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         has_teacher = teacher_agent is not None
         teacher_adv_gate_static = bool(teacher_adv_gate)
         use_jepa_static = bool(args.use_jepa and getattr(agent, "use_jepa", True))
+        jepa_mask_armed_flips_static = bool(jepa_mask_armed_flips_active and use_jepa_static)
         use_swm_static = bool(use_spatial_wm_active and use_jepa_static)
         use_stance_mask_static = bool(agent.use_stance_mask)
         env_dynamic_movement_static = agent.env_dynamic_movement
@@ -13553,6 +13600,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             tc_sigreg=True,
                             sigreg_weight=sigreg_w_f,
                             belief_weight=belief_w_f,
+                            armed_flip_seq=(
+                                compute_armed_flip_seq(mb_self) if jepa_mask_armed_flips_static else None
+                            ),
                         )
                         jepa_total = j_out["total"].float()
                         j_sigreg = j_out["sigreg"].float()
@@ -14225,7 +14275,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"n_envs={n_envs} team_size={team_size} squads={n_squads} streams={n_streams} opponent={args.opponent} "
             f"{part_banner}jepa={args.use_jepa}(every={jepa_every}) {sem_banner}vq_radio={use_vq_radio_active} "
             f"voice_film={use_voice_film_active} nav_obs={use_nav_obs_active} "
-            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} armed_ego_compass={use_armed_ego_compass_active} armed_site_canon={use_armed_site_canon_active} grid_prop={use_grid_prop_active} unit_bearing={use_unit_bearing_enc_active} "
+            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} armed_ego_compass={use_armed_ego_compass_active} armed_site_canon={use_armed_site_canon_active} armed_site_mask={use_armed_site_mask_active} grid_prop={use_grid_prop_active} unit_bearing={use_unit_bearing_enc_active} "
             f"stance_mask={use_stance_mask_static} critic=v{critic.critic_version}(vn={critic.use_value_norm}) "
             f"amp={use_amp} compile={use_compile}({compile_mode}) async_eval={use_async_eval} omp={target_omp} "
             f"mutator_mix={args.mutator_mix} "

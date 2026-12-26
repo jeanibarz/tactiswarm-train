@@ -2354,6 +2354,12 @@ class MultiGameWorldModel(nn.Module):
                 "TactiSwarmAgent(use_armed_site_canon=True) because generic GamePolicyHead "
                 "does not implement post-plant [armed, other] slot canonicalization"
             )
+        if bool(getattr(agent, "use_armed_site_mask", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_armed_site_mask=True) because generic GamePolicyHead "
+                "does not implement post-plant self_encoder site-slot masking"
+            )
         if bool(getattr(agent, "use_grid_prop", False)):
             raise NotImplementedError(
                 "MultiGameWorldModel.bind_tactiswarm_agent does not support "
@@ -2420,6 +2426,7 @@ class MultiGameWorldModel(nn.Module):
                 "use_revisit_mem": bool(getattr(agent, "use_revisit_mem", False)),
                 "use_armed_ego_compass": bool(getattr(agent, "use_armed_ego_compass", False)),
                 "use_armed_site_canon": bool(getattr(agent, "use_armed_site_canon", False)),
+                "use_armed_site_mask": bool(getattr(agent, "use_armed_site_mask", False)),
                 "use_grid_prop": bool(getattr(agent, "use_grid_prop", False)),
                 "use_unit_bearing_enc": bool(getattr(agent, "use_unit_bearing_enc", False)),
                 "use_structured_rays": bool(getattr(agent, "use_structured_rays", False)),
@@ -2584,6 +2591,7 @@ class MultiGameWorldModel(nn.Module):
             use_revisit_mem=bool(ec.get("use_revisit_mem", False)),
             use_armed_ego_compass=bool(ec.get("use_armed_ego_compass", False)),
             use_armed_site_canon=bool(ec.get("use_armed_site_canon", False)),
+            use_armed_site_mask=bool(ec.get("use_armed_site_mask", False)),
             use_grid_prop=bool(ec.get("use_grid_prop", False)),
             use_unit_bearing_enc=bool(ec.get("use_unit_bearing_enc", False)),
             use_structured_rays=bool(ec.get("use_structured_rays", False)),

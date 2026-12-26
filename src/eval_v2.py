@@ -12918,6 +12918,7 @@ def nano_audit(
             "use_revisit_mem": bool(getattr(cpu_agent, "use_revisit_mem", False)),
             "use_armed_ego_compass": bool(getattr(cpu_agent, "use_armed_ego_compass", False)),
             "use_armed_site_canon": bool(getattr(cpu_agent, "use_armed_site_canon", False)),
+            "use_armed_site_mask": bool(getattr(cpu_agent, "use_armed_site_mask", False)),
             "use_grid_prop": bool(getattr(cpu_agent, "use_grid_prop", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
