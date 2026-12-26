@@ -12914,6 +12914,7 @@ def nano_audit(
             "use_proprio_slip": bool(getattr(cpu_agent, "use_proprio_slip", False)),
             "use_revisit_mem": bool(getattr(cpu_agent, "use_revisit_mem", False)),
             "use_armed_ego_compass": bool(getattr(cpu_agent, "use_armed_ego_compass", False)),
+            "use_armed_site_canon": bool(getattr(cpu_agent, "use_armed_site_canon", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),

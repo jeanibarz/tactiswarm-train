@@ -2348,6 +2348,12 @@ class MultiGameWorldModel(nn.Module):
                 "TactiSwarmAgent(use_armed_ego_compass=True) because generic GamePolicyHead "
                 "cannot carry armed_compass_proj weights without silent weight drop"
             )
+        if bool(getattr(agent, "use_armed_site_canon", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_armed_site_canon=True) because generic GamePolicyHead "
+                "does not implement post-plant [armed, other] slot canonicalization"
+            )
         if bool(getattr(agent, "use_macro_manager", False)) or bool(getattr(agent, "use_macro_radio", False)):
             extra_actor_dim = (16 if bool(getattr(agent, "use_macro_manager", False)) else 0) + (
                 16 if bool(getattr(agent, "use_macro_radio", False)) else 0
@@ -2407,6 +2413,7 @@ class MultiGameWorldModel(nn.Module):
                 "use_proprio_slip": bool(getattr(agent, "use_proprio_slip", False)),
                 "use_revisit_mem": bool(getattr(agent, "use_revisit_mem", False)),
                 "use_armed_ego_compass": bool(getattr(agent, "use_armed_ego_compass", False)),
+                "use_armed_site_canon": bool(getattr(agent, "use_armed_site_canon", False)),
                 "use_unit_bearing_enc": bool(getattr(agent, "use_unit_bearing_enc", False)),
                 "use_structured_rays": bool(getattr(agent, "use_structured_rays", False)),
                 "num_aim_deltas": int(getattr(agent, "num_aim_deltas", int(agent.aim_head.out_features))),
@@ -2569,6 +2576,7 @@ class MultiGameWorldModel(nn.Module):
             use_proprio_slip=bool(ec.get("use_proprio_slip", False)),
             use_revisit_mem=bool(ec.get("use_revisit_mem", False)),
             use_armed_ego_compass=bool(ec.get("use_armed_ego_compass", False)),
+            use_armed_site_canon=bool(ec.get("use_armed_site_canon", False)),
             use_unit_bearing_enc=bool(ec.get("use_unit_bearing_enc", False)),
             use_structured_rays=bool(ec.get("use_structured_rays", False)),
             num_aim_deltas=int(ec.get("num_aim_deltas", adapter.spec.action_heads.get("aim", 7))),

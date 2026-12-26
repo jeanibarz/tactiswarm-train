@@ -38,6 +38,9 @@ from sim.contract import (
     AIM_IDX_ZERO,
     AUDIO_DIM,
     AUDIO_EARS,
+    CALLOUT_BOMB,
+    CALLOUT_NOT_HERE,
+    CALLOUT_ROTATE,
     CRITIC_MAP_DIM,
     DEFAULT_VISION_RANGE,
     EGO_DIR_COS,
@@ -2786,6 +2789,212 @@ def compute_armed_ego_compass_features(self_obs: torch.Tensor) -> torch.Tensor:
     return out.to(dtype=out_dtype) if out.dtype != out_dtype else out
 
 
+# ---------------------------------------------------------------------------
+# Honest-View Armed-Site Canonicalization (Turn 30, #1011)
+# ---------------------------------------------------------------------------
+_SO_SITE_A_BLK = slice(17, 20)
+_SO_SITE_B_BLK = slice(20, 23)
+_NAV_K6_A_BLK = slice(28, 30)
+_NAV_K6_B_BLK = slice(30, 32)
+_SITE_CALL_KINDS = (int(CALLOUT_BOMB), int(CALLOUT_NOT_HERE), int(CALLOUT_ROTATE))
+
+
+def _canonicalize_site_callout_tokens_cpu_np(
+    tokens: torch.Tensor,
+    sw: np.ndarray,
+    *,
+    num_callout_acts: int = NUM_CALLOUT_ACTS,
+) -> torch.Tensor:
+    """Relabel BOMB/NOT_HERE/ROTATE callout token payload ``f13`` (0.5 <-> 1.0) on swapped rows."""
+    if tokens.ndim < 3 or tokens.shape[-1] < 14 or tokens.numel() == 0 or not bool(sw.any()):
+        return tokens
+    if tokens.shape[:-2] != sw.shape:
+        raise ValueError(
+            f"tokens leading shape {tuple(tokens.shape[:-2])} != self_obs leading shape {tuple(sw.shape)}"
+        )
+    tok_np = tokens.detach().numpy()
+    sw_tok = tok_np[sw]
+    is_call = (sw_tok[..., 5] > 0.5) & (sw_tok[..., 11] > 0.25) & (sw_tok[..., 11] < 0.75)
+    if not bool(is_call.any()):
+        return tokens
+    scale = float(max(1, int(num_callout_acts) - 1))
+    kind = np.clip(np.rint(sw_tok[..., 12] * scale), 0.0, scale).astype(np.int64)
+    is_site = is_call & (
+        (kind == _SITE_CALL_KINDS[0])
+        | (kind == _SITE_CALL_KINDS[1])
+        | (kind == _SITE_CALL_KINDS[2])
+    )
+    if not bool(is_site.any()):
+        return tokens
+    f13 = sw_tok[..., 13]
+    is_a = is_site & (np.abs(f13 - 0.5) < 0.1)
+    is_b = is_site & (np.abs(f13 - 1.0) < 0.1)
+    if not bool((is_a | is_b).any()):
+        return tokens
+    out_np = np.array(tok_np, copy=True)
+    f13_new = np.where(is_a, np.float32(1.0), np.where(is_b, np.float32(0.5), f13)).astype(
+        out_np.dtype, copy=False
+    )
+    out_np[sw, :, 13] = f13_new
+    return torch.from_numpy(out_np)
+
+
+def canonicalize_site_callout_tokens(
+    tokens: torch.Tensor,
+    sw: torch.Tensor,
+    *,
+    num_callout_acts: int = NUM_CALLOUT_ACTS,
+) -> torch.Tensor:
+    """Out-of-place, ``torch.compile``-safe relabeling of site-call ``f13`` (0.5 <-> 1.0) on swapped rows.
+
+    Matches ``sim/core_obs.inc`` (``BOMB`` / ``NOT_HERE`` / ``ROTATE`` emit ``f13 = payload * 0.5``,
+    with ``0.5 = A``, ``1.0 = B``, ``0.0 = unknown``). Non-site callouts and unknown payloads stay
+    untouched. Never mutates ``tokens``.
+    """
+    if tokens.ndim < 3 or tokens.shape[-1] < 14 or tokens.numel() == 0:
+        return tokens
+    if tokens.shape[:-2] != sw.shape:
+        raise ValueError(
+            f"tokens leading shape {tuple(tokens.shape[:-2])} != self_obs leading shape {tuple(sw.shape)}"
+        )
+    if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and not bool(sw.any()):
+        return tokens
+    is_call = (tokens[..., 5] > 0.5) & (tokens[..., 11] > 0.25) & (tokens[..., 11] < 0.75)
+    scale = float(max(1, int(num_callout_acts) - 1))
+    kind = torch.round(tokens[..., 12] * scale).clamp(0.0, scale).long()
+    is_site = (
+        sw.unsqueeze(-1)
+        & is_call
+        & (
+            (kind == _SITE_CALL_KINDS[0])
+            | (kind == _SITE_CALL_KINDS[1])
+            | (kind == _SITE_CALL_KINDS[2])
+        )
+    )
+    f13 = tokens[..., 13]
+    is_a = is_site & ((f13 - 0.5).abs() < 0.1)
+    is_b = is_site & ((f13 - 1.0).abs() < 0.1)
+    half = torch.full_like(f13, 0.5)
+    one = torch.full_like(f13, 1.0)
+    f13_c = torch.where(is_a, one, torch.where(is_b, half, f13))
+    return torch.cat((tokens[..., :13], f13_c.unsqueeze(-1), tokens[..., 14:]), dim=-1)
+
+
+def _canonicalize_armed_site_obs_cpu_np(
+    self_obs: torch.Tensor,
+    nav_obs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fast CPU NumPy path for ``canonicalize_armed_site_obs`` (exact zero-copy if no B-armed row)."""
+    if self_obs.shape[-1] <= _SO_IN_SITE_IDX or self_obs.numel() == 0:
+        return self_obs, nav_obs
+    if nav_obs is not None and nav_obs.shape[:-1] != self_obs.shape[:-1]:
+        raise ValueError(
+            f"nav_obs leading shape {tuple(nav_obs.shape[:-1])} != self_obs leading shape {tuple(self_obs.shape[:-1])}"
+        )
+    so_np = self_obs.detach().numpy()
+    sw = (so_np[..., _SO_ARMED_B_IDX] > 0.5) & (so_np[..., _SO_ARMED_A_IDX] <= 0.5)
+    if not bool(sw.any()):
+        return self_obs, nav_obs
+    so_c = np.array(so_np, copy=True)
+    tmp_blk = so_c[..., _SO_SITE_A_BLK][sw].copy()
+    so_c[..., _SO_SITE_A_BLK][sw] = so_c[..., _SO_SITE_B_BLK][sw]
+    so_c[..., _SO_SITE_B_BLK][sw] = tmp_blk
+    tmp_flag = so_c[..., _SO_ARMED_A_IDX][sw].copy()
+    so_c[..., _SO_ARMED_A_IDX][sw] = so_c[..., _SO_ARMED_B_IDX][sw]
+    so_c[..., _SO_ARMED_B_IDX][sw] = tmp_flag
+    ins_sw = so_c[..., _SO_IN_SITE_IDX][sw]
+    so_c[..., _SO_IN_SITE_IDX][sw] = np.where(ins_sw == 0.0, 0.0, 0.0 - ins_sw)
+    so_out = torch.from_numpy(so_c)
+    if nav_obs is None or nav_obs.shape[-1] < 26:
+        return so_out, nav_obs
+    nv_c = np.array(nav_obs.detach().numpy(), copy=True)
+    tmp_na = nv_c[..., _NAV_SITE_A][sw].copy()
+    nv_c[..., _NAV_SITE_A][sw] = nv_c[..., _NAV_SITE_B][sw]
+    nv_c[..., _NAV_SITE_B][sw] = tmp_na
+    if nv_c.shape[-1] >= 32:
+        tmp_ka = nv_c[..., _NAV_K6_A_BLK][sw].copy()
+        nv_c[..., _NAV_K6_A_BLK][sw] = nv_c[..., _NAV_K6_B_BLK][sw]
+        nv_c[..., _NAV_K6_B_BLK][sw] = tmp_ka
+    return so_out, torch.from_numpy(nv_c)
+
+
+def canonicalize_armed_site_obs(
+    self_obs: torch.Tensor,
+    nav_obs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Canonicalize post-plant single-site observations into ``[armed, other]`` slots.
+
+    When exactly Site B is armed according to the agent's own K6-masked flags
+    (``self_obs[..., 24] > 0.5`` and ``self_obs[..., 23] <= 0.5``), swaps Site A <-> Site B:
+      - ``self_obs``: ``[17:20] <-> [20:23]``, ``[23] <-> [24]``, and negates ``[30]`` (``in_site``,
+        preserving ``+0.0``).
+      - ``nav_obs`` (if provided and width >= 26): ``[16:21] <-> [21:26]``, and if width >= 32,
+        K6 site knowledge ``[28:30] <-> [30:32]``.
+
+    Note: ``encode_obs`` also relabels received ``BOMB``/``NOT_HERE``/``ROTATE`` callout token
+    payloads ``f13`` (``0.5 <-> 1.0``) on swapped rows via :func:`canonicalize_site_callout_tokens`
+    so ``Z_2(A<->B)`` invariance holds under ``TS_RULE_TEAM_COMMS`` as well (when sites do not
+    overlap). Raises ``ValueError`` if ``nav_obs`` leading dimensions disagree with ``self_obs``.
+    Pre-plant, dead, unknown-K6, and dual-armed K6 ticks (A-first tie-break matching
+    ``sim/core_sensors.inc`` and :func:`compute_armed_ego_compass_features`) pass through
+    unchanged. Zero extra parameters, zero oracle leak, out-of-place and ``torch.compile``-safe.
+    """
+    if self_obs.shape[-1] <= _SO_IN_SITE_IDX or self_obs.numel() == 0:
+        return self_obs, nav_obs
+    if nav_obs is not None and nav_obs.shape[:-1] != self_obs.shape[:-1]:
+        raise ValueError(
+            f"nav_obs leading shape {tuple(nav_obs.shape[:-1])} != self_obs leading shape {tuple(self_obs.shape[:-1])}"
+        )
+    arm_a = self_obs[..., _SO_ARMED_A_IDX] > 0.5
+    arm_b = self_obs[..., _SO_ARMED_B_IDX] > 0.5
+    sw = arm_b & (~arm_a)
+    if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and not bool(sw.any()):
+        return self_obs, nav_obs
+    sw_1 = sw.unsqueeze(-1)
+    a_blk = torch.where(sw_1, self_obs[..., _SO_SITE_B_BLK], self_obs[..., _SO_SITE_A_BLK])
+    b_blk = torch.where(sw_1, self_obs[..., _SO_SITE_A_BLK], self_obs[..., _SO_SITE_B_BLK])
+    a_flg = torch.where(
+        sw_1,
+        self_obs[..., _SO_ARMED_B_IDX : _SO_ARMED_B_IDX + 1],
+        self_obs[..., _SO_ARMED_A_IDX : _SO_ARMED_A_IDX + 1],
+    )
+    b_flg = torch.where(
+        sw_1,
+        self_obs[..., _SO_ARMED_A_IDX : _SO_ARMED_A_IDX + 1],
+        self_obs[..., _SO_ARMED_B_IDX : _SO_ARMED_B_IDX + 1],
+    )
+    in_s = self_obs[..., _SO_IN_SITE_IDX : _SO_IN_SITE_IDX + 1]
+    in_s_neg = torch.where(in_s == 0.0, torch.zeros_like(in_s), 0.0 - in_s)
+    in_s_c = torch.where(sw_1, in_s_neg, in_s)
+    so_out = torch.cat(
+        (
+            self_obs[..., :17],
+            a_blk,
+            b_blk,
+            a_flg,
+            b_flg,
+            self_obs[..., 25:30],
+            in_s_c,
+            self_obs[..., 31:],
+        ),
+        dim=-1,
+    )
+    if nav_obs is None or nav_obs.shape[-1] < 26:
+        return so_out, nav_obs
+    nv_a = torch.where(sw_1, nav_obs[..., _NAV_SITE_B], nav_obs[..., _NAV_SITE_A])
+    nv_b = torch.where(sw_1, nav_obs[..., _NAV_SITE_A], nav_obs[..., _NAV_SITE_B])
+    if nav_obs.shape[-1] >= 32:
+        k6_a = torch.where(sw_1, nav_obs[..., _NAV_K6_B_BLK], nav_obs[..., _NAV_K6_A_BLK])
+        k6_b = torch.where(sw_1, nav_obs[..., _NAV_K6_A_BLK], nav_obs[..., _NAV_K6_B_BLK])
+        nv_out = torch.cat(
+            (nav_obs[..., :16], nv_a, nv_b, nav_obs[..., 26:28], k6_a, k6_b, nav_obs[..., 32:]),
+            dim=-1,
+        )
+    else:
+        nv_out = torch.cat((nav_obs[..., :16], nv_a, nv_b, nav_obs[..., 26:]), dim=-1)
+    return so_out, nv_out
+
+
 class TactiSwarmAgent(nn.Module):
     """Scale-Agnostic Nano Tactical Swarm Agent (deployed policy + JEPA + Belief Ghosts).
 
@@ -2863,11 +3072,16 @@ class TactiSwarmAgent(nn.Module):
         use_proprio_slip: bool = False,
         use_revisit_mem: bool = False,
         use_armed_ego_compass: bool = False,
+        use_armed_site_canon: bool = False,
     ) -> None:
         super().__init__()
         if bool(use_armed_ego_compass) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
             raise ValueError(
                 f"use_armed_ego_compass requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
+            )
+        if bool(use_armed_site_canon) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
+            raise ValueError(
+                f"use_armed_site_canon requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
             )
         if bool(armed_relative_nav) and (
             not bool(use_nav_obs) or bool(use_world_core) or int(nav_obs_dim) < 26
@@ -2952,6 +3166,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_proprio_slip = bool(use_proprio_slip)
         self.use_revisit_mem = bool(use_revisit_mem)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
+        self.use_armed_site_canon = bool(use_armed_site_canon)
         self.use_unit_bearing_enc = bool(use_unit_bearing_enc)
         self.num_stance_acts = int(num_stance_acts)
         self.armed_relative_nav = bool(armed_relative_nav)
@@ -4227,6 +4442,7 @@ class TactiSwarmAgent(nn.Module):
                 n_rays = d.get("num_rays", NUM_RAYS)
                 r_fdim = d.get("ray_feat_dim", RAY_FEAT_DIM)
                 use_nav = d.get("use_nav_obs", False)
+                use_asc = d.get("use_armed_site_canon", False)
                 use_vf = d.get("use_voice_film", False)
                 use_ub = d.get("use_unit_bearing_enc", False)
                 n_call = d.get("num_callout_acts", NUM_CALLOUT_ACTS)
@@ -4243,6 +4459,14 @@ class TactiSwarmAgent(nn.Module):
                     rule_card = rule_card.expand(bsz, -1)
                 ray_in = ray_obs.reshape(bsz, n_rays, r_fdim) if use_s_rays else ray_obs.reshape(bsz, -1)
                 ray_feat = ray_enc(ray_in)
+                sw_asc_np: np.ndarray | None = None
+                if use_asc and self_obs.shape[-1] > _SO_IN_SITE_IDX and self_obs.numel() > 0:
+                    raw_so_np = self_obs.detach().numpy()
+                    sw_asc_np = (raw_so_np[..., _SO_ARMED_B_IDX] > 0.5) & (raw_so_np[..., _SO_ARMED_A_IDX] <= 0.5)
+                    if tokens.dtype == torch.float32 and bool(sw_asc_np.any()):
+                        tokens = _canonicalize_site_callout_tokens_cpu_np(
+                            tokens, sw_asc_np, num_callout_acts=n_call
+                        )
                 if use_nav and ne_ops is not None:
                     if nav_obs is None:
                         nav_in = self_obs.new_zeros((bsz, nav_dim))
@@ -4252,9 +4476,15 @@ class TactiSwarmAgent(nn.Module):
                             nav_in = self._adapt_nav_obs(nav_in)
                         if nav_in.dtype != torch.float32:
                             nav_in = nav_in.to(torch.float32)
+                    if use_asc:
+                        self_obs, nav_in_c = _canonicalize_armed_site_obs_cpu_np(self_obs, nav_in)
+                        assert nav_in_c is not None
+                        nav_in = nav_in_c
                     nav_feat = self._run_cpu_seq(ne_ops, nav_in)
                     q_in = torch.cat((self_obs, ray_feat, nav_feat, rule_card), dim=-1)
                 else:
+                    if use_asc:
+                        self_obs, _ = _canonicalize_armed_site_obs_cpu_np(self_obs, None)
                     q_in = torch.cat((self_obs, ray_feat, rule_card), dim=-1)
                 q = self._run_cpu_seq(se_ops, q_in)
                 if voice_film is not None and use_vf:
@@ -4415,6 +4645,24 @@ class TactiSwarmAgent(nn.Module):
         elif rule_card.shape[0] == 1 and bsz > 1:
             rule_card = rule_card.expand(bsz, -1)
 
+        if self.use_armed_site_canon:
+            need_nav_c = self.use_nav_obs and nav_obs is not None and (
+                self.use_world_core or self.nav_encoder is not None
+            )
+            nav_adapt = (
+                self._adapt_nav_obs(nav_obs.reshape(bsz, -1)).to(dtype=self_obs.dtype)
+                if need_nav_c and nav_obs is not None
+                else None
+            )
+            if self_obs.shape[-1] > _SO_IN_SITE_IDX and self_obs.numel() > 0:
+                sw_asc = (self_obs[..., _SO_ARMED_B_IDX] > 0.5) & (self_obs[..., _SO_ARMED_A_IDX] <= 0.5)
+                tokens = canonicalize_site_callout_tokens(
+                    tokens, sw_asc, num_callout_acts=self.num_callout_acts
+                )
+            self_obs, nav_canon = canonicalize_armed_site_obs(self_obs, nav_adapt)
+        else:
+            nav_canon = None
+
         if self.use_world_core:
             assert self.stems is not None and self.world_core is not None
             base_inputs: dict[str, torch.Tensor] = {
@@ -4425,6 +4673,8 @@ class TactiSwarmAgent(nn.Module):
             if self.use_nav_obs:
                 if nav_obs is None:
                     nav_in = self_obs.new_zeros((bsz, self.nav_obs_dim))
+                elif nav_canon is not None:
+                    nav_in = nav_canon
                 else:
                     nav_in = self._adapt_nav_obs(nav_obs.reshape(bsz, -1)).to(dtype=self_obs.dtype)
                 base_inputs["nav"] = nav_in
@@ -4466,6 +4716,8 @@ class TactiSwarmAgent(nn.Module):
         if self.use_nav_obs and self.nav_encoder is not None:
             if nav_obs is None:
                 nav_in = self_obs.new_zeros((bsz, self.nav_obs_dim))
+            elif nav_canon is not None:
+                nav_in = nav_canon
             else:
                 nav_in = self._adapt_nav_obs(nav_obs.reshape(bsz, -1)).to(dtype=self_obs.dtype)
             if self.armed_nav_proj is not None:
@@ -4892,6 +5144,7 @@ class TactiSwarmAgent(nn.Module):
                 use_lg = d.get("use_local_geo_skip", False)
                 use_ps = d.get("use_proprio_slip", False)
                 use_aec = d.get("use_armed_ego_compass", False)
+                use_asc = d.get("use_armed_site_canon", False)
                 use_slam = d.get("use_slam_obs", False)
                 use_smem = d.get("use_spatial_mem", False)
                 use_rmem = d.get("use_revisit_mem", False)
@@ -4949,10 +5202,33 @@ class TactiSwarmAgent(nn.Module):
                     if use_hp and hp_mod is not None and forecast_residual is not None:
                         fc_res = forecast_residual if forecast_residual.dtype == torch.float32 else forecast_residual.to(torch.float32)
                         feat = feat + fc_res
+                    nav_canon_cpu: torch.Tensor | None = None
+                    need_nav_canon_cpu = bool(
+                        use_asc
+                        and nav_obs is not None
+                        and ((use_lg and lg_ops is not None) or (use_dmh and ego_mf))
+                    )
+                    if need_nav_canon_cpu:
+                        if self_obs is None:
+                            raise ValueError(
+                                "use_armed_site_canon=True requires self_obs when nav_obs is passed to actor_logits"
+                            )
+                        nav_pre_c = nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs)
+                        if nav_pre_c.dtype != torch.float32:
+                            nav_pre_c = nav_pre_c.to(torch.float32)
+                        if self_obs.dtype == torch.float32:
+                            _, nav_canon_cpu = _canonicalize_armed_site_obs_cpu_np(self_obs, nav_pre_c)
+                        else:
+                            _, nav_canon_cpu = canonicalize_armed_site_obs(self_obs, nav_pre_c)
+                            if nav_canon_cpu is not None and nav_canon_cpu.dtype != torch.float32:
+                                nav_canon_cpu = nav_canon_cpu.to(torch.float32)
                     if use_lg and lg_ops is not None and nav_obs is not None:
-                        nav_in = nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs)
-                        if nav_in.dtype != torch.float32:
-                            nav_in = nav_in.to(torch.float32)
+                        if nav_canon_cpu is not None:
+                            nav_in = nav_canon_cpu
+                        else:
+                            nav_in = nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs)
+                            if nav_in.dtype != torch.float32:
+                                nav_in = nav_in.to(torch.float32)
                         feat = feat + self._run_cpu_seq(lg_ops, nav_in)
                     if use_ps and ps_ops is not None and self_obs is not None and prev_act is not None and prev_xy is not None:
                         bsz_ps = int(self_obs.shape[0]) if self_obs.ndim == 2 else 0
@@ -5055,7 +5331,11 @@ class TactiSwarmAgent(nn.Module):
                     if use_dmh and ego_mf and nav_obs is not None:
                         dmh_m = self._modules.get("dir_move_head")
                         if dmh_m is not None:
-                            nav_dir = nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs)
+                            nav_dir = (
+                                nav_canon_cpu
+                                if nav_canon_cpu is not None
+                                else (nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs))
+                            )
                             dd = dmh_m(feat, nav_dir, self_obs=self_obs, prev_act=prev_act)
                             if dd.dtype != torch.float32:
                                 dd = dd.to(torch.float32)
@@ -5158,8 +5438,22 @@ class TactiSwarmAgent(nn.Module):
             if fc_res.dtype != feat.dtype:
                 fc_res = fc_res.to(dtype=feat.dtype)
             feat = feat + fc_res
+        nav_canon_act: torch.Tensor | None = None
+        if (
+            self.use_armed_site_canon
+            and nav_obs is not None
+            and (
+                (self.use_local_geo_skip and self.local_geo_skip is not None)
+                or (self.use_dir_move_head and self.dir_move_head is not None and self.ego_move_frame)
+            )
+        ):
+            if self_obs is None:
+                raise ValueError(
+                    "use_armed_site_canon=True requires self_obs when nav_obs is passed to actor_logits"
+                )
+            _, nav_canon_act = canonicalize_armed_site_obs(self_obs, self._adapt_nav_obs(nav_obs))
         if self.use_local_geo_skip and self.local_geo_skip is not None and nav_obs is not None:
-            nav_in = self._adapt_nav_obs(nav_obs)
+            nav_in = nav_canon_act if nav_canon_act is not None else self._adapt_nav_obs(nav_obs)
             if nav_in.dtype != feat.dtype:
                 nav_in = nav_in.to(dtype=feat.dtype)
             feat = feat + self.local_geo_skip(nav_in)
@@ -5195,7 +5489,7 @@ class TactiSwarmAgent(nn.Module):
             feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
         move_logits = self.move_head(feat)
         if self.use_dir_move_head and self.dir_move_head is not None and self.ego_move_frame and nav_obs is not None:
-            nav_dir = self._adapt_nav_obs(nav_obs)
+            nav_dir = nav_canon_act if nav_canon_act is not None else self._adapt_nav_obs(nav_obs)
             delta_dirs = self.dir_move_head(
                 feat,
                 nav_dir,
@@ -6800,6 +7094,7 @@ class TactiSwarmAgent(nn.Module):
             "use_proprio_slip": self.use_proprio_slip,
             "use_revisit_mem": self.use_revisit_mem,
             "use_armed_ego_compass": self.use_armed_ego_compass,
+            "use_armed_site_canon": self.use_armed_site_canon,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -7630,6 +7925,9 @@ def upgrade_agent_checkpoint(
 ) -> TactiSwarmAgent | tuple[TactiSwarmAgent, dict[str, Any]]:
     """Upgrade ``src_agent`` to a superset configuration with exact step-0 logit parity (Slice CT-1).
 
+    Exception: enabling ``use_armed_site_canon=True`` intentionally canonicalizes B-armed ticks
+    into ``[armed, other]`` slots at step 0 (pre-plant, dead, and A-armed ticks remain exact).
+
     Applies named semantic block column splicing across all four cross-coupled matrices
     (``self_encoder[0]``, ``actor_trunk[0]``, ``macro_radio.tx_encoder[0]``, and
     ``macro_manager.policy_net[0]``) while enforcing the Single-Zero Boundary Rule:
@@ -7721,6 +8019,7 @@ def upgrade_agent_checkpoint(
         "use_proprio_slip",
         "use_revisit_mem",
         "use_armed_ego_compass",
+        "use_armed_site_canon",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -7914,6 +8213,7 @@ def upgrade_agent_checkpoint(
         "use_proprio_slip",
         "use_revisit_mem",
         "use_armed_ego_compass",
+        "use_armed_site_canon",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -8470,6 +8770,7 @@ def build_agent_from_payload(
         "use_proprio_slip",
         "use_revisit_mem",
         "use_armed_ego_compass",
+        "use_armed_site_canon",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
