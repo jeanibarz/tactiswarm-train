@@ -1330,6 +1330,7 @@ class SpatialWorldModelHead(nn.Module):
         *,
         use_slam_obs: bool = False,
         use_spatial_mem: bool = False,
+        occ_only: bool = False,
     ) -> None:
         super().__init__()
         if int(grid_size) not in (8, 16):
@@ -1343,6 +1344,7 @@ class SpatialWorldModelHead(nn.Module):
         self.n_vis_horizons = len(SPATIAL_WM_VIS_HORIZONS)
         self.use_slam_obs = bool(use_slam_obs)
         self.use_spatial_mem = bool(use_spatial_mem)
+        self.occ_only = bool(occ_only)
 
         # 1. Strictly D4-Isotropic Multi-Scale Blueprint + Ego/Site Bilinear Spatial Query Occupancy Head
         #    Uses ONLY Honest-View ego pose + site A/B coords (self_obs) + isotropic multi-scale static
@@ -1371,26 +1373,37 @@ class SpatialWorldModelHead(nn.Module):
         )
 
         # 2. Action-conditioned multi-step ego-motion + 8-dir swept-body affordance
-        self.ego_state_proj = _layer_init(nn.Linear(self.d_model + self.phys_dim, 96))
-        self.ego_act_proj = _layer_init(
-            nn.Linear(ACTION_OH_DIM + self.n_ego_horizons, 96, bias=False)
-        )
-        self.ego_ln1 = nn.LayerNorm(96)
-        self.ego_fc2 = _layer_init(nn.Linear(96, 96))
-        self.ego_ln2 = nn.LayerNorm(96)
-        self.ego_out = _layer_init(nn.Linear(96, 4), std=0.05)
-        self.ego_afford_head = _layer_init(nn.Linear(self.d_model, 8), std=0.05)
-
         # 3. Visibility / enemy-LOS auxiliary: [h_t, z_opp] -> [in_enemy_los, see_1, see_4, see_8]
-        self.vis_net = nn.Sequential(
-            _layer_init(nn.Linear(self.d_model + self.opp_dim, 64)),
-            nn.LayerNorm(64),
-            nn.SiLU(),
-            _layer_init(nn.Linear(64, 1 + self.n_vis_horizons), std=0.05),
-        )
+        # Omitted when occ_only=True (deployed belief sidecar keeps occ_* verbatim with zero dead heads).
+        if not self.occ_only:
+            self.ego_state_proj: nn.Linear | None = _layer_init(nn.Linear(self.d_model + self.phys_dim, 96))
+            self.ego_act_proj: nn.Linear | None = _layer_init(
+                nn.Linear(ACTION_OH_DIM + self.n_ego_horizons, 96, bias=False)
+            )
+            self.ego_ln1: nn.LayerNorm | None = nn.LayerNorm(96)
+            self.ego_fc2: nn.Linear | None = _layer_init(nn.Linear(96, 96))
+            self.ego_ln2: nn.LayerNorm | None = nn.LayerNorm(96)
+            self.ego_out: nn.Linear | None = _layer_init(nn.Linear(96, 4), std=0.05)
+            self.ego_afford_head: nn.Linear | None = _layer_init(nn.Linear(self.d_model, 8), std=0.05)
+
+            self.vis_net: nn.Sequential | None = nn.Sequential(
+                _layer_init(nn.Linear(self.d_model + self.opp_dim, 64)),
+                nn.LayerNorm(64),
+                nn.SiLU(),
+                _layer_init(nn.Linear(64, 1 + self.n_vis_horizons), std=0.05),
+            )
+        else:
+            self.ego_state_proj = None
+            self.ego_act_proj = None
+            self.ego_ln1 = None
+            self.ego_fc2 = None
+            self.ego_ln2 = None
+            self.ego_out = None
+            self.ego_afford_head = None
+            self.vis_net = None
 
         # 4. Phase R4 additive zero-init residual branches (strictly at end of __init__ so legacy R3 RNG is bit-identical)
-        if self.use_slam_obs or self.use_spatial_mem:
+        if (not self.occ_only) and (self.use_slam_obs or self.use_spatial_mem):
             vis_offs = torch.tensor([-8.0, 0.0, 8.0], dtype=torch.float32)
             vfwd, vlat = torch.meshgrid(vis_offs, vis_offs, indexing="ij")
             self.register_buffer("vis_crop_offsets", torch.stack([vfwd, vlat], dim=-1), persistent=False)
@@ -1413,12 +1426,15 @@ class SpatialWorldModelHead(nn.Module):
             nn.init.zeros_(self.occ_slam_bias[-1].weight)
             self.occ_any_slam_res: nn.Linear | None = nn.Linear(3, 1, bias=False)
             nn.init.zeros_(self.occ_any_slam_res.weight)
-            self.vis_slam_res: nn.Sequential | None = nn.Sequential(
-                _layer_init(nn.Linear(30, 32)),
-                nn.SiLU(),
-                nn.Linear(32, 1 + self.n_vis_horizons, bias=False),
-            )
-            nn.init.zeros_(self.vis_slam_res[-1].weight)
+            if not self.occ_only:
+                self.vis_slam_res: nn.Sequential | None = nn.Sequential(
+                    _layer_init(nn.Linear(30, 32)),
+                    nn.SiLU(),
+                    nn.Linear(32, 1 + self.n_vis_horizons, bias=False),
+                )
+                nn.init.zeros_(self.vis_slam_res[-1].weight)
+            else:
+                self.vis_slam_res = None
         else:
             self.occ_slam_k = None
             self.occ_slam_bias = None
@@ -1441,12 +1457,15 @@ class SpatialWorldModelHead(nn.Module):
             nn.init.zeros_(self.occ_mem_bias[-1].weight)
             self.occ_any_mem_res: nn.Linear | None = nn.Linear(4, 1, bias=False)
             nn.init.zeros_(self.occ_any_mem_res.weight)
-            self.vis_mem_res: nn.Sequential | None = nn.Sequential(
-                _layer_init(nn.Linear(40, 32)),
-                nn.SiLU(),
-                nn.Linear(32, 1 + self.n_vis_horizons, bias=False),
-            )
-            nn.init.zeros_(self.vis_mem_res[-1].weight)
+            if not self.occ_only:
+                self.vis_mem_res: nn.Sequential | None = nn.Sequential(
+                    _layer_init(nn.Linear(40, 32)),
+                    nn.SiLU(),
+                    nn.Linear(32, 1 + self.n_vis_horizons, bias=False),
+                )
+                nn.init.zeros_(self.vis_mem_res[-1].weight)
+            else:
+                self.vis_mem_res = None
         else:
             self.occ_mem_k = None
             self.occ_mem_bias = None
@@ -1809,6 +1828,8 @@ class SpatialWorldModelHead(nn.Module):
         return probs, any_prob
 
     def predict_ego_state_feat(self, h_t: torch.Tensor, z_phys: torch.Tensor) -> torch.Tensor:
+        if self.occ_only or self.ego_state_proj is None:
+            raise RuntimeError("predict_ego_state_feat unavailable on occ_only SpatialWorldModelHead")
         return self.ego_state_proj(torch.cat([h_t, z_phys], dim=-1))
 
     def predict_ego_from_feat(
@@ -1818,6 +1839,15 @@ class SpatialWorldModelHead(nn.Module):
         horizon_idx: int,
     ) -> torch.Tensor:
         """Predict ``[vel_x, vel_y, blocked_logit, cover_logit]`` for horizon index ``horizon_idx``."""
+        if (
+            self.occ_only
+            or self.ego_act_proj is None
+            or self.ego_ln1 is None
+            or self.ego_fc2 is None
+            or self.ego_ln2 is None
+            or self.ego_out is None
+        ):
+            raise RuntimeError("predict_ego_from_feat unavailable on occ_only SpatialWorldModelHead")
         h_oh = state_feat.new_zeros((*act_bar_k.shape[:-1], self.n_ego_horizons))
         h_oh[..., int(horizon_idx)] = 1.0
         act_in = torch.cat([act_bar_k.to(state_feat.dtype), h_oh], dim=-1)
@@ -1827,6 +1857,8 @@ class SpatialWorldModelHead(nn.Module):
 
     def predict_ego_affordance(self, h_t: torch.Tensor) -> torch.Tensor:
         """Predict 8-dir aim-relative 0.25m swept-body blockedness logits ``(..., 8)``."""
+        if self.occ_only or self.ego_afford_head is None:
+            raise RuntimeError("predict_ego_affordance unavailable on occ_only SpatialWorldModelHead")
         return self.ego_afford_head(h_t)
 
     def predict_visibility_logits(
@@ -1845,6 +1877,8 @@ class SpatialWorldModelHead(nn.Module):
         ``env_dims`` sets the ``slam_obs`` logical map dim (m) and ``mem_dims`` sets the
         ``spatial_mem`` writer extent (m). Both independently default to ``OBS_POS_SCALE`` (64 m).
         """
+        if self.occ_only or self.vis_net is None:
+            raise RuntimeError("predict_visibility_logits unavailable on occ_only SpatialWorldModelHead")
         out = self.vis_net(torch.cat([h_t, z_opp], dim=-1))
         lead = tuple(h_t.shape[:-1])
         bsz = int(math.prod(lead)) if lead else 1
@@ -5797,6 +5831,52 @@ class TactiSwarmAgent(nn.Module):
                 callout_logits = _apply_resolved_callout_mask(callout_logits, cm)
         return move_logits, aim_logits, stance_logits, callout_logits
 
+    def predict_spatial_belief(
+        self,
+        h_t: torch.Tensor,
+        z_opp: torch.Tensor,
+        self_obs: torch.Tensor,
+        *,
+        belief_head: SpatialWorldModelHead | None = None,
+        cell_static_feats: torch.Tensor | None = None,
+        solid_mask: torch.Tensor | None = None,
+        slam_obs: torch.Tensor | None = None,
+        spatial_mem: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        map_w: float | int | None = None,
+        map_h: float | int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Head-only occupancy prediction reusing policy ``(h_t, z_opp)`` with OOB masking.
+
+        Applies ``solid_mask | oob_mask`` before softmax when ``map_w``/``map_h`` (or
+        ``solid_mask``) are provided. ``mem_dims`` defaults to ``env_dims`` when omitted.
+        """
+        occ_head = belief_head if belief_head is not None else self.spatial_wm
+        if occ_head is None:
+            raise RuntimeError("predict_spatial_belief requires a spatial occupancy head")
+        eff_solid = solid_mask
+        if map_w is not None or map_h is not None:
+            mw = float(MAP_W if map_w is None else map_w)
+            mh = float(MAP_H if map_h is None else map_h)
+            oob = compute_belief_grid_oob_mask(occ_head.grid_size, mw, mh, device=h_t.device)
+            if eff_solid is None:
+                eff_solid = oob.expand(*h_t.shape[:-1], occ_head.num_cells)
+            else:
+                eff_solid = eff_solid.to(device=h_t.device, dtype=torch.bool) | oob
+        eff_mem_dims = env_dims if mem_dims is None else mem_dims
+        return occ_head.predict_occupancy_probs(
+            h_t,
+            z_opp,
+            self_obs=self_obs,
+            solid_mask=eff_solid,
+            cell_static_feats=cell_static_feats,
+            slam_obs=slam_obs,
+            spatial_mem=spatial_mem,
+            env_dims=env_dims,
+            mem_dims=eff_mem_dims,
+        )
+
     def predict_belief_ghosts(
         self,
         *args: Any,
@@ -5809,15 +5889,17 @@ class TactiSwarmAgent(nn.Module):
         Supports two calling conventions:
           1. Internal / training API: ``predict_belief_ghosts(z_opp, h_t)`` -> tensor
              ``(..., K, 3)`` with ``(rel_x in [-1, 1], rel_y in [-1, 1], conf in [0, 1])``.
-          2. Viewer API (``viewer/server.py``):
+          2. Viewer / inference API:
              ``predict_belief_ghosts(self_obs, ray_obs, tokens, token_mask, rule_card, hidden=...)``
              -> list of world-space ``{"x": float, "y": float, "conf": float}`` dicts.
+             Prefers ``belief_head`` or ``self.spatial_wm`` whenever present (never gated on
+             ``self.jepa.strip_ghost``).
         """
         if len(args) == 2 and not kwargs:
             z_opp, h_t = args
             return self.jepa.predict_belief_ghosts(z_opp, h_t)
 
-        if "z_opp" in kwargs and "h_t" in kwargs:
+        if "z_opp" in kwargs and "h_t" in kwargs and len(args) == 0:
             return self.jepa.predict_belief_ghosts(kwargs["z_opp"], kwargs["h_t"])
 
         if len(args) >= 5:
@@ -5826,44 +5908,106 @@ class TactiSwarmAgent(nn.Module):
             bsz = self_obs.shape[0]
             if st is None or not isinstance(st, AgentState) or st.h_phys.shape[0] != bsz:
                 st = self.init_state(bsz, device=self_obs.device, dtype=self_obs.dtype)
-            h_t = self.encode_obs(
-                self_obs, ray_obs, tokens, token_mask, rule_card, nav_obs=kwargs.get("nav_obs")
-            )
-            _, _, z_opp, _ = self.step_context(h_t, st)
-            if self.jepa.strip_ghost and self.spatial_wm is not None:
-                occ_p, any_p = self.spatial_wm.predict_occupancy_probs(h_t, z_opp, self_obs=self_obs)
-                rel_ghosts = self.spatial_wm.extract_top_k_ghosts(
-                    occ_p, self_obs[:, :2], k=self.num_ghosts, any_prob=any_p
+            slam_obs = kwargs.get("slam_obs")
+            env_dims = kwargs.get("env_dims")
+            mem_dims = kwargs.get("mem_dims")
+            spatial_mem = kwargs.get("spatial_mem")
+            pre_h = kwargs.get("h_t")
+            pre_z_opp = kwargs.get("z_opp")
+            if pre_h is not None and pre_z_opp is not None:
+                h_t = pre_h
+                z_opp = pre_z_opp
+                if spatial_mem is None and st.h_spatial_mem is not None:
+                    spatial_mem = st.h_spatial_mem
+            else:
+                h_t = self.encode_obs(
+                    self_obs,
+                    ray_obs,
+                    tokens,
+                    token_mask,
+                    rule_card,
+                    voice_film=kwargs.get("voice_film"),
+                    nav_obs=kwargs.get("nav_obs"),
                 )
+                _, _, z_opp, _ = self.step_context(
+                    h_t,
+                    st,
+                    voice_film=kwargs.get("voice_film"),
+                    radio_vec=kwargs.get("radio_vec"),
+                )
+                if spatial_mem is None and st.h_spatial_mem is not None:
+                    spatial_mem = st.h_spatial_mem
+
+            occ_head = kwargs.get("belief_head")
+            if occ_head is None:
+                occ_head = self.spatial_wm
+            map_w = kwargs.get("map_w")
+            map_h = kwargs.get("map_h")
+            eff_map_w = float(MAP_W if map_w is None else map_w)
+            eff_map_h = float(MAP_H if map_h is None else map_h)
+            if occ_head is not None:
+                csf = kwargs.get("cell_static_feats")
+                if csf is None:
+                    # Guard against unconditioned omit_csf collapse (46.8m / 85.5% wall mass)
+                    # between Slice 1 and Slice 2 callers; returning [] triggers safe MEM fallback.
+                    return []
+                occ_p, any_p = self.predict_spatial_belief(
+                    h_t,
+                    z_opp,
+                    self_obs,
+                    belief_head=occ_head,
+                    cell_static_feats=csf,
+                    solid_mask=kwargs.get("solid_mask"),
+                    slam_obs=slam_obs,
+                    spatial_mem=spatial_mem,
+                    env_dims=env_dims,
+                    mem_dims=mem_dims,
+                    map_w=eff_map_w,
+                    map_h=eff_map_h,
+                )
+                cell_m = float(MAP_W) / float(occ_head.grid_size)
+                min_dist_m = float(kwargs.get("min_dist_m", 1.5 * cell_m))
+                rel_ghosts = occ_head.extract_top_k_ghosts(
+                    occ_p,
+                    self_obs[:, :2],
+                    k=self.num_ghosts,
+                    min_dist_m=min_dist_m,
+                    any_prob=any_p,
+                )
+                source_tag = "spatial_wm"
             else:
                 rel_ghosts = self.jepa.predict_belief_ghosts(z_opp, h_t)  # (B, K, 3)
+                source_tag = "legacy"
 
-            # Convert ego-relative (dx/64, dy/64) to world-space (x, y) in [0, MAP_W/H].
+            # Convert ego-relative (dx/64, dy/64) to world-space (x, y) clamped to logical (map_w, map_h).
             self_xy = self_obs[:, :2]  # (B, 2) normalized by OBS_POS_SCALE (64.0)
             alive = self_obs[:, 8] > 0.5
-            max_wx = float(MAP_W) / float(OBS_POS_SCALE) - 0.01
-            max_wy = float(MAP_H) / float(OBS_POS_SCALE) - 0.01
-            world_xy = (self_xy.unsqueeze(1) + rel_ghosts[..., :2])
+            max_wx = max(0.02, eff_map_w / float(OBS_POS_SCALE) - 0.01)
+            max_wy = max(0.02, eff_map_h / float(OBS_POS_SCALE) - 0.01)
+            world_xy = self_xy.unsqueeze(1) + rel_ghosts[..., :2]
             world_xy = torch.stack(
                 [world_xy[..., 0].clamp(0.01, max_wx), world_xy[..., 1].clamp(0.01, max_wy)], dim=-1
             )
             confs = rel_ghosts[..., 2]
 
-            ghosts: list[dict[str, float]] = []
+            ghosts: list[dict[str, Any]] = []
             w_np = world_xy.detach().cpu().numpy()
             c_np = confs.detach().cpu().numpy()
             a_np = alive.detach().cpu().numpy()
+            min_conf = float(kwargs.get("min_conf", 0.15))
             for i in range(bsz):
                 if not bool(a_np[i]):
                     continue
                 for k in range(self.num_ghosts):
                     c = float(c_np[i, k])
-                    if c >= 0.15:
+                    if c >= min_conf:
                         ghosts.append(
                             {
                                 "x": float(w_np[i, k, 0] * OBS_POS_SCALE),
                                 "y": float(w_np[i, k, 1] * OBS_POS_SCALE),
                                 "conf": c,
+                                "coord_unit": "m",
+                                "belief_source": source_tag,
                             }
                         )
             return ghosts
@@ -7299,6 +7443,35 @@ class TactiSwarmAgent(nn.Module):
             )
         return self.macro_cf_planner(torch.cat(parts, dim=-1), is_red, rollout_steps=rollout_steps)
 
+    def export_belief_occ_sidecar(
+        self,
+    ) -> tuple[dict[str, Any] | None, dict[str, torch.Tensor] | None]:
+        """Extract occupancy-only ``spatial_wm.occ_*`` weights as a top-level deployment sidecar.
+
+        Leaves ``agent_config`` and ``agent_state_dict`` completely invariant so strict loaders,
+        ``expected_params_ref``, and model-ID hashes remain backwards-compatible.
+        """
+        swm = self.spatial_wm
+        if swm is None:
+            return None, None
+        occ_sd = {
+            k: v.detach().cpu()
+            for k, v in swm.state_dict().items()
+            if k.startswith("occ_")
+        }
+        if not occ_sd:
+            return None, None
+        occ_cfg: dict[str, Any] = {
+            "source": "spatial_wm_occ",
+            "d_model": int(swm.d_model),
+            "phys_dim": int(swm.phys_dim),
+            "opp_dim": int(swm.opp_dim),
+            "grid_size": int(swm.grid_size),
+            "use_slam_obs": bool(swm.use_slam_obs),
+            "use_spatial_mem": bool(swm.use_spatial_mem),
+        }
+        return occ_cfg, occ_sd
+
     def export_deployed_state_dict(
         self,
         *,
@@ -8067,8 +8240,11 @@ def save_checkpoint(
     config: dict[str, Any] | None = None,
     step: int = 0,
     meta: dict[str, Any] | None = None,
+    *,
+    belief_config: dict[str, Any] | None = None,
+    belief_state_dict: dict[str, torch.Tensor] | None = None,
 ) -> None:
-    """Save deployed agent weights (+ optional training-only CTDE critic) atomically."""
+    """Save deployed agent weights (+ optional training-only CTDE critic / belief sidecar) atomically."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -8082,6 +8258,9 @@ def save_checkpoint(
         "step": int(step),
         "meta": meta or {},
     }
+    if belief_config is not None and belief_state_dict is not None:
+        payload["belief_config"] = dict(belief_config)
+        payload["belief_state_dict"] = {k: v.detach().cpu() for k, v in belief_state_dict.items()}
     tmp = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         torch.save(payload, tmp)
@@ -9176,20 +9355,221 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> TactiSwa
     return build_agent_from_payload(payload, device=device)
 
 
+def compute_belief_grid_oob_mask(
+    grid_size: int,
+    map_w: float | int,
+    map_h: float | int,
+    *,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Return bool mask ``(grid_size * grid_size,)`` marking cells strictly outside ``[0, map_w) x [0, map_h)``."""
+    g = int(grid_size)
+    cell_m = float(MAP_W) / float(g)
+    xs = torch.arange(g, device=device, dtype=torch.float32) * cell_m
+    ys = torch.arange(g, device=device, dtype=torch.float32) * cell_m
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    return ((gx >= float(map_w)) | (gy >= float(map_h))).reshape(-1)
+
+
+def compute_honest_clear_fov_mask_np(
+    self_obs: np.ndarray,
+    ray_obs: np.ndarray,
+    solid_mask: np.ndarray | None = None,
+    *,
+    grid_size: int = 16,
+    fov_deg: float = 100.0,
+    vision_range: float | None = None,
+) -> np.ndarray:
+    """Pure Honest-View NumPy port of ``ray_obs`` 5-point cell clear-FOV check (zero privileged state).
+
+    Args:
+        self_obs: ``(B, self_obs_dim)`` ego observations for alive/team agents.
+        ray_obs: ``(B, NUM_RAYS, ray_feat_dim)`` normalized ray distances in ``[..., 0]``.
+        solid_mask: optional ``(G*G,)`` or ``(B, G*G)`` bool permanently solid/OOB mask.
+    Returns:
+        ``(B, G*G)`` bool mask where all 5 interior cell points (4 quadrants + center) are clearly visible.
+    """
+    so = np.asarray(self_obs, dtype=np.float32)
+    ro = np.asarray(ray_obs, dtype=np.float32)
+    if so.ndim == 1:
+        so = so[None, :]
+        ro = ro[None, :, :]
+    bsz = so.shape[0]
+    g = int(grid_size)
+    n_cells = g * g
+    if bsz == 0:
+        return np.zeros((0, n_cells), dtype=bool)
+    cell_m = float(MAP_W) / float(g)
+    g_base = np.arange(g, dtype=np.float32)
+    gy_b, gx_b = np.meshgrid(g_base, g_base, indexing="ij")
+    gx_f = gx_b.reshape(-1)
+    gy_f = gy_b.reshape(-1)
+    offs = ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))
+    pts_x = np.concatenate([(gx_f + ox) * cell_m for ox, _ in offs], axis=0)  # (5*C,)
+    pts_y = np.concatenate([(gy_f + oy) * cell_m for _, oy in offs], axis=0)
+
+    ego_x = so[:, 0] * float(OBS_POS_SCALE)
+    ego_y = so[:, 1] * float(OBS_POS_SCALE)
+    ca = so[:, 4]
+    sa = so[:, 5]
+    is_scout = (so[:, 12] > 0.5).astype(np.float32) if so.shape[-1] > 12 else np.zeros(bsz, dtype=np.float32)
+    base_fov = float(fov_deg) if float(fov_deg) > 1.0 else 100.0
+    eff_fov_rad = np.clip(base_fov + 20.0 * is_scout, 10.0, 360.0) * (math.pi / 180.0)
+    is_blind = (so[:, 40] > 0.0) if so.shape[-1] > 40 else np.zeros(bsz, dtype=bool)
+    base_vr = float(SPATIAL_WM_VISION_RANGE if vision_range is None else vision_range)
+    eff_vr = np.where(is_blind, 3.0, base_vr).astype(np.float32)
+
+    dx = pts_x[None, :] - ego_x[:, None]
+    dy = pts_y[None, :] - ego_y[:, None]
+    dist = np.hypot(dx, dy)
+    fwd = dx * ca[:, None] + dy * sa[:, None]
+    lat = -dx * sa[:, None] + dy * ca[:, None]
+    ang = np.arctan2(lat, fwd)
+    n_rays = ro.shape[1]
+    u = (ang / eff_fov_rad[:, None] + 0.5) * float(n_rays - 1)
+    u_lo = np.clip(np.floor(u).astype(np.int64), 0, n_rays - 1)
+    u_hi = np.clip(np.ceil(u).astype(np.int64), 0, n_rays - 1)
+    ray_dist_m = ro[:, :, 0] * eff_vr[:, None]
+    rows = np.arange(bsz)[:, None]
+    rd_min = np.minimum(ray_dist_m[rows, u_lo], ray_dist_m[rows, u_hi])
+    pt_clear = (
+        (fwd > 0.0)
+        & (u >= 0.5)
+        & (u <= float(n_rays - 1) - 0.5)
+        & ((dist + 0.35) < rd_min)
+        & (~is_blind[:, None])
+    )
+    clr = pt_clear.reshape(bsz, 5, n_cells).all(axis=1)
+    if solid_mask is not None:
+        sm = np.asarray(solid_mask, dtype=bool)
+        if sm.ndim == 1 and sm.shape[0] == n_cells:
+            clr = clr & (~sm[None, :])
+        elif sm.ndim == 2 and sm.shape == (bsz, n_cells):
+            clr = clr & (~sm)
+        else:
+            raise ValueError(
+                f"solid_mask must have shape ({n_cells},) or ({bsz}, {n_cells}), got {sm.shape}"
+            )
+    return clr
+
+
+def pool_team_occupancy_belief(
+    probs_team: torch.Tensor,
+    any_prob_team: torch.Tensor,
+    *,
+    clear_fov_mask: torch.Tensor | None = None,
+    fov_attenuation: float = 0.10,
+) -> tuple[torch.Tensor, float, float]:
+    """Pool alive teammates' masked occupancy probabilities without renormalizing away FOV dimming.
+
+    Callers implementing team-union FOV dimming (RFC §5.2) should pass a single ``(C,)``
+    union mask ``clear_fov_mask`` across alive teammates (a per-agent ``(K, C)`` mask
+    averages dimmed and undimmed teammates instead of dimming any cell seen by the team).
+
+    Returns ``(display_p [C], residual_mass, team_any)`` where:
+      - ``raw_team = mean_i(probs_i * w_fov)``, ``w_fov in {fov_attenuation, 1.0}``
+      - ``residual_mass = clamp(raw_team.sum(), 0, 1)``
+      - ``display_p = raw_team * mean_i(any_prob_i)`` (never divided back up by ``residual_mass``!)
+      - ``team_any = clamp(display_p.sum(), 0, 1)``
+    """
+    if probs_team.ndim != 2 or probs_team.shape[0] == 0:
+        n_cells = int(probs_team.shape[-1]) if probs_team.ndim >= 1 else 0
+        return probs_team.new_zeros((n_cells,), dtype=torch.float32), 0.0, 0.0
+    any_flat = any_prob_team.float().reshape(-1)
+    if int(any_flat.numel()) != int(probs_team.shape[0]):
+        raise ValueError(
+            f"any_prob_team length ({any_flat.numel()}) must match probs_team rows ({probs_team.shape[0]})"
+        )
+    p = probs_team.float()
+    if clear_fov_mask is not None:
+        cf = clear_fov_mask.to(device=p.device, dtype=torch.bool)
+        if cf.ndim == 1:
+            cf = cf.unsqueeze(0)
+        w = torch.where(cf, p.new_full((), float(fov_attenuation)), p.new_full((), 1.0))
+        p = p * w
+    raw_team = p.mean(dim=0)
+    residual_mass = float(raw_team.sum().clamp(0.0, 1.0).item())
+    mean_any = any_flat.mean().clamp(0.0, 1.0)
+    display_p = raw_team * mean_any
+    team_any = float(display_p.sum().clamp(0.0, 1.0).item())
+    return display_p, residual_mass, team_any
+
+
+def build_belief_head_from_payload(
+    payload: Mapping[str, Any],
+    *,
+    agent: TactiSwarmAgent | None = None,
+    device: str | torch.device = "cpu",
+) -> SpatialWorldModelHead | None:
+    """Return ``agent.spatial_wm`` if present, else construct an ``occ_only`` sidecar head from ``payload``."""
+    if agent is not None and getattr(agent, "spatial_wm", None) is not None:
+        return agent.spatial_wm
+    b_cfg = payload.get("belief_config")
+    b_sd = payload.get("belief_state_dict")
+    if not (isinstance(b_cfg, Mapping) and isinstance(b_sd, Mapping) and b_sd):
+        return None
+    head = SpatialWorldModelHead(
+        d_model=int(b_cfg.get("d_model", getattr(agent, "d_model", 128))),
+        phys_dim=int(b_cfg.get("phys_dim", getattr(agent, "phys_dim", 32))),
+        opp_dim=int(b_cfg.get("opp_dim", getattr(agent, "opp_dim", 24))),
+        grid_size=int(b_cfg.get("grid_size", 16)),
+        use_slam_obs=bool(b_cfg.get("use_slam_obs", False)),
+        use_spatial_mem=bool(b_cfg.get("use_spatial_mem", False)),
+        occ_only=True,
+    ).to(device)
+    head.load_state_dict(dict(b_sd), strict=True)
+    head.eval()
+    return head
+
+
+def classify_belief_ghost_source(
+    agent: Any,
+    belief_head: Any = None,
+    train_config: Mapping[str, Any] | None = None,
+    *,
+    ignore_spatial_wm: bool = False,
+) -> str:
+    """Classify the active belief-ghost source without trusting ``agent_config['use_spatial_wm']``.
+
+    Returns one of: ``'spatial_wm'``, ``'legacy_stale'``, ``'legacy_trained'``, ``'stripped'``.
+    Pass ``ignore_spatial_wm=True`` when classifying the legacy ``jepa.belief_ghost_head``
+    scored by ``jepa_quality`` even on checkpoints that still retain ``agent.spatial_wm``.
+    """
+    if not ignore_spatial_wm and (
+        belief_head is not None or getattr(agent, "spatial_wm", None) is not None
+    ):
+        return "spatial_wm"
+    jepa = getattr(agent, "jepa", None)
+    if bool(getattr(agent, "strip_belief_ghost", False)) or jepa is None or getattr(jepa, "belief_ghost_head", None) is None:
+        return "stripped"
+    tc = train_config if isinstance(train_config, Mapping) else {}
+    raw_swm = tc.get("use_spatial_wm_resolved")
+    if raw_swm is None:
+        raw_swm = tc.get("use_spatial_wm")
+    is_spatial = bool(raw_swm)
+    raw_bw = tc.get("belief_weight")
+    eff_bw = (0.0 if is_spatial else 0.25) if raw_bw is None else float(raw_bw)
+    if is_spatial or eff_bw == 0.0:
+        return "legacy_stale"
+    return "legacy_trained"
+
+
 def load_checkpoint(
     path: str | Path,
     device: str | torch.device = "cpu",
     load_critic: bool = False,
 ) -> dict[str, Any]:
-    """Load full checkpoint payload including ``agent``, optional ``critic``, ``step``, and ``meta``.
+    """Load full checkpoint payload including ``agent``, optional ``critic``, ``belief_head``, ``step``, and ``meta``.
 
     Unpickles the ``.pt`` file exactly once (``load_agent`` is not re-invoked on the path).
     """
     payload = torch.load(path, map_location=device, weights_only=False)
     agent = build_agent_from_payload(payload, device=device)
+    belief_head = build_belief_head_from_payload(payload, agent=agent, device=device)
     critic: CTDECritic | None = build_critic_from_payload(payload, device=device) if load_critic else None
     return {
         "agent": agent,
+        "belief_head": belief_head,
         "critic": critic,
         "train_config": payload.get("train_config", {}),
         "step": int(payload.get("step", 0)),

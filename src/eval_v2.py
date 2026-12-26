@@ -207,6 +207,8 @@ from src.model import (
     apply_stance_mask,
     armed_ego_compass_param_count,
     armed_relative_nav_features,
+    classify_belief_ghost_source,
+    compute_belief_grid_oob_mask,
     compute_stance_mask,
     compute_static_cell_feats,
     directional_move_head_param_count,
@@ -6144,6 +6146,8 @@ def jepa_quality(
     rule_flags_clear: int = 0,
     map_pool: str = "classic",
     map_id: int | None = None,
+    belief_head: Any = None,
+    train_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Belief-Ghost localization error (meters), multi-step latent R^2 and h_t effective rank.
 
@@ -6442,6 +6446,17 @@ def jepa_quality(
             "h_effective_rank": eff_rank,
             "jepa_dyn_stripped": bool(agent.jepa is not None and getattr(agent.jepa, "strip_dyn", False)),
             "belief_ghost_stripped": ghost_stripped,
+            # ghost_err_m evaluates out["belief_ghosts"] (legacy head); report both honestly.
+            "belief_ghost_source": (
+                "stripped"
+                if ghost_stripped
+                else classify_belief_ghost_source(
+                    agent, belief_head=None, train_config=train_config, ignore_spatial_wm=True
+                )
+            ),
+            "available_belief_ghost_source": classify_belief_ghost_source(
+                agent, belief_head=belief_head, train_config=train_config
+            ),
             **map_rep,
         }
     finally:
@@ -10258,6 +10273,7 @@ def _run_spatial_rollout(
     ghost_stride: int = 2,
     both_sides: bool = False,
     ablate_nav_bfs: bool = False,
+    belief_head: Any = None,
 ) -> dict[str, Any]:
     """Run one batched spatial diagnostic rollout (zero get_render_snapshot calls)."""
     _assert_no_human_cont_aim(rule_flags_or)
@@ -10328,10 +10344,16 @@ def _run_spatial_rollout(
         and (learner_or_name.jepa is not None)
         and (not bool(getattr(learner_or_name.jepa, "strip_ghost", False)))
     )
+    occ_head = (
+        belief_head
+        if belief_head is not None
+        else getattr(learner_or_name, "spatial_wm", None)
+    )
+    occ_is_only = bool(getattr(occ_head, "occ_only", False))
     track_occ = bool(
         (not both_sides)
         and is_neural
-        and (getattr(learner_or_name, "spatial_wm", None) is not None)
+        and (occ_head is not None)
     )
     track_ht_probe = bool((not both_sides) and is_neural)
     probe_stride = max(4, 2 * g_stride)
@@ -10418,8 +10440,8 @@ def _run_spatial_rollout(
         env_map_ids = np.array([int(sp.map_id) for sp in specs], dtype=np.int64)
         unique_mids = sorted(set(int(m) for m in env_map_ids.tolist()))
 
-        # R2 Occupancy belief & visibility probe accumulators (when spatial_wm present)
-        occ_grid_g = int(getattr(learner_or_name, "spatial_wm_grid", 16)) if track_occ else 16
+        # R2 Occupancy belief & visibility probe accumulators (when spatial_wm or occ sidecar present)
+        occ_grid_g = int(getattr(occ_head, "grid_size", getattr(learner_or_name, "spatial_wm_grid", 16))) if track_occ else 16
         occ_n_cells = occ_grid_g * occ_grid_g
         occ_cell_m = float(MAP_W) / float(occ_grid_g)
         occ_cx = (np.arange(occ_grid_g, dtype=np.float64) + 0.5) * occ_cell_m
@@ -10472,6 +10494,28 @@ def _run_spatial_rollout(
         occ_rec_q_cells: list[np.ndarray] = []  # unique occupied cell indices or raw cell idx array
         occ_rec_mem_p: list[np.ndarray | None] = []  # walkable-masked normalized mem kernel (C,) or None
         occ_rec_mem_w: list[float] = []
+        occ_rec_is_post: list[bool] = []
+        occ_rec_n_occ: list[int] = []
+        occ_rec_n_alive: list[int] = []
+        occ_rec_h_norm: list[float] = []
+        occ_rec_top1_err: list[float] = []
+        occ_rec_unif_err: list[float] = []
+        occ_rec_peak_mass: list[float] = []
+        occ_rec_hit12: list[float] = []
+        occ_rec_r_occ: list[float] = []
+        occ_rec_r_own: list[float] = []
+        occ_rec_n_valid: list[int] = []
+        occ_any_scores: list[float] = []
+        occ_any_labels: list[float] = []
+        occ_out_dim_sum = 0.0
+        team_ever_seen_contact = np.zeros(n_total, dtype=bool)
+        occ_oob_by_ep: list[np.ndarray] = []
+        if track_occ and env_dims_env_np is not None:
+            for e_i in range(n_total):
+                dw_i = float(env_dims_env_np[e_i])
+                occ_oob_by_ep.append(
+                    compute_belief_grid_oob_mask(occ_grid_g, dw_i, dw_i).cpu().numpy()
+                )
         occ_loeo_side_tot: dict[tuple[int, int], np.ndarray] = {}
         occ_loeo_side_n: dict[tuple[int, int], float] = {}
         occ_loeo_side_ep: dict[tuple[int, int, int], np.ndarray] = {}
@@ -10781,6 +10825,10 @@ def _run_spatial_rollout(
                         else:
                             bp_pure_transit += 1
 
+            # Update causal team-contact flag every tick (never skipped between stride ticks).
+            if track_occ:
+                team_ever_seen_contact |= (has_vis_en_tr & pre_alive_tr).any(axis=1)
+
             # (c) Occluded-only belief-ghost error & violations + R2 occupancy/LOS/h_t probes
             need_occ_now = bool(track_occ and (t % g_stride == 0))
             need_ghost_now = bool(track_ghosts and (t % g_stride == 0))
@@ -10803,7 +10851,7 @@ def _run_spatial_rollout(
                         else None
                     )
                     if need_occ_now:
-                        assert learner_or_name.spatial_wm is not None and solid_g_t is not None and cell_sf_t is not None
+                        assert occ_head is not None and solid_g_t is not None and cell_sf_t is not None
                         so_occ_t = torch.from_numpy(
                             np.ascontiguousarray(pre_so_tr.reshape(n_total * ts, -1))
                         ).to(device=st_h.device, dtype=st_h.dtype)
@@ -10822,7 +10870,7 @@ def _run_spatial_rollout(
                             if (use_smem and learner_pol.state.h_spatial_mem is not None)
                             else None
                         )
-                        occ_lg, occ_any_lg = learner_or_name.spatial_wm.predict_occupancy_logits(
+                        occ_lg, occ_any_lg = occ_head.predict_occupancy_logits(
                             st_h,
                             z_opp.to(st_h.dtype),
                             self_obs=so_occ_t,
@@ -10832,7 +10880,7 @@ def _run_spatial_rollout(
                             env_dims=env_dims_swm_t,
                             mem_dims=env_dims_swm_t,
                         )
-                        occ_z_lg, _ = learner_or_name.spatial_wm.predict_occupancy_logits(
+                        occ_z_lg, _ = occ_head.predict_occupancy_logits(
                             torch.zeros_like(st_h),
                             torch.zeros_like(z_opp, dtype=st_h.dtype),
                             self_obs=so_occ_t,
@@ -10840,34 +10888,40 @@ def _run_spatial_rollout(
                         )
                         occ_lg_f = occ_lg.float()
                         occ_p_unm_t = F.softmax(occ_lg_f, dim=-1)
-                        occ_p_zctx_t = F.softmax(occ_z_lg.float(), dim=-1)
                         sm_exp = solid_g_t.unsqueeze(1).expand(n_total, ts, occ_n_cells).reshape(n_total * ts, occ_n_cells)
                         eff_sm = sm_exp & (~sm_exp.all(dim=-1, keepdim=True))
                         occ_p_msk_t = F.softmax(occ_lg_f.masked_fill(eff_sm, -1e9), dim=-1)
+                        occ_p_zctx_t = F.softmax(occ_z_lg.float().masked_fill(eff_sm, -1e9), dim=-1)
+                        occ_any_p_t = torch.sigmoid(occ_any_lg.float())
                         ego_xy_t = torch.from_numpy(
                             np.ascontiguousarray(pre_so_tr[..., 0:2].reshape(n_total * ts, 2))
-                        ).to(device=occ_p_unm_t.device, dtype=torch.float32)
-                        occ_topk_t = learner_or_name.spatial_wm.extract_top_k_ghosts(
-                            occ_p_unm_t, ego_xy_t, k=3, min_dist_m=4.0, any_prob=torch.sigmoid(occ_any_lg.float())
+                        ).to(device=occ_p_msk_t.device, dtype=torch.float32)
+                        occ_topk_t = occ_head.extract_top_k_ghosts(
+                            occ_p_msk_t, ego_xy_t, k=3, min_dist_m=1.5 * occ_cell_m, any_prob=occ_any_p_t
                         )
-                        vis_lg_t = learner_or_name.spatial_wm.predict_visibility_logits(
-                            st_h,
-                            z_opp.to(st_h.dtype),
-                            self_obs=so_occ_t,
-                            slam_obs=slam_occ_t,
-                            spatial_mem=smem_occ_t,
-                            env_dims=env_dims_swm_t,
-                            mem_dims=env_dims_swm_t,
-                        )
+                        if not occ_is_only:
+                            vis_lg_t = occ_head.predict_visibility_logits(
+                                st_h,
+                                z_opp.to(st_h.dtype),
+                                self_obs=so_occ_t,
+                                slam_obs=slam_occ_t,
+                                spatial_mem=smem_occ_t,
+                                env_dims=env_dims_swm_t,
+                                mem_dims=env_dims_swm_t,
+                            )
+                            vis_los_prob_np = torch.sigmoid(vis_lg_t[..., 0].float()).cpu().numpy().reshape(n_total, ts)
+                        else:
+                            vis_los_prob_np = None
                         occ_p_unm_np = occ_p_unm_t.cpu().numpy().reshape(n_total, ts, occ_n_cells)
                         occ_p_msk_np = occ_p_msk_t.cpu().numpy().reshape(n_total, ts, occ_n_cells)
                         occ_p_zctx_np = occ_p_zctx_t.cpu().numpy().reshape(n_total, ts, occ_n_cells)
+                        occ_any_p_np = occ_any_p_t.cpu().numpy().reshape(n_total, ts)
                         occ_topk_np = occ_topk_t.cpu().numpy().reshape(n_total, ts, 3, 3)
-                        vis_los_prob_np = torch.sigmoid(vis_lg_t[..., 0].float()).cpu().numpy().reshape(n_total, ts)
                     else:
                         occ_p_unm_np = None
                         occ_p_msk_np = None
                         occ_p_zctx_np = None
+                        occ_any_p_np = None
                         occ_topk_np = None
                         vis_los_prob_np = None
                     st_h_np = (
@@ -11009,7 +11063,6 @@ def _run_spatial_rollout(
                             and occ_p_unm_np is not None
                             and occ_p_msk_np is not None
                             and occ_topk_np is not None
-                            and vis_los_prob_np is not None
                             and solid_e is not None
                         ):
                             p_u = occ_p_unm_np[e_i, a_i].astype(np.float64)
@@ -11033,6 +11086,11 @@ def _run_spatial_rollout(
                             occ_unm_fov_sum += float(p_u[cf_mask_g].sum())
                             occ_msk_fov_sum += float(p_m[cf_mask_g].sum())
                             occ_fov_frac_sum += float(cf_mask_g.mean())
+                            if e_i < len(occ_oob_by_ep):
+                                occ_out_dim_sum += float(p_u[occ_oob_by_ep[e_i]].sum())
+                            if occ_any_p_np is not None:
+                                occ_any_scores.append(float(occ_any_p_np[e_i, a_i]))
+                                occ_any_labels.append(1.0 if occ_idxs.size > 0 else 0.0)
 
                             # Derived top-K 1x1-tile point violations (apples-to-apples vs R1)
                             tk_rel = occ_topk_np[e_i, a_i, :, :2].astype(np.float64)
@@ -11075,59 +11133,60 @@ def _run_spatial_rollout(
                                 if is_onv:
                                     occ_topk_viol["on_vis"] += 1
 
-                            # Visibility / enemy-LOS ground truth (vertical LOS + prone/B4 reveal + concealment + smoke CQB)
-                            ego_muzzle_rev = (
-                                (int(env_shield_raise_cd_v[e_i, ego_idx]) >> 4) & 0x0F
-                                if env_shield_raise_cd_v is not None
-                                else 0
-                            )
-                            in_los_gt = False
-                            for j_en in np.flatnonzero(en_alive):
-                                en_idx = en_base + int(j_en)
-                                ex_w = float(en_xy_norm[j_en, 0]) * float(OBS_POS_SCALE)
-                                ey_w = float(en_xy_norm[j_en, 1]) * float(OBS_POS_SCALE)
-                                en_p = int(pre_posture_all[e_i, en_idx]) if pre_posture_all is not None else 0
-                                en_vault = bool(pre_so_all[e_i, en_idx, 37] > 0.5)
-                                en_eye_x, en_eye_y = _lean_eye_xy(
-                                    ex_w,
-                                    ey_w,
-                                    float(pre_so_all[e_i, en_idx, 4]),
-                                    float(pre_so_all[e_i, en_idx, 5]),
-                                    en_p,
+                            # Visibility / enemy-LOS ground truth (skipped on occ_only sidecar heads)
+                            if vis_los_prob_np is not None:
+                                ego_muzzle_rev = (
+                                    (int(env_shield_raise_cd_v[e_i, ego_idx]) >> 4) & 0x0F
+                                    if env_shield_raise_cd_v is not None
+                                    else 0
                                 )
-                                if _enemy_has_los_to_ego(
-                                    tiles_e,
-                                    ego_eye_x=eye_x,
-                                    ego_eye_y=eye_y,
-                                    ego_posture=ego_p,
-                                    ego_vault=ego_vault,
-                                    en_eye_x=en_eye_x,
-                                    en_eye_y=en_eye_y,
-                                    en_posture=en_p,
-                                    en_vault=en_vault,
-                                    base_vr=base_vr,
-                                    smoke_xyr=env_smoke_xyr,
-                                    smoke_cqb_los=smoke_cqb_e,
-                                    en_blind_ticks=int(round(float(pre_so_all[e_i, en_idx, 40]) * 40.0)),
-                                    en_turn_bloom=(
-                                        float(env_turn_bloom_v[e_i, en_idx])
-                                        if env_turn_bloom_v is not None
-                                        else 0.0
-                                    ),
-                                    en_x=ex_w,
-                                    en_y=ey_w,
-                                    ego_muzzle_reveal=ego_muzzle_rev,
-                                    rule_flags=rf_e,
-                                ):
-                                    in_los_gt = True
-                                    break
-                            lp_val = float(vis_los_prob_np[e_i, a_i])
-                            gt_val = 1.0 if in_los_gt else 0.0
-                            vis_los_scores.append(lp_val)
-                            vis_los_labels.append(gt_val)
-                            if not bool(has_vis_en_tr[e_i, a_i]):
-                                vis_los_blind_scores.append(lp_val)
-                                vis_los_blind_labels.append(gt_val)
+                                in_los_gt = False
+                                for j_en in np.flatnonzero(en_alive):
+                                    en_idx = en_base + int(j_en)
+                                    ex_w = float(en_xy_norm[j_en, 0]) * float(OBS_POS_SCALE)
+                                    ey_w = float(en_xy_norm[j_en, 1]) * float(OBS_POS_SCALE)
+                                    en_p = int(pre_posture_all[e_i, en_idx]) if pre_posture_all is not None else 0
+                                    en_vault = bool(pre_so_all[e_i, en_idx, 37] > 0.5)
+                                    en_eye_x, en_eye_y = _lean_eye_xy(
+                                        ex_w,
+                                        ey_w,
+                                        float(pre_so_all[e_i, en_idx, 4]),
+                                        float(pre_so_all[e_i, en_idx, 5]),
+                                        en_p,
+                                    )
+                                    if _enemy_has_los_to_ego(
+                                        tiles_e,
+                                        ego_eye_x=eye_x,
+                                        ego_eye_y=eye_y,
+                                        ego_posture=ego_p,
+                                        ego_vault=ego_vault,
+                                        en_eye_x=en_eye_x,
+                                        en_eye_y=en_eye_y,
+                                        en_posture=en_p,
+                                        en_vault=en_vault,
+                                        base_vr=base_vr,
+                                        smoke_xyr=env_smoke_xyr,
+                                        smoke_cqb_los=smoke_cqb_e,
+                                        en_blind_ticks=int(round(float(pre_so_all[e_i, en_idx, 40]) * 40.0)),
+                                        en_turn_bloom=(
+                                            float(env_turn_bloom_v[e_i, en_idx])
+                                            if env_turn_bloom_v is not None
+                                            else 0.0
+                                        ),
+                                        en_x=ex_w,
+                                        en_y=ey_w,
+                                        ego_muzzle_reveal=ego_muzzle_rev,
+                                        rule_flags=rf_e,
+                                    ):
+                                        in_los_gt = True
+                                        break
+                                lp_val = float(vis_los_prob_np[e_i, a_i])
+                                gt_val = 1.0 if in_los_gt else 0.0
+                                vis_los_scores.append(lp_val)
+                                vis_los_labels.append(gt_val)
+                                if not bool(has_vis_en_tr[e_i, a_i]):
+                                    vis_los_blind_scores.append(lp_val)
+                                    vis_los_blind_labels.append(gt_val)
 
                             # Strictly occluded NLL + O(1) LOEO counts + decayed ENEMY_MEM prior
                             if occ_idxs.size > 0:
@@ -11208,6 +11267,57 @@ def _run_spatial_rollout(
                                 occ_rec_q_cells.append(occ_cells)
                                 occ_rec_mem_p.append(mem_p_vec)
                                 occ_rec_mem_w.append(mem_w_val)
+                                occ_rec_is_post.append(bool(team_ever_seen_contact[e_i]))
+                                occ_rec_n_occ.append(int(occ_idxs.size))
+                                occ_rec_n_alive.append(int(en_alive.sum()))
+                                n_val_e = max(1, int((~solid_e).sum()))
+                                occ_rec_n_valid.append(n_val_e)
+                                p_val_e = p_m[~solid_e]
+                                h_e = float(-(p_val_e * np.log(np.maximum(p_val_e, 1e-12))).sum())
+                                occ_rec_h_norm.append(h_e / math.log(max(n_val_e, 2)) if n_val_e >= 2 else 0.0)
+                                p1_gx = ego_x + float(tk_rel[0, 0]) * float(OBS_POS_SCALE)
+                                p1_gy = ego_y + float(tk_rel[0, 1]) * float(OBS_POS_SCALE)
+                                occ_w_xy = en_xy_norm[occ_idxs] * float(OBS_POS_SCALE)
+                                d1_arr = np.hypot(occ_w_xy[:, 0] - p1_gx, occ_w_xy[:, 1] - p1_gy)
+                                min_d1 = float(d1_arr.min())
+                                occ_rec_top1_err.append(min_d1)
+                                occ_rec_hit12.append(1.0 if min_d1 <= 12.0 else 0.0)
+                                occ_rec_peak_mass.append(float(occ_topk_np[e_i, a_i, 0, 2]))
+                                val_xy = occ_cell_xy[~solid_e]
+                                if val_xy.shape[0] > 0:
+                                    du_all = np.hypot(
+                                        val_xy[:, None, 0] - occ_w_xy[None, :, 0],
+                                        val_xy[:, None, 1] - occ_w_xy[None, :, 1],
+                                    ).min(axis=1)
+                                    occ_rec_unif_err.append(float(du_all.mean()))
+                                else:
+                                    occ_rec_unif_err.append(float("nan"))
+                                # Pearson corr of masked belief mass vs occluded-enemy & own-team cell indicators
+                                own_base = 0 if l_team == 0 else ts
+                                own_xy_n = gs_ag[e_i, own_base : own_base + ts, 0:2].astype(np.float64)
+                                own_al = gs_ag[e_i, own_base : own_base + ts, 2] > 1e-4
+                                own_vec = np.zeros(occ_n_cells, dtype=np.float64)
+                                if bool(own_al.any()):
+                                    ox_c, oy_c = _norm_pos_to_grid_xy(
+                                        own_xy_n[own_al, 0], own_xy_n[own_al, 1], occ_grid_g
+                                    )
+                                    own_vec[oy_c * occ_grid_g + ox_c] = 1.0
+                                vm_e = ~solid_e
+                                pv = p_m[vm_e]
+                                ov = q_vec[vm_e]
+                                av = own_vec[vm_e]
+                                pv_c = pv - pv.mean()
+                                pv_n = float(np.linalg.norm(pv_c))
+                                if pv_n > 1e-12:
+                                    ov_c = ov - ov.mean()
+                                    ov_n = float(np.linalg.norm(ov_c))
+                                    occ_rec_r_occ.append(float(np.dot(pv_c, ov_c) / (pv_n * ov_n)) if ov_n > 1e-12 else 0.0)
+                                    av_c = av - av.mean()
+                                    av_n = float(np.linalg.norm(av_c))
+                                    occ_rec_r_own.append(float(np.dot(pv_c, av_c) / (pv_n * av_n)) if av_n > 1e-12 else 0.0)
+                                else:
+                                    occ_rec_r_occ.append(0.0)
+                                    occ_rec_r_own.append(0.0)
 
                         if not need_ghost_now or ghosts_np is None:
                             continue
@@ -11805,6 +11915,59 @@ def _run_spatial_rollout(
             nll_msk_arr = np.asarray(occ_rec_nll_msk, dtype=np.float64)
             nll_mu_arr = np.asarray(nll_mem_unif_list, dtype=np.float64)
             nll_ms_arr = np.asarray(nll_mem_side_list, dtype=np.float64)
+            post_arr = np.asarray(occ_rec_is_post, dtype=bool)
+            n_occ_arr = np.asarray(occ_rec_n_occ, dtype=np.int64)
+            n_alive_arr = np.asarray(occ_rec_n_alive, dtype=np.int64)
+            h_norm_arr = np.asarray(occ_rec_h_norm, dtype=np.float64)
+            top1_arr = np.asarray(occ_rec_top1_err, dtype=np.float64)
+            unif_e_arr = np.asarray(occ_rec_unif_err, dtype=np.float64)
+            hit12_arr = np.asarray(occ_rec_hit12, dtype=np.float64)
+            pmass_arr = np.asarray(occ_rec_peak_mass, dtype=np.float64)
+            n_val_arr = np.asarray(occ_rec_n_valid, dtype=np.float64)
+            r_occ_arr = np.asarray(occ_rec_r_occ, dtype=np.float64)
+            r_own_arr = np.asarray(occ_rec_r_own, dtype=np.float64)
+
+            nll_valid_unif = float(np.log(np.maximum(n_val_arr, 1.0)).mean()) if n_occ_rec > 0 else None
+            any_brier: float | None = None
+            any_auroc: float | None = None
+            any_ece: float | None = None
+            any_pos_rate: float | None = None
+            if len(occ_any_scores) > 0:
+                as_arr = np.asarray(occ_any_scores, dtype=np.float64)
+                al_arr = np.asarray(occ_any_labels, dtype=np.float64)
+                any_brier = float(((as_arr - al_arr) ** 2).mean())
+                any_auroc = _binary_auroc_np(as_arr, al_arr)
+                any_pos_rate = float(al_arr.mean())
+                ece_acc = 0.0
+                for b_i in range(10):
+                    lo, hi = b_i / 10.0, (b_i + 1) / 10.0
+                    bm = (as_arr >= lo) & (as_arr <= hi if b_i == 9 else as_arr < hi)
+                    if bool(bm.any()):
+                        ece_acc += float(bm.mean()) * abs(float(as_arr[bm].mean()) - float(al_arr[bm].mean()))
+                any_ece = float(ece_acc)
+
+            def _split_summary(mask_s: np.ndarray) -> dict[str, Any]:
+                cnt = int(mask_s.sum())
+                if cnt == 0:
+                    return {"n": 0}
+                return {
+                    "n": cnt,
+                    "nll_static_masked": round(float(nll_msk_arr[mask_s].mean()), 4),
+                    "top1_err_m": round(float(top1_arr[mask_s].mean()), 4),
+                    "unif_solid_err_m": round(float(np.nanmean(unif_e_arr[mask_s])), 4),
+                    "hit12": round(float(hit12_arr[mask_s].mean()), 4),
+                    "mean_peak_mass": round(float(pmass_arr[mask_s].mean()), 4),
+                }
+
+            by_alive_enemies: dict[str, dict[str, Any]] = {}
+            by_occluded_enemies: dict[str, dict[str, Any]] = {}
+            for m_k in range(1, 6):
+                ma = n_alive_arr == m_k
+                if bool(ma.any()):
+                    by_alive_enemies[str(m_k)] = _split_summary(ma)
+                mo = n_occ_arr == m_k
+                if bool(mo.any()):
+                    by_occluded_enemies[str(m_k)] = _split_summary(mo)
 
             unm_sol_m = float(occ_unm_solid_sum / max(occ_imp_samples, 1))
             unm_fov_m = float(occ_unm_fov_sum / max(occ_imp_samples, 1))
@@ -11824,6 +11987,7 @@ def _run_spatial_rollout(
                 "nll_static_masked": round(nll_msk_all, 4) if nll_msk_all is not None else None,
                 "nll_zero_ctx": round(nll_zctx_all, 4) if nll_zctx_all is not None else None,
                 "nll_uniform": round(nll_unif, 4) if nll_unif is not None else None,
+                "nll_valid_uniform": round(nll_valid_unif, 4) if nll_valid_unif is not None else None,
                 "nll_walkable_uniform": round(float(np.mean(nll_wu_list)), 4) if n_occ_rec > 0 else None,
                 "nll_loeo_map_team": round(float(np.mean(nll_side_list)), 4) if n_occ_rec > 0 else None,
                 "nll_loeo_map_ego": round(float(np.mean(nll_ego_list)), 4) if n_occ_rec > 0 else None,
@@ -11835,12 +11999,30 @@ def _run_spatial_rollout(
                 "mem_hit_nll_decayed_mem_unif": round(float(nll_mu_arr[mh_arr].mean()), 4) if has_mh else None,
                 "mem_hit_nll_decayed_mem_side": round(float(nll_ms_arr[mh_arr].mean()), 4) if has_mh else None,
                 "solid_mass_unmasked": round(unm_sol_m, 6),
+                "out_dim_mass_unmasked": round(float(occ_out_dim_sum / max(occ_imp_samples, 1)), 6),
                 "clear_fov_mass_unmasked": round(unm_fov_m, 6),
                 "impossible_mass_unmasked": round(unm_sol_m + unm_fov_m, 6),
                 "clear_fov_mass_static_masked": round(msk_fov_m, 6),
                 "impossible_mass_static_masked": round(msk_fov_m, 6),
                 "clear_fov_cell_frac": round(fov_frac_m, 6),
                 "clear_fov_density_ratio": round(cf_density_ratio, 4) if cf_density_ratio is not None else None,
+                "topk_min_dist_m": round(1.5 * occ_cell_m, 2),
+                "occ_metrics_version": 2,
+                "h_norm_mean": round(float(h_norm_arr.mean()), 4) if n_occ_rec > 0 else None,
+                "topk_err_m": round(float(top1_arr.mean()), 4) if n_occ_rec > 0 else None,
+                "unif_solid_err_m": round(float(np.nanmean(unif_e_arr)), 4) if n_occ_rec > 0 else None,
+                "topk_hit12": round(float(hit12_arr.mean()), 4) if n_occ_rec > 0 else None,
+                "r_occ": round(float(r_occ_arr.mean()), 4) if n_occ_rec > 0 else None,
+                "r_own": round(float(r_own_arr.mean()), 4) if n_occ_rec > 0 else None,
+                "any_prob_brier": round(any_brier, 4) if any_brier is not None else None,
+                "any_prob_auroc": round(any_auroc, 4) if any_auroc is not None else None,
+                "any_prob_ece": round(any_ece, 4) if any_ece is not None else None,
+                "any_prob_pos_rate": round(any_pos_rate, 4) if any_pos_rate is not None else None,
+                "pre_contact": _split_summary(~post_arr) if n_occ_rec > 0 else {"n": 0},
+                "post_contact": _split_summary(post_arr) if n_occ_rec > 0 else {"n": 0},
+                "by_alive_enemies": by_alive_enemies,
+                "by_occluded_enemies": by_occluded_enemies,
+                "occ_only_sidecar": bool(occ_is_only),
                 "topk_point_violations": _fmt_viol(occ_topk_viol),
                 "in_enemy_los_auroc": round(los_auroc, 4) if los_auroc is not None else None,
                 "blindside_los_auroc": round(blind_los_auroc, 4) if blind_los_auroc is not None else None,
@@ -11945,6 +12127,7 @@ def eval_spatial(
     ghost_stride: int = 2,
     include_bot_reference: bool = False,
     ablate_nav_bfs: bool = False,
+    belief_head: Any = None,
 ) -> dict[str, Any]:
     """Phase R0 opt-in spatial locomotion & occluded belief-ghost diagnostic (``--sections spatial``)."""
     _assert_no_human_cont_aim(rule_flags_or)
@@ -11966,6 +12149,7 @@ def eval_spatial(
         ghost_stride=ghost_stride,
         both_sides=False,
         ablate_nav_bfs=ablate_nav_bfs,
+        belief_head=belief_head,
     )
     if include_bot_reference:
         res["bot_reference"] = _run_spatial_rollout(
@@ -14458,6 +14642,8 @@ def evaluate_checkpoint(
             rule_flags_clear=rule_flags_clear,
             map_pool=map_pool,
             map_id=map_id,
+            belief_head=ckpt_loaded.get("belief_head"),
+            train_config=ckpt_train_cfg,
         )
     if "radio" in sections:
         report["radio"] = vq_radio_eval(
@@ -14541,6 +14727,7 @@ def evaluate_checkpoint(
             max_ticks=int(max_ticks),
             include_bot_reference=bool(spatial_bot_ref),
             ablate_nav_bfs=bool(ablate_nav_bfs),
+            belief_head=ckpt_loaded.get("belief_head"),
         )
     if "memory_wipe" in sections:
         mw_ep = min(32, n_episodes) if spatial_episodes is None else int(spatial_episodes)

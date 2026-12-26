@@ -4960,6 +4960,9 @@ def _save_checkpoint_from_state_dicts(
     config: dict[str, Any] | None,
     step: int,
     meta: dict[str, Any] | None,
+    *,
+    belief_cfg: dict[str, Any] | None = None,
+    belief_sd_cpu: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Atomically write a checkpoint matching ``save_checkpoint`` from CPU state dicts."""
     p = Path(path)
@@ -4973,6 +4976,9 @@ def _save_checkpoint_from_state_dicts(
         "step": int(step),
         "meta": meta or {},
     }
+    if belief_cfg is not None and belief_sd_cpu is not None:
+        payload["belief_config"] = dict(belief_cfg)
+        payload["belief_state_dict"] = belief_sd_cpu
     tmp = p.with_suffix(p.suffix + ".tmp")
     torch.save(payload, tmp)
     tmp.replace(p)
@@ -8280,6 +8286,20 @@ def _attach_voice_film_to_checkpoint(
 
     meta = dict(ckpt.get("meta") or {})
     meta.update(vf_meta)
+    b_cfg: dict[str, Any] | None = None
+    b_sd: dict[str, torch.Tensor] | None = None
+    bh = ckpt.get("belief_head")
+    if bh is not None and bool(getattr(bh, "occ_only", False)):
+        b_cfg = {
+            "source": "spatial_wm_occ",
+            "d_model": int(bh.d_model),
+            "phys_dim": int(bh.phys_dim),
+            "opp_dim": int(bh.opp_dim),
+            "grid_size": int(bh.grid_size),
+            "use_slam_obs": bool(bh.use_slam_obs),
+            "use_spatial_mem": bool(bh.use_spatial_mem),
+        }
+        b_sd = {k: v.detach().cpu() for k, v in bh.state_dict().items() if k.startswith("occ_")}
     save_checkpoint(
         ckpt_path,
         agent=target_agent,
@@ -8287,6 +8307,8 @@ def _attach_voice_film_to_checkpoint(
         config=ckpt.get("train_config") or vars(args),
         step=int(ckpt["step"]),
         meta=meta,
+        belief_config=b_cfg,
+        belief_state_dict=b_sd,
     )
     return target_agent, vf_meta, vf_metrics
 
@@ -20823,6 +20845,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 strip_training_heads=True,
                 strip_belief_ghost=bool(export_strip_belief_ghost),
             )
+            dep_b_cfg, dep_b_sd = agent.export_belief_occ_sidecar()
             _save_checkpoint_from_state_dicts(
                 run_dir / "deployed.pt",
                 agent_cfg=dep_cfg,
@@ -20832,6 +20855,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 config=save_config,
                 step=global_step,
                 meta=final_ckpt_meta,
+                belief_cfg=dep_b_cfg,
+                belief_sd_cpu=dep_b_sd,
             )
             if best_path.exists():
                 best_ckpt = load_checkpoint(best_path, device=torch.device("cpu"), load_critic=False)
@@ -20841,6 +20866,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     strip_training_heads=True,
                     strip_belief_ghost=bool(export_strip_belief_ghost),
                 )
+                b_belief_cfg, b_belief_sd = best_agent.export_belief_occ_sidecar()
                 _save_checkpoint_from_state_dicts(
                     run_dir / "deployed_best.pt",
                     agent_cfg=b_dep_cfg,
@@ -20850,6 +20876,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     config=save_config,
                     step=int(best_ckpt["step"]),
                     meta=best_ckpt.get("meta") or last_summary,
+                    belief_cfg=b_belief_cfg,
+                    belief_sd_cpu=b_belief_sd,
                 )
         if save_replay_bank_arg:
             harvested_bank = harvest_tactiswarm_replay_bank(
