@@ -2140,7 +2140,7 @@ def _normalize_env_dims_torch(
         return d
     if len(lead_shape) == 2 and d.ndim == 1 and int(d.shape[0]) == int(lead_shape[1]):
         return d.unsqueeze(0).expand(lead_shape)
-    if int(d.numel()) == int(math.prod(lead_shape) if lead_shape else 1):
+    if d.numel() == (math.prod(lead_shape) if lead_shape else 1):
         return d.reshape(lead_shape)
     raise ValueError(f"env_dims shape {tuple(d.shape)} incompatible with lead shape {lead_shape}")
 
@@ -2346,7 +2346,7 @@ class SlamActorEncoder(nn.Module):
                 ``obs.env_dims``). Defaults to ``OBS_POS_SCALE`` (64 m).
         """
         lead = slam_obs.shape[:-3]
-        bsz = int(math.prod(lead)) if lead else 1
+        bsz = math.prod(lead) if lead else 1
         slam_flat = slam_obs.reshape(bsz, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS)
         so_flat = self_obs.reshape(bsz, self_obs.shape[-1])
         w = self.net[0].weight
@@ -2940,7 +2940,7 @@ class SpatialGridMemory(nn.Module):
             lead = h_mem.shape[:-3]
         else:
             lead = h_mem.shape[:-2]
-        bsz = int(math.prod(lead)) if lead else 1
+        bsz = math.prod(lead) if lead else 1
         w = self.read_net[0].weight
         out_dtype = w.dtype if isinstance(w, torch.Tensor) else torch.float32
 
@@ -3825,7 +3825,7 @@ class RevisitGridMemory(nn.Module):
             lead = h_mem.shape[:-3]
         else:
             lead = h_mem.shape[:-2]
-        bsz = int(math.prod(lead)) if lead else 1
+        bsz = math.prod(lead) if lead else 1
         w = self.read_net[0].weight
         out_dtype = w.dtype if isinstance(w, torch.Tensor) else torch.float32
 
@@ -4569,7 +4569,7 @@ class GridPropPlanner(nn.Module):
     ) -> torch.Tensor:
         """Compute honest-view grid-propagation residual ``(*lead, d_model)``."""
         lead = self_obs.shape[:-1]
-        bsz = int(math.prod(lead)) if lead else 1
+        bsz = math.prod(lead) if lead else 1
         w_l0 = self.read_net[0].weight
         out_dtype = w_l0.dtype if isinstance(w_l0, torch.Tensor) else torch.float32
         if bsz == 0 or self_obs.shape[-1] <= _GP_SO_IN_SITE:
@@ -4713,7 +4713,7 @@ class GridPropPlanner(nn.Module):
                 if dims_t is not None:
                     dims_t = dims_t.reshape(bsz).index_select(0, act_idx)
 
-        n_run = int(so.shape[0])
+        n_run = so.shape[0]
         g_sz = self.grid_size
 
         dx = torch.where(arm_a, so[:, _GP_SO_SITE_A_DX], torch.where(arm_b, so[:, _GP_SO_SITE_B_DX], torch.zeros_like(so[:, 0])))
