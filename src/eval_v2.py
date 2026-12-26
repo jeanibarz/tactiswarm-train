@@ -13039,7 +13039,10 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
     if has_slam:
         expected_params_ref += slam_actor_encoder_param_count(d_model=cpu_agent.d_model)
     if has_smem:
-        expected_params_ref += spatial_grid_memory_param_count(d_model=cpu_agent.d_model)
+        expected_params_ref += spatial_grid_memory_param_count(
+            d_model=cpu_agent.d_model,
+            local_ring=bool(getattr(cpu_agent, "spatial_mem_local_ring", False)),
+        )
     # Multi-Horizon Anticipation Pyramid (Slices 2-3)
     has_hp = bool(getattr(cpu_agent, "use_horizon_pyramid", False))
     has_cf = bool(getattr(cpu_agent, "use_macro_counterfactual", False))
@@ -13236,6 +13239,7 @@ def nano_audit(
             "use_proprio_slip": bool(getattr(cpu_agent, "use_proprio_slip", False)),
             "use_revisit_mem": bool(getattr(cpu_agent, "use_revisit_mem", False)),
             "revisit_local_ring": bool(getattr(cpu_agent, "revisit_local_ring", False)),
+            "spatial_mem_local_ring": bool(getattr(cpu_agent, "spatial_mem_local_ring", False)),
             "use_armed_ego_compass": bool(getattr(cpu_agent, "use_armed_ego_compass", False)),
             "use_armed_site_canon": bool(getattr(cpu_agent, "use_armed_site_canon", False)),
             "use_armed_site_mask": bool(getattr(cpu_agent, "use_armed_site_mask", False)),

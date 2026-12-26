@@ -2418,13 +2418,24 @@ class SlamActorEncoder(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def spatial_grid_memory_param_count(d_model: int = 128, mem_dim: int = SPATIAL_MEM_DIM) -> int:
-    """Exact parameter count of ``SpatialGridMemory`` (15,932 for ``d_model=128, mem_dim=4``)."""
+SPATIAL_MEM_OFFSETS_5X5: tuple[float, ...] = (-20.0, -8.0, 0.0, 8.0, 20.0)
+SPATIAL_MEM_OFFSETS_7X7: tuple[float, ...] = (-20.0, -8.0, -2.0, 0.0, 2.0, 8.0, 20.0)
+SPATIAL_MEM_5X5_TO_7X7_IDX: tuple[int, ...] = (0, 1, 3, 5, 6)
+
+
+def spatial_grid_memory_param_count(
+    d_model: int = 128,
+    mem_dim: int = SPATIAL_MEM_DIM,
+    *,
+    local_ring: bool = False,
+) -> int:
+    """Exact parameter count of ``SpatialGridMemory`` (15,932 for 5x5, 20,540 for 7x7 ``local_ring`` at ``d_model=128, mem_dim=4``)."""
     dm = int(d_model)
     md = int(mem_dim)
     write_params = (dm * 32 + 32) + (2 * 32) + (32 * (2 * md) + 2 * md)
     decay_params = md
-    read_in = 25 * md + 2 * md
+    n_pts = 49 if local_ring else 25
+    read_in = n_pts * md + 2 * md
     read_params = (read_in * 48 + 48) + (2 * 48) + (48 * dm)
     return write_params + decay_params + read_params
 
@@ -2437,9 +2448,11 @@ class SpatialGridMemory(nn.Module):
       ``env_dims`` defaults to ``OBS_POS_SCALE = 64.0`` for checkpoint compatibility on maps 0..9)
       while non-visited cells decay exponentially across 4 learned multi-timescale channels
       (initial half-lives 1.7s..6.9s).
-    - Reads sample a heading-aligned 5x5 foveated stencil at ``(-20, -8, 0, +8, +20)`` meters plus
-      global mean and global max (108 strictly D4-invariant features), projected through a Single-Zero
-      Boundary (ONLY final linear weight zero-initialized, bias-free).
+    - Reads sample a heading-aligned 5x5 foveated stencil at ``(-20, -8, 0, +8, +20)`` meters (or,
+      with ``local_ring=True``, a 7x7 stencil at ``(-20, -8, -2, 0, +2, +8, +20)`` m closing the
+      +/-8 m dead zone) plus global mean and global max (``n_pts*4 + 8`` strictly D4-invariant
+      features), projected through a Single-Zero Boundary (ONLY final linear weight zero-initialized,
+      bias-free).
     """
 
     def __init__(
@@ -2447,12 +2460,15 @@ class SpatialGridMemory(nn.Module):
         d_model: int = 128,
         grid_size: int = SPATIAL_MEM_GRID,
         mem_dim: int = SPATIAL_MEM_DIM,
+        *,
+        local_ring: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.grid_size = int(grid_size)
         self.num_cells = self.grid_size * self.grid_size
         self.mem_dim = int(mem_dim)
+        self.local_ring = bool(local_ring)
 
         self.write_net = nn.Sequential(
             _ortho_init(nn.Linear(self.d_model, 32)),
@@ -2469,13 +2485,18 @@ class SpatialGridMemory(nn.Module):
             decay_init = torch.linspace(base_decays[0], base_decays[-1], self.mem_dim, dtype=torch.float32)
         self.decay_logit = nn.Parameter(decay_init)
 
-        offs = torch.tensor([-20.0, -8.0, 0.0, 8.0, 20.0], dtype=torch.float32)
+        if not self.local_ring:
+            offs = torch.tensor([-20.0, -8.0, 0.0, 8.0, 20.0], dtype=torch.float32)
+        else:
+            offs = torch.tensor([-20.0, -8.0, -2.0, 0.0, 2.0, 8.0, 20.0], dtype=torch.float32)
+        self.stencil_side = int(offs.shape[0])
+        self.num_stencil_pts = self.stencil_side * self.stencil_side  # 25 (5x5) or 49 (7x7)
         fwd, lat = torch.meshgrid(offs, offs, indexing="ij")
-        self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)  # (5, 5, 2)
+        self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)  # (K, K, 2)
         self._fwd_flat_np = fwd.reshape(-1).numpy().copy()
         self._lat_flat_np = lat.reshape(-1).numpy().copy()
 
-        read_in_dim = 25 * self.mem_dim + 2 * self.mem_dim  # 108 for mem_dim=4
+        read_in_dim = self.num_stencil_pts * self.mem_dim + 2 * self.mem_dim  # 108 (5x5) or 204 (7x7)
         self.read_net = nn.Sequential(
             _ortho_init(nn.Linear(read_in_dim, 48)),
             nn.LayerNorm(48),
@@ -2931,7 +2952,7 @@ class SpatialGridMemory(nn.Module):
         *,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
-        """Heading-aligned 5x5 foveated read + global mean/max -> ``(*lead, d_model)`` (0 when dead).
+        """Heading-aligned 5x5 or 7x7 foveated read + global mean/max -> ``(*lead, d_model)`` (0 when dead).
 
         Args:
             env_dims: optional per-env logical map dim in meters (defaults to ``OBS_POS_SCALE`` = 64 m).
@@ -3041,8 +3062,8 @@ class SpatialGridMemory(nn.Module):
         ca = ca_raw / h_norm
         sa = sa_raw / h_norm
 
-        fwd = self.stencil_offsets[..., 0]  # (5, 5)
-        lat = self.stencil_offsets[..., 1]  # (5, 5)
+        fwd = self.stencil_offsets[..., 0]  # (K, K)
+        lat = self.stencil_offsets[..., 1]  # (K, K)
         dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
         dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
         dims_t = _normalize_env_dims_torch(env_dims, lead, device=mem_grid.device)
@@ -3055,15 +3076,15 @@ class SpatialGridMemory(nn.Module):
             dims_v = dims_t.reshape(bsz, 1, 1)
             wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
             wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
-        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 5, 5, 2)
+        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, K, K, 2)
 
         sampled = F.grid_sample(
             mem_nchw, grid, mode="bilinear", padding_mode="zeros", align_corners=False
-        )  # (B, mem_dim, 5, 5)
+        )  # (B, mem_dim, K, K)
         g_mean = mem_nchw.mean(dim=(-2, -1))  # (B, mem_dim)
         g_max = mem_nchw.amax(dim=(-2, -1))   # (B, mem_dim)
         feats = torch.cat(
-            [sampled.reshape(bsz, 25 * self.mem_dim), g_mean, g_max], dim=-1
+            [sampled.reshape(bsz, self.num_stencil_pts * self.mem_dim), g_mean, g_max], dim=-1
         ).to(dtype=out_dtype)
 
         out = self.read_net(feats)

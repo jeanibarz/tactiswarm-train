@@ -7397,6 +7397,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Nav loop T42 (#1011 Backlog #4): extend RevisitGridMemory stencil from 5x5 (-16,-6,0,6,16 m) to 7x7 (-16,-6,-2,0,2,6,16 m) closing the +/-6 m dead zone (+3,840 params @ d_model=128, zero C99 ABI change; requires --use-revisit-mem; function-preserving 5x5->7x7 remap under --allow-arch-upgrade)",
     )
     p.add_argument(
+        "--spatial-mem-local-ring",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop T44 (#1011 Backlog #4): extend SpatialGridMemory stencil from 5x5 (-20,-8,0,8,20 m) to 7x7 (-20,-8,-2,0,2,8,20 m) closing the +/-8 m dead zone (+4,608 params @ d_model=128, mem_dim=4; zero C99 ABI change; requires --use-spatial-mem; function-preserving 5x5->7x7 remap under --allow-arch-upgrade)",
+    )
+    p.add_argument(
         "--use-armed-ego-compass",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -8828,6 +8834,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_proprio_slip_arg = bool(getattr(args, "use_proprio_slip", False))
         use_revisit_mem_arg = bool(getattr(args, "use_revisit_mem", False))
         revisit_local_ring_arg = bool(getattr(args, "revisit_local_ring", False))
+        spatial_mem_local_ring_arg = bool(getattr(args, "spatial_mem_local_ring", False))
         use_armed_ego_compass_arg = bool(getattr(args, "use_armed_ego_compass", False))
         use_armed_site_canon_arg = bool(getattr(args, "use_armed_site_canon", False))
         use_armed_site_mask_arg = bool(getattr(args, "use_armed_site_mask", False))
@@ -9130,6 +9137,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "revisit_local_ring": bool(
                         getattr(agent, "revisit_local_ring", False) or revisit_local_ring_arg
                     ),
+                    "spatial_mem_local_ring": bool(
+                        getattr(agent, "spatial_mem_local_ring", False) or spatial_mem_local_ring_arg
+                    ),
                     "use_armed_ego_compass": bool(
                         getattr(agent, "use_armed_ego_compass", False) or use_armed_ego_compass_arg
                     ),
@@ -9281,6 +9291,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if revisit_local_ring_arg and not bool(getattr(agent, "revisit_local_ring", False)):
                     raise ValueError(
                         "--resume with --revisit-local-ring requires a checkpoint trained with revisit_local_ring=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if spatial_mem_local_ring_arg and not bool(getattr(agent, "spatial_mem_local_ring", False)):
+                    raise ValueError(
+                        "--resume with --spatial-mem-local-ring requires a checkpoint trained with spatial_mem_local_ring=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_armed_ego_compass_arg and not bool(getattr(agent, "use_armed_ego_compass", False)):
@@ -9527,6 +9542,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "revisit_local_ring": bool(
                         getattr(agent, "revisit_local_ring", False) or revisit_local_ring_arg
                     ),
+                    "spatial_mem_local_ring": bool(
+                        getattr(agent, "spatial_mem_local_ring", False) or spatial_mem_local_ring_arg
+                    ),
                     "use_armed_ego_compass": bool(
                         getattr(agent, "use_armed_ego_compass", False) or use_armed_ego_compass_arg
                     ),
@@ -9679,6 +9697,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --revisit-local-ring requires a checkpoint trained with revisit_local_ring=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if spatial_mem_local_ring_arg and not bool(getattr(agent, "spatial_mem_local_ring", False)):
+                    raise ValueError(
+                        "--init-from with --spatial-mem-local-ring requires a checkpoint trained with spatial_mem_local_ring=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_armed_ego_compass_arg and not bool(getattr(agent, "use_armed_ego_compass", False)):
                     raise ValueError(
                         "--init-from with --use-armed-ego-compass requires a checkpoint trained with use_armed_ego_compass=True "
@@ -9808,6 +9831,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_proprio_slip=use_proprio_slip_arg,
                 use_revisit_mem=use_revisit_mem_arg,
                 revisit_local_ring=revisit_local_ring_arg,
+                spatial_mem_local_ring=spatial_mem_local_ring_arg,
                 use_armed_ego_compass=use_armed_ego_compass_arg,
                 use_armed_site_canon=use_armed_site_canon_arg,
                 use_armed_site_mask=use_armed_site_mask_arg,
@@ -9883,6 +9907,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_proprio_slip_active = bool(getattr(agent, "use_proprio_slip", False))
         use_revisit_mem_active = bool(getattr(agent, "use_revisit_mem", False))
         revisit_local_ring_active = bool(getattr(agent, "revisit_local_ring", False))
+        spatial_mem_local_ring_active = bool(getattr(agent, "spatial_mem_local_ring", False))
         use_armed_ego_compass_active = bool(getattr(agent, "use_armed_ego_compass", False))
         use_armed_site_canon_active = bool(getattr(agent, "use_armed_site_canon", False))
         use_armed_site_mask_active = bool(getattr(agent, "use_armed_site_mask", False))
@@ -10472,6 +10497,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_revisit_mem_resolved"] = bool(use_revisit_mem_active)
         save_config["revisit_local_ring"] = bool(revisit_local_ring_active)
         save_config["revisit_local_ring_resolved"] = bool(revisit_local_ring_active)
+        save_config["spatial_mem_local_ring"] = bool(spatial_mem_local_ring_active)
+        save_config["spatial_mem_local_ring_resolved"] = bool(spatial_mem_local_ring_active)
         save_config["use_armed_ego_compass"] = bool(use_armed_ego_compass_active)
         save_config["use_armed_ego_compass_resolved"] = bool(use_armed_ego_compass_active)
         save_config["use_armed_site_canon"] = bool(use_armed_site_canon_active)
@@ -14614,7 +14641,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"n_envs={n_envs} team_size={team_size} squads={n_squads} streams={n_streams} opponent={args.opponent} "
             f"{part_banner}jepa={args.use_jepa}(every={jepa_every}) {sem_banner}vq_radio={use_vq_radio_active} "
             f"voice_film={use_voice_film_active} nav_obs={use_nav_obs_active} "
-            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} revisit_ring={'7x7' if revisit_local_ring_active else '5x5'} armed_ego_compass={use_armed_ego_compass_active} armed_site_canon={use_armed_site_canon_active} armed_site_mask={use_armed_site_mask_active} grid_prop={use_grid_prop_active} unit_bearing={use_unit_bearing_enc_active} "
+            f"dir_move_head={use_dir_move_head_active} proprio_slip={use_proprio_slip_active} revisit_mem={use_revisit_mem_active} revisit_ring={'7x7' if revisit_local_ring_active else '5x5'} spatial_ring={'7x7' if spatial_mem_local_ring_active else '5x5'} armed_ego_compass={use_armed_ego_compass_active} armed_site_canon={use_armed_site_canon_active} armed_site_mask={use_armed_site_mask_active} grid_prop={use_grid_prop_active} unit_bearing={use_unit_bearing_enc_active} "
             f"stance_mask={use_stance_mask_static} critic=v{critic.critic_version}(vn={critic.use_value_norm}) "
             f"amp={use_amp} compile={use_compile}({compile_mode}) async_eval={use_async_eval} omp={target_omp} "
             f"mutator_mix={args.mutator_mix} "

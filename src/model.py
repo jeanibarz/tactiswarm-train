@@ -117,6 +117,7 @@ from src.macro import (
     RevisitGridMemory,
     SLAM_CHANNELS,
     SLAM_GRID,
+    SPATIAL_MEM_5X5_TO_7X7_IDX,
     SPATIAL_MEM_CELLS,
     SPATIAL_MEM_DIM,
     SPATIAL_MEM_GRID,
@@ -3204,6 +3205,7 @@ class TactiSwarmAgent(nn.Module):
         use_proprio_slip: bool = False,
         use_revisit_mem: bool = False,
         revisit_local_ring: bool = False,
+        spatial_mem_local_ring: bool = False,
         use_armed_ego_compass: bool = False,
         use_armed_site_canon: bool = False,
         use_armed_site_mask: bool = False,
@@ -3213,6 +3215,8 @@ class TactiSwarmAgent(nn.Module):
         super().__init__()
         if bool(revisit_local_ring) and not bool(use_revisit_mem):
             raise ValueError("revisit_local_ring=True requires use_revisit_mem=True")
+        if bool(spatial_mem_local_ring) and not bool(use_spatial_mem):
+            raise ValueError("spatial_mem_local_ring=True requires use_spatial_mem=True")
         if bool(use_armed_ego_compass) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
             raise ValueError(
                 f"use_armed_ego_compass requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
@@ -3318,6 +3322,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_proprio_slip = bool(use_proprio_slip)
         self.use_revisit_mem = bool(use_revisit_mem)
         self.revisit_local_ring = bool(revisit_local_ring)
+        self.spatial_mem_local_ring = bool(spatial_mem_local_ring)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_armed_site_canon = bool(use_armed_site_canon)
         self.use_armed_site_mask = bool(use_armed_site_mask)
@@ -3668,7 +3673,9 @@ class TactiSwarmAgent(nn.Module):
             SlamActorEncoder(d_model=d_model) if self.use_slam_obs else None
         )
         self.spatial_mem: SpatialGridMemory | None = (
-            SpatialGridMemory(d_model=d_model) if self.use_spatial_mem else None
+            SpatialGridMemory(d_model=d_model, local_ring=self.spatial_mem_local_ring)
+            if self.use_spatial_mem
+            else None
         )
 
         # 10. RFC #120 Slice N2 optional directional move residual head.
@@ -7566,6 +7573,7 @@ class TactiSwarmAgent(nn.Module):
             "use_proprio_slip": self.use_proprio_slip,
             "use_revisit_mem": self.use_revisit_mem,
             "revisit_local_ring": self.revisit_local_ring,
+            "spatial_mem_local_ring": self.spatial_mem_local_ring,
             "use_armed_ego_compass": self.use_armed_ego_compass,
             "use_armed_site_canon": self.use_armed_site_canon,
             "use_armed_site_mask": self.use_armed_site_mask,
@@ -8516,6 +8524,7 @@ def upgrade_agent_checkpoint(
         "use_proprio_slip",
         "use_revisit_mem",
         "revisit_local_ring",
+        "spatial_mem_local_ring",
         "use_armed_ego_compass",
         "use_armed_site_canon",
         "use_armed_site_mask",
@@ -8598,6 +8607,8 @@ def upgrade_agent_checkpoint(
         raise ValueError(f"use_dir_move_head requires nav_obs_dim >= 26, got {dst_cfg['nav_obs_dim']}")
     if dst_cfg["revisit_local_ring"] and not dst_cfg["use_revisit_mem"]:
         raise ValueError("revisit_local_ring=True requires use_revisit_mem=True")
+    if dst_cfg["spatial_mem_local_ring"] and not dst_cfg["use_spatial_mem"]:
+        raise ValueError("spatial_mem_local_ring=True requires use_spatial_mem=True")
     if dst_cfg["use_unit_bearing_enc"] and dst_cfg["token_dim"] < 10:
         raise ValueError(f"use_unit_bearing_enc requires token_dim >= 10, got {dst_cfg['token_dim']}")
     if src_cfg["use_macro_mingru"] and dst_cfg["macro_dim"] != src_cfg["macro_dim"]:
@@ -8716,6 +8727,7 @@ def upgrade_agent_checkpoint(
         "use_proprio_slip",
         "use_revisit_mem",
         "revisit_local_ring",
+        "spatial_mem_local_ring",
         "use_armed_ego_compass",
         "use_armed_site_canon",
         "use_armed_site_mask",
@@ -9060,6 +9072,41 @@ def upgrade_agent_checkpoint(
             f"global[{md * new_n}:{md * new_n + 8}]<-src[{md * old_n}:{md * old_n + 8}]",
         ]
 
+    if (
+        src_cfg["use_spatial_mem"]
+        and not src_cfg["spatial_mem_local_ring"]
+        and dst_cfg["spatial_mem_local_ring"]
+    ):
+        assert upgraded.spatial_mem is not None
+        sm_lin = upgraded.spatial_mem.read_net[0]
+        assert isinstance(sm_lin, nn.Linear)
+        w_key = "spatial_mem.read_net.0.weight"
+        src_w = src_sd[w_key]
+        md = int(upgraded.spatial_mem.mem_dim)
+        old_n = 25
+        new_n = 49
+        glob_dim = 2 * md
+        if tuple(src_w.shape) != (int(sm_lin.out_features), old_n * md + glob_dim):
+            raise RuntimeError(f"Unexpected {w_key} shape during 5x5->7x7 upgrade: {tuple(src_w.shape)}")
+        with torch.no_grad():
+            sm_lin.weight.zero_()
+            src_t = src_w.to(device=sm_lin.weight.device, dtype=sm_lin.weight.dtype)
+            for c in range(md):
+                src_base = c * old_n
+                dst_base = c * new_n
+                for r_old, r_new in enumerate(SPATIAL_MEM_5X5_TO_7X7_IDX):
+                    for k_old, k_new in enumerate(SPATIAL_MEM_5X5_TO_7X7_IDX):
+                        sm_lin.weight[:, dst_base + r_new * 7 + k_new].copy_(
+                            src_t[:, src_base + r_old * 5 + k_old]
+                        )
+            sm_lin.weight[:, md * new_n :].copy_(src_t[:, md * old_n :])
+        spliced_weight_keys.add(w_key)
+        spliced_tensors[w_key] = [
+            f"remap(5x5->7x7 x{md} ch)",
+            "new(+/-2m cols)<-zero",
+            f"global[{md * new_n}:{md * new_n + glob_dim}]<-src[{md * old_n}:{md * old_n + glob_dim}]",
+        ]
+
     # Copy all matching unchanged tensors strictly.
     dst_after_splice = upgraded.state_dict()
     for k, v in src_sd.items():
@@ -9319,6 +9366,7 @@ def build_agent_from_payload(
         "use_proprio_slip",
         "use_revisit_mem",
         "revisit_local_ring",
+        "spatial_mem_local_ring",
         "use_armed_ego_compass",
         "use_armed_site_canon",
         "use_armed_site_mask",
