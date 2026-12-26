@@ -7421,6 +7421,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Nav loop T36 (#1052): add zero-ABI zero-init Linear(16, 32) residual over decoded [is_door(8), is_low_cover(8)] from nav_obs[8:16] pre-SiLU inside nav_encoder (+512 params, step-0 bit-identical under --allow-arch-upgrade)",
     )
     p.add_argument(
+        "--nav-door-lr-mult",
+        type=float,
+        default=None,
+        help=(
+            "With --nav-split-tile-flags: opt-in Adam group (eps 1e-8) for the zero-init "
+            "nav_door_proj residual at this multiple of the actor learning rate (max 1e-3). "
+            "Default None keeps nav_door_proj in core_params (eps 1e-5, unchanged)."
+        ),
+    )
+    p.add_argument(
         "--dir-move-lr-mult",
         type=float,
         default=8.0,
@@ -11261,6 +11271,27 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if not math.isfinite(armed_nav_lr_mult) or armed_nav_lr_mult <= 0.0:
             raise ValueError(f"--armed-nav-lr-mult must be finite and > 0, got {armed_nav_lr_mult}")
         save_config["armed_nav_lr_mult_resolved"] = float(armed_nav_lr_mult) if arn_ids else None
+        # Opt-in --nav-door-lr-mult (#1052): promote zero-init nav_door_proj out of core_params
+        # (eps=1e-5) into its own eps=1e-8 optimizer group while keeping core_params clip isolation
+        # intact. Default None leaves optimizer layout bit-identical.
+        nav_door_lr_mult_raw = getattr(args, "nav_door_lr_mult", None)
+        nav_door_lr_mult: float | None = None
+        if nav_door_lr_mult_raw is not None:
+            nav_door_lr_mult = float(nav_door_lr_mult_raw)
+            if not math.isfinite(nav_door_lr_mult) or nav_door_lr_mult <= 0.0:
+                raise ValueError(
+                    f"--nav-door-lr-mult must be finite and > 0, got {nav_door_lr_mult_raw!r}"
+                )
+        _nav_door_mod = getattr(agent, "nav_door_proj", None)
+        nav_door_params: list[nn.Parameter] = (
+            list(_nav_door_mod.parameters())
+            if (nav_door_lr_mult is not None and _nav_door_mod is not None)
+            else []
+        )
+        nav_door_ids = {id(p) for p in nav_door_params}
+        save_config["nav_door_lr_mult_resolved"] = (
+            float(nav_door_lr_mult) if (nav_door_lr_mult is not None and nav_door_ids) else None
+        )
         # Zero-init Slice 2/3 residual adapters get dedicated eps=1e-8 optimizer groups while
         # keeping core_params, r4_params, agent_opt_params, and clip_groups unchanged so existing
         # partition checks and gradient clipping isolation stay intact.
@@ -11332,7 +11363,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "params": [
                     p for p in core_params
-                    if id(p) not in arn_ids and id(p) not in pyr_to_actor_ids
+                    if id(p) not in arn_ids and id(p) not in pyr_to_actor_ids and id(p) not in nav_door_ids
                 ],
                 "lr": args.lr,
             },
@@ -11405,6 +11436,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             opt_groups.append(
                 {"params": arn_critic_params, "lr": min(1e-3, armed_nav_lr_mult * float(args.lr)), "eps": 1e-8}
             )
+        idx_opt_nav_door = -1
+        if nav_door_params:
+            assert nav_door_lr_mult is not None
+            idx_opt_nav_door = len(opt_groups)
+            opt_groups.append(
+                {"params": nav_door_params, "lr": min(1e-3, nav_door_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
         idx_opt_hlg = -1
         if hlg_params:
             idx_opt_hlg = len(opt_groups)
@@ -11415,6 +11453,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         n_opt_unique = len({id(p) for g in opt_groups for p in g["params"]})
         if arn_ids and (n_opt_params != n_opt_unique or not arn_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("armed-nav projections must sit in exactly one optimizer group")
+        if nav_door_ids and (n_opt_params != n_opt_unique or not nav_door_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("nav_door_proj must sit in exactly one optimizer group")
         if hlg_ids and (n_opt_params != n_opt_unique or not hlg_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("the HL-Gauss head must sit in exactly one optimizer group")
         if pyr_to_actor_ids and (n_opt_params != n_opt_unique or not pyr_to_actor_ids <= {id(p) for g in opt_groups for p in g["params"]}):
@@ -15741,6 +15781,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             optimizer.param_groups[1]["lr"] = critic_lr
             if idx_opt_arn_actor >= 0:
                 optimizer.param_groups[idx_opt_arn_actor]["lr"] = min(1e-3, armed_nav_lr_mult * agent_lr)
+            if idx_opt_nav_door >= 0:
+                assert nav_door_lr_mult is not None
+                optimizer.param_groups[idx_opt_nav_door]["lr"] = min(1e-3, nav_door_lr_mult * agent_lr)
             if idx_opt_arn_critic >= 0:
                 optimizer.param_groups[idx_opt_arn_critic]["lr"] = min(1e-3, armed_nav_lr_mult * critic_lr)
             if idx_opt_hlg >= 0:
