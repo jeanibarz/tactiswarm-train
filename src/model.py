@@ -3172,6 +3172,7 @@ class TactiSwarmAgent(nn.Module):
         use_armed_site_canon: bool = False,
         use_armed_site_mask: bool = False,
         use_grid_prop: bool = False,
+        nav_split_tile_flags: bool = False,
     ) -> None:
         super().__init__()
         if bool(use_armed_ego_compass) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
@@ -3189,6 +3190,12 @@ class TactiSwarmAgent(nn.Module):
         if bool(use_grid_prop) and int(self_obs_dim) <= _SO_IN_SITE_IDX:
             raise ValueError(
                 f"use_grid_prop requires self_obs_dim >= {_SO_IN_SITE_IDX + 1}, got {self_obs_dim}"
+            )
+        if bool(nav_split_tile_flags) and (
+            not bool(use_nav_obs) or bool(use_world_core) or int(nav_obs_dim) < 16
+        ):
+            raise ValueError(
+                "nav_split_tile_flags needs use_nav_obs=True, nav_obs_dim >= 16 and use_world_core=False"
             )
         if bool(armed_relative_nav) and (
             not bool(use_nav_obs) or bool(use_world_core) or int(nav_obs_dim) < 26
@@ -3276,6 +3283,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_armed_site_canon = bool(use_armed_site_canon)
         self.use_armed_site_mask = bool(use_armed_site_mask)
         self.use_grid_prop = bool(use_grid_prop)
+        self.nav_split_tile_flags = bool(nav_split_tile_flags)
         self.use_unit_bearing_enc = bool(use_unit_bearing_enc)
         self.num_stance_acts = int(num_stance_acts)
         self.armed_relative_nav = bool(armed_relative_nav)
@@ -3765,6 +3773,20 @@ class TactiSwarmAgent(nn.Module):
         else:
             self.grid_prop = None
 
+        # 19. Zero-ABI #1052 door / low-cover tile-flag decoder (--nav-split-tile-flags).
+        # Created strictly last and isolated with fork_rng so global RNG state matches paired
+        # baseline runs whether False or True. Bias-free zero-init Linear(16, 32) on
+        # [is_door(8), is_low_cover(8)] decoded from nav_obs[8:16] (0=other, 0.5=door,
+        # 1.0=low_cover), added pre-SiLU inside nav_encoder.
+        if self.nav_split_tile_flags:
+            with torch.random.fork_rng(devices=[]):
+                self.nav_door_proj: nn.Linear | None = nn.Linear(
+                    NAV_SPLIT_TILE_FLAGS_DIM, 32, bias=False
+                )
+            nn.init.zeros_(self.nav_door_proj.weight)
+        else:
+            self.nav_door_proj = None
+
     def __getattr__(self, name: str) -> Any:
         try:
             return super().__getattr__(name)
@@ -4206,8 +4228,6 @@ class TactiSwarmAgent(nn.Module):
         if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
             return None
         mods_dict = self._modules
-        if mods_dict.get("armed_nav_proj") is not None:
-            return None
         plan = d.get("_cpu_enc_plan")
         if plan is not None:
             r_mods, hook_mods, seq_children, r_params, enc_data = plan
@@ -4220,6 +4240,10 @@ class TactiSwarmAgent(nn.Module):
                 and mods_dict.get("ray_encoder") is r_mods[4]
                 and ca_m is r_mods[5]
                 and mods_dict.get("call_kind_emb") is r_mods[6]
+                and mods_dict.get("armed_nav_proj") is r_mods[7]
+                and mods_dict.get("nav_door_proj") is r_mods[8]
+                and (r_mods[7] is None or r_mods[7]._parameters.get("bias") is None)
+                and (r_mods[8] is None or r_mods[8]._parameters.get("bias") is None)
                 and not self._forward_hooks
                 and not self._forward_pre_hooks
                 and len(ca_m._modules) == len(enc_data[5])
@@ -4289,6 +4313,31 @@ class TactiSwarmAgent(nn.Module):
         if ck is not None and (ck._forward_hooks or ck._forward_pre_hooks):
             d["_cpu_enc_plan"] = None
             return None
+        anp = mods_dict.get("armed_nav_proj")
+        ndp = mods_dict.get("nav_door_proj")
+        anp_w: torch.Tensor | None = None
+        ndp_w: torch.Tensor | None = None
+        if anp is not None or ndp is not None:
+            if ne_p is None or len(ne_p[0]) != 2 or ne_p[0][0][0] != 0 or ne_p[0][1][0] != 2:
+                d["_cpu_enc_plan"] = None
+                return None
+            for proj in (anp, ndp):
+                if proj is None:
+                    continue
+                if (
+                    type(proj) is not nn.Linear
+                    or proj._forward_hooks
+                    or proj._forward_pre_hooks
+                    or proj.bias is not None
+                    or proj.weight.device.type != "cpu"
+                    or proj.weight.dtype != torch.float32
+                ):
+                    d["_cpu_enc_plan"] = None
+                    return None
+            if anp is not None:
+                anp_w = anp.weight
+            if ndp is not None:
+                ndp_w = ndp.weight
         all_params: list[tuple[Any, str, torch.Tensor, int, int]] = []
         all_params.extend(se_p[2])
         all_params.extend(ee_p[2])
@@ -4299,6 +4348,10 @@ class TactiSwarmAgent(nn.Module):
             ck_w = ck._parameters.get("weight")
             if ck_w is not None:
                 all_params.append((ck, "weight", ck_w, ck_w._version, ck_w.data_ptr()))
+        if anp is not None and anp_w is not None:
+            all_params.append((anp, "weight", anp_w, anp_w._version, anp_w.data_ptr()))
+        if ndp is not None and ndp_w is not None:
+            all_params.append((ndp, "weight", ndp_w, ndp_w._version, ndp_w.data_ptr()))
         seq_children: list[tuple[Any, tuple[tuple[str, Any], ...]]] = []
         seq_children.extend(se_p[3])
         seq_children.extend(ee_p[3])
@@ -4316,7 +4369,11 @@ class TactiSwarmAgent(nn.Module):
         hook_mods.extend(ca_layers)
         if ck is not None:
             hook_mods.append(ck)
-        r_mods = (se, ne, ee, fu, re, ca, ck)
+        if anp is not None:
+            hook_mods.append(anp)
+        if ndp is not None:
+            hook_mods.append(ndp)
+        r_mods = (se, ne, ee, fu, re, ca, ck, anp, ndp)
         enc_data = (
             se_p[0],
             ne_p[0] if ne_p is not None else None,
@@ -4325,6 +4382,8 @@ class TactiSwarmAgent(nn.Module):
             re,
             ca_layers,
             ck,
+            anp_w,
+            ndp_w,
         )
         d["_cpu_enc_plan"] = (r_mods, tuple(hook_mods), tuple(seq_children), tuple(all_params), enc_data)
         return enc_data
@@ -4559,7 +4618,7 @@ class TactiSwarmAgent(nn.Module):
         ):
             enc_plan = self._get_cpu_enc_plan()
             if enc_plan is not None:
-                se_ops, ne_ops, ee_ops, fu_ops, ray_enc, ca_layers, ck_emb = enc_plan
+                se_ops, ne_ops, ee_ops, fu_ops, ray_enc, ca_layers, ck_emb, anp_w, ndp_w = enc_plan
                 d = self.__dict__
                 use_s_rays = d.get("use_structured_rays", False)
                 n_rays = d.get("num_rays", NUM_RAYS)
@@ -4604,7 +4663,21 @@ class TactiSwarmAgent(nn.Module):
                         self_obs, nav_in_c = _canonicalize_armed_site_obs_cpu_np(self_obs, nav_in)
                         assert nav_in_c is not None
                         nav_in = nav_in_c
-                    nav_feat = self._run_cpu_seq(ne_ops, nav_in)
+                    if anp_w is not None or ndp_w is not None:
+                        c_lin = torch._C._nn.linear
+                        c_silu = torch._C._nn.silu
+                        nav_pre = c_lin(nav_in, ne_ops[0][1], ne_ops[0][2])
+                        if anp_w is not None:
+                            nav_pre = nav_pre + c_lin(
+                                armed_relative_nav_features(self_obs, nav_in), anp_w, None
+                            )
+                        if ndp_w is not None:
+                            nav_pre = nav_pre + c_lin(
+                                nav_tile_flag_features(nav_in), ndp_w, None
+                            )
+                        nav_feat = c_silu(nav_pre)
+                    else:
+                        nav_feat = self._run_cpu_seq(ne_ops, nav_in)
                     so_se = _mask_armed_site_self_obs_cpu_np(self_obs) if use_asm else self_obs
                     q_in = torch.cat((so_se, ray_feat, nav_feat, rule_card), dim=-1)
                 else:
@@ -4848,10 +4921,16 @@ class TactiSwarmAgent(nn.Module):
                 nav_in = nav_canon
             else:
                 nav_in = self._adapt_nav_obs(nav_obs.reshape(bsz, -1)).to(dtype=self_obs.dtype)
-            if self.armed_nav_proj is not None:
-                nav_pre = self.nav_encoder[0](nav_in) + self.armed_nav_proj(
-                    armed_relative_nav_features(self_obs, nav_in)
-                )
+            if self.armed_nav_proj is not None or self.nav_door_proj is not None:
+                nav_pre = self.nav_encoder[0](nav_in)
+                if self.armed_nav_proj is not None:
+                    nav_pre = nav_pre + self.armed_nav_proj(
+                        armed_relative_nav_features(self_obs, nav_in)
+                    )
+                if self.nav_door_proj is not None:
+                    nav_pre = nav_pre + self.nav_door_proj(
+                        nav_tile_flag_features(nav_in)
+                    )
                 nav_feat = self.nav_encoder[1](nav_pre)
             else:
                 nav_feat = self.nav_encoder(nav_in)
@@ -7310,6 +7389,7 @@ class TactiSwarmAgent(nn.Module):
             "use_armed_site_canon": self.use_armed_site_canon,
             "use_armed_site_mask": self.use_armed_site_mask,
             "use_grid_prop": self.use_grid_prop,
+            "nav_split_tile_flags": self.nav_split_tile_flags,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -7364,6 +7444,19 @@ def armed_relative_nav_features(self_obs: torch.Tensor, nav_obs: torch.Tensor) -
     arm_a = (self_obs[..., _SO_ARMED_A_IDX : _SO_ARMED_A_IDX + 1] > 0.5).to(dtype=dtype)
     arm_b = (self_obs[..., _SO_ARMED_B_IDX : _SO_ARMED_B_IDX + 1] > 0.5).to(dtype=dtype)
     return nav[..., _NAV_SITE_A] * arm_a + nav[..., _NAV_SITE_B] * arm_b * (1.0 - arm_a)
+
+
+# Width of ``nav_tile_flag_features``: ``[is_door(8), is_low_cover(8)]`` decoded from ``nav_obs[8:16]``.
+NAV_SPLIT_TILE_FLAGS_DIM = 16
+
+
+def nav_tile_flag_features(nav_obs: torch.Tensor) -> torch.Tensor:
+    """Decode packed ``nav_obs[..., 8:16]`` (0=other, 0.5=door, 1.0=low_cover) into ``[is_door, is_low_cover]``."""
+    dtype = nav_obs.dtype if nav_obs.is_floating_point() else torch.float32
+    tile = nav_obs[..., 8:16]
+    is_door = (tile > 0.25) & (tile < 0.75)
+    is_low_cover = tile > 0.75
+    return torch.cat([is_door, is_low_cover], dim=-1).to(dtype=dtype)
 
 
 # Width of the opt-in ``CTDECritic(armed_geo_agg=True)`` input block: 6 features per C-core team.
@@ -8239,6 +8332,7 @@ def upgrade_agent_checkpoint(
         "use_armed_site_canon",
         "use_armed_site_mask",
         "use_grid_prop",
+        "nav_split_tile_flags",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -8435,6 +8529,7 @@ def upgrade_agent_checkpoint(
         "use_armed_site_canon",
         "use_armed_site_mask",
         "use_grid_prop",
+        "nav_split_tile_flags",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -8787,6 +8882,10 @@ def upgrade_agent_checkpoint(
             assert upgraded.armed_nav_proj is not None
             nn.init.zeros_(upgraded.armed_nav_proj.weight)
 
+        if not src_cfg["nav_split_tile_flags"] and dst_cfg["nav_split_tile_flags"]:
+            assert upgraded.nav_door_proj is not None
+            nn.init.zeros_(upgraded.nav_door_proj.weight)
+
         if not src_cfg["use_armed_ego_compass"] and dst_cfg["use_armed_ego_compass"]:
             assert upgraded.armed_compass_proj is not None
             nn.init.zeros_(upgraded.armed_compass_proj.weight)
@@ -8998,6 +9097,7 @@ def build_agent_from_payload(
         "use_armed_site_canon",
         "use_armed_site_mask",
         "use_grid_prop",
+        "nav_split_tile_flags",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",

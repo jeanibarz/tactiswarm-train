@@ -199,6 +199,7 @@ from src.model import (
     ACTION_OH_DIM,
     ARMED_REL_NAV_DIM,
     CTDECritic,
+    NAV_SPLIT_TILE_FLAGS_DIM,
     agent_env_rule_flags,
     SquadPolicyWrapper,
     TactiSwarmAgent,
@@ -12681,6 +12682,8 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += UNIT_BEARING_DIM * int(cpu_agent.d_model)
     if bool(getattr(cpu_agent, "armed_relative_nav", False)):
         expected_params_ref += ARMED_REL_NAV_DIM * 32
+    if bool(getattr(cpu_agent, "nav_split_tile_flags", False)):
+        expected_params_ref += NAV_SPLIT_TILE_FLAGS_DIM * 32
     if bool(getattr(cpu_agent, "use_structured_rays", False)):
         r_cnt = int(cpu_agent.num_rays)
         rf_dim = int(cpu_agent.ray_feat_dim)
@@ -12920,6 +12923,7 @@ def nano_audit(
             "use_armed_site_canon": bool(getattr(cpu_agent, "use_armed_site_canon", False)),
             "use_armed_site_mask": bool(getattr(cpu_agent, "use_armed_site_mask", False)),
             "use_grid_prop": bool(getattr(cpu_agent, "use_grid_prop", False)),
+            "nav_split_tile_flags": bool(getattr(cpu_agent, "nav_split_tile_flags", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),

@@ -2366,6 +2366,12 @@ class MultiGameWorldModel(nn.Module):
                 "TactiSwarmAgent(use_grid_prop=True) because generic GamePolicyHead "
                 "cannot carry grid_prop weights without silent weight drop"
             )
+        if bool(getattr(agent, "nav_split_tile_flags", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(nav_split_tile_flags=True) because generic GamePolicyHead "
+                "cannot carry nav_door_proj weights without silent weight drop"
+            )
         if bool(getattr(agent, "use_macro_manager", False)) or bool(getattr(agent, "use_macro_radio", False)):
             extra_actor_dim = (16 if bool(getattr(agent, "use_macro_manager", False)) else 0) + (
                 16 if bool(getattr(agent, "use_macro_radio", False)) else 0

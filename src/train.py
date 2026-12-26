@@ -7369,6 +7369,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Nav loop T31 (#1011): add honest-view D4 x Z_2(A<->B)-equivariant 16x16 2D min-plus Bellman planner over revisit_mem (+ optional slam_obs) seeded at K6-known armed site (+7,162 params @ d_model=128, bias-free Single-Zero Boundary, zero nav_obs oracle)",
     )
     p.add_argument(
+        "--nav-split-tile-flags",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop T36 (#1052): add zero-ABI zero-init Linear(16, 32) residual over decoded [is_door(8), is_low_cover(8)] from nav_obs[8:16] pre-SiLU inside nav_encoder (+512 params, step-0 bit-identical under --allow-arch-upgrade)",
+    )
+    p.add_argument(
         "--dir-move-lr-mult",
         type=float,
         default=8.0,
@@ -8746,6 +8752,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_armed_site_canon_arg = bool(getattr(args, "use_armed_site_canon", False))
         use_armed_site_mask_arg = bool(getattr(args, "use_armed_site_mask", False))
         use_grid_prop_arg = bool(getattr(args, "use_grid_prop", False))
+        nav_split_tile_flags_arg = bool(getattr(args, "nav_split_tile_flags", False))
         use_structured_rays_arg = bool(getattr(args, "use_structured_rays", False))
         use_nav_obs_arg = bool(
             getattr(args, "use_nav_obs", False)
@@ -9052,6 +9059,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_grid_prop": bool(
                         getattr(agent, "use_grid_prop", False) or use_grid_prop_arg
                     ),
+                    "nav_split_tile_flags": bool(
+                        getattr(agent, "nav_split_tile_flags", False) or nav_split_tile_flags_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9203,6 +9213,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_grid_prop_arg and not bool(getattr(agent, "use_grid_prop", False)):
                     raise ValueError(
                         "--resume with --use-grid-prop requires a checkpoint trained with use_grid_prop=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if nav_split_tile_flags_arg and not bool(getattr(agent, "nav_split_tile_flags", False)):
+                    raise ValueError(
+                        "--resume with --nav-split-tile-flags requires a checkpoint trained with nav_split_tile_flags=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
@@ -9433,6 +9448,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_grid_prop": bool(
                         getattr(agent, "use_grid_prop", False) or use_grid_prop_arg
                     ),
+                    "nav_split_tile_flags": bool(
+                        getattr(agent, "nav_split_tile_flags", False) or nav_split_tile_flags_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9585,6 +9603,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-grid-prop requires a checkpoint trained with use_grid_prop=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if nav_split_tile_flags_arg and not bool(getattr(agent, "nav_split_tile_flags", False)):
+                    raise ValueError(
+                        "--init-from with --nav-split-tile-flags requires a checkpoint trained with nav_split_tile_flags=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
                     raise ValueError(
                         "--init-from with --use-callout-head requires a checkpoint trained with use_callout_head=True "
@@ -9692,6 +9715,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_armed_site_canon=use_armed_site_canon_arg,
                 use_armed_site_mask=use_armed_site_mask_arg,
                 use_grid_prop=use_grid_prop_arg,
+                nav_split_tile_flags=nav_split_tile_flags_arg,
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
                 use_spatial_mem=use_spatial_mem_arg,
@@ -9765,6 +9789,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_armed_site_canon_active = bool(getattr(agent, "use_armed_site_canon", False))
         use_armed_site_mask_active = bool(getattr(agent, "use_armed_site_mask", False))
         use_grid_prop_active = bool(getattr(agent, "use_grid_prop", False))
+        nav_split_tile_flags_active = bool(getattr(agent, "nav_split_tile_flags", False))
         use_gp_clr_active = bool(use_grid_prop_active and bool(getattr(agent, "use_slam_obs", False)))
         jepa_mask_armed_flips_arg = bool(getattr(args, "jepa_mask_armed_flips", False))
         if jepa_mask_armed_flips_arg:
@@ -10354,6 +10379,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_armed_site_mask_resolved"] = bool(use_armed_site_mask_active)
         save_config["use_grid_prop"] = bool(use_grid_prop_active)
         save_config["use_grid_prop_resolved"] = bool(use_grid_prop_active)
+        save_config["nav_split_tile_flags"] = bool(nav_split_tile_flags_active)
+        save_config["nav_split_tile_flags_resolved"] = bool(nav_split_tile_flags_active)
         save_config["use_unit_bearing_enc"] = bool(use_unit_bearing_enc_active)
         save_config["use_unit_bearing_enc_resolved"] = bool(use_unit_bearing_enc_active)
         save_config["armed_relative_nav"] = bool(armed_relative_nav_active)
