@@ -10274,14 +10274,17 @@ def _run_spatial_rollout(
     both_sides: bool = False,
     ablate_nav_bfs: bool = False,
     belief_head: Any = None,
+    spatial_probes: bool = True,
 ) -> dict[str, Any]:
     """Run one batched spatial diagnostic rollout (zero get_render_snapshot calls)."""
     _assert_no_human_cont_aim(rule_flags_or)
+    if int(ghost_stride) < 1:
+        raise ValueError(f"ghost_stride must be >= 1, got {ghost_stride}")
     n_ep = max(1, int(n_episodes))
     pool = _resolve_eval_map_pool(map_pool=map_pool, map_id=map_id)
     n_total = n_ep if both_sides else (2 * n_ep)
     n_team_rounds = 2 * n_ep
-    g_stride = max(1, int(ghost_stride))
+    g_stride = int(ghost_stride)
 
     specs: list[Any] = []
     seed_arr = np.empty(n_total, dtype=np.uint64)
@@ -10338,7 +10341,8 @@ def _run_spatial_rollout(
     use_smem = bool(getattr(learner_or_name, "use_spatial_mem", False))
     use_rmem = bool(getattr(learner_or_name, "use_revisit_mem", False))
     track_ghosts = bool(
-        (not both_sides)
+        spatial_probes
+        and (not both_sides)
         and is_neural
         and bool(learner_or_name.use_jepa)
         and (learner_or_name.jepa is not None)
@@ -10351,11 +10355,12 @@ def _run_spatial_rollout(
     )
     occ_is_only = bool(getattr(occ_head, "occ_only", False))
     track_occ = bool(
-        (not both_sides)
+        spatial_probes
+        and (not both_sides)
         and is_neural
         and (occ_head is not None)
     )
-    track_ht_probe = bool((not both_sides) and is_neural)
+    track_ht_probe = bool(spatial_probes and (not both_sides) and is_neural)
     probe_stride = max(4, 2 * g_stride)
 
     vr_b = _spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE)
@@ -12152,6 +12157,7 @@ def eval_spatial(
     include_bot_reference: bool = False,
     ablate_nav_bfs: bool = False,
     belief_head: Any = None,
+    spatial_probes: bool = True,
 ) -> dict[str, Any]:
     """Phase R0 opt-in spatial locomotion & occluded belief-ghost diagnostic (``--sections spatial``)."""
     _assert_no_human_cont_aim(rule_flags_or)
@@ -12174,6 +12180,7 @@ def eval_spatial(
         both_sides=False,
         ablate_nav_bfs=ablate_nav_bfs,
         belief_head=belief_head,
+        spatial_probes=spatial_probes,
     )
     if include_bot_reference:
         res["bot_reference"] = _run_spatial_rollout(
@@ -12193,6 +12200,7 @@ def eval_spatial(
             max_ticks=max_ticks,
             ghost_stride=ghost_stride,
             both_sides=True,
+            spatial_probes=spatial_probes,
         )
     return res
 
@@ -14226,8 +14234,12 @@ def evaluate_checkpoint(
     auto_posture: bool = False,
     camping_episodes: int | None = None,
     comms_episodes: int | None = None,
+    spatial_ghost_stride: int = 2,
+    spatial_probes: bool = True,
 ) -> dict[str, Any]:
     _assert_no_human_cont_aim(rule_flags_or)
+    if int(spatial_ghost_stride) < 1:
+        raise ValueError(f"spatial_ghost_stride must be >= 1, got {spatial_ghost_stride}")
     dev = torch.device("cuda" if (device == "auto" and torch.cuda.is_available()) else ("cpu" if device == "auto" else device))
     # Single torch.load for the whole evaluation: agent, optional critic, step and meta
     # all come from one load_checkpoint call (issue #61).
@@ -14758,6 +14770,8 @@ def evaluate_checkpoint(
             compile_agent=compile_agent,
             max_ticks=int(max_ticks),
             include_bot_reference=bool(spatial_bot_ref),
+            ghost_stride=int(spatial_ghost_stride),
+            spatial_probes=bool(spatial_probes),
             ablate_nav_bfs=bool(ablate_nav_bfs),
             belief_head=ckpt_loaded.get("belief_head"),
         )
@@ -15311,6 +15325,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--spatial-episodes", type=int, default=None, help="Episodes per seat for --sections spatial (default: min(32, --episodes))")
     ap.add_argument("--spatial-bot-ref", action="store_true", help="Include tactical-vs-tactical bot_reference in --sections spatial")
     ap.add_argument(
+        "--spatial-ghost-stride",
+        type=int,
+        default=2,
+        help="Tick stride for belief_ghosts and occupancy_belief probes in --sections spatial (h_t_probe uses max(4, 2*stride); default: 2)",
+    )
+    ap.add_argument(
+        "--no-spatial-probes",
+        action="store_true",
+        default=False,
+        help="Skip belief_ghosts, occupancy_belief, and h_t_probe inside --sections spatial for faster nav-only sweeps (leaves snag, cover_guards, backpedal, doors, and per_map unchanged)",
+    )
+    ap.add_argument(
         "--ablate-nav-bfs",
         action="store_true",
         help="Diagnostic: mask oracle geodesic BFS channels (nav_obs[16,21]=1.0 TS_BFS_UNREACHABLE, [17:21,22:26]=0.0) for the neural learner (supports sections: bots, spatial, realism, aim)",
@@ -15516,6 +15542,8 @@ def _ensure_train_mirror_context() -> None:
 def main(*, _enforce_mirror: bool = False) -> None:
     ap = build_arg_parser()
     args = resolve_eval_preset_args(ap.parse_args())
+    if int(args.spatial_ghost_stride) < 1:
+        ap.error("--spatial-ghost-stride must be >= 1")
     if _enforce_mirror:
         _ensure_train_mirror_context()
 
@@ -15587,6 +15615,8 @@ def main(*, _enforce_mirror: bool = False) -> None:
                 memory_wipe_tick=args.memory_wipe_tick,
                 spatial_episodes=args.spatial_episodes,
                 spatial_bot_ref=bool(args.spatial_bot_ref),
+                spatial_ghost_stride=int(args.spatial_ghost_stride),
+                spatial_probes=not bool(args.no_spatial_probes),
                 ablate_nav_bfs=bool(args.ablate_nav_bfs),
                 map_pool=args.map_pool,
                 map_id=args.map_id,
