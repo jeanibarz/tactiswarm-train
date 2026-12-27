@@ -14,7 +14,8 @@ before MAPPO self-play fine-tuning:
     chunk to pre-extract compact Belief Ghost targets and is never stored in the dataset
     or passed to ``agent``.
   - Fast eager bf16 training with zero ``torch.compile`` overhead and zero host syncs
-    inside the minibatch optimization loop.
+    inside the minibatch optimization loop (except ``torch.unique`` when ``use_static_map_obs``
+    is active, which deduplicates blueprint encodes per minibatch).
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from sim.contract import (
     DEFAULT_VISION_RANGE,
     GLOBAL_STATE_DIM,
     MAP_POOLS,
+    MATCH_BRIEF_DIM,
     MAX_TOKENS,
     NAV_OBS_DIM,
     NUM_AIM_DELTAS,
@@ -59,6 +61,7 @@ from sim.contract import (
     NUM_STANCE_ACTS,
     NUM_STANCE_ACTS_CQB,
     NUM_STANCE_ACTS_DYN,
+    OBS_POS_SCALE,
     RAY_FEAT_DIM,
     RULE_AMMO_CQB,
     RULE_DYNAMIC_MOVEMENT,
@@ -82,10 +85,15 @@ from sim.env import TactiSwarmVecEnv
 from src.bots import ScriptedSquadBot, make_bot, world_to_ego_move_dir
 from src.model import (
     ACTION_OH_DIM,
+    STATIC_BP_CHANNELS,
+    STATIC_BP_GRID,
+    VALID_STATIC_MAP_POOL_MODES,
     AgentState,
+    StaticBlueprintCache,
     TactiSwarmAgent,
     apply_callout_mask,
     apply_stance_mask,
+    build_team_dynamic_overlay_grid,
     compute_call_listener_loss,
     compute_move_mask,
     compute_stance_mask,
@@ -864,12 +872,36 @@ def run_bc_warmstart(
             f"teacher_fine_aim=True requires agent.num_aim_deltas >= {NUM_AIM_DELTAS_FINE}, got {agent_num_aim}"
         )
     resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    env_dyn_eff = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))
+    env_realism_eff = bool(resolved_rule_flags & int(RULE_TACTICAL_REALISM))
+    use_smap = bool(
+        getattr(agent, "use_static_map_obs", False)
+        and getattr(agent, "static_map_encoder", None) is not None
+    )
+    use_mb = bool(
+        getattr(agent, "use_match_brief", False)
+        and getattr(agent, "match_brief_mlp", None) is not None
+    )
+    use_dmp = bool(
+        getattr(agent, "use_dynamic_map_planner", False)
+        and getattr(agent, "dynamic_map_planner", None) is not None
+    )
+    if use_dmp and not use_smap:
+        raise ValueError("use_dynamic_map_planner=True requires use_static_map_obs=True")
+    use_acm = bool(
+        getattr(agent, "use_aim_comp_move", False)
+        and getattr(agent, "aim_comp_move_proj", None) is not None
+        and ego_move_active
+        and use_nav
+    )
     clone_callouts = bool(
         getattr(agent, "use_callout_head", False)
         and getattr(agent, "callout_head", None) is not None
         and (resolved_rule_flags & int(RULE_TEAM_COMMS)) != 0
     )
     agent_num_callout = int(getattr(agent, "num_callout_acts", NUM_CALLOUT_ACTS))
+    prev_env_dyn = getattr(agent, "env_dynamic_movement", None)
+    prev_env_realism = getattr(agent, "env_realism_rules", None)
     env = TactiSwarmVecEnv(
         n_envs=n_envs,
         preset_id=preset_id,
@@ -881,6 +913,8 @@ def run_bc_warmstart(
     )
 
     try:
+        agent.env_dynamic_movement = env_dyn_eff
+        agent.env_realism_rules = env_realism_eff
         team_size = env.team_size
         n_active = 2 * team_size
         half_envs = max(1, n_envs // 2)
@@ -900,7 +934,11 @@ def run_bc_warmstart(
         for n_ch_r, n_ep_r in zip(chunks_per_round, epochs_list):
             cum_chunks_plan += n_ch_r
             n_traj_r = cum_chunks_plan * n_streams
-            mb_r = min(max(1, mb_streams_eff), n_traj_r)
+            if use_dmp:
+                mb_q_r = max(1, min(max(1, mb_streams_eff) // team_size, n_traj_r // team_size))
+                mb_r = mb_q_r * team_size
+            else:
+                mb_r = min(max(1, mb_streams_eff), n_traj_r)
             total_planned_grad_steps += max(0, n_ep_r) * math.ceil(n_traj_r / mb_r)
 
         # Dedicated fixed contiguous bot slices (never shared across teams or resized).
@@ -962,11 +1000,12 @@ def run_bc_warmstart(
         # to eliminate ~30k CPU index_select + pageable H2D transfers (~3-4x faster BC training).
         ds_dev = torch.device("cpu")
         if dev.type == "cuda":
-            bytes_per_step = 1600 if amp_enabled else 2800
+            bytes_per_step = (1600 if amp_enabled else 2800) + (48 if use_mb else 0) + (4 if use_smap else 0)
             est_bytes = int(max_trajs) * int(chunk_len) * bytes_per_step
+            headroom_bytes = 3_300_000_000 if use_dmp else 1_800_000_000
             try:
                 free_vram, _ = torch.cuda.mem_get_info(dev)
-                if free_vram > max(est_bytes + 1_800_000_000, 2_500_000_000):
+                if free_vram > max(est_bytes + headroom_bytes, 2_500_000_000):
                     ds_dev = dev
             except Exception:
                 ds_dev = torch.device("cpu")
@@ -976,6 +1015,30 @@ def run_bc_warmstart(
         ds_nav = (
             torch.empty((max_trajs, chunk_len, NAV_OBS_DIM), dtype=ds_obs_dtype, device=ds_dev)
             if use_nav
+            else None
+        )
+        ds_st_idx = (
+            torch.empty((max_trajs, chunk_len), dtype=torch.int32, device=ds_dev)
+            if use_smap
+            else None
+        )
+        ds_mb = (
+            torch.empty((max_trajs, chunk_len, MATCH_BRIEF_DIM), dtype=torch.float32, device=ds_dev)
+            if use_mb
+            else None
+        )
+        st_pool_list: list[np.ndarray] = []
+        ed_pool_list: list[float] = []
+        last_st_gen = np.full((n_envs,), -1, dtype=np.int64)
+        last_st_slot = np.full((n_envs,), -1, dtype=np.int32)
+        ds_st_pool: torch.Tensor | None = None
+        ds_ed_pool: torch.Tensor | None = None
+        ds_st_pool_len = 0
+        dagger_bp_cache = StaticBlueprintCache() if use_smap else None
+        all_env_ids_np = np.arange(n_envs, dtype=np.int64) if (use_smap or use_mb) else None
+        all_teams_np = (
+            np.where(all_env_ids_np < half_envs, 0, 1).astype(np.int64)
+            if all_env_ids_np is not None
             else None
         )
         ds_tok = torch.empty((max_trajs, chunk_len, MAX_TOKENS, TOKEN_DIM), dtype=ds_obs_dtype, device=ds_dev)
@@ -1026,6 +1089,8 @@ def run_bc_warmstart(
         ch_tmask = np.empty((chunk_len, n_streams, MAX_TOKENS), dtype=np.uint8)
         ch_rc = np.empty((chunk_len, n_streams, RULE_CARD_DIM), dtype=np.float32)
         ch_nav = np.empty((chunk_len, n_streams, NAV_OBS_DIM), dtype=np.float32) if use_nav else None
+        ch_st_idx = np.empty((chunk_len, n_streams), dtype=np.int32) if use_smap else None
+        ch_mb = np.empty((chunk_len, n_streams, MATCH_BRIEF_DIM), dtype=np.float32) if use_mb else None
         ch_acts = np.empty((chunk_len, n_streams, 6), dtype=np.uint8)
         ch_callout_tgt = np.zeros((chunk_len, n_streams), dtype=np.uint8) if clone_callouts else None
         ch_callout_mask = (
@@ -1121,6 +1186,40 @@ def run_bc_warmstart(
                         n_r_streams, NAV_OBS_DIM
                     )
             ch_rc[t_idx] = np.repeat(obs_in.rule_card, team_size, axis=0)
+            if use_smap and ch_st_idx is not None:
+                st_all = (
+                    env.ensure_static_nav_cache()[0]
+                    if hasattr(env, "ensure_static_nav_cache")
+                    else env.get_static_tiles()
+                )
+                gens = getattr(env, "_static_tiles_gen", None)
+                ed_all = getattr(env, "_env_dims", None)
+                if gens is not None:
+                    gens_np = np.asarray(gens, dtype=np.int64)
+                    dirty = np.flatnonzero((last_st_slot < 0) | (gens_np != last_st_gen))
+                else:
+                    fallback_g = int(getattr(env, "static_tiles_version", 0))
+                    dirty = np.flatnonzero((last_st_slot < 0) | (last_st_gen != fallback_g))
+                for e_i in dirty.tolist():
+                    slot = len(st_pool_list)
+                    st_pool_list.append(np.ascontiguousarray(st_all[e_i], dtype=np.uint8).copy())
+                    ed_pool_list.append(float(ed_all[e_i]) if ed_all is not None else float(OBS_POS_SCALE))
+                    last_st_gen[e_i] = (
+                        int(gens_np[e_i]) if gens is not None else int(getattr(env, "static_tiles_version", 0))
+                    )
+                    last_st_slot[e_i] = np.int32(slot)
+                ch_st_idx[t_idx, :n_b_streams] = np.repeat(last_st_slot[:half_envs], team_size)
+                if n_red_envs > 0:
+                    ch_st_idx[t_idx, n_b_streams:] = np.repeat(last_st_slot[half_envs:], team_size)
+            if use_mb and ch_mb is not None:
+                mb_all = env.get_match_brief_base()
+                ch_mb[t_idx, :n_b_streams] = np.repeat(
+                    np.ascontiguousarray(mb_all[:half_envs, 0], dtype=np.float32), team_size, axis=0
+                )
+                if n_red_envs > 0:
+                    ch_mb[t_idx, n_b_streams:] = np.repeat(
+                        np.ascontiguousarray(mb_all[half_envs:, 1], dtype=np.float32), team_size, axis=0
+                    )
 
         # Reset once at start and stagger env phases mildly across rounds by keeping live
         # episodes running seamlessly into DAgger rounds (avoiding tick-0 horizon starvation).
@@ -1262,6 +1361,9 @@ def run_bc_warmstart(
             )
             if is_dagger:
                 agent.eval()
+                if dagger_bp_cache is not None:
+                    # Weights updated in the previous round's Phase B; re-encode fresh blueprints.
+                    dagger_bp_cache.clear()
 
             for _ in range(n_chunks_r):
                 gs_env_tmp = (
@@ -1384,6 +1486,33 @@ def run_bc_warmstart(
                                 if ch_nav is not None
                                 else None
                             )
+                            act_km_kw: dict[str, Any] = {}
+                            if use_smap and dagger_bp_cache is not None and all_env_ids_np is not None and all_teams_np is not None:
+                                bp_ev = dagger_bp_cache.get_batch(
+                                    agent, env, all_env_ids_np, all_teams_np, device=dev
+                                )
+                                act_km_kw["static_blueprint"] = (
+                                    bp_ev.unsqueeze(1)
+                                    .expand(n_envs, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                    .reshape(n_streams, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                    .contiguous()
+                                )
+                                ed_all_d = getattr(env, "_env_dims", None)
+                                if ed_all_d is not None:
+                                    if isinstance(ed_all_d, torch.Tensor):
+                                        act_km_kw["env_dims"] = (
+                                            ed_all_d.detach()
+                                            .to(device=dev, dtype=torch.float32)
+                                            .repeat_interleave(team_size)
+                                        )
+                                    else:
+                                        act_km_kw["env_dims"] = torch.from_numpy(
+                                            np.repeat(np.asarray(ed_all_d, dtype=np.float32), team_size)
+                                        ).to(dev, non_blocking=True)
+                            if use_mb and ch_mb is not None:
+                                act_km_kw["match_brief_base"] = torch.from_numpy(ch_mb[t]).to(
+                                    dev, non_blocking=True
+                                )
                             with amp_ctx:
                                 out = agent.act(
                                     so_t,
@@ -1401,6 +1530,7 @@ def run_bc_warmstart(
                                         if (clone_callouts and ch_callout_mask is not None)
                                         else None
                                     ),
+                                    **act_km_kw,
                                 )
                             ns = out["state"]
                             student_state = AgentState(
@@ -1569,6 +1699,14 @@ def run_bc_warmstart(
                     ds_ray[tr0:tr1].copy_(ro_ch_t.to(dtype=ds_obs_dtype).transpose(0, 1).to(ds_dev), non_blocking=True)
                     if ds_nav is not None and nav_ch_t is not None:
                         ds_nav[tr0:tr1].copy_(nav_ch_t.to(dtype=ds_obs_dtype).transpose(0, 1).to(ds_dev), non_blocking=True)
+                    if ds_st_idx is not None and ch_st_idx is not None:
+                        ds_st_idx[tr0:tr1].copy_(
+                            torch.from_numpy(ch_st_idx).transpose(0, 1).to(ds_dev), non_blocking=True
+                        )
+                    if ds_mb is not None and ch_mb is not None:
+                        ds_mb[tr0:tr1].copy_(
+                            torch.from_numpy(ch_mb).transpose(0, 1).to(ds_dev), non_blocking=True
+                        )
                     ds_tok[tr0:tr1].copy_(tk_ch_t.to(dtype=ds_obs_dtype).transpose(0, 1).to(ds_dev), non_blocking=True)
                     ds_tmask[tr0:tr1].copy_(tm_ch_t.transpose(0, 1).to(ds_dev), non_blocking=True)
                     ds_rc[tr0:tr1].copy_(rc_ch_t.transpose(0, 1).to(ds_dev), non_blocking=True)
@@ -1594,7 +1732,12 @@ def run_bc_warmstart(
                     ds_fresh[tr0:tr1].copy_(torch.from_numpy(chunk_fresh_np).to(ds_dev), non_blocking=True)
 
                     if ds_sm is not None:
-                        sm_ch_t = compute_stance_mask(so_ch_t, rc_ch_t, num_stance_acts=agent_num_stance)
+                        sm_ch_t = compute_stance_mask(
+                            so_ch_t,
+                            rc_ch_t,
+                            num_stance_acts=agent_num_stance,
+                            dynamic_movement=env_dyn_eff,
+                        )
                         ds_sm[tr0:tr1].copy_(sm_ch_t.transpose(0, 1).to(ds_dev), non_blocking=True)
                     if ds_mm is not None and nav_ch_t is not None:
                         mm_ch_t = compute_move_mask(nav_ch_t, rc_ch_t)
@@ -1631,17 +1774,35 @@ def run_bc_warmstart(
             r_collect_sec = time.perf_counter() - t_col_start
             total_collect_sec += r_collect_sec
 
+            if use_smap and len(st_pool_list) > ds_st_pool_len:
+                ds_st_pool = torch.from_numpy(np.stack(st_pool_list, axis=0)).to(ds_dev)
+                ds_ed_pool = torch.tensor(ed_pool_list, dtype=torch.float32, device=dev)
+                ds_st_pool_len = len(st_pool_list)
+
             # --- Phase B: Train over aggregated dataset D_0 U ... U D_r ---
             t_trn_start = time.perf_counter()
             agent.train()
             n_traj = filled_chunks * n_streams
-            mb_size = min(max(1, mb_streams_eff), n_traj)
+            if use_dmp:
+                n_squad_trajs = n_traj // team_size
+                mb_q_size = max(1, min(max(1, mb_streams_eff) // team_size, n_squad_trajs))
+                mb_size = mb_q_size * team_size
+                team_offsets_t = torch.arange(team_size, dtype=torch.int64, device=ds_dev)
+            else:
+                n_squad_trajs = 0
+                mb_q_size = 0
+                mb_size = min(max(1, mb_streams_eff), n_traj)
+                team_offsets_t = None
             round_grad_steps = 0
             round_ep_metrics = dict(final_metrics)
 
             for _ep in range(max(0, n_epochs_r)):
                 is_last_ep = _ep == (n_epochs_r - 1)
-                perm = torch.from_numpy(rng.permutation(n_traj).astype(np.int64)).to(ds_dev)
+                if use_dmp and team_offsets_t is not None:
+                    sq_perm = torch.from_numpy(rng.permutation(n_squad_trajs).astype(np.int64)).to(ds_dev)
+                    perm = (sq_perm.unsqueeze(1) * team_size + team_offsets_t.unsqueeze(0)).reshape(-1)
+                else:
+                    perm = torch.from_numpy(rng.permutation(n_traj).astype(np.int64)).to(ds_dev)
                 # Device-resident epoch accumulators on final epoch only (zero host syncs inside loop).
                 ep_acc = torch.zeros((24,), dtype=torch.float32, device=dev) if is_last_ep else None
                 n_mb = 0
@@ -1705,6 +1866,16 @@ def run_bc_warmstart(
                         else None
                     )
                     mb_fresh = ds_fresh.index_select(0, mb_idx).to(dev, non_blocking=True)
+                    mb_st_idx_seq = (
+                        ds_st_idx.index_select(0, mb_idx).to(dev, non_blocking=True).transpose(0, 1)
+                        if (use_smap and ds_st_idx is not None)
+                        else None
+                    )
+                    mb_br_seq = (
+                        ds_mb.index_select(0, mb_idx).to(dev, non_blocking=True).transpose(0, 1)
+                        if (use_mb and ds_mb is not None)
+                        else None
+                    )
 
                     if use_jepa_eff and ds_ghost_tgt is not None and ds_ghost_val is not None:
                         mb_gt = (
@@ -1787,6 +1958,60 @@ def run_bc_warmstart(
                             actor_kw["z_macro"] = z_macro
                         if mb_nav_bt is not None:
                             actor_kw["nav_obs"] = mb_nav_bt.transpose(0, 1)
+                        if use_smap and mb_st_idx_seq is not None and ds_st_pool is not None:
+                            # Encode each unique (snapshot, is_defend) once with exact autograd via index_select.
+                            mb_def_bit = (
+                                ((mb_idx.to(dev) % n_streams) >= n_b_streams)
+                                .to(dtype=torch.long)
+                                .unsqueeze(0)
+                                .expand(chunk_len, mb_b)
+                            )
+                            st_keys = mb_st_idx_seq.long() * 2 + mb_def_bit
+                            u_keys, u_inv = torch.unique(st_keys.reshape(-1), return_inverse=True)
+                            u_st_idx = torch.div(u_keys, 2, rounding_mode="floor")
+                            u_def = (u_keys & 1).to(dtype=torch.float32)
+                            u_st = ds_st_pool.index_select(0, u_st_idx.to(ds_dev)).to(dev, non_blocking=True)
+                            u_ed = ds_ed_pool.index_select(0, u_st_idx) if ds_ed_pool is not None else None
+                            u_bp = agent.encode_static_blueprint(u_st, u_def, env_dims=u_ed)
+                            mb_bp_s = u_bp.index_select(0, u_inv).reshape(
+                                chunk_len, mb_b, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID
+                            )
+                            mb_ed_s = (
+                                ds_ed_pool.index_select(0, mb_st_idx_seq.long().reshape(-1)).reshape(chunk_len, mb_b)
+                                if ds_ed_pool is not None
+                                else None
+                            )
+                            actor_kw["static_blueprint"] = mb_bp_s
+                            if mb_ed_s is not None:
+                                actor_kw["env_dims"] = mb_ed_s
+                            if use_dmp and agent.dynamic_map_planner is not None:
+                                mb_q = mb_b // team_size
+                                mb_bp_sq = mb_bp_s.reshape(
+                                    chunk_len, mb_q, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID
+                                )[:, :, 0]
+                                mb_ed_sq = mb_ed_s.reshape(chunk_len, mb_q, team_size)[:, :, 0] if mb_ed_s is not None else None
+                                mb_dyn_sq = build_team_dynamic_overlay_grid(
+                                    mb_self_bt.transpose(0, 1).reshape(chunk_len, mb_q, team_size, SELF_OBS_DIM),
+                                    mb_tok_bt.transpose(0, 1).reshape(chunk_len, mb_q, team_size, MAX_TOKENS, TOKEN_DIM),
+                                    mb_tmask_bt.transpose(0, 1).reshape(chunk_len, mb_q, team_size, MAX_TOKENS),
+                                    rule_card=mb_rc_bt.transpose(0, 1).reshape(chunk_len, mb_q, team_size, RULE_CARD_DIM),
+                                    env_dims=mb_ed_sq,
+                                    grid_size=agent.dynamic_map_planner.bp_grid,
+                                    pool_mode=agent.static_map_pool_mode,
+                                )
+                                mb_plan_sq = agent.dynamic_map_planner.plan_team(
+                                    mb_bp_sq, mb_dyn_sq, env_dims=mb_ed_sq
+                                )
+                                actor_kw["dynamic_map_plan"] = (
+                                    mb_plan_sq.unsqueeze(2)
+                                    .expand(chunk_len, mb_q, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                    .reshape(chunk_len, mb_b, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                )
+                        if use_mb and mb_br_seq is not None:
+                            actor_kw["match_brief_base"] = mb_br_seq
+                        if use_acm:
+                            # Joint MLE factorizes p(a*, m* | s) = p(a* | s) * p(m* | s, a*).
+                            actor_kw["aim_action"] = mb_tgt_a
                         c_logits: torch.Tensor | None = None
                         if clone_callouts and mb_cm is not None:
                             actor_kw["callout_mask"] = mb_cm
@@ -2034,6 +2259,8 @@ def run_bc_warmstart(
             )
     finally:
         env.close()
+        agent.env_dynamic_movement = prev_env_dyn
+        agent.env_realism_rules = prev_env_realism
         agent.train(was_training)
 
     bc_wall_sec = time.perf_counter() - t_wall_start
@@ -2134,6 +2361,37 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="RFC #120 N2 (A1): add zero-initialized ego-aligned per-direction DirectionalMoveHead residual (implies --use-nav-obs; requires --ego-move-frame).",
+    )
+    p.add_argument(
+        "--use-aim-comp-move",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Slice A2: Aim-Compensated Aim -> Move ordering rotating nav/BFS frame by post-clamp d_aim_rad (requires --use-dir-move-head --ego-move-frame).",
+    )
+    p.add_argument(
+        "--use-static-map-obs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="KM-1: enable team-canonical static blueprint encoder on TactiSwarmAgent.",
+    )
+    p.add_argument(
+        "--static-map-pool-mode",
+        type=str,
+        default="adaptive",
+        choices=sorted(VALID_STATIC_MAP_POOL_MODES),
+        help="KM-1/KM-2 blueprint pooling mode (default: adaptive).",
+    )
+    p.add_argument(
+        "--use-match-brief",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="KM-1: enable ego-relative 12-D match brief MLP on TactiSwarmAgent.",
+    )
+    p.add_argument(
+        "--use-dynamic-map-planner",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="KM-2: enable team-shared dynamic map planner over static blueprint (requires --use-static-map-obs).",
     )
     p.add_argument(
         "--use-structured-rays",
@@ -2272,6 +2530,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         ego_move_frame=bool(args.ego_move_frame),
         use_local_geo_skip=bool(args.use_local_geo_skip),
         use_dir_move_head=bool(args.use_dir_move_head),
+        use_aim_comp_move=bool(args.use_aim_comp_move),
+        use_static_map_obs=bool(args.use_static_map_obs),
+        static_map_pool_mode=str(args.static_map_pool_mode),
+        use_match_brief=bool(args.use_match_brief),
+        use_dynamic_map_planner=bool(args.use_dynamic_map_planner),
         use_structured_rays=bool(args.use_structured_rays),
         num_aim_deltas=NUM_AIM_DELTAS_FINE if bool(args.fine_aim) else NUM_AIM_DELTAS,
         num_stance_acts=num_stance_acts_arg,
@@ -2332,6 +2595,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         rule_flags_or &= ~int(RULE_TEAM_COMMS)
         rule_flags_clear |= int(RULE_TEAM_COMMS)
     resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    agent.env_dynamic_movement = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))
+    agent.env_realism_rules = bool(resolved_rule_flags & int(RULE_TACTICAL_REALISM))
     use_amp_eff = (not args.no_amp) and (dev.type == "cuda")
     cache_dir_raw = str(args.bc_cache_dir or "").strip()
 
@@ -2459,6 +2724,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             save_cfg["rule_flags_clear_resolved"] = int(rule_flags_clear)
         save_cfg["smoke_cqb_los"] = bool(smoke_cqb_los_arg)
         save_cfg["ammo_cqb"] = bool(ammo_cqb_arg)
+        save_cfg["dynamic_movement"] = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))
+        save_cfg["realism_rules"] = bool(resolved_rule_flags & int(RULE_TACTICAL_REALISM))
         save_cfg["num_stance_acts_resolved"] = int(num_stance_acts_arg)
         save_cfg["he_grenades"] = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
         save_cfg["team_comms"] = bool(resolved_rule_flags & int(RULE_TEAM_COMMS))
