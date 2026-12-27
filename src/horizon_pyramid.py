@@ -879,11 +879,15 @@ def build_horizon_pyramid_targets(
                     st_dev = st_dev.unsqueeze(0).expand(t_len, n_envs, -1, -1)
                 elif st_dev.shape[0] == t_len and n_envs == 1:
                     st_dev = st_dev.unsqueeze(1)
-            logical_dims = (
-                (map_size_norm.to(device=device, dtype=torch.float32) * 64.0).round().long()
-                if isinstance(map_size_norm, torch.Tensor)
-                else int(round(float(map_size_norm) * 64.0))
-            )
+            if isinstance(map_size_norm, torch.Tensor):
+                ms_d = map_size_norm.to(device=device, dtype=torch.float32)
+                if ms_d.ndim != 2:
+                    ms_d = ms_d.reshape(-1)
+                    if ms_d.shape == (1,):
+                        ms_d = ms_d.expand(n_envs)
+                logical_dims = (ms_d * 64.0).round().long()
+            else:
+                logical_dims = int(round(float(map_size_norm) * 64.0))
             walk_mask = build_episode_walkable_mask(
                 st_dev,
                 d_env,
@@ -1445,7 +1449,10 @@ def build_episode_walkable_mask(
         if ld.ndim == 0:
             seg_dims = int(ld.item())
         elif ld.ndim == 1:
-            seg_dims = ld[st_e]
+            if ld.numel() == 1:
+                seg_dims = int(ld[0].item())
+            else:
+                seg_dims = ld[st_e]
         elif ld.ndim == 2:
             seg_dims = ld[st_t, st_e]
         else:
@@ -2156,6 +2163,7 @@ class HorizonPyramidBottleneck(nn.Module):
             self.training
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
+            or torch.is_autocast_enabled("cpu")
             or isinstance(grad_scale, torch.Tensor)
             or float(grad_scale) != 1.0
             or self._has_submodule_hooks()

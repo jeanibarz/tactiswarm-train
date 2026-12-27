@@ -137,7 +137,12 @@ TS_HD static inline float ts_acoustic_attenuation(float occ, uint8_t sound_kind)
     return 1.0f / (1.0f + ts_acoustic_kind_k(sound_kind) * occ);
 }
 
-TS_HD static inline float ts_acoustic_occlusion_pass(
+/* Outlined DDA pass (issue #781): scalar-in / float-out with zero pointer
+ * out-params, collapsing 410+ inlined acoustic flush blocks across
+ * k_batch_observe, k_observe_single_env, k_batch_compute_audio_obs,
+ * ts_update_k6_site_knowledge, and ts_comms_step_voice_net.
+ * TS_NOINLINE is empty on C99 host builds, so CPU codegen is unchanged. */
+TS_HD TS_NOINLINE static float ts_acoustic_occlusion_pass(
     const uint8_t *tiles,
     float x0, float y0,
     float x1, float y1,
@@ -231,7 +236,8 @@ TS_HD static inline float ts_acoustic_occlusion_bail(
     if (dist <= TS_ACOUSTIC_MIN_DIST) return 0.0f;
     /* Canonical endpoint ordering guarantees bit-exact symmetry occ(A,B)==occ(B,A) in 1 pass. */
     if (x1 < x0 || (x1 == x0 && y1 < y0)) {
-        return ts_acoustic_occlusion_pass(tiles, x1, y1, x0, y0, dist, bail_occ);
+        float tx = x0; x0 = x1; x1 = tx;
+        float ty = y0; y0 = y1; y1 = ty;
     }
     return ts_acoustic_occlusion_pass(tiles, x0, y0, x1, y1, dist, bail_occ);
 }
@@ -789,25 +795,35 @@ TS_HD static inline float ts_cover_dmg_mult_realism(float f, uint8_t weapon) {
     return std_m;
 }
 
-/* Exact line-of-sight test between (x0, y0, z0) and (x1, y1, z1).
- * Walls, thin cover and doors block at any height; LOW_COVER blocks the segment when it runs
- * below the cover top (low_cover_occludes_z). Sets *smoke_blocked = 1 (and optionally
- * *blocking_smoke_idx) if solids are clear but an active smoke cloud breaks the sightline. */
-TS_HD static int has_los_tiles_z(
+typedef struct TSLosResult {
+    int visible;
+    int smoke_blocked;
+    int blocking_smoke_idx;
+} TSLosResult;
+
+/* Outlined LOS check (issue #781): returning by value avoids pointer out-param
+ * .local spills in callers while stopping cicc from cloning raycast_tiles,
+ * low_cover_occludes_z, and ts_ray_smoke_cutoff_list's 144 B .local array across
+ * every visibility/flash/HE/comms/step caller. TS_NOINLINE is empty on C99 host
+ * builds, so CPU codegen is unchanged. */
+TS_HD TS_NOINLINE static TSLosResult ts_has_los_tiles_z_impl(
     const TSEnv *env,
     const uint8_t *tiles,
     float x0, float y0, float z0,
-    float x1, float y1, float z1,
-    int *smoke_blocked,
-    int *blocking_smoke_idx
+    float x1, float y1, float z1
 ) {
-    if (smoke_blocked) *smoke_blocked = 0;
-    if (blocking_smoke_idx) *blocking_smoke_idx = -1;
+    TSLosResult res;
+    res.visible = 0;
+    res.smoke_blocked = 0;
+    res.blocking_smoke_idx = -1;
 
     float dx = x1 - x0;
     float dy = y1 - y0;
     float dist = sqrtf(dx * dx + dy * dy);
-    if (dist < 1e-4f) return 1;
+    if (dist < 1e-4f) {
+        res.visible = 1;
+        return res;
+    }
 
     float inv_d = 1.0f / dist;
     float ux = dx * inv_d;
@@ -816,21 +832,22 @@ TS_HD static int has_los_tiles_z(
     uint8_t ht = TS_TILE_EMPTY;
     float t_wall = raycast_tiles(tiles, x0, y0, ux, uy, dist, &ht, NULL, NULL);
     if (ht != TS_TILE_EMPTY && t_wall < dist - 1e-3f) {
-        return 0;
+        return res;
     }
     if (low_cover_occludes_z(tiles, x0, y0, z0, x1, y1, z1)) {
-        return 0;
+        return res;
     }
 
     if ((env->spec.rule_flags & TS_RULE_SMOKE_CQB_LOS) != 0u) {
         int sm_idx = -1;
         if (ts_ray_smoke_cutoff(
                 env, x0, y0, ux, uy, dist, TS_SMOKE_CQB_VIS_RANGE, 1, &sm_idx) >= 0.0f) {
-            if (smoke_blocked) *smoke_blocked = 1;
-            if (blocking_smoke_idx) *blocking_smoke_idx = sm_idx;
-            return 0;
+            res.smoke_blocked = 1;
+            res.blocking_smoke_idx = sm_idx;
+            return res;
         }
-        return 1;
+        res.visible = 1;
+        return res;
     }
 
     for (int s = 0; s < TS_MAX_SMOKES; ++s) {
@@ -843,13 +860,32 @@ TS_HD static int has_los_tiles_z(
         float ex = px - sm->x;
         float ey = py - sm->y;
         if (ex * ex + ey * ey <= sm->radius * sm->radius) {
-            if (smoke_blocked) *smoke_blocked = 1;
-            if (blocking_smoke_idx) *blocking_smoke_idx = s;
-            return 0;
+            res.smoke_blocked = 1;
+            res.blocking_smoke_idx = s;
+            return res;
         }
     }
 
-    return 1;
+    res.visible = 1;
+    return res;
+}
+
+/* Exact line-of-sight test between (x0, y0, z0) and (x1, y1, z1).
+ * Walls, thin cover and doors block at any height; LOW_COVER blocks the segment when it runs
+ * below the cover top (low_cover_occludes_z). Sets *smoke_blocked = 1 (and optionally
+ * *blocking_smoke_idx) if solids are clear but an active smoke cloud breaks the sightline. */
+TS_HD static inline int has_los_tiles_z(
+    const TSEnv *env,
+    const uint8_t *tiles,
+    float x0, float y0, float z0,
+    float x1, float y1, float z1,
+    int *smoke_blocked,
+    int *blocking_smoke_idx
+) {
+    TSLosResult res = ts_has_los_tiles_z_impl(env, tiles, x0, y0, z0, x1, y1, z1);
+    if (smoke_blocked) *smoke_blocked = res.smoke_blocked;
+    if (blocking_smoke_idx) *blocking_smoke_idx = res.blocking_smoke_idx;
+    return res.visible;
 }
 
 /* Height-free sightline: walls, thin cover, doors and smoke only (LOW_COVER stays transparent). */

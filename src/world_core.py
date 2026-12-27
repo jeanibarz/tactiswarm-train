@@ -367,6 +367,7 @@ class MinGRUCell(nn.Module):
             and not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and in_dtype == torch.float32
             and h_prev.dtype == torch.float32
             and x.device.type == "cpu"
@@ -570,6 +571,7 @@ class MaskedCrossAttentionBlock(nn.Module):
             not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and q.device.type == "cpu"
             and q.dtype == torch.float32
             and entities.dtype == torch.float32
@@ -833,6 +835,7 @@ class StructuredRayMLP(nn.Module):
             not d.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and ray_obs.device.type == "cpu"
             and ray_obs.dtype == torch.float32
         ):
@@ -2042,6 +2045,11 @@ class GameAdapter(nn.Module):
             num_heads=world_core.num_heads,
             attn_dim=world_core.attn_dim,
         )
+        self.pixel_stem: nn.Module | None = None
+        if spec.adapter_kind == "tactiswarm" and bool(spec.extra_config.get("use_pixel_stem", False)):
+            from src.modalities import NanoPatchPixelStem
+
+            self.pixel_stem = NanoPatchPixelStem(d_model=d_model)
         if spec.adapter_kind == "tactiswarm" and bool(spec.extra_config.get("use_audio_stem", False)):
             from src.modalities import AudioEnvelopeStem
 
@@ -2544,6 +2552,8 @@ class MultiGameWorldModel(nn.Module):
                 "use_move_mask": bool(getattr(agent, "use_move_mask", False)),
                 "use_macro_manager": bool(getattr(agent, "use_macro_manager", False)),
                 "use_visual_cross_attn": bool(agent.use_visual_cross_attn),
+                "use_pixel_stem": bool(getattr(agent, "use_pixel_stem", False)),
+                "visual_refresh_stride": int(getattr(agent, "visual_refresh_stride", 1)),
                 "use_audio_stem": bool(getattr(agent, "use_audio_stem", False)),
                 "audio_dim": int(getattr(agent, "audio_dim", 32)),
                 "audio_ears": int(getattr(agent, "audio_ears", 2)),
@@ -2584,6 +2594,8 @@ class MultiGameWorldModel(nn.Module):
         with torch.no_grad():
             # Copy TactiSwarm Tier-1 stems, entity_encoder, action_encoder.
             adapter.stems.load_state_dict(agent.stems.state_dict(), strict=True)
+            if adapter.pixel_stem is not None and getattr(agent, "pixel_stem", None) is not None:
+                adapter.pixel_stem.load_state_dict(agent.pixel_stem.state_dict(), strict=True)
             adapter.entity_encoder.load_state_dict(agent.entity_encoder.state_dict(), strict=True)
             adapter.action_encoder.load_state_dict(agent.action_encoder.state_dict(), strict=True)
             # Copy TactiSwarm Tier-3 actor trunk & factored heads.
@@ -2650,6 +2662,8 @@ class MultiGameWorldModel(nn.Module):
             if agent.world_core is not self.world_core:
                 agent.world_core.load_state_dict(self.world_core.state_dict(), strict=True)
             agent.stems.load_state_dict(adapter.stems.state_dict(), strict=True)
+            if adapter.pixel_stem is not None and getattr(agent, "pixel_stem", None) is not None:
+                agent.pixel_stem.load_state_dict(adapter.pixel_stem.state_dict(), strict=True)
             agent.entity_encoder.load_state_dict(adapter.entity_encoder.state_dict(), strict=True)
             agent.action_encoder.load_state_dict(adapter.action_encoder.state_dict(), strict=True)
             agent.actor_trunk.load_state_dict(adapter.policy_head.trunk.state_dict(), strict=True)
@@ -2750,6 +2764,8 @@ class MultiGameWorldModel(nn.Module):
             action_encoder_norm=bool(ec.get("action_encoder_norm", True)),
             clock_ratio=adapter.spec.clock_ratio,
             use_visual_cross_attn=bool(ec.get("use_visual_cross_attn", False)),
+            use_pixel_stem=bool(ec.get("use_pixel_stem", False)),
+            visual_refresh_stride=int(ec.get("visual_refresh_stride", 1)),
             use_audio_stem=bool(ec.get("use_audio_stem", False)),
             audio_dim=int(ec.get("audio_dim", 32)),
             audio_ears=int(ec.get("audio_ears", 2)),
@@ -3056,6 +3072,11 @@ class MultiGameWorldModel(nn.Module):
         }
 
 
+def _is_adapter_critic_key(key: str) -> bool:
+    parts = key.split(".")
+    return len(parts) > 2 and parts[0] == "adapters" and parts[2] == "critic"
+
+
 def save_multigame_checkpoint(
     path: str | Path,
     model: MultiGameWorldModel,
@@ -3070,7 +3091,7 @@ def save_multigame_checkpoint(
     cfg = model.config_dict()
     sd: dict[str, torch.Tensor] = {}
     for k, v in model.state_dict().items():
-        if not include_critics and ".critic." in k:
+        if not include_critics and _is_adapter_critic_key(k):
             continue
         sd[k] = v.detach().cpu()
     if not include_critics:
@@ -3117,7 +3138,7 @@ def load_multigame_checkpoint(
         model.register_game(sp, include_critic=want_critic)
     sd = dict(payload["state_dict"])
     if not load_critics:
-        sd = {k: v for k, v in sd.items() if ".critic." not in k}
+        sd = {k: v for k, v in sd.items() if not _is_adapter_critic_key(k)}
     model.load_state_dict(sd, strict=True)
     model.eval()
     return {

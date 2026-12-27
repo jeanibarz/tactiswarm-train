@@ -1074,6 +1074,8 @@ def encode_factored_action(
             _get_aim_bary_table(aim_delta.device, dtype),
         )
     s_l = stance_act.long()
+    # RFC #188: EVADE (7) folds onto SPRINT (1), matching _STANCE_OH_NP and act().
+    s_l = torch.where(s_l == NUM_STANCE_ACTS_DYN - 1, torch.ones_like(s_l), s_l)
     s_legacy = (s_l >= 0) & (s_l < NUM_STANCE_ACTS)
     oh_s = (
         F.one_hot(s_l.clamp(0, NUM_STANCE_ACTS - 1), NUM_STANCE_ACTS).to(dtype)
@@ -1671,8 +1673,13 @@ def build_team_dynamic_overlay_grid(
     env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     grid_size: int = STATIC_BP_GRID,
     pool_mode: str = "adaptive",
+    has_team_axis: bool = True,
 ) -> torch.Tensor:
     """Build strictly honest team-shared 5-ch dynamic overlay ``(*lead, 5, G, G)`` from team tokens.
+
+    Pass ``has_team_axis=True`` (default) for ``(*lead, A, K, D)`` inputs (including unbatched
+    single-team ``(A, K, D)`` -> ``(5, G, G)``) or ``has_team_axis=False`` for un-teamed
+    ``(*lead, K, D)`` inputs (e.g. ``(B, K, D)`` -> ``(B, 5, G, G)``).
 
     Channels (max-splatted across ``team_size * MAX_TOKENS`` valid tokens, zero ``self_pos`` in the
     shared conv, zero unobserved enemy leakage, zeroed under ``PROXIMITY_RADIO`` / ``COMMS_BLACKOUT``):
@@ -1685,15 +1692,27 @@ def build_team_dynamic_overlay_grid(
     if pool_mode not in VALID_STATIC_MAP_POOL_MODES:
         raise ValueError(f"pool_mode must be one of {VALID_STATIC_MAP_POOL_MODES}, got {pool_mode!r}")
     if tokens.ndim < 3:
-        raise ValueError(f"tokens must have shape (*lead, A, K, D) or (B, K, D), got {tuple(tokens.shape)}")
-    has_team_axis = self_obs.ndim >= 2 and tokens.ndim == self_obs.ndim + 1
+        raise ValueError(
+            f"tokens must have shape (*lead, A, K, D) (has_team_axis=True) or "
+            f"(*lead, K, D) with ndim>=3 (has_team_axis=False), got {tuple(tokens.shape)}"
+        )
     if has_team_axis:
+        if self_obs.ndim < 2 or tokens.ndim != self_obs.ndim + 1 or token_mask.ndim != self_obs.ndim:
+            raise ValueError(
+                f"with has_team_axis=True, expected self_obs=(*lead, A, D), tokens=(*lead, A, K, D), "
+                f"token_mask=(*lead, A, K); got {tuple(self_obs.shape)}, {tuple(tokens.shape)}, {tuple(token_mask.shape)}"
+            )
         lead = self_obs.shape[:-2]
         a_sz = int(self_obs.shape[-2])
         so_in = self_obs
         tk_in = tokens
         tm_in = token_mask
     else:
+        if self_obs.ndim < 1 or tokens.ndim != self_obs.ndim + 1 or token_mask.ndim != self_obs.ndim:
+            raise ValueError(
+                f"with has_team_axis=False, expected self_obs=(*lead, D), tokens=(*lead, K, D), "
+                f"token_mask=(*lead, K); got {tuple(self_obs.shape)}, {tuple(tokens.shape)}, {tuple(token_mask.shape)}"
+            )
         lead = self_obs.shape[:-1]
         a_sz = 1
         so_in = self_obs.unsqueeze(-2)
@@ -3463,6 +3482,7 @@ class DirectionalMoveHead(nn.Module):
             and feat.device.type == "cpu"
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and feat.ndim == 2
             and feat.dtype == torch.float32
         ):
@@ -3473,6 +3493,7 @@ class DirectionalMoveHead(nn.Module):
             feat.device.type == "cpu"
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and not _km_native._has_hooks(self, self.ctx_proj, self.ctx_to_hidden, self.dir_proj, self.out_proj)
             and feat.ndim == 2
             and feat.dtype == torch.float32
@@ -5926,6 +5947,7 @@ class TactiSwarmAgent(nn.Module):
             not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and self_obs.device.type == "cpu"
             and self_obs.dtype == torch.float32
             and ray_obs.device.type == "cpu"
@@ -6755,6 +6777,7 @@ class TactiSwarmAgent(nn.Module):
             and not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and feat.ndim == 2
             and feat.device.type == "cpu"
             and feat.dtype == torch.float32
@@ -6792,6 +6815,7 @@ class TactiSwarmAgent(nn.Module):
                 not self.__dict__.get("training", True)
                 and not torch.is_grad_enabled()
                 and not torch.compiler.is_compiling()
+                and not torch.is_autocast_enabled("cpu")
                 and not nn_mod._global_forward_hooks
                 and not nn_mod._global_forward_pre_hooks
                 and not acm_proj._forward_hooks
@@ -6935,9 +6959,21 @@ class TactiSwarmAgent(nn.Module):
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         if (
+            self.use_dynamic_map_planner
+            and self.dynamic_map_planner is not None
+            and dynamic_map_plan is None
+            and _km_residual is None
+        ):
+            raise ValueError(
+                "actor_logits requires dynamic_map_plan (or _km_residual) when "
+                "use_dynamic_map_planner=True; call forward()/act() with tokens/token_mask "
+                "or pass a precomputed dynamic_map_plan"
+            )
+        if (
             not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and h_t.device.type == "cpu"
             and h_t.dtype == torch.float32
             and z_phys.dtype == torch.float32
@@ -8008,6 +8044,8 @@ class TactiSwarmAgent(nn.Module):
                 env_dims=env_dims,
             )
             next_state.h_revisit_mem = next_h_revisit_mem
+        if self.use_proprio_slip or self.use_revisit_mem:
+            next_state.prev_xy = (self_obs[..., :2].float() * float(OBS_POS_SCALE)).detach()
 
         # Nav loop T33 (#1011): persistent monotone max_t(slam_clr) envelope for GridPropPlanner
         next_h_gp_clr: torch.Tensor | None = None
@@ -12440,14 +12478,54 @@ class SquadPolicyWrapper:
                 ed_ag = np.ascontiguousarray(np.repeat(ed_sub, team_size), dtype=np.float32)
                 ed_t = torch.from_numpy(ed_ag).to(self.device, non_blocking=use_cuda_staging)
             act_extra_kw["env_dims"] = ed_t
+        def _slice_km_kwarg(name: str, t: torch.Tensor) -> torch.Tensor:
+            if t.ndim < 1:
+                raise ValueError(f"{name} must have at least 1 dimension, got shape {tuple(t.shape)}")
+            lead = int(t.shape[0])
+            if is_subset and env_idx is not None:
+                if lead == k_envs * team_size or lead == 1:
+                    sel = t
+                elif lead == n_envs * team_size:
+                    if stream_idx_t is not None and t.device == stream_idx_t.device:
+                        idx_s = stream_idx_t
+                    else:
+                        s_np = (env_idx[:, None] * team_size + np.arange(team_size, dtype=np.int64)[None, :]).reshape(-1)
+                        idx_s = torch.from_numpy(s_np).to(device=t.device)
+                    sel = t.index_select(0, idx_s)
+                elif lead == k_envs and team_size > 1:
+                    sel = t.unsqueeze(1).expand(k_envs, team_size, *t.shape[1:]).reshape(k_envs * team_size, *t.shape[1:])
+                elif lead == n_envs:
+                    if env_idx_t is not None and t.device == env_idx_t.device:
+                        idx_e = env_idx_t
+                    else:
+                        idx_e = torch.from_numpy(env_idx).to(device=t.device)
+                    sel = t.index_select(0, idx_e)
+                    if team_size > 1:
+                        sel = sel.unsqueeze(1).expand(k_envs, team_size, *t.shape[1:]).reshape(k_envs * team_size, *t.shape[1:])
+                else:
+                    raise ValueError(
+                        f"{name} leading dim {lead} does not match env_indices ({k_envs} / {k_envs * team_size}), "
+                        f"n_envs ({n_envs} / {n_envs * team_size}), or 1"
+                    )
+            else:
+                if lead == n_envs * team_size or lead == 1:
+                    sel = t
+                elif lead == n_envs and team_size > 1:
+                    sel = t.unsqueeze(1).expand(n_envs, team_size, *t.shape[1:]).reshape(n_envs * team_size, *t.shape[1:])
+                else:
+                    raise ValueError(
+                        f"{name} leading dim {lead} does not match n_envs ({n_envs} / {n_envs * team_size}) or 1"
+                    )
+            return sel.to(self.device, non_blocking=use_cuda_staging)
+
         if static_blueprint is not None:
-            act_extra_kw["static_blueprint"] = static_blueprint.to(self.device, non_blocking=use_cuda_staging)
+            act_extra_kw["static_blueprint"] = _slice_km_kwarg("static_blueprint", static_blueprint)
         if static_tiles is not None:
-            act_extra_kw["static_tiles"] = static_tiles.to(self.device, non_blocking=use_cuda_staging)
+            act_extra_kw["static_tiles"] = _slice_km_kwarg("static_tiles", static_tiles)
         if match_brief_base is not None:
-            act_extra_kw["match_brief_base"] = match_brief_base.to(self.device, non_blocking=use_cuda_staging)
+            act_extra_kw["match_brief_base"] = _slice_km_kwarg("match_brief_base", match_brief_base)
         if match_brief is not None:
-            act_extra_kw["match_brief"] = match_brief.to(self.device, non_blocking=use_cuda_staging)
+            act_extra_kw["match_brief"] = _slice_km_kwarg("match_brief", match_brief)
         if self.use_amp:
             with torch.amp.autocast("cuda", dtype=self.amp_dtype):
                 out = act_fn(

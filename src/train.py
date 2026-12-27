@@ -12221,7 +12221,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 stride_s=float(args.vlm_coach_stride_s),
                 workers=int(args.vlm_coach_workers),
                 backend="process",
-                url=str(args.vlm_coach_url),
+                url=args.vlm_coach_url,
                 shuffle_labels=bool(args.vlm_coach_shuffle_labels),
                 seed=int(args.seed),
             )
@@ -18744,21 +18744,28 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             rule_card=obs.rule_card.detach().cpu().numpy(),
                             global_state=obs.global_state.detach().cpu().numpy(),
                             nav_obs=obs.nav_obs.detach().cpu().numpy() if obs.nav_obs is not None else None,
+                            callout_mask=(
+                                obs.callout_mask.detach().cpu().numpy() if obs.callout_mask is not None else None
+                            ),
                         )
                         np.copyto(move_full, move_full_gpu.detach().cpu().numpy())
                         np.copyto(aim_full, aim_full_gpu.detach().cpu().numpy())
                         np.copyto(act_full, act_full_gpu.detach().cpu().numpy())
+                        ldcb_callouts = (
+                            callout_full_gpu.detach().cpu().numpy().copy() if callout_full_gpu is not None else None
+                        )
                     else:
                         ldcb_obs = obs
+                        ldcb_callouts = callout_full
+                    ldcb_extra_kw: dict[str, Any] = {}
                     if use_vq_radio_active and ldcb_pre_step_accepts_radio_bus:
-                        ldcb.detector.pre_step(
-                            env, ldcb_obs, move_full, aim_full, act_full, slot_to_stream, state_before, t, update,
-                            radio_bus=radio_bus_before,
-                        )
-                    else:
-                        ldcb.detector.pre_step(
-                            env, ldcb_obs, move_full, aim_full, act_full, slot_to_stream, state_before, t, update
-                        )
+                        ldcb_extra_kw["radio_bus"] = radio_bus_before
+                    if ldcb_callouts is not None:
+                        ldcb_extra_kw["joint_callouts"] = ldcb_callouts
+                    ldcb.detector.pre_step(
+                        env, ldcb_obs, move_full, aim_full, act_full, slot_to_stream, state_before, t, update,
+                        **ldcb_extra_kw,
+                    )
 
                 if mixed_ctrl is not None:
                     if use_cuda_sim:
@@ -21841,13 +21848,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if need_defuse_credit:
                 record["defuse_credit_mean"] = round(float(defuse_credit_mean_u), 6)
             if ldcb is not None:
-                ldcb_reaim = int(getattr(ldcb.stats, "accepted_reaim", 0))
-                ldcb_abstain = int(getattr(ldcb.stats, "accepted_abstain", 0))
                 record.update(ldcb.flush_stats())
-                if "ldcb_accepted_reaim" not in record:
-                    record["ldcb_accepted_reaim"] = ldcb_reaim
-                if "ldcb_accepted_abstain" not in record:
-                    record["ldcb_accepted_abstain"] = ldcb_abstain
                 if dpo_count > 0:
                     record["dpo_margin"] = round(float(m_dpo_margin_sum / dpo_count), 5)
                     record["dpo_pref_acc"] = round(float(m_dpo_pref_sum / dpo_count), 4)
@@ -22147,6 +22148,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 seed=int(args.seed) + 70_000,
                 preset_id=int(args.preset),
                 device=device,
+                rule_flags_or=base_rule_flags,
+                rule_flags_clear=base_rule_flags_clear,
+                map_pool=map_pool,
+                map_id=map_id_arg,
             )
             saved_bank_path = harvested_bank.save(save_replay_bank_arg)
             last_summary["saved_replay_bank"] = str(saved_bank_path)

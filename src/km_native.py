@@ -1034,6 +1034,7 @@ def dmh_forward(
         or dmh.__dict__.get("training", True)
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cpu")
         or feat.ndim != 2
         or feat.device.type != "cpu"
         or feat.dtype != torch.float32
@@ -1085,6 +1086,8 @@ def dmh_forward(
         pa_stride = int(pa_c.shape[1])
 
     out_t = torch.empty((bsz, _DMH_DIRS), dtype=torch.float32)
+    if out_t.dtype != torch.float32:
+        return None
     rc = lib.ts_dmh_forward(
         bsz, d_model, ctx_dim, hidden_dim,
         int(feat_c.data_ptr()),
@@ -1256,6 +1259,7 @@ def move_logits_forward(
         or agent.__dict__.get("training", True)
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cpu")
         or feat.ndim != 2
         or feat.device.type != "cpu"
         or feat.dtype != torch.float32
@@ -1432,6 +1436,9 @@ def move_logits_forward(
 
     # Reuse PyTorch linear for move_head so logits match base / evaluate_actions bit-for-bit.
     out_t = torch._C._nn.linear(feat_eff, mh_mod._parameters["weight"], mh_mod._parameters.get("bias"))
+    if out_t.dtype != torch.float32:
+        _ = (feat_c, nav_c, aim_c, so_c, pa_c, mask_c, nav_orig_c, rc_c, aim_tbl_fallback, feat_eff, nav_eff_t, mv_refs, dmh_refs)
+        return None
     if not out_t.is_contiguous():
         out_t = out_t.contiguous()
     if not has_dmh and not apply_mask:

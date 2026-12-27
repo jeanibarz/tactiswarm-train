@@ -928,7 +928,10 @@ class SparseHeCreditTracker:
     Computes exact 1-tick deltas (safe under retake-bank mid-round restores and multi-Scout
     6v6+ squads) and gates per-agent self-damage with ``min(agent_hp_armor_drop,
     delta_env_he_self_dmg)`` to prevent both gunfire false-positives and cross-team
-    scalar aliasing.
+    scalar aliasing. When two or more due pops in the same env-tick both show positive
+    HP/armor drops, the scalar env-wide ``he_self_dmg`` delta cannot identify which drop
+    was HE vs gunfire, so self-damage attribution is skipped for that env-tick (exact
+    per-agent attribution would require a per-actor C99 event).
     """
 
     def __init__(
@@ -1044,6 +1047,21 @@ class SparseHeCreditTracker:
                 else:
                     env_delta_self[e_i] = 0.0
 
+            agent_drops: dict[int, float] = {}
+            drops_per_env: dict[int, int] = {}
+            if pre_hp_armor is not None and post_hp_armor is not None:
+                for k_idx, rec in enumerate(due_pop):
+                    hm = float(hp_mult[k_idx]) if hp_mult is not None else 1.0
+                    max_hp = max(1.0, SCOUT_BASE_HP * max(0.1, hm))
+                    hp_drop = max(0.0, float(pre_hp_armor[k_idx, 0]) - float(post_hp_armor[k_idx, 0])) * max_hp
+                    ar_drop = max(0.0, float(pre_hp_armor[k_idx, 1]) - float(post_hp_armor[k_idx, 1])) * 60.0
+                    drop = hp_drop + ar_drop
+                    agent_drops[k_idx] = drop
+                    if drop > 1e-6:
+                        e_i = rec[2]
+                        drops_per_env[e_i] = drops_per_env.get(e_i, 0) + 1
+            ambiguous_self_envs = {e_i for e_i, cnt in drops_per_env.items() if cnt > 1}
+
             for (e_i, team), idxs in team_groups.items():
                 st = stats_by_env.get(e_i)
                 pre_dmg, pre_kills = self._pre_team_stats.pop((e_i, team), (0.0, 0.0))
@@ -1064,13 +1082,8 @@ class SparseHeCreditTracker:
                     self.buf_thrown[t_throw, stream] = np.uint8(min(255, int(self.buf_thrown[t_throw, stream]) + 1))
                     self.buf_enemy_dmg[t_i, stream] += np.float32(share_dmg)
                     self.buf_kills[t_i, stream] += np.float32(share_kills)
-                    if pre_hp_armor is not None and post_hp_armor is not None:
-                        hm = float(hp_mult[k_idx]) if hp_mult is not None else 1.0
-                        max_hp = max(1.0, SCOUT_BASE_HP * max(0.1, hm))
-                        hp_drop = max(0.0, float(pre_hp_armor[k_idx, 0]) - float(post_hp_armor[k_idx, 0])) * max_hp
-                        ar_drop = max(0.0, float(pre_hp_armor[k_idx, 1]) - float(post_hp_armor[k_idx, 1])) * 60.0
-                        agent_drop = hp_drop + ar_drop
-                        gated_sd = min(agent_drop, env_delta_self[e_i])
+                    if pre_hp_armor is not None and post_hp_armor is not None and e_i not in ambiguous_self_envs:
+                        gated_sd = min(agent_drops[k_idx], env_delta_self[e_i])
                         self.buf_self_dmg[t_i, stream] += np.float32(gated_sd)
 
         # Snapshot pre-pop baselines for throws detonating at t + 1 (skipping done envs).
@@ -1368,8 +1381,12 @@ def clear_attackers(state: np.ndarray, *, fuse_frac: float | None = None) -> np.
         raise ValueError(f"state must hold >= {nbytes} bytes, got {buf.size}")
     raw = _TSEnvRaw()
     ctypes.memmove(ctypes.byref(raw), buf.ctypes.data, nbytes)
+    if int(raw.done) != 0:
+        raise ValueError(f"snapshot is already terminal (done={int(raw.done)})")
     if int(raw.armed_site) not in (1, 2):
         raise ValueError(f"snapshot has no armed bomb (armed_site={int(raw.armed_site)})")
+    if fuse_frac is None and int(raw.fuse_remaining) <= 0:
+        raise ValueError("snapshot has no remaining bomb fuse (fuse_remaining=0)")
     n_agents = min(int(raw.n_agents), MAX_AGENTS)
     defenders_alive = 0
     for i in range(n_agents):

@@ -273,6 +273,7 @@ class BoundedMacroMinGRUCell(nn.Module):
             and not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and in_dtype == torch.float32
             and h_prev.dtype == torch.float32
             and x.device.type == "cpu"
@@ -1569,10 +1570,13 @@ class GPUEpisodeMacroBuffer:
             if cf_out.get("macro_logit_bias") is not None:
                 logits = logits + cf_out["macro_logit_bias"].float()
 
-        log_probs = F.log_softmax(logits, dim=-1)
+        has_valid = valid_mask.any(dim=-1, keepdim=True)
+        vm_safe = torch.where(has_valid, valid_mask, torch.ones_like(valid_mask))
+        masked_logits = logits.masked_fill(~vm_safe, -1e9)
+        log_probs = F.log_softmax(masked_logits, dim=-1)
         new_lp = log_probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
-        probs = log_probs.exp()
-        entropy = -(probs * log_probs).sum(dim=-1).mean()
+        probs = log_probs.exp() * vm_safe.to(log_probs.dtype)
+        entropy = -(probs * torch.where(vm_safe, log_probs, torch.zeros_like(log_probs))).sum(dim=-1).mean()
 
         marg_p = probs.mean(dim=0).clamp_min(1e-8)
         marg_ent = -(marg_p * marg_p.log()).sum()
@@ -1645,7 +1649,7 @@ def compute_option_potential(
 
     opt = option_id[:, None]  # (E, 1)
     red = is_red[:, None]
-    tn = tick_norm[:, None]
+    tn = np.asarray(tick_norm, dtype=np.float32)[:, None]
     arm = armed_site[:, None]
     slot_even = (np.arange(t_sz)[None, :] & 1) == 0
 
@@ -1657,7 +1661,7 @@ def compute_option_potential(
     d_blue = np.where(opt == 2, np.where(slot_even, da, dmid), d_blue)
     d_blue = np.where(opt == 3, np.where(slot_even, db, dmid), d_blue)
     # Two-phase fake waypoints: phase 1 (tn < 0.17) approach fake site; phase 2 rotate to real site
-    fake_p2 = tn >= 0.17
+    fake_p2 = tn >= np.float32(0.17)
     d_blue = np.where(opt == 4, np.where(fake_p2, db, da), d_blue)
     d_blue = np.where(opt == 5, np.where(fake_p2, da, db), d_blue)
     d_blue = np.where(opt == 6, np.where(slot_even, da, db), d_blue)
@@ -1714,8 +1718,14 @@ def compute_option_shaping(
         pos_next, site_a_xy, site_b_xy, option_active, is_red,
         tick_norm_next, armed_next, alive_next, done,
     )
-    # Zero shaping on already-dead agents at s_t and on mid-episode option switch ticks
-    active_mask = alive_prev.astype(bool)
+    # Zero shaping on already-dead agents at s_t, fake-option phase-flip ticks, and switch ticks
+    opt_l = np.asarray(option_active, dtype=np.int64)
+    is_fake_opt = (~np.asarray(is_red, dtype=bool)) & ((opt_l == 4) | (opt_l == 5))
+    phase_flip = is_fake_opt & (
+        (np.asarray(tick_norm_prev, dtype=np.float32) < np.float32(0.17))
+        != (np.asarray(tick_norm_next, dtype=np.float32) < np.float32(0.17))
+    )
+    active_mask = alive_prev.astype(bool) & (~phase_flip[:, None])
     if switched is not None:
         active_mask = active_mask & (~np.asarray(switched, dtype=bool)[:, None])
     delta = np.where(active_mask, float(gamma) * phi_next - phi_prev, np.float32(0.0))
@@ -2103,7 +2113,8 @@ class MacroVQRadio(nn.Module):
         # Alive-ally normalized 16-bin intent histogram: sum_j mask[i,j]*one_hot(c_j) / alive_heard
         oh = F.one_hot(latched_code.long().clamp(0, self.num_codes - 1), self.num_codes).to(dtype=dtype)  # (E, T, K)
         hist_norm = torch.bmm(m_f, oh) / denom  # (E, T, K)
-        emb_norm = torch.bmm(m_f, latched_emb) / denom  # (E, T, D)
+        safe_emb = torch.nan_to_num(latched_emb, nan=0.0, posinf=0.0, neginf=0.0)
+        emb_norm = torch.bmm(m_f, safe_emb) / denom  # (E, T, D)
 
         rx_in = torch.cat([hist_norm, emb_norm], dim=-1)  # (E, T, K + D)
         out = self.rx_proj(rx_in) * has_heard
@@ -2187,6 +2198,36 @@ def _normalize_env_dims_torch(
     if d.numel() == (math.prod(lead_shape) if lead_shape else 1):
         return d.reshape(lead_shape)
     raise ValueError(f"env_dims shape {tuple(d.shape)} incompatible with lead shape {lead_shape}")
+
+
+def _safe_grid_floor_torch(coord: torch.Tensor, g_sz: int) -> torch.Tensor:
+    """Clamp non-finite/out-of-range coords before ``floor().long()`` (mirrors ``ts_gp_clamp_floor``)."""
+    safe = torch.where(
+        torch.isfinite(coord),
+        coord.clamp(-2.0, float(g_sz) + 1.0),
+        torch.full_like(coord, -2.0),
+    )
+    return safe.floor().long().clamp(0, g_sz - 1)
+
+
+def _safe_grid_floor_np(coord: np.ndarray, g_sz: int) -> np.ndarray:
+    """Clamp non-finite/out-of-range NumPy coords before ``floor().astype(int64)``."""
+    arr = np.asarray(coord, dtype=np.float32)
+    safe = np.where(
+        np.isfinite(arr),
+        np.clip(arr, np.float32(-2.0), np.float32(g_sz + 1.0)),
+        np.float32(-2.0),
+    )
+    return np.clip(np.floor(safe).astype(np.int64), 0, g_sz - 1)
+
+
+def _safe_grid_floor_scalar(val: float, g_sz: int) -> int:
+    """Scalar match to ``_safe_grid_floor_np`` / C99 ``ts_revisit_mem_step_write_cpu``."""
+    if not math.isfinite(val) or val < 0.0:
+        return 0
+    if val >= float(g_sz):
+        return g_sz - 1
+    return int(math.floor(val))
 
 
 def _normalize_env_dims_np(
@@ -2916,12 +2957,12 @@ class SpatialGridMemory(nn.Module):
         g_sz = self.grid_size
         dims_t = _normalize_env_dims_torch(env_dims, tuple(self_obs.shape[:-1]), device=self_obs.device)
         if dims_t is None:
-            ex = (self_obs[..., 0].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
-            ey = (self_obs[..., 1].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
+            ex = _safe_grid_floor_torch(self_obs[..., 0].float() * float(g_sz), g_sz)
+            ey = _safe_grid_floor_torch(self_obs[..., 1].float() * float(g_sz), g_sz)
         else:
             scale_pg = float(OBS_POS_SCALE) * float(g_sz)
-            ex = ((self_obs[..., 0].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
-            ey = ((self_obs[..., 1].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
+            ex = _safe_grid_floor_torch((self_obs[..., 0].float() * scale_pg) / dims_t, g_sz)
+            ey = _safe_grid_floor_torch((self_obs[..., 1].float() * scale_pg) / dims_t, g_sz)
         c_t = ey * g_sz + ex
         w_t = F.one_hot(c_t, self.num_cells).to(torch.float32).unsqueeze(-1)  # (..., 64, 1)
         alive_f = (self_obs[..., 8].float() > 0.5).to(torch.float32).unsqueeze(-1).unsqueeze(-1)  # (..., 1, 1)
@@ -3208,85 +3249,108 @@ def _compute_revisit_slip_write_np(
         hz = _REVISIT_TICK_HZ
         inv_vr = 1.0 / _REVISIT_V_REF
         for b in range(bsz):
-            if float(so_np[b, 8]) <= 0.5:
+            if not (float(so_np[b, 8]) > 0.5):
                 continue
             if has_prev_np is not None and not bool(has_prev_np[b]):
                 continue
-            if has_v and float(so_np[b, 37]) > 0.5:
+            if has_v and not (float(so_np[b, 37]) <= 0.5):
                 continue
-            if has_e and float(so_np[b, 56]) > 1e-4:
+            if has_e and not (float(so_np[b, 56]) <= 1e-4):
                 continue
-            if has_rc and float(rule_card_np[0 if rc_single else b, 7]) > 1e-4:  # type: ignore[index]
+            if has_rc and not (float(rule_card_np[0 if rc_single else b, 7]) <= 1e-4):  # type: ignore[index]
                 continue
             pa_row = prev_act_np[b]
             wm = 0.0
             c0 = 0.0
             c1 = 0.0
+            pa_bad = False
             for k in range(8):
                 v = float(pa_row[1 + k])
+                if not math.isfinite(v):
+                    pa_bad = True
+                    break
                 if v != 0.0:
                     wm += v
                     c0 += v * float(mat[k, 0])
                     c1 += v * float(mat[k, 1])
-            if wm <= 0.0:
+            if pa_bad or not (wm > 0.0) or not math.isfinite(wm) or not math.isfinite(c0) or not math.isfinite(c1):
                 continue
             if wm > 1.0:
                 wm = 1.0
             vx = (float(so_np[b, 0]) * pos_scale - float(prev_xy_np[b, 0])) * hz
             vy = (float(so_np[b, 1]) * pos_scale - float(prev_xy_np[b, 1])) * hz
             spd = math.hypot(vx, vy)
+            if not math.isfinite(vx) or not math.isfinite(vy) or not math.isfinite(spd):
+                continue
             sm = 1.0 - spd * inv_vr
-            if sm < 0.0:
-                sm = 0.0
-            elif sm > 1.0:
+            if not (sm > 0.0):
+                continue
+            if sm > 1.0:
                 sm = 1.0
-            slip_mag[b] = sm * wm
             if ego_move_frame:
                 ca_r = float(so_np[b, 4])
                 sa_r = float(so_np[b, 5])
-                hn = math.hypot(ca_r, sa_r)
-                if hn < 1e-6:
-                    hn = 1e-6
+                hn_r = math.hypot(ca_r, sa_r)
+                if not math.isfinite(ca_r) or not math.isfinite(sa_r) or not math.isfinite(hn_r):
+                    continue
+                hn = 1e-6 if hn_r < 1e-6 else hn_r
                 ca = ca_r / hn
                 sa = sa_r / hn
-                cmd_wx[b] = (c0 * ca - c1 * sa) * wm
-                cmd_wy[b] = (c0 * sa + c1 * ca) * wm
+                wx_b = (c0 * ca - c1 * sa) * wm
+                wy_b = (c0 * sa + c1 * ca) * wm
             else:
-                cmd_wx[b] = c0 * wm
-                cmd_wy[b] = c1 * wm
+                wx_b = c0 * wm
+                wy_b = c1 * wm
+            if not math.isfinite(wx_b) or not math.isfinite(wy_b):
+                continue
+            slip_mag[b] = sm * wm
+            cmd_wx[b] = wx_b
+            cmd_wy[b] = wy_b
         return slip_mag, cmd_wx, cmd_wy
     pa_dirs = prev_act_np[:, 1:9]
-    was_moving = np.clip(pa_dirs.sum(axis=-1), 0.0, 1.0)
-    valid = (so_np[:, 8] > np.float32(0.5)).astype(np.float32) * was_moving
+    pa_ok = np.isfinite(pa_dirs).all(axis=-1)
+    safe_pa_raw = np.where(pa_ok[:, None], pa_dirs, np.float32(0.0))
+    was_moving = np.clip(safe_pa_raw.sum(axis=-1), 0.0, 1.0)
+    valid_b = (so_np[:, 8] > np.float32(0.5)) & pa_ok & (was_moving > np.float32(0.0))
     if has_prev_np is not None:
-        valid *= (has_prev_np != 0).astype(np.float32)
+        valid_b &= has_prev_np != 0
     if so_np.shape[-1] > 37:
-        valid *= (so_np[:, 37] <= np.float32(0.5)).astype(np.float32)
+        valid_b &= so_np[:, 37] <= np.float32(0.5)
     if so_np.shape[-1] > 56:
-        valid *= (so_np[:, 56] <= np.float32(1e-4)).astype(np.float32)
+        valid_b &= so_np[:, 56] <= np.float32(1e-4)
     if rule_card_np is not None and rule_card_np.shape[-1] > 7:
-        valid *= (rule_card_np[:, 7] <= np.float32(1e-4)).astype(np.float32)
+        valid_b &= rule_card_np[:, 7] <= np.float32(1e-4)
 
     pos_scale = np.float32(OBS_POS_SCALE)
     hz = np.float32(_REVISIT_TICK_HZ)
     vx = (so_np[:, 0] * pos_scale - prev_xy_np[:, 0]) * hz
     vy = (so_np[:, 1] * pos_scale - prev_xy_np[:, 1]) * hz
     spd = np.hypot(vx, vy)
-    slip_mag = np.clip(np.float32(1.0) - spd * np.float32(1.0 / _REVISIT_V_REF), 0.0, 1.0) * valid
+    valid_b &= np.isfinite(vx) & np.isfinite(vy) & np.isfinite(spd)
+    safe_spd = np.where(valid_b, spd, np.float32(0.0))
+    raw_sm = np.clip(np.float32(1.0) - safe_spd * np.float32(1.0 / _REVISIT_V_REF), 0.0, 1.0)
+    valid_b &= raw_sm > np.float32(0.0)
+    safe_pa = np.where(valid_b[:, None], pa_dirs, np.float32(0.0))
 
     if ego_move_frame:
         ca_raw = so_np[:, 4]
         sa_raw = so_np[:, 5]
-        hn = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
-        ca = ca_raw / hn
-        sa = sa_raw / hn
-        cmd_el = pa_dirs @ _REVISIT_EGO_MAT_NP
-        cmd_wx = (cmd_el[:, 0] * ca - cmd_el[:, 1] * sa) * valid
-        cmd_wy = (cmd_el[:, 0] * sa + cmd_el[:, 1] * ca) * valid
+        hn_raw = np.hypot(ca_raw, sa_raw)
+        valid_b &= np.isfinite(ca_raw) & np.isfinite(sa_raw) & np.isfinite(hn_raw)
+        hn = np.maximum(np.where(valid_b, hn_raw, np.float32(1.0)), np.float32(1e-6))
+        ca = np.where(valid_b, ca_raw, np.float32(0.0)) / hn
+        sa = np.where(valid_b, sa_raw, np.float32(0.0)) / hn
+        cmd_el = safe_pa @ _REVISIT_EGO_MAT_NP
+        wx_raw = (cmd_el[:, 0] * ca - cmd_el[:, 1] * sa) * was_moving
+        wy_raw = (cmd_el[:, 0] * sa + cmd_el[:, 1] * ca) * was_moving
     else:
-        cmd_w = pa_dirs @ _REVISIT_WORLD_MAT_NP
-        cmd_wx = cmd_w[:, 0] * valid
-        cmd_wy = cmd_w[:, 1] * valid
+        cmd_w = safe_pa @ _REVISIT_WORLD_MAT_NP
+        wx_raw = cmd_w[:, 0] * was_moving
+        wy_raw = cmd_w[:, 1] * was_moving
+    valid_b &= np.isfinite(wx_raw) & np.isfinite(wy_raw)
+    slip_mag = np.where(valid_b, raw_sm * was_moving, np.float32(0.0)).astype(np.float32, copy=False)
+    cmd_wx = np.where(valid_b, wx_raw, np.float32(0.0)).astype(np.float32, copy=False)
+    cmd_wy = np.where(valid_b, wy_raw, np.float32(0.0)).astype(np.float32, copy=False)
     return slip_mag, cmd_wx, cmd_wy
 
 
@@ -3321,22 +3385,29 @@ def compute_revisit_slip_write(
     pa = prev_act if prev_act.dtype == torch.float32 else prev_act.float()
     pxy = prev_xy if prev_xy.dtype == torch.float32 else prev_xy.float()
     pa_dirs = pa[..., 1:9]
-    was_moving = pa_dirs.sum(dim=-1).clamp(0.0, 1.0)
-    valid = (so[..., 8] > 0.5).to(dtype=torch.float32) * was_moving
+    pa_ok = torch.isfinite(pa_dirs).all(dim=-1)
+    safe_pa_raw = torch.where(pa_ok.unsqueeze(-1), pa_dirs, torch.zeros_like(pa_dirs))
+    was_moving = safe_pa_raw.sum(dim=-1).clamp(0.0, 1.0)
+    valid_b = (so[..., 8] > 0.5) & pa_ok & (was_moving > 0.0)
     if so.shape[-1] > 37:
-        valid = valid * (so[..., 37] <= 0.5).to(dtype=torch.float32)
+        valid_b = valid_b & (so[..., 37] <= 0.5)
     if so.shape[-1] > 56:
-        valid = valid * (so[..., 56] <= 1e-4).to(dtype=torch.float32)
+        valid_b = valid_b & (so[..., 56] <= 1e-4)
     if rule_card is not None and rule_card.shape[-1] > 7:
         rc = rule_card if rule_card.dtype == torch.float32 else rule_card.float()
-        valid = valid * (rc[..., 7] <= 1e-4).to(dtype=torch.float32)
+        valid_b = valid_b & (rc[..., 7] <= 1e-4)
 
     pos_scale = float(OBS_POS_SCALE)
     vx = (so[..., 0] * pos_scale - pxy[..., 0]) * _REVISIT_TICK_HZ
     vy = (so[..., 1] * pos_scale - pxy[..., 1]) * _REVISIT_TICK_HZ
     spd = torch.hypot(vx, vy)
-    slip_mag = (1.0 - spd * (1.0 / _REVISIT_V_REF)).clamp(0.0, 1.0) * valid
+    valid_b = valid_b & torch.isfinite(vx) & torch.isfinite(vy) & torch.isfinite(spd)
+    zeros = torch.zeros_like(was_moving)
+    safe_spd = torch.where(valid_b, spd, zeros)
+    raw_sm = (1.0 - safe_spd * (1.0 / _REVISIT_V_REF)).clamp(0.0, 1.0)
+    valid_b = valid_b & (raw_sm > 0.0)
 
+    safe_pa = torch.where(valid_b.unsqueeze(-1), pa_dirs, torch.zeros_like(pa_dirs))
     src_mat = (
         move_mat
         if (move_mat is not None and move_mat.dtype == torch.float32)
@@ -3346,18 +3417,24 @@ def compute_revisit_slip_write(
     if ego_move_frame:
         ca_raw = so[..., 4]
         sa_raw = so[..., 5]
-        hn = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
-        ca = ca_raw / hn
-        sa = sa_raw / hn
+        hn_raw = torch.hypot(ca_raw, sa_raw)
+        valid_b = valid_b & torch.isfinite(ca_raw) & torch.isfinite(sa_raw) & torch.isfinite(hn_raw)
+        hn = torch.where(valid_b, hn_raw, torch.ones_like(hn_raw)).clamp_min(1e-6)
+        ca = torch.where(valid_b, ca_raw, zeros) / hn
+        sa = torch.where(valid_b, sa_raw, zeros) / hn
         with torch.autocast(device_type=so.device.type, enabled=False):
-            cmd_el = torch.matmul(pa_dirs.float(), mat)
-        cmd_wx = (cmd_el[..., 0] * ca - cmd_el[..., 1] * sa) * valid
-        cmd_wy = (cmd_el[..., 0] * sa + cmd_el[..., 1] * ca) * valid
+            cmd_el = torch.matmul(safe_pa.float(), mat)
+        wx_raw = (cmd_el[..., 0] * ca - cmd_el[..., 1] * sa) * was_moving
+        wy_raw = (cmd_el[..., 0] * sa + cmd_el[..., 1] * ca) * was_moving
     else:
         with torch.autocast(device_type=so.device.type, enabled=False):
-            cmd_w = torch.matmul(pa_dirs.float(), mat)
-        cmd_wx = cmd_w[..., 0] * valid
-        cmd_wy = cmd_w[..., 1] * valid
+            cmd_w = torch.matmul(safe_pa.float(), mat)
+        wx_raw = cmd_w[..., 0] * was_moving
+        wy_raw = cmd_w[..., 1] * was_moving
+    valid_b = valid_b & torch.isfinite(wx_raw) & torch.isfinite(wy_raw)
+    slip_mag = torch.where(valid_b, raw_sm * was_moving, zeros)
+    cmd_wx = torch.where(valid_b, wx_raw, zeros)
+    cmd_wy = torch.where(valid_b, wy_raw, zeros)
     return slip_mag, cmd_wx, cmd_wy
 
 
@@ -3626,12 +3703,12 @@ class RevisitGridMemory(nn.Module):
         g_sz = self.grid_size
         dims_t = _normalize_env_dims_torch(env_dims, tuple(self_obs.shape[:-1]), device=self_obs.device)
         if dims_t is None:
-            ex = (self_obs[..., 0].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
-            ey = (self_obs[..., 1].float() * float(g_sz)).floor().long().clamp(0, g_sz - 1)
+            ex = _safe_grid_floor_torch(self_obs[..., 0].float() * float(g_sz), g_sz)
+            ey = _safe_grid_floor_torch(self_obs[..., 1].float() * float(g_sz), g_sz)
         else:
             scale_pg = float(OBS_POS_SCALE) * float(g_sz)
-            ex = ((self_obs[..., 0].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
-            ey = ((self_obs[..., 1].float() * scale_pg) / dims_t).floor().long().clamp(0, g_sz - 1)
+            ex = _safe_grid_floor_torch((self_obs[..., 0].float() * scale_pg) / dims_t, g_sz)
+            ey = _safe_grid_floor_torch((self_obs[..., 1].float() * scale_pg) / dims_t, g_sz)
         c_t = ey * g_sz + ex
         w_t = F.one_hot(c_t, self.num_cells).to(torch.float32).unsqueeze(-1)  # (..., 256, 1)
         alive_f = (self_obs[..., 8].float() > 0.5).to(torch.float32).unsqueeze(-1).unsqueeze(-1)  # (..., 1, 1)
@@ -3816,19 +3893,19 @@ class RevisitGridMemory(nn.Module):
                 dims_np = _normalize_env_dims_np(env_dims, (bsz,))
                 if dims_np is not None:
                     scale_pg = np.float32(OBS_POS_SCALE * g_sz)
-                    ex = np.clip(np.floor((so_np[:, 0] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
-                    ey = np.clip(np.floor((so_np[:, 1] * scale_pg) / dims_np).astype(np.int64), 0, g_sz - 1)
+                    ex = _safe_grid_floor_np((so_np[:, 0] * scale_pg) / dims_np, g_sz)
+                    ey = _safe_grid_floor_np((so_np[:, 1] * scale_pg) / dims_np, g_sz)
                     c_list = (ey * g_sz + ex).tolist()
                 elif bsz <= 16:
                     gf = np.float32(g_sz)
                     c_list = [
-                        max(0, min(g_sz - 1, int(math.floor(float(np.float32(so_np[b, 1]) * gf))))) * g_sz
-                        + max(0, min(g_sz - 1, int(math.floor(float(np.float32(so_np[b, 0]) * gf)))))
+                        _safe_grid_floor_scalar(float(np.float32(so_np[b, 1]) * gf), g_sz) * g_sz
+                        + _safe_grid_floor_scalar(float(np.float32(so_np[b, 0]) * gf), g_sz)
                         for b in range(bsz)
                     ]
                 else:
-                    ex = np.clip(np.floor(so_np[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
-                    ey = np.clip(np.floor(so_np[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+                    ex = _safe_grid_floor_np(so_np[:, 0] * np.float32(g_sz), g_sz)
+                    ey = _safe_grid_floor_np(so_np[:, 1] * np.float32(g_sz), g_sz)
                     c_list = (ey * g_sz + ex).tolist()
                 slip_mag, cmd_wx, cmd_wy = _compute_revisit_slip_write_np(
                     so_np,
@@ -3845,7 +3922,7 @@ class RevisitGridMemory(nn.Module):
                 om_v1 = 1.0 - a_v1
                 a_sl_base = float(alpha_np[2])
                 for b in range(bsz):
-                    if float(so_np[b, 8]) <= 0.5:
+                    if not (float(so_np[b, 8]) > 0.5):
                         out_np[b] = 0.0
                         continue
                     c = c_list[b]
@@ -4394,9 +4471,16 @@ class GridPropPlanner(nn.Module):
 
         ca_r = so_a[:, 4]
         sa_r = so_a[:, 5]
-        inv_hn = np.float32(1.0) / np.maximum(np.hypot(ca_r, sa_r), np.float32(1e-6))
-        ca = ca_r * inv_hn
-        sa = sa_r * inv_hn
+        head_ok = np.isfinite(ca_r) & np.isfinite(sa_r)
+        ca_s = np.where(head_ok, ca_r, np.float32(0.0))
+        sa_s = np.where(head_ok, sa_r, np.float32(0.0))
+        hn_raw = np.hypot(ca_s, sa_s)
+        head_ok &= np.isfinite(hn_raw)
+        inv_hn = np.float32(1.0) / np.maximum(
+            np.where(head_ok, hn_raw, np.float32(1.0)), np.float32(1e-6)
+        )
+        ca = np.where(head_ok, ca_s, np.float32(0.0)) * inv_hn
+        sa = np.where(head_ok, sa_s, np.float32(0.0)) * inv_hn
 
         # Heading-aligned sample points at radii 1 and 2 cells (+ ego center)
         ego_ix = np.clip(
@@ -4417,10 +4501,10 @@ class GridPropPlanner(nn.Module):
         dir_dx = fwd_u * ca[:, None] - lat_u * sa[:, None]  # (N, 8)
         dir_dy = fwd_u * sa[:, None] + lat_u * ca[:, None]
 
-        gx1 = ego_gx[:, None] + dir_dx
-        gy1 = ego_gy[:, None] + dir_dy
-        gx2 = ego_gx[:, None] + np.float32(2.0) * dir_dx
-        gy2 = ego_gy[:, None] + np.float32(2.0) * dir_dy
+        gx1 = np.where(head_ok[:, None], ego_gx[:, None] + dir_dx, np.float32(-1.5))
+        gy1 = np.where(head_ok[:, None], ego_gy[:, None] + dir_dy, np.float32(-1.5))
+        gx2 = np.where(head_ok[:, None], ego_gx[:, None] + np.float32(2.0) * dir_dx, np.float32(-1.5))
+        gy2 = np.where(head_ok[:, None], ego_gy[:, None] + np.float32(2.0) * dir_dy, np.float32(-1.5))
         u1 = _bilinear_sample_single_ch_np(u, gx1, gy1, g_sz)
         u2 = _bilinear_sample_single_ch_np(u, gx2, gy2, g_sz)
 
@@ -4602,9 +4686,16 @@ class GridPropPlanner(nn.Module):
 
             ca_r = so_a[:, 4]
             sa_r = so_a[:, 5]
-            inv_hn = np.float32(1.0) / np.maximum(np.hypot(ca_r, sa_r), np.float32(1e-6))
-            ca = ca_r * inv_hn
-            sa = sa_r * inv_hn
+            head_ok = np.isfinite(ca_r) & np.isfinite(sa_r)
+            ca_s = np.where(head_ok, ca_r, np.float32(0.0))
+            sa_s = np.where(head_ok, sa_r, np.float32(0.0))
+            hn_raw = np.hypot(ca_s, sa_s)
+            head_ok &= np.isfinite(hn_raw)
+            inv_hn = np.float32(1.0) / np.maximum(
+                np.where(head_ok, hn_raw, np.float32(1.0)), np.float32(1e-6)
+            )
+            ca = np.where(head_ok, ca_s, np.float32(0.0)) * inv_hn
+            sa = np.where(head_ok, sa_s, np.float32(0.0)) * inv_hn
 
             ego_ix = np.clip(
                 np.floor(np.where(np.isfinite(ego_gx), np.clip(ego_gx, -2.0, g_sz + 1.0), -2.0)).astype(np.int32),
@@ -4623,8 +4714,12 @@ class GridPropPlanner(nn.Module):
             lat_u = _GP_SIN_NP[None, :]
             dir_dx = fwd_u * ca[:, None] - lat_u * sa[:, None]
             dir_dy = fwd_u * sa[:, None] + lat_u * ca[:, None]
-            u1 = _bilinear_sample_single_ch_np(u, ego_gx[:, None] + dir_dx, ego_gy[:, None] + dir_dy, g_sz)
-            u2 = _bilinear_sample_single_ch_np(u, ego_gx[:, None] + np.float32(2.0) * dir_dx, ego_gy[:, None] + np.float32(2.0) * dir_dy, g_sz)
+            gx1 = np.where(head_ok[:, None], ego_gx[:, None] + dir_dx, np.float32(-1.5))
+            gy1 = np.where(head_ok[:, None], ego_gy[:, None] + dir_dy, np.float32(-1.5))
+            gx2 = np.where(head_ok[:, None], ego_gx[:, None] + np.float32(2.0) * dir_dx, np.float32(-1.5))
+            gy2 = np.where(head_ok[:, None], ego_gy[:, None] + np.float32(2.0) * dir_dy, np.float32(-1.5))
+            u1 = _bilinear_sample_single_ch_np(u, gx1, gy1, g_sz)
+            u2 = _bilinear_sample_single_ch_np(u, gx2, gy2, g_sz)
 
             inv_wo = np.float32(1.0) / np.maximum(w_o, np.float32(1e-3))
             d1 = np.clip((u1 - u_ego[:, None]) * inv_wo, np.float32(-8.0), np.float32(8.0)) * np.float32(0.25)
@@ -4662,6 +4757,18 @@ class GridPropPlanner(nn.Module):
             "feats": out_feats.reshape(*lead, GRID_PROP_FEAT_DIM),
         }
 
+    def _read_net_has_hooks(self) -> bool:
+        nn_mod = torch.nn.modules.module
+        if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
+            return True
+        rn = self._modules.get("read_net")
+        if rn is None or rn._forward_hooks or rn._forward_pre_hooks or type(rn) is not nn.Sequential:
+            return True
+        for m in rn._modules.values():
+            if m is not None and (m._forward_hooks or m._forward_pre_hooks):
+                return True
+        return False
+
     def forward(
         self,
         self_obs: torch.Tensor,
@@ -4674,8 +4781,15 @@ class GridPropPlanner(nn.Module):
         """Compute honest-view grid-propagation residual ``(*lead, d_model)``."""
         lead = self_obs.shape[:-1]
         bsz = math.prod(lead) if lead else 1
-        w_l0 = self.read_net[0].weight
-        out_dtype = w_l0.dtype if isinstance(w_l0, torch.Tensor) else torch.float32
+        rn_top = self._modules.get("read_net")
+        if type(rn_top) is nn.Sequential and len(rn_top) > 0 and hasattr(rn_top[0], "weight"):
+            w_l0 = rn_top[0].weight
+            out_dtype = w_l0.dtype if isinstance(w_l0, torch.Tensor) else torch.float32
+        elif rn_top is not None:
+            p0 = next(rn_top.parameters(), None)
+            out_dtype = p0.dtype if p0 is not None else torch.float32
+        else:
+            out_dtype = torch.float32
         if bsz == 0 or self_obs.shape[-1] <= _GP_SO_IN_SITE:
             return self_obs.new_zeros((*lead, self.d_model), dtype=out_dtype)
 
@@ -4721,9 +4835,18 @@ class GridPropPlanner(nn.Module):
                 and (sl_flat is None or (sl_flat.dtype == torch.float32 and sl_flat.is_contiguous()))
                 and (ec_flat is None or (ec_flat.dtype == torch.float32 and ec_flat.is_contiguous()))
             ):
-                rn = self._modules["read_net"]
-                l0, l2 = rn._modules["0"], rn._modules["2"]
-                if not (rn._forward_hooks or rn._forward_pre_hooks or l0._forward_hooks or l2._forward_hooks):
+                rn = self._modules.get("read_net")
+                if (
+                    not self._read_net_has_hooks()
+                    and rn is not None
+                    and len(rn) == 3
+                    and type(rn[0]) is nn.Linear
+                    and type(rn[1]) is nn.SiLU
+                    and type(rn[2]) is nn.Linear
+                    and rn[0].bias is None
+                    and rn[2].bias is None
+                ):
+                    l0, l2 = rn[0], rn[2]
                     lib = _get_c99_fast_lib()
                     if lib is not None and hasattr(lib, "ts_grid_prop_cpu"):
                         cw_t = self.cost_w
@@ -4733,6 +4856,12 @@ class GridPropPlanner(nn.Module):
                             cw_t.device.type == "cpu" and cw_t.dtype == torch.float32 and cw_t.is_contiguous()
                             and w0_t.device.type == "cpu" and w0_t.dtype == torch.float32 and w0_t.is_contiguous()
                             and w1_t.device.type == "cpu" and w1_t.dtype == torch.float32 and w1_t.is_contiguous()
+                            and int(l0.in_features) == GRID_PROP_FEAT_DIM
+                            and int(l0.out_features) == self.hidden_dim
+                            and int(l2.in_features) == self.hidden_dim
+                            and int(l2.out_features) == self.d_model
+                            and tuple(w0_t.shape) == (self.hidden_dim, GRID_PROP_FEAT_DIM)
+                            and tuple(w1_t.shape) == (self.d_model, self.hidden_dim)
                         ):
                             w_o_f = float(math.exp(max(-1.3863, min(1.3863, float(self.log_w_orth.detach().item())))))
                             w_d_f = float(math.exp(max(-1.3863, min(1.3863, float(self.log_w_diag.detach().item())))))
@@ -4779,13 +4908,25 @@ class GridPropPlanner(nn.Module):
                 else None
             )
             feats = torch.from_numpy(self._run_cpu_np(so_np, rm_np, sl_np, dims_np, ever_clr_np=ec_np))
-            if out_dtype == torch.float32:
-                rn = self._modules["read_net"]
-                l0, l2 = rn._modules["0"], rn._modules["2"]
-                if not (rn._forward_hooks or rn._forward_pre_hooks or l0._forward_hooks or l2._forward_hooks):
-                    h = F.silu(torch._C._nn.linear(feats, l0.weight, l0.bias))
-                    out = torch._C._nn.linear(h, l2.weight, l2.bias)
-                    return out.reshape(*lead, self.d_model)
+            if out_dtype == torch.float32 and not self._read_net_has_hooks():
+                rn = self._modules.get("read_net")
+                if (
+                    rn is not None
+                    and len(rn) == 3
+                    and type(rn[0]) is nn.Linear
+                    and type(rn[1]) is nn.SiLU
+                    and type(rn[2]) is nn.Linear
+                ):
+                    l0, l2 = rn[0], rn[2]
+                    if (
+                        l0.weight.dtype == torch.float32
+                        and l2.weight.dtype == torch.float32
+                        and (l0.bias is None or l0.bias.dtype == torch.float32)
+                        and (l2.bias is None or l2.bias.dtype == torch.float32)
+                    ):
+                        h = F.silu(torch._C._nn.linear(feats, l0.weight, l0.bias))
+                        out = torch._C._nn.linear(h, l2.weight, l2.bias)
+                        return out.reshape(*lead, self.d_model)
             return self.read_net(feats.to(dtype=out_dtype)).reshape(*lead, self.d_model)
 
         so = so_flat.float() if so_flat.dtype != torch.float32 else so_flat
@@ -4834,8 +4975,8 @@ class GridPropPlanner(nn.Module):
         goal_ym = ego_ym + dy * pos_scale
         ego_gx = ego_xm * inv_cell
         ego_gy = ego_ym * inv_cell
-        goal_ix = (goal_xm * inv_cell).floor().long().clamp(0, g_sz - 1)
-        goal_iy = (goal_ym * inv_cell).floor().long().clamp(0, g_sz - 1)
+        goal_ix = _safe_grid_floor_torch(goal_xm * inv_cell, g_sz)
+        goal_iy = _safe_grid_floor_torch(goal_ym * inv_cell, g_sz)
         goal_flat = goal_iy * g_sz + goal_ix
         goal_mask = F.one_hot(goal_flat, g_sz * g_sz).bool().reshape(n_run, g_sz, g_sz)
 
@@ -4887,9 +5028,14 @@ class GridPropPlanner(nn.Module):
 
         ca_raw = so[:, 4]
         sa_raw = so[:, 5]
-        h_norm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
-        ca = ca_raw / h_norm
-        sa = sa_raw / h_norm
+        head_ok = torch.isfinite(ca_raw) & torch.isfinite(sa_raw)
+        ca_s = torch.where(head_ok, ca_raw, torch.zeros_like(ca_raw))
+        sa_s = torch.where(head_ok, sa_raw, torch.zeros_like(sa_raw))
+        h_raw = torch.hypot(ca_s, sa_s)
+        head_ok = head_ok & torch.isfinite(h_raw)
+        h_norm = torch.where(head_ok, h_raw, torch.ones_like(h_raw)).clamp_min(1e-6)
+        ca = torch.where(head_ok, ca_s, torch.zeros_like(ca_s)) / h_norm
+        sa = torch.where(head_ok, sa_s, torch.zeros_like(sa_s)) / h_norm
 
         fwd_u = self.dir_cos.unsqueeze(0)  # (1, 8)
         lat_u = self.dir_sin.unsqueeze(0)
@@ -4904,8 +5050,25 @@ class GridPropPlanner(nn.Module):
             (ego_gy.unsqueeze(-1), ego_gy.unsqueeze(-1) + dir_dy, ego_gy.unsqueeze(-1) + 2.0 * dir_dy),
             dim=-1,
         )
+        # Match C99 ts_gp_sample_border: clamp non-finite coords (and ring points 1..16 under
+        # non-finite heading, keeping u_ego at index 0 intact) to fx/fy = -2.0 (px/py = -1.5),
+        # and clamp finite coords to [-1.5, g_sz + 1.5] so grid_sample outputs/grads stay finite.
+        pt_head_ok = torch.cat(
+            (torch.ones((n_run, 1), dtype=torch.bool, device=so.device), head_ok.unsqueeze(-1).expand(-1, 16)),
+            dim=-1,
+        )
+        px_safe = torch.where(
+            pt_head_ok & torch.isfinite(px),
+            px.clamp(-1.5, float(g_sz) + 1.5),
+            torch.full_like(px, -1.5),
+        )
+        py_safe = torch.where(
+            pt_head_ok & torch.isfinite(py),
+            py.clamp(-1.5, float(g_sz) + 1.5),
+            torch.full_like(py, -1.5),
+        )
         inv_g = 2.0 / float(g_sz)
-        grid = torch.stack((px * inv_g - 1.0, py * inv_g - 1.0), dim=-1).unsqueeze(1)  # (N, 1, 17, 2)
+        grid = torch.stack((px_safe * inv_g - 1.0, py_safe * inv_g - 1.0), dim=-1).unsqueeze(1)  # (N, 1, 17, 2)
         u_samp = F.grid_sample(
             u.unsqueeze(1), grid, mode="bilinear", padding_mode="border", align_corners=False
         ).reshape(n_run, 17)
@@ -4913,8 +5076,8 @@ class GridPropPlanner(nn.Module):
         u1 = u_samp[:, 1:9]
         u2 = u_samp[:, 9:17]
 
-        ego_ix = ego_gx.floor().long().clamp(0, g_sz - 1)
-        ego_iy = ego_gy.floor().long().clamp(0, g_sz - 1)
+        ego_ix = _safe_grid_floor_torch(ego_gx, g_sz)
+        ego_iy = _safe_grid_floor_torch(ego_gy, g_sz)
         bi = torch.arange(n_run, device=so.device)
         c_ego = c[bi, ego_iy, ego_ix].unsqueeze(-1)
 

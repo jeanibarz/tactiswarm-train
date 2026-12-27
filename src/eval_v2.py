@@ -14337,9 +14337,8 @@ def _sample_paired_crn_from_logits(
     stance = _gumbel_argmax(s_raw, masked=True)
     callout = _gumbel_argmax(c_raw.float(), masked=True) if c_raw is not None else None
 
-    s_fb = torch.where(stance == NUM_STANCE_ACTS_DYN - 1, torch.ones_like(stance), stance)
     prev_act = encode_factored_action(
-        move, aim, s_fb, dtype=torch.float32, num_aim_deltas=int(agent.num_aim_deltas)
+        move, aim, stance, dtype=torch.float32, num_aim_deltas=int(agent.num_aim_deltas)
     )
     sim_move = (
         torch.where(move > 0, move | MOVE_EGO_FLAG, move)

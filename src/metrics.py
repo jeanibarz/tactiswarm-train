@@ -509,9 +509,15 @@ def mask_ally_tokens(
     tokens_out = tokens.copy() if zero_features else tokens
 
     if team is not None:
+        if (
+            isinstance(team, bool)
+            or not isinstance(team, (int, np.integer))
+            or int(team) not in (0, 1)
+        ):
+            raise ValueError(f"team must be 0 (Blue), 1 (Red), or None, got {team!r}")
         if team_size is None:
             raise ValueError("team_size is required when masking a single team")
-        start = 0 if team == 0 else team_size
+        start = 0 if int(team) == 0 else team_size
         end = start + team_size
         agent_slice = slice(start, end)
     else:
@@ -680,6 +686,16 @@ def evaluate_matchup(
             resolved_mask_team = None
         else:
             raise ValueError(f"Unknown mask_allies mode: {mask_allies!r}")
+    elif do_mask and resolved_mask_team is not None:
+        if (
+            isinstance(resolved_mask_team, bool)
+            or not isinstance(resolved_mask_team, (int, np.integer))
+            or int(resolved_mask_team) not in (0, 1)
+        ):
+            raise ValueError(
+                f"mask_team must be 0 (Blue), 1 (Red), or None, got {mask_team!r}"
+            )
+        resolved_mask_team = int(resolved_mask_team)
 
     env = env_factory()
     try:
@@ -809,11 +825,21 @@ def evaluate_matchup(
                         next_obs = env.reset(reset_mask=dones_arr.astype(np.uint8))
                     elif hasattr(env, "reset_envs") and callable(env.reset_envs):
                         next_obs = env.reset_envs(dones_arr)
-                    else:
+                    elif bool(dones_arr.all()):
                         next_obs = env.reset()
+                    else:
+                        raise RuntimeError(
+                            "Environment lacks reset(reset_mask=...) and reset_envs(done_mask); "
+                            "cannot call full env.reset() when only a subset of slots are done."
+                        )
 
             obs = next_obs
 
+        if acc.num_episodes < num_episodes:
+            raise RuntimeError(
+                f"evaluate_matchup timed out after {total_steps} steps "
+                f"({acc.num_episodes}/{num_episodes} episodes completed)"
+            )
         return acc.compute()
     finally:
         if hasattr(env, "close") and callable(env.close):

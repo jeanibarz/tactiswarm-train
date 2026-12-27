@@ -743,19 +743,29 @@ void ts_spatial_mem_step_write_cpu_scaled(
                 dc[d] = sc[d] * gamma[d];
             }
         }
-        int ex;
-        int ey;
+        float fx;
+        float fy;
         if (env_dims != NULL) {
             const float raw_dim = env_dims[b];
             const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
-            ex = (int)floorf((so[0] * scale_pg) / dim_b);
-            ey = (int)floorf((so[1] * scale_pg) / dim_b);
+            fx = (so[0] * scale_pg) / dim_b;
+            fy = (so[1] * scale_pg) / dim_b;
         } else {
-            ex = (int)floorf(so[0] * (float)grid_size);
-            ey = (int)floorf(so[1] * (float)grid_size);
+            fx = so[0] * (float)grid_size;
+            fy = so[1] * (float)grid_size;
         }
-        if (ex < 0) ex = 0; else if (ex >= grid_size) ex = grid_size - 1;
-        if (ey < 0) ey = 0; else if (ey >= grid_size) ey = grid_size - 1;
+        int ex = 0;
+        int ey = 0;
+        if (isfinite(fx)) {
+            if (fx < 0.0f) ex = 0;
+            else if (fx >= (float)grid_size) ex = grid_size - 1;
+            else ex = (int)floorf(fx);
+        }
+        if (isfinite(fy)) {
+            if (fy < 0.0f) ey = 0;
+            else if (fy >= (float)grid_size) ey = grid_size - 1;
+            else ey = (int)floorf(fy);
+        }
         const int cell = ey * grid_size + ex;
         const float *w_b = &wn_out[(size_t)b * (size_t)(2 * mem_dim)];
         const float *sc = &src[(size_t)cell * (size_t)mem_dim];
@@ -1036,19 +1046,29 @@ int ts_spatial_mem_write_actor_cpu(
                 dc[d] = sc[d] * gamma_buf[d];
             }
         }
-        int ex;
-        int ey;
+        float fx;
+        float fy;
         if (env_dims != NULL) {
             const float raw_dim = env_dims[b];
             const float dim_b = (isfinite(raw_dim) && raw_dim > 0.0f) ? raw_dim : 64.0f;
-            ex = (int)floorf((so[0] * scale_pg) / dim_b);
-            ey = (int)floorf((so[1] * scale_pg) / dim_b);
+            fx = (so[0] * scale_pg) / dim_b;
+            fy = (so[1] * scale_pg) / dim_b;
         } else {
-            ex = (int)floorf(so[0] * (float)grid_size);
-            ey = (int)floorf(so[1] * (float)grid_size);
+            fx = so[0] * (float)grid_size;
+            fy = so[1] * (float)grid_size;
         }
-        if (ex < 0) ex = 0; else if (ex >= grid_size) ex = grid_size - 1;
-        if (ey < 0) ey = 0; else if (ey >= grid_size) ey = grid_size - 1;
+        int ex = 0;
+        int ey = 0;
+        if (isfinite(fx)) {
+            if (fx < 0.0f) ex = 0;
+            else if (fx >= (float)grid_size) ex = grid_size - 1;
+            else ex = (int)floorf(fx);
+        }
+        if (isfinite(fy)) {
+            if (fy < 0.0f) ey = 0;
+            else if (fy >= (float)grid_size) ey = grid_size - 1;
+            else ey = (int)floorf(fy);
+        }
         const size_t cell = (size_t)ey * (size_t)grid_size + (size_t)ex;
         const float *sc = &src[cell * (size_t)mem_dim];
         float *dc = &dst[cell * (size_t)mem_dim];
@@ -1331,9 +1351,9 @@ int ts_revisit_mem_step_write_cpu(
 
         if (!slip_eligible) continue;
         if (has_prev != NULL && has_prev[b] == 0u) continue;
-        if (so_stride > 37 && so[37] > 0.5f) continue;
-        if (so_stride > 56 && so[56] > 1e-4f) continue;
-        if (has_rc && rule_card[(size_t)(rc_single ? 0 : b) * (size_t)rc_stride + 7u] > 1e-4f) {
+        if (so_stride > 37 && !(so[37] <= 0.5f)) continue;
+        if (so_stride > 56 && !(so[56] <= 1e-4f)) continue;
+        if (has_rc && !(rule_card[(size_t)(rc_single ? 0 : b) * (size_t)rc_stride + 7u] <= 1e-4f)) {
             continue;
         }
 
@@ -1341,21 +1361,27 @@ int ts_revisit_mem_step_write_cpu(
         float wm = 0.0f;
         float c0 = 0.0f;
         float c1 = 0.0f;
+        int pa_bad = 0;
         for (int k = 0; k < 8; ++k) {
             const float v = pa_b[1 + k];
+            if (!isfinite(v)) {
+                pa_bad = 1;
+                break;
+            }
             if (v != 0.0f) {
                 wm += v;
                 c0 += v * EGO_DIR_COS[k];
                 c1 += v * (EGO_DIR_SIN[k] * sin_sign);
             }
         }
-        if (!(wm > 0.0f)) continue;
+        if (pa_bad || !(wm > 0.0f) || !isfinite(wm) || !isfinite(c0) || !isfinite(c1)) continue;
         if (wm > 1.0f) wm = 1.0f;
 
         const float *pxy_b = &prev_xy[(size_t)b * 2u];
         const float vx = (so[0] * 64.0f - pxy_b[0]) * 20.0f;
         const float vy = (so[1] * 64.0f - pxy_b[1]) * 20.0f;
         const float spd = hypotf(vx, vy);
+        if (!isfinite(vx) || !isfinite(vy) || !isfinite(spd)) continue;
         float sm = 1.0f - spd * (1.0f / 2.2f);
         if (!(sm > 0.0f)) continue;
         if (sm > 1.0f) sm = 1.0f;
@@ -1366,8 +1392,9 @@ int ts_revisit_mem_step_write_cpu(
         if (ego_move_frame) {
             const float ca_raw = so[4];
             const float sa_raw = so[5];
-            float hn = hypotf(ca_raw, sa_raw);
-            if (hn < 1e-6f) hn = 1e-6f;
+            const float hn_raw = hypotf(ca_raw, sa_raw);
+            if (!isfinite(ca_raw) || !isfinite(sa_raw) || !isfinite(hn_raw)) continue;
+            const float hn = (hn_raw < 1e-6f) ? 1e-6f : hn_raw;
             const float ca = ca_raw / hn;
             const float sa = sa_raw / hn;
             cmd_wx = (c0 * ca - c1 * sa) * wm;
@@ -1376,6 +1403,7 @@ int ts_revisit_mem_step_write_cpu(
             cmd_wx = c0 * wm;
             cmd_wy = c1 * wm;
         }
+        if (!isfinite(cmd_wx) || !isfinite(cmd_wy)) continue;
         const float a_sl = a_sl_base * sm;
         const float om_sl = 1.0f - a_sl;
         dc[2] = om_sl * dc[2] + a_sl * cmd_wx;
@@ -1806,9 +1834,10 @@ int ts_grid_prop_cpu(
 
         const float ca_r = so[4], sa_r = so[5];
         const float hn = hypotf(ca_r, sa_r);
-        const float inv_hn = 1.0f / (hn > 1e-6f ? hn : 1e-6f);
-        const float ca = ca_r * inv_hn;
-        const float sa = sa_r * inv_hn;
+        const int head_ok = isfinite(ca_r) && isfinite(sa_r) && isfinite(hn);
+        const float inv_hn = head_ok ? (1.0f / (hn > 1e-6f ? hn : 1e-6f)) : 0.0f;
+        const float ca = head_ok ? (ca_r * inv_hn) : 0.0f;
+        const float sa = head_ok ? (sa_r * inv_hn) : 0.0f;
 
         int ego_ix = ts_gp_clamp_floor(ego_gx, g_sz);
         int ego_iy = ts_gp_clamp_floor(ego_gy, g_sz);
@@ -1822,8 +1851,12 @@ int ts_grid_prop_cpu(
         for (int k = 0; k < 8; ++k) {
             const float ddx = GP_COS[k] * ca - GP_SIN[k] * sa;
             const float ddy = GP_COS[k] * sa + GP_SIN[k] * ca;
-            const float u1 = ts_gp_sample_border(u_cur, ego_gx + ddx, ego_gy + ddy, g_sz);
-            const float u2 = ts_gp_sample_border(u_cur, ego_gx + 2.0f * ddx, ego_gy + 2.0f * ddy, g_sz);
+            const float qx1 = head_ok ? (ego_gx + ddx) : -1.5f;
+            const float qy1 = head_ok ? (ego_gy + ddy) : -1.5f;
+            const float qx2 = head_ok ? (ego_gx + 2.0f * ddx) : -1.5f;
+            const float qy2 = head_ok ? (ego_gy + 2.0f * ddy) : -1.5f;
+            const float u1 = ts_gp_sample_border(u_cur, qx1, qy1, g_sz);
+            const float u2 = ts_gp_sample_border(u_cur, qx2, qy2, g_sz);
             const float diff1 = (u1 - u_ego) * inv_wo;
             const float diff2 = (u2 - u_ego) * inv_wo;
             feat_buf[k] = ts_clamp_f32(diff1, -8.0f, 8.0f) * 0.25f;

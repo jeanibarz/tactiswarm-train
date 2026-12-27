@@ -48,12 +48,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sim.contract import (
+    MAP_POOLS,
     NUM_AIM_DELTAS,
     NUM_STANCE_ACTS,
     NUM_STANCE_ACTS_DYN,
     RULE_AMMO_CQB,
     RULE_DYNAMIC_MOVEMENT,
     RULE_FINE_AIM,
+    RULE_TACTICAL_REALISM,
 )
 from src.model import (
     ACTION_OH_DIM,
@@ -104,6 +106,7 @@ class ReplayGameBuffer:
     teacher_z_social: np.ndarray
     stance_mask_g: np.ndarray | None = None
     radio_mask_g: np.ndarray | None = None
+    callout_mask_g: np.ndarray | None = None
     teacher_z_macro: np.ndarray | None = None
     extra_meta: dict[str, Any] = field(default_factory=dict)
 
@@ -171,6 +174,7 @@ class WorldReplayBank:
         teacher_z_social: np.ndarray | torch.Tensor,
         stance_mask_g: np.ndarray | torch.Tensor | None = None,
         radio_mask_g: np.ndarray | torch.Tensor | None = None,
+        callout_mask_g: np.ndarray | torch.Tensor | None = None,
         teacher_z_macro: np.ndarray | torch.Tensor | None = None,
         burn_in: int | None = None,
         episode_aligned: bool | None = None,
@@ -244,6 +248,7 @@ class WorldReplayBank:
 
         sm_np = _ensure_batched(_to_bool_np(stance_mask_g)) if stance_mask_g is not None else None
         rm_np = _ensure_batched(_to_bool_np(radio_mask_g)) if radio_mask_g is not None else None
+        cm_np = _ensure_batched(_to_bool_np(callout_mask_g)) if callout_mask_g is not None else None
         tzm_np = _ensure_batched(_to_fp16_np(teacher_z_macro)) if teacher_z_macro is not None else None
 
         # Invalidate cached device tensors for this game.
@@ -271,6 +276,7 @@ class WorldReplayBank:
                 teacher_z_social=tzs_np[sl],
                 stance_mask_g=sm_np[sl] if sm_np is not None else None,
                 radio_mask_g=rm_np[sl] if rm_np is not None else None,
+                callout_mask_g=cm_np[sl] if cm_np is not None else None,
                 teacher_z_macro=tzm_np[sl] if tzm_np is not None else None,
                 extra_meta=dict(extra_meta or {}),
             )
@@ -297,6 +303,8 @@ class WorldReplayBank:
             raise ValueError(f"stance_mask_g presence mismatch when appending chunks for {gid!r}")
         if (buf.radio_mask_g is None) != (rm_np is None):
             raise ValueError(f"radio_mask_g presence mismatch when appending chunks for {gid!r}")
+        if (buf.callout_mask_g is None) != (cm_np is None):
+            raise ValueError(f"callout_mask_g presence mismatch when appending chunks for {gid!r}")
         if (buf.teacher_z_macro is None) != (tzm_np is None):
             raise ValueError(f"teacher_z_macro presence mismatch when appending chunks for {gid!r}")
 
@@ -318,6 +326,8 @@ class WorldReplayBank:
             buf.stance_mask_g = _cat_cap(buf.stance_mask_g, sm_np)
         if buf.radio_mask_g is not None and rm_np is not None:
             buf.radio_mask_g = _cat_cap(buf.radio_mask_g, rm_np)
+        if buf.callout_mask_g is not None and cm_np is not None:
+            buf.callout_mask_g = _cat_cap(buf.callout_mask_g, cm_np)
         if buf.teacher_z_macro is not None and tzm_np is not None:
             buf.teacher_z_macro = _cat_cap(buf.teacher_z_macro, tzm_np)
         return buf.num_chunks
@@ -355,6 +365,7 @@ class WorldReplayBank:
             "teacher_z_social": _t(buf.teacher_z_social),
             "stance_mask_g": _t(buf.stance_mask_g) if buf.stance_mask_g is not None else None,
             "radio_mask_g": _t(buf.radio_mask_g) if buf.radio_mask_g is not None else None,
+            "callout_mask_g": _t(buf.callout_mask_g) if buf.callout_mask_g is not None else None,
             "teacher_z_macro": _t(buf.teacher_z_macro) if buf.teacher_z_macro is not None else None,
         }
         self._device_cache[key] = entry
@@ -401,6 +412,11 @@ class WorldReplayBank:
             if dev_tensors["radio_mask_g"] is not None
             else None
         )
+        cm_mb = (
+            _take_tb(dev_tensors["callout_mask_g"], to_fp32=False)
+            if dev_tensors["callout_mask_g"] is not None
+            else None
+        )
         tzm_mb = (
             _take_tb(dev_tensors["teacher_z_macro"], to_fp32=True)
             if dev_tensors["teacher_z_macro"] is not None
@@ -419,6 +435,7 @@ class WorldReplayBank:
             "alive_g": _take_tb(dev_tensors["alive_g"], to_fp32=False).bool(),
             "stance_mask_g": sm_mb,
             "radio_mask_g": rm_mb,
+            "callout_mask_g": cm_mb,
             "teacher_logits_g": tlog_mb,
             "teacher_h_t": _take_tb(dev_tensors["teacher_h_t"], to_fp32=True),
             "teacher_z_phys": _take_tb(dev_tensors["teacher_z_phys"], to_fp32=True),
@@ -445,6 +462,7 @@ class WorldReplayBank:
                 "logit_keys": list(buf.teacher_logits_g.keys()),
                 "has_stance_mask": buf.stance_mask_g is not None,
                 "has_radio_mask": buf.radio_mask_g is not None,
+                "has_callout_mask": buf.callout_mask_g is not None,
                 "has_teacher_z_macro": buf.teacher_z_macro is not None,
                 "extra_meta": buf.extra_meta,
             }
@@ -465,6 +483,8 @@ class WorldReplayBank:
                 arrays[f"{prefix}stance_mask_g"] = buf.stance_mask_g
             if buf.radio_mask_g is not None:
                 arrays[f"{prefix}radio_mask_g"] = buf.radio_mask_g
+            if buf.callout_mask_g is not None:
+                arrays[f"{prefix}callout_mask_g"] = buf.callout_mask_g
             if buf.teacher_z_macro is not None:
                 arrays[f"{prefix}teacher_z_macro"] = buf.teacher_z_macro
 
@@ -512,6 +532,7 @@ class WorldReplayBank:
                 tlog_g = {k: zf[f"{prefix}tlog__{k}"].copy() for k in gmeta["logit_keys"]}
                 sm = zf[f"{prefix}stance_mask_g"].copy() if gmeta.get("has_stance_mask", False) else None
                 rm = zf[f"{prefix}radio_mask_g"].copy() if gmeta.get("has_radio_mask", False) else None
+                cm = zf[f"{prefix}callout_mask_g"].copy() if gmeta.get("has_callout_mask", False) else None
                 tzm = zf[f"{prefix}teacher_z_macro"].copy() if gmeta.get("has_teacher_z_macro", False) else None
                 bank._games[gid] = ReplayGameBuffer(
                     game_id=gid,
@@ -531,6 +552,7 @@ class WorldReplayBank:
                     teacher_z_social=zf[f"{prefix}teacher_z_social"].copy(),
                     stance_mask_g=sm,
                     radio_mask_g=rm,
+                    callout_mask_g=cm,
                     teacher_z_macro=tzm,
                     extra_meta=dict(gmeta.get("extra_meta", {})),
                 )
@@ -559,6 +581,10 @@ def harvest_tactiswarm_replay_bank(
     device: str | torch.device = "cpu",
     deterministic: bool = False,
     max_ticks_override: int | None = None,
+    rule_flags_or: int = 0,
+    rule_flags_clear: int = 0,
+    map_pool: str = "classic",
+    map_id: int | None = None,
 ) -> WorldReplayBank:
     """Harvest ``num_chunks`` episode-start-aligned ``T = chunk_len`` chunks from a frozen ``TactiSwarmAgent``.
 
@@ -589,18 +615,41 @@ def harvest_tactiswarm_replay_bank(
     from sim.env import TactiSwarmVecEnv, preset_mutator
 
     dev = torch.device(device)
-    for flag_name in ("use_slam_obs", "use_vq_radio", "use_static_map_obs", "use_match_brief"):
+    for flag_name in (
+        "use_slam_obs",
+        "use_vq_radio",
+        "use_static_map_obs",
+        "use_match_brief",
+        "use_proprio_slip",
+        "use_spatial_mem",
+        "use_revisit_mem",
+        "use_grid_prop",
+        "use_dynamic_map_planner",
+        "use_horizon_pyramid",
+        "use_macro_manager",
+        "use_macro_radio",
+    ):
         if bool(getattr(agent, flag_name, False)):
             raise NotImplementedError(
                 f"harvest_tactiswarm_replay_bank does not support TactiSwarmAgent({flag_name}=True) "
                 "because those conditioning inputs are not yet stored or replayed by WorldReplayBank"
             )
+    if map_id is not None:
+        pool_maps: tuple[int, ...] = (int(map_id),)
+    else:
+        pool_key = str(map_pool or "classic").strip().lower()
+        if pool_key not in MAP_POOLS:
+            raise ValueError(f"Unknown map_pool {map_pool!r}; valid choices: {sorted(MAP_POOLS)}")
+        pool_maps = MAP_POOLS[pool_key]
     was_training = agent.training
+    prev_dyn = getattr(agent, "env_dynamic_movement", None)
+    prev_real = getattr(agent, "env_realism_rules", None)
     agent.eval()
     bank = WorldReplayBank(max_chunks=num_chunks, chunk_len=chunk_len, burn_in=burn_in)
 
     use_aud = bool(getattr(agent, "use_audio_stem", False))
     use_vis = bool(getattr(agent, "use_pixel_stem", False)) and getattr(agent, "pixel_stem", None) is not None
+    use_callout_t = bool(getattr(agent, "use_callout_head", False))
     # Pixel stagger (#355): the teacher acts on team 0 in env order with ``team_size`` and its state
     # restarts with each round's ``env.reset`` and every auto-reset, so the env renders only the crops
     # ``act`` re-encodes. The bank stores the latched tokens ``act`` attended to, never the frames.
@@ -609,9 +658,14 @@ def harvest_tactiswarm_replay_bank(
         auto_reset=True,
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
+        include_callout_mask=use_callout_t,
         vis_refresh_stride=int(agent.visual_refresh_stride) if use_vis else 1,
     )
-    use_nav = bool(getattr(agent, "use_nav_obs", False) or getattr(agent, "use_dir_move_head", False))
+    use_nav = bool(
+        getattr(agent, "use_nav_obs", False)
+        or getattr(agent, "use_dir_move_head", False)
+        or (getattr(agent, "use_move_mask", False) and getattr(agent, "ego_move_frame", False))
+    )
     if use_nav:
         env.enable_nav_obs(True)
 
@@ -631,16 +685,26 @@ def harvest_tactiswarm_replay_bank(
                 else bool(env_dyn)
             )
             for e_i in range(n_envs):
-                sp = preset_mutator(preset_id, seed + r_idx * 131 + e_i)
+                mid = int(pool_maps[(r_idx * n_envs + e_i) % len(pool_maps)])
+                sp = preset_mutator(preset_id, seed + r_idx * 131 + e_i, map_id=mid)
+                rf = int(sp.rule_flags)
                 if agent_wants_fine_aim:
-                    sp.rule_flags = int(sp.rule_flags) | int(RULE_FINE_AIM)
+                    rf |= int(RULE_FINE_AIM)
                 if agent_wants_ammo_cqb:
-                    sp.rule_flags = int(sp.rule_flags) | int(RULE_AMMO_CQB)
+                    rf |= int(RULE_AMMO_CQB)
                 if agent_wants_dyn:
-                    sp.rule_flags = int(sp.rule_flags) | int(RULE_DYNAMIC_MOVEMENT)
+                    rf |= int(RULE_DYNAMIC_MOVEMENT)
+                if rule_flags_or:
+                    rf |= int(rule_flags_or)
+                if rule_flags_clear:
+                    rf &= ~int(rule_flags_clear)
+                sp.rule_flags = rf
                 if max_ticks_override is not None:
                     sp.max_ticks = int(max_ticks_override)
                 specs.append(sp)
+            resolved_rf = int(specs[0].rule_flags)
+            agent.env_dynamic_movement = bool(resolved_rf & int(RULE_DYNAMIC_MOVEMENT))
+            agent.env_realism_rules = bool(resolved_rf & int(RULE_TACTICAL_REALISM))
             obs = env.reset(seeds=seed + r_idx * 997, specs=specs)
             if int(env.team_size) != int(team_size):
                 raise ValueError(
@@ -664,6 +728,7 @@ def harvest_tactiswarm_replay_bank(
             act_list: list[torch.Tensor] = []
             prev_act_list: list[torch.Tensor] = []
             sm_list: list[torch.Tensor] = []
+            cm_list: list[np.ndarray] = []
             tm_log_list: list[torch.Tensor] = []
             ta_log_list: list[torch.Tensor] = []
             ts_log_list: list[torch.Tensor] = []
@@ -707,6 +772,12 @@ def harvest_tactiswarm_replay_bank(
                     if use_vis
                     else None
                 )
+                cm_np = (
+                    obs.callout_mask[:, :team_size].reshape(bsz, -1).astype(np.bool_, copy=True)
+                    if (use_callout_t and getattr(obs, "callout_mask", None) is not None)
+                    else None
+                )
+                cm_t = torch.from_numpy(cm_np).to(dev) if cm_np is not None else None
 
                 so_t = torch.from_numpy(so_np[:, : agent.self_obs_dim]).to(dev)
                 ro_t = torch.from_numpy(ro_np).to(dev)
@@ -734,9 +805,9 @@ def harvest_tactiswarm_replay_bank(
                     team_size=team_size,
                     audio_obs=torch.from_numpy(aud_np).to(dev) if aud_np is not None else None,
                     vis_obs=vis_t,
+                    callout_mask=cm_t,
                 )
                 # Extract raw unmasked stance (and optional callout) logits so masks work cleanly during replay.
-                use_callout_t = bool(getattr(agent, "use_callout_head", False))
                 if use_callout_t:
                     m_raw, a_raw, s_raw, c_raw = agent.actor_logits(
                         out["h_t"],
@@ -798,7 +869,12 @@ def harvest_tactiswarm_replay_bank(
                 move_arr[:, :team_size] = act3_np[0]
                 aim_arr[:, :team_size] = act3_np[1]
                 stance_arr[:, :team_size] = act3_np[2]
-                obs, _rew, dones_u8 = env.step(move_arr, aim_arr, stance_arr)
+                if use_callout_t and "callout_act" in out:
+                    co_arr = np.zeros((n_envs, 2 * team_size), dtype=np.uint8)
+                    co_arr[:, :team_size] = out["callout_act"].view(n_envs, team_size).cpu().numpy().astype(np.uint8)
+                    obs, _rew, dones_u8 = env.step(move_arr, aim_arr, stance_arr, callouts=co_arr)
+                else:
+                    obs, _rew, dones_u8 = env.step(move_arr, aim_arr, stance_arr)
                 done_b = np.repeat(np.asarray(dones_u8, dtype=np.bool_), team_size)
 
                 st = out["state"]
@@ -828,6 +904,8 @@ def harvest_tactiswarm_replay_bank(
                 done_prev_list.append(done_prev_b.copy())
                 alive_list.append(alive_b)
                 sm_list.append(sm_t.detach().clone())
+                if cm_np is not None:
+                    cm_list.append(cm_np)
                 tm_log_list.append(m_raw.detach().clone())
                 ta_log_list.append(a_raw.detach().clone())
                 ts_log_list.append(s_raw.detach().clone())
@@ -882,6 +960,7 @@ def harvest_tactiswarm_replay_bank(
                 done_prev_g=_bt(done_prev_list),
                 alive_g=_bt(alive_list),
                 stance_mask_g=_bt(sm_list),
+                callout_mask_g=_bt(cm_list) if cm_list else None,
                 teacher_logits_g=teacher_logits_dict,
                 teacher_h_t=_bt(th_list),
                 teacher_z_phys=_bt(tzp_list),
@@ -895,6 +974,8 @@ def harvest_tactiswarm_replay_bank(
                 break
     finally:
         env.close()
+        agent.env_dynamic_movement = prev_dyn
+        agent.env_realism_rules = prev_real
         agent.train(was_training)
 
     return bank
@@ -1120,6 +1201,7 @@ def _compute_single_game_consolidation_loss(
     done_prev_g: torch.Tensor = mb["done_prev_g"]
     alive_g: torch.Tensor = mb["alive_g"]
     stance_mask_g: torch.Tensor | None = mb["stance_mask_g"]
+    callout_mask_g: torch.Tensor | None = mb.get("callout_mask_g")
     teacher_logits_g: dict[str, torch.Tensor] = mb["teacher_logits_g"]
     teacher_h_t: torch.Tensor = mb["teacher_h_t"].float().detach()
     teacher_z_phys: torch.Tensor = mb["teacher_z_phys"].float().detach()
@@ -1183,6 +1265,7 @@ def _compute_single_game_consolidation_loss(
                     z_team_seq,
                     z_opp_seq,
                     self_obs=so.view(t_len, bsz, model.self_obs_dim),
+                    rule_card=obs_g["rule_card"],
                     z_macro=z_macro_seq,
                     nav_obs=nav_seq,
                     prev_act=prev_act_g,
@@ -1198,6 +1281,7 @@ def _compute_single_game_consolidation_loss(
                     z_team_seq,
                     z_opp_seq,
                     self_obs=so.view(t_len, bsz, model.self_obs_dim),
+                    rule_card=obs_g["rule_card"],
                     z_macro=z_macro_seq,
                     nav_obs=nav_seq,
                     prev_act=prev_act_g,
@@ -1220,7 +1304,7 @@ def _compute_single_game_consolidation_loss(
         kl_s = _aligned_masked_categorical_kl(teacher_logits_g["stance"], s_s, mask=stance_mask_g)
         kl_tb = kl_m + kl_a + 0.7 * kl_s
         if s_c is not None and "callout" in teacher_logits_g:
-            kl_c = _aligned_masked_categorical_kl(teacher_logits_g["callout"], s_c)
+            kl_c = _aligned_masked_categorical_kl(teacher_logits_g["callout"], s_c, mask=callout_mask_g)
             kl_tb = kl_tb + 0.3 * kl_c
         loss_kl = (kl_tb * valid_f).sum() / denom
 
@@ -1301,7 +1385,14 @@ def _compute_single_game_consolidation_loss(
                 ):
                     continue
                 s_logits = pol_out[f"{h_name}_logits"]
-                h_mask = stance_mask_g if h_name == "stance" else (move_mask_mg if h_name == "move" else None)
+                if h_name == "stance":
+                    h_mask = stance_mask_g
+                elif h_name == "move":
+                    h_mask = move_mask_mg
+                elif adapter.spec.adapter_kind == "tactiswarm" and h_name == "callout":
+                    h_mask = callout_mask_g
+                else:
+                    h_mask = None
                 if adapter.spec.adapter_kind == "tactiswarm" and h_name == "stance":
                     w_h = 0.7
                 elif adapter.spec.adapter_kind == "tactiswarm" and h_name == "callout":
