@@ -1565,7 +1565,9 @@ TS_HD static void step_env(
             a->ammo--;
             a->idle_no_fire_ticks = 0u;
             a->calm_ticks = 0u;
-            a->steady_focus_q8 = 0u;
+            const uint8_t shot_focus_q8 = a->steady_focus_q8;
+            a->steady_focus_q8 = (dyn_move && a->weapon == TS_WEAPON_DMR)
+                ? (uint8_t)(shot_focus_q8 >> TS_DYN_SCOPE_KEEP_SHIFT) : 0u;
             ts_set_prone_conceal_cd(a, TS_PRONE_CONCEAL_CD_TICKS);
             if (a->crouched >= TS_POSTURE_PRONE) {
                 ts_set_prone_reveal(a, TS_PRONE_REVEAL_TICKS);
@@ -1582,7 +1584,7 @@ TS_HD static void step_env(
             env->stats.shots_fired++;
             float gun_snd_r = WEAPON_SOUND_RADIUS[a->weapon < TS_NUM_WEAPONS ? a->weapon : 0u];
             emit_sound(env, a->x, a->y, gun_snd_r * env->spec.sound_range_mult, 16u, a->team, 1u, (uint8_t)i);
-            fire_hitscan_weapon(env, i, env_rew, &punch_buf);
+            fire_hitscan_weapon(env, i, env_rew, &punch_buf, shot_focus_q8);
             a->recoil_bloom += w->recoil_step_rad;
             if (ammo_cqb && a->alive && a->ammo == 0u) {
                 if (a->active_slot == TS_SLOT_PRIMARY && a->primary_reserve == 0u) {

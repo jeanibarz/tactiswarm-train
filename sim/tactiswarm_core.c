@@ -111,6 +111,7 @@ TS_STATIC_ASSERT(sizeof(TSRenderSnapshot) == 9084, "TSRenderSnapshot must be exa
 #define TS_PI             3.14159265358979323846f
 #define TS_TWO_PI         6.28318530717958647692f
 #define TS_DEG2RAD        (TS_PI / 180.0f)
+#define TS_RAD2DEG        57.29578f
 
 #define TS_AGENT_RADIUS   0.65f
 #define TS_DT_TICK        (1.0f / (float)TS_POLICY_HZ)
@@ -263,6 +264,17 @@ TS_STATIC_ASSERT(sizeof(TSRenderSnapshot) == 9084, "TSRenderSnapshot must be exa
 #define TS_DYN_PIE_FOCUS_CAP        128u
 #define TS_DYN_FOCUS_STEP_STAND     43u    /* 6 t to full focus */
 #define TS_DYN_FOCUS_STEP_BRACED    64u    /* 4 t (crouched / prone / wall-braced) */
+#define TS_DYN_SCOPE_STEP_STAND     20u    /* 7 t to steady (0.35 s), 13 t to settled scope (0.65 s) */
+#define TS_DYN_SCOPE_STEP_BRACED    30u    /* 5 t (0.25 s) and 9 t (0.45 s) crouched, prone or wall-braced */
+#define TS_DYN_SCOPE_TURN_COST      8.0f   /* focus lost per degree the gun turns */
+#define TS_DYN_SCOPE_KEEP_SHIFT     2u     /* a shot keeps a quarter of the focus */
+#define TS_DYN_SCOPE_STEADY_Q8      128u   /* spread is fully tight from here on */
+#define TS_DYN_SCOPE_BONUS_Q8       64u    /* damage bonus starts above this and is full at 255 */
+#define TS_DYN_SCOPE_PINNED_SUPP    0.35f  /* suppression at or above this holds focus low */
+#define TS_DYN_SCOPE_PINNED_Q8      96u    /* focus ceiling while pinned by fire */
+#define TS_DYN_SCOPE_RANGE_MIN      15.0f  /* metres; closer than this a settled scope adds nothing */
+#define TS_DYN_SCOPE_RANGE_FULL     25.0f  /* metres; full bonus */
+#define TS_DYN_SCOPE_DMG_BONUS      2.05f  /* up to 3.05x: settled hit drops an unhurt rifleman at 25-45 m */
 #define TS_DYN_VAULT_READY_TICKS    3u     /* post-vault weapon-ready lock */
 #define TS_DYN_VAULT_SETTLE_RAD     0.105f /* +6 deg post-vault settle bloom */
 #define TS_DYN_SPRINT_PREV_BIT      0x01u
@@ -686,6 +698,11 @@ TS_HD static inline void ts_apply_posture_req(TSEnv *env, TSAgent *a, uint8_t re
     if (req == ts_posture_request(a)) {
         ts_dyn_note_posture_choice(a, req);
         return;
+    }
+    /* Changing posture loses all focus on a DMR. */
+    if ((env->spec.rule_flags & TS_RULE_DYNAMIC_MOVEMENT) != 0u &&
+        a->weapon == TS_WEAPON_DMR) {
+        a->steady_focus_q8 = 0u;
     }
     a->manual_crouch = (uint8_t)((a->manual_crouch & 0xFCu) | req);
     /* RFC #188: an explicit posture choice is never auto-released like the post-evade one */

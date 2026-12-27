@@ -6755,7 +6755,14 @@ class TactiSwarmAgent(nn.Module):
                 and nav_dir_base.device.type == "cpu"
                 and nav_dir_base.dtype == torch.float32
                 and int(nav_dir_base.shape[-1]) >= 26
-                and (aim_action is None or (aim_action.ndim == 1 and aim_action.device.type == "cpu"))
+                and (
+                    aim_action is None
+                    or (
+                        aim_action.ndim == 1
+                        and aim_action.device.type == "cpu"
+                        and aim_action.dtype in (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
+                    )
+                )
                 and (self_obs is None or (self_obs.ndim == 2 and self_obs.device.type == "cpu"))
                 and acm_proj.weight.device.type == "cpu"
                 and acm_proj.weight.dtype == torch.float32

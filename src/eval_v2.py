@@ -7081,6 +7081,7 @@ def vq_radio_eval(
                     slam_obs=slam_t,
                     spatial_mem=out.get("spatial_mem"),
                     env_dims=ed_ag,
+                    aim_action=out["aim_delta"],
                 )
                 kl_bo = _factored_policy_kl(
                     out["move_logits"], out["aim_logits"], out["stance_logits"], m_bo, a_bo, s_bo,
@@ -7111,6 +7112,7 @@ def vq_radio_eval(
                     slam_obs=slam_t,
                     spatial_mem=out.get("spatial_mem"),
                     env_dims=ed_ag,
+                    aim_action=out["aim_delta"],
                 )
                 kl_sh = _factored_policy_kl(
                     out["move_logits"], out["aim_logits"], out["stance_logits"], m_sh, a_sh, s_sh,

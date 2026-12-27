@@ -69,11 +69,55 @@ TS_HD static inline int ts_dyn_braced(const TSEnv *env, const TSAgent *a, float 
     return lean_side != 0;
 }
 
+/* Steady-aim fraction for dispersion: a DMR is fully tight from TS_DYN_SCOPE_STEADY_Q8 on while
+ * the rest of the bar settles the scope for extra damage at range. */
+TS_HD static inline float ts_dyn_steadiness(const TSAgent *a) {
+    if (a->weapon == TS_WEAPON_DMR) {
+        return fminf(1.0f, (float)a->steady_focus_q8 * (1.0f / (float)TS_DYN_SCOPE_STEADY_Q8));
+    }
+    return (float)a->steady_focus_q8 * (1.0f / 255.0f);
+}
+
+/* DMR focus update: settles between shots when planted, not reloading or shifting posture.
+ * Turning subtracts focus per degree and pinning holds focus at or below TS_DYN_SCOPE_PINNED_Q8.
+ * Stopping it while the rifle cycles was tried and measured: nobody ever reached the bonus in real
+ * matches. */
+TS_HD static inline uint32_t ts_dyn_scope_focus(
+    const TSEnv *env, const TSAgent *a, float spd, float d_aim_rad
+) {
+    if (spd > TS_DYN_PLANTED_SPEED || a->reload_cd > 0u || ts_posture_shift_ticks(a) != 0u) {
+        return 0u;
+    }
+    float q = (float)a->steady_focus_q8;
+    if (a->turn_bloom < TS_DYN_PLANTED_MAX_BLOOM) {
+        q += (float)(ts_dyn_braced(env, a, spd) ? TS_DYN_SCOPE_STEP_BRACED : TS_DYN_SCOPE_STEP_STAND);
+    }
+    q -= TS_DYN_SCOPE_TURN_COST * fabsf(d_aim_rad) * TS_RAD2DEG;
+    if (q < 0.0f) q = 0.0f;
+    const float cap = (a->suppression >= TS_DYN_SCOPE_PINNED_SUPP)
+        ? (float)TS_DYN_SCOPE_PINNED_Q8
+        : 255.0f;
+    return (uint32_t)fminf(q, cap);
+}
+
+/* Scoped DMR payoff in [0, 1]: zero at or below BONUS_Q8 or closer than RANGE_MIN. */
+TS_HD static inline float ts_dyn_scope_payoff(uint8_t focus_q8, float range_m) {
+    if ((uint32_t)focus_q8 <= TS_DYN_SCOPE_BONUS_Q8) return 0.0f;
+    const float settle = (float)((uint32_t)focus_q8 - TS_DYN_SCOPE_BONUS_Q8) /
+                         (float)(255u - TS_DYN_SCOPE_BONUS_Q8);
+    const float dist = clampf(
+        (range_m - TS_DYN_SCOPE_RANGE_MIN) / (TS_DYN_SCOPE_RANGE_FULL - TS_DYN_SCOPE_RANGE_MIN),
+        0.0f, 1.0f
+    );
+    return settle * dist;
+}
+
 /* RFC #188 §3.2 three-zone movement dispersion with progressive steady-aim focus.
  * Displacement zone (spd > pie_max): steeper speed_term = r * (0.55 + 0.80 r).
  * Slicing-the-pie zone (0.5 < spd <= pie_max): 0.60x move spread.
  * Steady-aim stance multiplier: standing lerp(1.00, 0.55, f), crouched / wall-braced lerp(0.70, 0.45, f),
- * prone lerp(0.45, 0.35, f) with f = steady_focus_q8 / 255 (replaces the binary B1 focus cliff). */
+ * prone lerp(0.45, 0.35, f) with f = ts_dyn_steadiness(a) (q / 255, or min(1, q / 128) on the DMR so
+ * spread finishes tightening before the scope settles). */
 TS_HD static inline float ts_dyn_spread_rad(
     const TSEnv *env, const TSAgent *a, const TSWeaponSpec *w, float sm, float spd, float speed_ratio
 ) {
@@ -85,7 +129,7 @@ TS_HD static inline float ts_dyn_spread_rad(
         move_term = w->move_rad * (speed_ratio * (0.35f + 0.65f * speed_ratio)) * TS_DYN_PIE_MOVE_MULT;
     }
     float base_spread = (w->base_rad + move_term + a->recoil_bloom + a->turn_bloom) * sm;
-    const float f = (float)a->steady_focus_q8 * (1.0f / 255.0f);
+    const float f = ts_dyn_steadiness(a);
     float stance_mult;
     if (a->vault_ticks > 0u) {
         stance_mult = TS_VAULT_SPREAD_MULT;
@@ -102,15 +146,18 @@ TS_HD static inline float ts_dyn_spread_rad(
 }
 
 /* RFC #188 progressive steady-aim focus (once per tick, before the tick's spread refresh).
- * Displacement zone or a weapon-ready lock resets focus to 0; the slicing-the-pie zone ramps (only while
- * the aim turns <= 5 deg/t) but holds at most 128 (0.5); planted and calm (turn_bloom < 0.05 rad) ramps
- * +43/t standing or +64/t braced (crouched, prone, wall-braced). Firing resets focus in the fire pass. */
+ * Displacement zone or a weapon-ready lock resets focus to 0. A DMR uses ts_dyn_scope_focus (it keeps
+ * settling between shots and loses focus with turn angle). Other weapons hold at most 128 in the pie
+ * zone (reset when turning > 5 deg/t) and ramp +43/t standing or +64/t braced when planted and calm
+ * (turn_bloom < 0.05 rad). Firing updates focus in the fire pass. */
 TS_HD static inline void ts_dyn_update_steady_focus(const TSEnv *env, TSAgent *a, float d_aim_rad) {
     const float spd = sqrtf(a->vx * a->vx + a->vy * a->vy);
     const float pie_max = TS_DYN_PIE_MAX_FRAC * ts_dyn_role_walk_speed(env, a);
     uint32_t q = a->steady_focus_q8;
     if (ts_dyn_gun_locked(a) || a->draw_cd > 0u || a->vault_ticks > 0u || spd > pie_max) {
         q = 0u;
+    } else if (a->weapon == TS_WEAPON_DMR) {
+        q = ts_dyn_scope_focus(env, a, spd, d_aim_rad);
     } else if (spd > TS_DYN_PLANTED_SPEED) {
         if (fabsf(d_aim_rad) > TS_DYN_PIE_MAX_DAIM) {
             q = 0u;
@@ -550,7 +597,7 @@ typedef struct TSHitPunchBuf {
 } TSHitPunchBuf;
 
 TS_HD TS_NOINLINE static void fire_hitscan_weapon(
-    TSEnv *env, int owner_idx, float *env_rew, TSHitPunchBuf *punch_buf
+    TSEnv *env, int owner_idx, float *env_rew, TSHitPunchBuf *punch_buf, uint8_t shot_focus_q8
 ) {
     const uint32_t flags = env->spec.rule_flags;
     const int n_agents = (int)env->n_agents;
@@ -1115,6 +1162,19 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         }
                     }
 
+                    /* Scoped DMR shot: direct unshielded hits reward a settled scope at range.
+                     * Takes the larger of one-tap and scope multipliers so bit 9 never multiplies it. */
+                    float scope_s = 0.0f;
+                    if (dyn_tag && weapon == TS_WEAPON_DMR && seg == 0 && !shield_hit) {
+                        const float sc_dx = ag_hx[hit_agent] - sx_eye;
+                        const float sc_dy = ag_hy[hit_agent] - sy_eye;
+                        scope_s = ts_dyn_scope_payoff(shot_focus_q8, sqrtf(sc_dx * sc_dx + sc_dy * sc_dy));
+                        if (scope_s > 0.0f) {
+                            const float scope_mult = fmaxf(onetap_mult, 1.0f + TS_DYN_SCOPE_DMG_BONUS * scope_s);
+                            dmg_after_shield = w->dmg_close * ke_at_hit * scope_mult;
+                        }
+                    }
+
                     /* 3. Waist-high directional LOW_COVER multiplier (mutually exclusive with shield!) */
                     int head_only_hit = 0;
                     if (!shield_hit) {
@@ -1167,7 +1227,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     }
 
                     /* 5. Kevlar Armor check (ignored on flanks; per-weapon passthrough; clamp cover * armor >= 0.45f) */
-                    float pre_armor = dmg_after_shield * flank_mult * helmet_mult;
+                    /* A settled scope bypasses the dink damage cut; helmet_mult stays 0.50f for ke_exit. */
+                    const float helmet_dmg_mult = dink_hit ? (helmet_mult + (1.0f - helmet_mult) * scope_s) : helmet_mult;
+                    float pre_armor = dmg_after_shield * flank_mult * helmet_dmg_mult;
                     if (!is_flank && v->armor > 0.0f) {
                         float eff_mult = cover_mult * WEAPON_ARMOR_PASS[weapon];
                         if (eff_mult < TS_COVER_ARMOR_FLOOR) eff_mult = TS_COVER_ARMOR_FLOOR;
