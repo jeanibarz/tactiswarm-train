@@ -7533,6 +7533,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--km-lr-mult",
+        type=float,
+        default=None,
+        help=(
+            "With KM-1/KM-2 (--use-static-map-obs / --use-match-brief / --use-dynamic-map-planner): "
+            "opt-in Adam group (eps 1e-8) for static_map_encoder, match_brief_mlp, and "
+            "dynamic_map_planner at this multiple of the R4 learning rate (max 1e-3). "
+            "Default None keeps them in r4_params (eps 1e-5, unchanged)."
+        ),
+    )
+    p.add_argument(
         "--dir-move-lr-mult",
         type=float,
         default=8.0,
@@ -11550,6 +11561,32 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["nav_door_lr_mult_resolved"] = (
             float(nav_door_lr_mult) if (nav_door_lr_mult is not None and nav_door_ids) else None
         )
+        # Opt-in --km-lr-mult (#1011): promote zero-init KM-1/KM-2 modules out of r4_opt_params
+        # (eps=1e-5) into their own eps=1e-8 optimizer group while keeping r4_params clip isolation
+        # intact. Default None leaves optimizer layout bit-identical.
+        km_lr_mult_raw = getattr(args, "km_lr_mult", None)
+        km_lr_mult: float | None = None
+        if km_lr_mult_raw is not None:
+            km_lr_mult = float(km_lr_mult_raw)
+            if not math.isfinite(km_lr_mult) or km_lr_mult <= 0.0:
+                raise ValueError(
+                    f"--km-lr-mult must be finite and > 0, got {km_lr_mult_raw!r}"
+                )
+        km_params: list[nn.Parameter] = []
+        km_ids: set[int] = set()
+        if km_lr_mult is not None:
+            for _km_name in ("static_map_encoder", "match_brief_mlp", "dynamic_map_planner"):
+                _km_mod = getattr(agent, _km_name, None)
+                if _km_mod is None:
+                    continue
+                for _p in _km_mod.parameters():
+                    _pid = id(_p)
+                    if _pid not in km_ids:
+                        km_ids.add(_pid)
+                        km_params.append(_p)
+        save_config["km_lr_mult_resolved"] = (
+            float(km_lr_mult) if (km_lr_mult is not None and km_ids) else None
+        )
         # Zero-init Slice 2/3 residual adapters get dedicated eps=1e-8 optimizer groups while
         # keeping core_params, r4_params, agent_opt_params, and clip_groups unchanged so existing
         # partition checks and gradient clipping isolation stay intact.
@@ -11640,7 +11677,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         idx_opt_r4 = -1
         r4_opt_params = [
             p for p in r4_params
-            if id(p) not in cf_to_macro_ids and id(p) not in cf_opt_ids and id(p) not in smdp_policy_ids
+            if (
+                id(p) not in cf_to_macro_ids
+                and id(p) not in cf_opt_ids
+                and id(p) not in smdp_policy_ids
+                and id(p) not in km_ids
+            )
         ]
         if r4_opt_params:
             idx_opt_r4 = len(opt_groups)
@@ -11701,6 +11743,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             opt_groups.append(
                 {"params": nav_door_params, "lr": min(1e-3, nav_door_lr_mult * float(args.lr)), "eps": 1e-8}
             )
+        idx_opt_km = -1
+        if km_params:
+            assert km_lr_mult is not None
+            idx_opt_km = len(opt_groups)
+            opt_groups.append(
+                {"params": km_params, "lr": min(1e-3, km_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
         idx_opt_hlg = -1
         if hlg_params:
             idx_opt_hlg = len(opt_groups)
@@ -11713,6 +11762,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("armed-nav projections must sit in exactly one optimizer group")
         if nav_door_ids and (n_opt_params != n_opt_unique or not nav_door_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("nav_door_proj must sit in exactly one optimizer group")
+        if km_ids and (n_opt_params != n_opt_unique or not km_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("known-map modules must sit in exactly one optimizer group")
         if hlg_ids and (n_opt_params != n_opt_unique or not hlg_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("the HL-Gauss head must sit in exactly one optimizer group")
         if pyr_to_actor_ids and (n_opt_params != n_opt_unique or not pyr_to_actor_ids <= {id(p) for g in opt_groups for p in g["params"]}):
@@ -16388,17 +16439,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     phys_lr_val = agent_lr
                 optimizer.param_groups[idx_opt_phys]["lr"] = phys_lr_val
             r4_lr_val: float | None = None
-            if idx_opt_r4 >= 0:
+            km_lr_val: float | None = None
+            if idx_opt_r4 >= 0 or idx_opt_km >= 0:
                 if critic_only_warmup:
-                    r4_lr_val = 0.0
+                    _r4_sched_lr = 0.0
                 elif in_resume_upgrade_warmup:
                     upg_r4_scale = 0.1 + 0.9 * ((update - warmup_u - 1) / 9.0)
-                    r4_lr_val = cur_lr * upg_r4_scale
+                    _r4_sched_lr = cur_lr * upg_r4_scale
                 elif kl_adaptive_lr or unbrake_r4_aux_lr_active:
-                    r4_lr_val = cur_lr
+                    _r4_sched_lr = cur_lr
                 else:
-                    r4_lr_val = max(agent_lr, cur_lr if in_bc_actor_warmup else agent_lr)
-                optimizer.param_groups[idx_opt_r4]["lr"] = r4_lr_val
+                    _r4_sched_lr = max(agent_lr, cur_lr if in_bc_actor_warmup else agent_lr)
+                if idx_opt_r4 >= 0:
+                    r4_lr_val = _r4_sched_lr
+                    optimizer.param_groups[idx_opt_r4]["lr"] = r4_lr_val
+                if idx_opt_km >= 0:
+                    assert km_lr_mult is not None
+                    km_lr_val = min(1e-3, km_lr_mult * _r4_sched_lr)
+                    optimizer.param_groups[idx_opt_km]["lr"] = km_lr_val
             cf_lr_val: float | None = None
             if idx_opt_cf >= 0:
                 cf_base_lr = 0.0 if critic_only_warmup else (
@@ -21237,6 +21295,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "critic_lr": round(float(critic_lr), 7),
                 "phys_lr": round(float(phys_lr_val), 7) if phys_lr_val is not None else None,
                 "r4_lr": round(float(r4_lr_val), 7) if r4_lr_val is not None else None,
+                "km_lr": round(float(km_lr_val), 7) if km_lr_val is not None else None,
                 "dir_head_lr": round(float(dir_head_lr_val), 7) if dir_head_lr_val is not None else None,
                 "fine_aim_lr": round(float(fine_aim_lr_val), 7) if fine_aim_lr_val is not None else None,
                 "kl_lr_scale": round(float(agent_lr / cur_lr), 4) if cur_lr > 0.0 else 0.0,
