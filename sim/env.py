@@ -1586,6 +1586,11 @@ class TactiSwarmVecEnv:
     def n_agents(self) -> int:
         return 2 * self.team_size
 
+    @property
+    def env_dims(self) -> np.ndarray:
+        """Per-environment logical map dimension in meters, shape ``[n_envs]`` float32 (do not mutate)."""
+        return self._env_dims
+
     def _ensure_open(self) -> int:
         if self._envs is None:
             raise RuntimeError("TactiSwarmVecEnv is already closed")

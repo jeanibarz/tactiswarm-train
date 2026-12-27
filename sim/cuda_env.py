@@ -611,6 +611,11 @@ class TactiSwarmCudaVecEnv:
         return 2 * self.team_size
 
     @property
+    def env_dims(self) -> torch.Tensor:
+        """Per-environment logical map dimension in meters, shape ``[n_envs]`` float32 (do not mutate)."""
+        return self._env_dims
+
+    @property
     def env_state_bytes(self) -> int:
         return int(self._lib.ts_cuda_sizeof_env())
 
