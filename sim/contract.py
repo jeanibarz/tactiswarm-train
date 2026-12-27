@@ -53,6 +53,12 @@ NAV_OBS_DIM = 32
 CRITIC_MAP_DIM = 54
 NUM_REW_COMPS = 6
 
+# Known-Map Static Blueprint & Match Brief sidecar dimensions (zero TSEnv / SELF_OBS_DIM ABI break)
+STATIC_MAP_CHANNELS = 10
+STATIC_MAP_GRID = 32
+MATCH_BRIEF_DIM = 12
+MATCH_BRIEF_RULE_BITS_HI_DIM = 24  # rule_flags bits 8..31 (zeroed when protocol_b_card == 0)
+
 # Slice CT-4: Opt-in Honest-View Multimodal Sensor Dimensions
 VIS_H = 64
 VIS_W = 64

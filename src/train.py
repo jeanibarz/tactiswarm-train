@@ -76,6 +76,7 @@ from sim.contract import (
     MAP_POOLS,
     MAP_SELECT_EXPLICIT,
     MAP_W,
+    MATCH_BRIEF_DIM,
     DEFAULT_RULE_FLAGS,
     DEFAULT_VISION_RANGE,
     MAX_AGENTS,
@@ -196,10 +197,13 @@ from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, evaluat
 from src.model import (
     ACTION_OH_DIM,
     STANCE_MASK_FILL,
+    STATIC_BP_CHANNELS,
+    STATIC_BP_GRID,
     _SO_ARMED_B_IDX,
     AgentState,
     CTDECritic,
     SquadPolicyWrapper,
+    StaticBlueprintCache,
     TactiSwarmAgent,
     apply_move_mask,
     apply_stance_mask,
@@ -4378,6 +4382,27 @@ class _EvalVecEnvAdapter:
     def get_render_snapshot(self, env_idx: int) -> Any:
         return self._env.get_render_snapshot(env_idx)
 
+    @property
+    def static_tiles_version(self) -> int:
+        return self._env.static_tiles_version
+
+    @property
+    def _static_tiles_gen(self) -> np.ndarray:
+        return self._env._static_tiles_gen
+
+    @property
+    def _env_dims(self) -> np.ndarray:
+        return self._env._env_dims
+
+    def ensure_static_nav_cache(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._env.ensure_static_nav_cache()
+
+    def get_match_brief_base(self, *, known_map: bool = True) -> np.ndarray:
+        return self._env.get_match_brief_base(known_map=known_map)
+
+    def invalidate_static_blueprint_cache(self, env_mask: np.ndarray | None = None) -> int:
+        return self._env.invalidate_static_blueprint_cache(env_mask)
+
     def close(self) -> None:
         self._env.close()
 
@@ -5045,6 +5070,14 @@ class _CompiledEvalRunner:
         self.use_revisit_mem = bool(getattr(agent, "use_revisit_mem", False))
         self.use_proprio_slip = bool(getattr(agent, "use_proprio_slip", False))
         self.use_grid_prop = bool(getattr(agent, "use_grid_prop", False))
+        if bool(getattr(agent, "use_static_map_obs", False)) or bool(
+            getattr(agent, "use_match_brief", False)
+        ):
+            raise NotImplementedError(
+                "_CompiledEvalRunner does not yet wire static_blueprint / match_brief_base; "
+                "use eager or default async eval (e.g. --no-compile or default async eval on CUDA) "
+                "or --eval-every 0 until KM-2 wires compiled eval"
+            )
         self.use_gp_clr = bool(self.use_grid_prop and self.use_slam_obs)
         self.need_env_dims = bool(
             self.use_slam_obs or self.use_spatial_mem or self.use_revisit_mem or self.use_grid_prop
@@ -5644,6 +5677,9 @@ def run_eval_suite(
             )
             learner.reset(n_envs=n_eval_envs, team_size=team_size)
 
+        eval_use_smap = bool(getattr(agent, "use_static_map_obs", False))
+        eval_use_mb = bool(getattr(agent, "use_match_brief", False))
+        eval_bp_cache: StaticBlueprintCache | None = StaticBlueprintCache() if eval_use_smap else None
         bot_buckets: list[tuple[Any, slice, int]] = []
         for b_i, name in enumerate(SCRIPTED_BOT_NAMES):
             # Learner=Blue (team 0), scripted bot=Red (team 1)
@@ -5713,8 +5749,36 @@ def run_eval_suite(
                 act_full[half_eval:, team_size:n_active] = acts_all[half_eval:, :, 2]
             else:
                 assert learner is not None
+                eval_bp_ag: torch.Tensor | None = None
+                if eval_use_smap and eval_bp_cache is not None:
+                    eval_bp_ev = eval_bp_cache.get_batch(
+                        agent,
+                        env,
+                        active_envs,
+                        learner_teams_np[active_envs],
+                        device=device,
+                    )
+                    eval_bp_ag = (
+                        eval_bp_ev.unsqueeze(1)
+                        .expand(active_envs.size, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                        .reshape(active_envs.size * team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                    )
+                eval_mb_ag: torch.Tensor | None = None
+                if eval_use_mb:
+                    eval_mb_all = env.get_match_brief_base()
+                    eval_mb_ev = np.ascontiguousarray(
+                        eval_mb_all[active_envs, learner_teams_np[active_envs]], dtype=np.float32
+                    )
+                    eval_mb_ag = torch.from_numpy(
+                        np.ascontiguousarray(np.repeat(eval_mb_ev, team_size, axis=0), dtype=np.float32)
+                    ).to(device)
                 lm, la, ls = learner.act_batch(
-                    obs, team=learner_teams_np, team_size=team_size, env_indices=active_envs
+                    obs,
+                    team=learner_teams_np,
+                    team_size=team_size,
+                    env_indices=active_envs,
+                    static_blueprint=eval_bp_ag,
+                    match_brief_base=eval_mb_ag,
                 )
                 is_blue_act = learner_teams_np[active_envs] == 0
                 if is_blue_act.any():
@@ -7433,6 +7497,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Nav loop T36 (#1052): add zero-ABI zero-init Linear(16, 32) residual over decoded [is_door(8), is_low_cover(8)] from nav_obs[8:16] pre-SiLU inside nav_encoder (+512 params, step-0 bit-identical under --allow-arch-upgrade)",
     )
     p.add_argument(
+        "--use-static-map-obs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop KM-1 (#1011): add opt-in per-(env, team) cached 10-ch KnownMapBlueprintEncoder (in_bounds_mask-masked over TS_TILE_WALL padding; zero TSEnv/SELF_OBS_DIM ABI break; Single-Zero step-0 logit parity)",
+    )
+    p.add_argument(
+        "--static-map-pool-mode",
+        choices=("adaptive", "fixed4m"),
+        default=None,
+        help="Pooling mode for --use-static-map-obs: 'adaptive' over [0, map_dim)^2 (default when unset on new/upgrade runs) or 'fixed4m' over 128x128 (masked by in_bounds_mask)",
+    )
+    p.add_argument(
+        "--use-match-brief",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Nav loop KM-1 (#1011): add opt-in ego-relative MatchBriefMLP[12] (team_size, is_defend, map_w/h, site_a/b_r, clamped max_ticks, ego-relative spawn centroids, known_map_flag; Single-Zero step-0 logit parity)",
+    )
+    p.add_argument(
         "--nav-door-lr-mult",
         type=float,
         default=None,
@@ -8115,6 +8197,7 @@ def collect_r4_unbraked_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
     """Collect new Phase R4 / macro parameters that must stay unbraked under KL-adaptive LR.
 
     Includes ``slam_encoder``, ``spatial_mem``, ``revisit_mem``, ``grid_prop``,
+    ``static_map_encoder``, ``match_brief_mlp``,
     ``macro_manager``, ``macro_mingru`` (including WorldCore's ``world_core.macro_mingru``),
     ``macro_cf_planner``, and ``horizon_pyramid_bottleneck`` encoder/summary heads — while keeping
     ``horizon_pyramid_bottleneck.to_actor`` in ``core_params`` under KL-adaptive LR braking.
@@ -8124,6 +8207,8 @@ def collect_r4_unbraked_params(agent: TactiSwarmAgent) -> list[nn.Parameter]:
         getattr(agent, "spatial_mem", None),
         getattr(agent, "revisit_mem", None),
         getattr(agent, "grid_prop", None),
+        getattr(agent, "static_map_encoder", None),
+        getattr(agent, "match_brief_mlp", None),
         getattr(agent, "macro_manager", None),
         getattr(agent, "macro_mingru", None),
         getattr(agent, "macro_cf_planner", None),
@@ -8840,6 +8925,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_armed_site_mask_arg = bool(getattr(args, "use_armed_site_mask", False))
         use_grid_prop_arg = bool(getattr(args, "use_grid_prop", False))
         nav_split_tile_flags_arg = bool(getattr(args, "nav_split_tile_flags", False))
+        use_static_map_obs_arg = bool(getattr(args, "use_static_map_obs", False))
+        static_map_pool_mode_explicit = getattr(args, "static_map_pool_mode", None)
+        static_map_pool_mode_arg = (
+            "adaptive" if static_map_pool_mode_explicit is None else str(static_map_pool_mode_explicit)
+        )
+        use_match_brief_arg = bool(getattr(args, "use_match_brief", False))
         use_structured_rays_arg = bool(getattr(args, "use_structured_rays", False))
         use_nav_obs_arg = bool(
             getattr(args, "use_nav_obs", False)
@@ -9155,6 +9246,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "nav_split_tile_flags": bool(
                         getattr(agent, "nav_split_tile_flags", False) or nav_split_tile_flags_arg
                     ),
+                    "use_static_map_obs": bool(
+                        getattr(agent, "use_static_map_obs", False) or use_static_map_obs_arg
+                    ),
+                    "static_map_pool_mode": (
+                        str(getattr(agent, "static_map_pool_mode", static_map_pool_mode_arg))
+                        if getattr(agent, "use_static_map_obs", False)
+                        else static_map_pool_mode_arg
+                    ),
+                    "use_match_brief": bool(
+                        getattr(agent, "use_match_brief", False) or use_match_brief_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9321,6 +9423,25 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if nav_split_tile_flags_arg and not bool(getattr(agent, "nav_split_tile_flags", False)):
                     raise ValueError(
                         "--resume with --nav-split-tile-flags requires a checkpoint trained with nav_split_tile_flags=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_static_map_obs_arg and not bool(getattr(agent, "use_static_map_obs", False)):
+                    raise ValueError(
+                        "--resume with --use-static-map-obs requires a checkpoint trained with use_static_map_obs=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if (
+                    bool(getattr(agent, "use_static_map_obs", False))
+                    and static_map_pool_mode_explicit is not None
+                    and str(static_map_pool_mode_explicit) != str(getattr(agent, "static_map_pool_mode", "adaptive"))
+                ):
+                    raise ValueError(
+                        f"--resume with --static-map-pool-mode={static_map_pool_mode_explicit!r} mismatches checkpoint "
+                        f"static_map_pool_mode={getattr(agent, 'static_map_pool_mode', 'adaptive')!r}"
+                    )
+                if use_match_brief_arg and not bool(getattr(agent, "use_match_brief", False)):
+                    raise ValueError(
+                        "--resume with --use-match-brief requires a checkpoint trained with use_match_brief=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
@@ -9560,6 +9681,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "nav_split_tile_flags": bool(
                         getattr(agent, "nav_split_tile_flags", False) or nav_split_tile_flags_arg
                     ),
+                    "use_static_map_obs": bool(
+                        getattr(agent, "use_static_map_obs", False) or use_static_map_obs_arg
+                    ),
+                    "static_map_pool_mode": (
+                        str(getattr(agent, "static_map_pool_mode", static_map_pool_mode_arg))
+                        if getattr(agent, "use_static_map_obs", False)
+                        else static_map_pool_mode_arg
+                    ),
+                    "use_match_brief": bool(
+                        getattr(agent, "use_match_brief", False) or use_match_brief_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9727,6 +9859,25 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --nav-split-tile-flags requires a checkpoint trained with nav_split_tile_flags=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_static_map_obs_arg and not bool(getattr(agent, "use_static_map_obs", False)):
+                    raise ValueError(
+                        "--init-from with --use-static-map-obs requires a checkpoint trained with use_static_map_obs=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if (
+                    bool(getattr(agent, "use_static_map_obs", False))
+                    and static_map_pool_mode_explicit is not None
+                    and str(static_map_pool_mode_explicit) != str(getattr(agent, "static_map_pool_mode", "adaptive"))
+                ):
+                    raise ValueError(
+                        f"--init-from with --static-map-pool-mode={static_map_pool_mode_explicit!r} mismatches checkpoint "
+                        f"static_map_pool_mode={getattr(agent, 'static_map_pool_mode', 'adaptive')!r}"
+                    )
+                if use_match_brief_arg and not bool(getattr(agent, "use_match_brief", False)):
+                    raise ValueError(
+                        "--init-from with --use-match-brief requires a checkpoint trained with use_match_brief=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
                     raise ValueError(
                         "--init-from with --use-callout-head requires a checkpoint trained with use_callout_head=True "
@@ -9837,6 +9988,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_armed_site_mask=use_armed_site_mask_arg,
                 use_grid_prop=use_grid_prop_arg,
                 nav_split_tile_flags=nav_split_tile_flags_arg,
+                use_static_map_obs=use_static_map_obs_arg,
+                static_map_pool_mode=static_map_pool_mode_arg,
+                use_match_brief=use_match_brief_arg,
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
                 use_spatial_mem=use_spatial_mem_arg,
@@ -9913,6 +10067,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_armed_site_mask_active = bool(getattr(agent, "use_armed_site_mask", False))
         use_grid_prop_active = bool(getattr(agent, "use_grid_prop", False))
         nav_split_tile_flags_active = bool(getattr(agent, "nav_split_tile_flags", False))
+        use_static_map_obs_active = bool(getattr(agent, "use_static_map_obs", False))
+        static_map_pool_mode_active = str(getattr(agent, "static_map_pool_mode", "adaptive"))
+        use_match_brief_active = bool(getattr(agent, "use_match_brief", False))
         use_gp_clr_active = bool(use_grid_prop_active and bool(getattr(agent, "use_slam_obs", False)))
         jepa_mask_armed_flips_arg = bool(getattr(args, "jepa_mask_armed_flips", False))
         if jepa_mask_armed_flips_arg:
@@ -10509,6 +10666,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_grid_prop_resolved"] = bool(use_grid_prop_active)
         save_config["nav_split_tile_flags"] = bool(nav_split_tile_flags_active)
         save_config["nav_split_tile_flags_resolved"] = bool(nav_split_tile_flags_active)
+        save_config["use_static_map_obs"] = bool(use_static_map_obs_active)
+        save_config["use_static_map_obs_resolved"] = bool(use_static_map_obs_active)
+        save_config["static_map_pool_mode"] = str(static_map_pool_mode_active)
+        save_config["use_match_brief"] = bool(use_match_brief_active)
+        save_config["use_match_brief_resolved"] = bool(use_match_brief_active)
         save_config["use_unit_bearing_enc"] = bool(use_unit_bearing_enc_active)
         save_config["use_unit_bearing_enc_resolved"] = bool(use_unit_bearing_enc_active)
         save_config["armed_relative_nav"] = bool(armed_relative_nav_active)
@@ -11604,7 +11766,27 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_critic_map_active
             else None
         )
-        need_static_tiles_rollout = bool(use_spatial_wm_active or use_horizon_pyramid_active)
+        need_static_tiles_rollout = bool(
+            use_spatial_wm_active or use_horizon_pyramid_active or use_static_map_obs_active
+        )
+        buf_match_brief_base_env: torch.Tensor | None = (
+            torch.zeros((t_len, n_envs, 2, MATCH_BRIEF_DIM), dtype=torch.float32, device=device)
+            if use_match_brief_active
+            else None
+        )
+        cur_match_brief_base_env: torch.Tensor | None = (
+            torch.zeros((n_envs, 2, MATCH_BRIEF_DIM), dtype=torch.float32, device=device)
+            if use_match_brief_active
+            else None
+        )
+        pin_match_brief_base: torch.Tensor | None = (
+            torch.zeros((n_envs, 2, MATCH_BRIEF_DIM), dtype=torch.float32, pin_memory=(device.type == "cuda"))
+            if use_match_brief_active
+            else None
+        )
+        pin_match_brief_base_np: np.ndarray | None = (
+            pin_match_brief_base.numpy() if pin_match_brief_base is not None else None
+        )
         buf_static_tiles_env: torch.Tensor | None = (
             torch.zeros((t_len, n_envs, MAP_H, MAP_W), dtype=torch.uint8, device=device)
             if need_static_tiles_rollout
@@ -11643,6 +11825,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             or use_spatial_mem_active
             or use_revisit_mem_active
             or use_grid_prop_active
+            or use_static_map_obs_active
             or use_horizon_pyramid_active
         )
         buf_term_gs_env: torch.Tensor | None = (
@@ -11687,7 +11870,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             pin_swm_env_dims.numpy() if pin_swm_env_dims is not None else None
         )
         static_tiles_dirty_rollout = True
+        static_bp_dirty_rollout = True
+        match_brief_dirty_rollout = True
         env_dims_dirty_rollout = True
+        cur_static_blueprint_sq: torch.Tensor | None = (
+            torch.zeros((n_squads, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID), dtype=torch.float32, device=device)
+            if use_static_map_obs_active
+            else None
+        )
         last_cmap_env_t: torch.Tensor | None = (
             torch.zeros((n_envs, CRITIC_MAP_DIM), dtype=torch.float32, device=device)
             if use_critic_map_active
@@ -12515,6 +12705,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             use_slot_gp_clr = bool(use_slot_gp and use_slot_slam)
             use_slot_ps = bool(getattr(slot_model, "use_proprio_slip", False))
             use_slot_pxy = bool(use_slot_ps or use_slot_rmem)
+            use_slot_smap = bool(getattr(slot_model, "use_static_map_obs", False))
+            use_slot_mb = bool(getattr(slot_model, "use_match_brief", False))
             opp_rr_view = env_radio_range_t.narrow(0, opp_env_start, n_opp_envs)
 
             def _opp_step_unified(
@@ -12555,6 +12747,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 prev_xy: torch.Tensor | None = None,
                 h_revisit_mem: torch.Tensor | None = None,
                 h_gp_clr: torch.Tensor | None = None,
+                ostatic_tiles_env_t: torch.Tensor | None = None,
+                omatch_brief_base_env_t: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 rc_t = rc_env_t.unsqueeze(1).expand(n_opp_envs, team_size, RULE_CARD_DIM).reshape(
                     n_opp_streams, RULE_CARD_DIM
@@ -12634,9 +12828,32 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 oenv_dims_s = (
                     oenv_dims_t.unsqueeze(1).expand(n_opp_envs, team_size).reshape(n_opp_streams)
-                    if ((use_slot_slam or use_slot_smem or use_slot_rmem or use_slot_gp) and oenv_dims_t is not None)
+                    if (
+                        (use_slot_slam or use_slot_smem or use_slot_rmem or use_slot_gp or use_slot_smap)
+                        and oenv_dims_t is not None
+                    )
                     else None
                 )
+                opp_def_env = (so_3d[..., 9] > 0.5).any(dim=-1).to(dtype=torch.float32)
+                opp_bp_s: torch.Tensor | None = None
+                if use_slot_smap and ostatic_tiles_env_t is not None:
+                    opp_bp_e = slot_model.encode_static_blueprint(
+                        ostatic_tiles_env_t, opp_def_env, env_dims=oenv_dims_t
+                    )
+                    opp_bp_s = (
+                        opp_bp_e.unsqueeze(1)
+                        .expand(n_opp_envs, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                        .reshape(n_opp_streams, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                    )
+                opp_mb_s: torch.Tensor | None = None
+                if use_slot_mb and omatch_brief_base_env_t is not None:
+                    opp_ti = (opp_def_env > 0.5).long().view(n_opp_envs, 1, 1).expand(n_opp_envs, 1, MATCH_BRIEF_DIM)
+                    opp_mb_e = torch.gather(omatch_brief_base_env_t, 1, opp_ti).squeeze(1)
+                    opp_mb_s = (
+                        opp_mb_e.unsqueeze(1)
+                        .expand(n_opp_envs, team_size, MATCH_BRIEF_DIM)
+                        .reshape(n_opp_streams, MATCH_BRIEF_DIM)
+                    )
                 with amp_ctx:
                     o_out = slot_model.act(
                         oso_t,
@@ -12656,6 +12873,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         team_size=team_size,
                         slam_obs=oslam_f,
                         env_dims=oenv_dims_s,
+                        static_blueprint=opp_bp_s,
+                        match_brief_base=opp_mb_s,
                     )
                     adv_bus = (
                         RadioChannel.advance_state(
@@ -12865,6 +13084,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             or use_macro_mingru_active
             or use_macro_radio_active
             or use_horizon_pyramid_active
+            or use_static_map_obs_active
+            or use_match_brief_active
         )
         if use_squad_grouped_mb:
             n_mb = min(args.minibatches, n_squads)
@@ -12986,6 +13207,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             prev_xy: torch.Tensor | None = None,
             h_revisit_mem: torch.Tensor | None = None,
             h_gp_clr: torch.Tensor | None = None,
+            static_blueprint_sq_t: torch.Tensor | None = None,
+            match_brief_base_env_t: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_sq = rc_env_t.index_select(0, squad_to_env_t) if has_dual_envs else rc_env_t
             gs_sq = gs_env_t.index_select(0, squad_to_env_t) if has_dual_envs else gs_env_t
@@ -13080,11 +13303,37 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             env_dims_s_t = (
                 env_dims_env_t.index_select(0, stream_to_env_t)
                 if (
-                    (use_slam_obs_active or use_spatial_mem_active or use_revisit_mem_active or use_grid_prop_active)
+                    (
+                        use_slam_obs_active
+                        or use_spatial_mem_active
+                        or use_revisit_mem_active
+                        or use_grid_prop_active
+                        or use_static_map_obs_active
+                    )
                     and env_dims_env_t is not None
                 )
                 else None
             )
+            static_bp_s_t = (
+                static_blueprint_sq_t.unsqueeze(1)
+                .expand(n_squads, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                .reshape(n_streams, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                if (use_static_map_obs_active and static_blueprint_sq_t is not None)
+                else None
+            )
+            if use_match_brief_active and match_brief_base_env_t is not None:
+                mb_sq_raw = (
+                    match_brief_base_env_t.index_select(0, squad_to_env_t)
+                    if has_dual_envs
+                    else match_brief_base_env_t
+                )
+                mb_team_idx = stream_team_ids_2d[:, 0].long().view(n_squads, 1, 1).expand(n_squads, 1, MATCH_BRIEF_DIM)
+                mb_sq_t = torch.gather(mb_sq_raw, 1, mb_team_idx).squeeze(1)
+                mb_base_s_t: torch.Tensor | None = (
+                    mb_sq_t.unsqueeze(1).expand(n_squads, team_size, MATCH_BRIEF_DIM).reshape(n_streams, MATCH_BRIEF_DIM)
+                )
+            else:
+                mb_base_s_t = None
 
             with amp_ctx:
                 out = agent.act(
@@ -13106,6 +13355,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     slam_obs=slam_f,
                     callout_mask=callout_mask_t if use_callout_head_active else None,
                     env_dims=env_dims_s_t,
+                    static_blueprint=static_bp_s_t,
+                    match_brief_base=mb_base_s_t,
                 )
                 adv_bus = (
                     RadioChannel.advance_state(
@@ -13432,6 +13683,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_rst_h_revisit_mem: torch.Tensor | None = None,
                 init_h_gp_clr: torch.Tensor | None = None,
                 mb_rst_h_gp_clr: torch.Tensor | None = None,
+                mb_static_tiles_sq: torch.Tensor | None = None,
+                mb_match_brief_base_sq: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 mb_b = mb_self.shape[1]
                 tb = t_len * mb_b
@@ -13657,6 +13910,51 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             fc_mb_zm,
                             grad_scale=mb_pyr_grad_scale,
                         )
+                    mb_bp_s: torch.Tensor | None = None
+                    if (
+                        use_static_map_obs_active
+                        and mb_static_tiles_sq is not None
+                        and agent.static_map_encoder is not None
+                    ):
+                        mb_q_sq = mb_static_tiles_sq.shape[1]
+                        mb_def_sq = (
+                            (mb_self.view(t_len, mb_q_sq, team_size, SELF_OBS_DIM)[..., 9] > 0.5)
+                            .any(dim=-1)
+                            .to(dtype=torch.float32)
+                        )
+                        mb_ed_sq = (
+                            mb_swm_env_dims.view(t_len, mb_q_sq, team_size)[:, :, 0]
+                            if mb_swm_env_dims is not None
+                            else None
+                        )
+                        mb_bp_sq = agent.encode_static_blueprint(
+                            mb_static_tiles_sq, mb_def_sq, env_dims=mb_ed_sq
+                        )
+                        mb_bp_s = (
+                            mb_bp_sq.unsqueeze(2)
+                            .expand(t_len, mb_q_sq, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                            .reshape(t_len, mb_b, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                        )
+                    mb_brief_s: torch.Tensor | None = None
+                    if use_match_brief_active and mb_match_brief_base_sq is not None:
+                        mb_q_br = mb_match_brief_base_sq.shape[1]
+                        mb_def_br = (
+                            (mb_self.view(t_len, mb_q_br, team_size, SELF_OBS_DIM)[..., 9] > 0.5)
+                            .any(dim=-1)
+                            .to(dtype=torch.float32)
+                        )
+                        mb_ti_br = (
+                            (mb_def_br > 0.5)
+                            .long()
+                            .view(t_len, mb_q_br, 1, 1)
+                            .expand(t_len, mb_q_br, 1, MATCH_BRIEF_DIM)
+                        )
+                        mb_br_sq = torch.gather(mb_match_brief_base_sq, 2, mb_ti_br).squeeze(2)
+                        mb_brief_s = (
+                            mb_br_sq.unsqueeze(2)
+                            .expand(t_len, mb_q_br, team_size, MATCH_BRIEF_DIM)
+                            .reshape(t_len, mb_b, MATCH_BRIEF_DIM)
+                        )
                     c_logits: torch.Tensor | None = None
                     if use_callout_head_active and mb_callout is not None:
                         m_logits, a_logits, s_logits, c_logits = agent.actor_logits(
@@ -13682,6 +13980,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             env_dims=mb_swm_env_dims,
                             forecast_summary=(fc_mb_out["summary"] if fc_mb_out is not None else None),
                             prev_xy=mb_prev_xy,
+                            static_blueprint=mb_bp_s,
+                            match_brief_base=mb_brief_s,
                         )
                     else:
                         m_logits, a_logits, s_logits = agent.actor_logits(
@@ -13705,6 +14005,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             env_dims=mb_swm_env_dims,
                             forecast_summary=(fc_mb_out["summary"] if fc_mb_out is not None else None),
                             prev_xy=mb_prev_xy,
+                            static_blueprint=mb_bp_s,
+                            match_brief_base=mb_brief_s,
                         )
 
                     # Factored fp32 log-prob + per-head entropies (single log_softmax per head).
@@ -14382,6 +14684,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 c_rst_h_revisit_mem: torch.Tensor | None = None,
                 init_h_gp_clr: torch.Tensor | None = None,
                 c_rst_h_gp_clr: torch.Tensor | None = None,
+                c_static_tiles_sq: torch.Tensor | None = None,
+                c_match_brief_base_sq: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 c_b_i = c_self.shape[1]
                 c_q_i = c_rc_sq.shape[1]
@@ -14503,6 +14807,49 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             c_mr_prev_code.reshape(t_len * c_q_i, team_size),
                             c_mr_mask.reshape(t_len * c_q_i, team_size, team_size),
                         ).reshape(t_len, c_b_i, MACRO_RADIO_DIM)
+                    ema_bp_s: torch.Tensor | None = None
+                    if (
+                        use_static_map_obs_active
+                        and getattr(ema_agent, "static_map_encoder", None) is not None
+                        and c_static_tiles_sq is not None
+                    ):
+                        c_def_sq = (
+                            (c_self.view(t_len, c_q_i, team_size, SELF_OBS_DIM)[..., 9] > 0.5)
+                            .any(dim=-1)
+                            .to(dtype=torch.float32)
+                        )
+                        c_ed_sq = c_env_dims_sq if c_env_dims_sq is not None else None
+                        c_bp_sq = ema_agent.encode_static_blueprint(
+                            c_static_tiles_sq, c_def_sq, env_dims=c_ed_sq
+                        )
+                        ema_bp_s = (
+                            c_bp_sq.unsqueeze(2)
+                            .expand(t_len, c_q_i, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                            .reshape(t_len, c_b_i, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                        )
+                    ema_brief_s: torch.Tensor | None = None
+                    if (
+                        use_match_brief_active
+                        and getattr(ema_agent, "match_brief_mlp", None) is not None
+                        and c_match_brief_base_sq is not None
+                    ):
+                        c_def_br = (
+                            (c_self.view(t_len, c_q_i, team_size, SELF_OBS_DIM)[..., 9] > 0.5)
+                            .any(dim=-1)
+                            .to(dtype=torch.float32)
+                        )
+                        c_ti_br = (
+                            (c_def_br > 0.5)
+                            .long()
+                            .view(t_len, c_q_i, 1, 1)
+                            .expand(t_len, c_q_i, 1, MATCH_BRIEF_DIM)
+                        )
+                        c_br_sq = torch.gather(c_match_brief_base_sq, 2, c_ti_br).squeeze(2)
+                        ema_brief_s = (
+                            c_br_sq.unsqueeze(2)
+                            .expand(t_len, c_q_i, team_size, MATCH_BRIEF_DIM)
+                            .reshape(t_len, c_b_i, MATCH_BRIEF_DIM)
+                        )
                     em_l, ea_l, es_l = ema_agent.actor_logits(
                         ema_h,
                         ema_zp,
@@ -14522,6 +14869,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         prev_act=c_prev_act,
                         env_dims=c_env_dims_f,
                         prev_xy=c_prev_xy if ema_need_prev_xy_static else None,
+                        static_blueprint=ema_bp_s,
+                        match_brief_base=ema_brief_s,
                     )
                 return em_l.float(), ea_l.float(), es_l.float()
 
@@ -15779,6 +16128,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         last_dormant_frac_core: float | None = None  # carried forward between --dormant-eval-every updates
         for update in range(1, total_updates + 1):
             phase_timer.mark("upd_setup")
+            # Re-encode cached rollout blueprints once per update so epoch-0 importance ratios
+            # match the post-optimizer weights even when no env resets between updates.
+            static_bp_dirty_rollout = True
             # Do not burn schedule progress during value-only critic warmup updates.
             pg_scale = 0.0 if update <= warmup_u else 1.0
             critic_only_warmup = bool(freeze_agent_warmup and pg_scale == 0.0)
@@ -16259,14 +16611,27 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             env_dims_dirty_rollout = False
                         buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     if (
-                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active)
+                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active or use_static_map_obs_active)
                         and buf_static_tiles_env is not None
                         and cur_static_tiles_env is not None
                     ):
                         if static_tiles_dirty_rollout:
                             env.copy_static_tiles_to(cur_static_tiles_env)
                             static_tiles_dirty_rollout = False
+                            static_bp_dirty_rollout = True
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
+                    if (
+                        use_match_brief_active
+                        and buf_match_brief_base_env is not None
+                        and cur_match_brief_base_env is not None
+                        and pin_match_brief_base is not None
+                        and pin_match_brief_base_np is not None
+                    ):
+                        if match_brief_dirty_rollout:
+                            np.copyto(pin_match_brief_base_np, env.get_match_brief_base())
+                            cur_match_brief_base_env.copy_(pin_match_brief_base, non_blocking=False)
+                            match_brief_dirty_rollout = False
+                        buf_match_brief_base_env[t].copy_(cur_match_brief_base_env)
                     if (
                         use_spatial_wm_active
                         and run_jepa_this_update
@@ -16342,7 +16707,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             env_dims_dirty_rollout = False
                         buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
                     if (
-                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active)
+                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active or use_static_map_obs_active)
                         and buf_static_tiles_env is not None
                         and cur_static_tiles_env is not None
                         and pin_static_tiles is not None
@@ -16353,7 +16718,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             np.copyto(pin_static_tiles_np, st_np)
                             cur_static_tiles_env.copy_(pin_static_tiles, non_blocking=True)
                             static_tiles_dirty_rollout = False
+                            static_bp_dirty_rollout = True
                         buf_static_tiles_env[t].copy_(cur_static_tiles_env)
+                    if (
+                        use_match_brief_active
+                        and buf_match_brief_base_env is not None
+                        and cur_match_brief_base_env is not None
+                        and pin_match_brief_base is not None
+                        and pin_match_brief_base_np is not None
+                    ):
+                        if match_brief_dirty_rollout:
+                            np.copyto(pin_match_brief_base_np, env.get_match_brief_base())
+                            cur_match_brief_base_env.copy_(pin_match_brief_base, non_blocking=False)
+                            match_brief_dirty_rollout = False
+                        buf_match_brief_base_env[t].copy_(cur_match_brief_base_env)
                     if (
                         use_spatial_wm_active
                         and run_jepa_this_update
@@ -16539,6 +16917,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
                 phase_timer.mark("roll_learner_act")
                 with torch.no_grad():
+                    if (
+                        use_static_map_obs_active
+                        and static_bp_dirty_rollout
+                        and cur_static_blueprint_sq is not None
+                        and cur_static_tiles_env is not None
+                    ):
+                        _st_sq_e = (
+                            cur_static_tiles_env.index_select(0, squad_to_env_t)
+                            if has_dual_envs
+                            else cur_static_tiles_env
+                        )
+                        _ed_sq_e = (
+                            (
+                                cur_swm_env_dims_env.index_select(0, squad_to_env_t)
+                                if has_dual_envs
+                                else cur_swm_env_dims_env
+                            )
+                            if cur_swm_env_dims_env is not None
+                            else None
+                        )
+                        _def_sq_e = stream_team_ids_2d[:, 0].to(dtype=torch.float32, device=device)
+                        cur_static_blueprint_sq.copy_(
+                            agent.encode_static_blueprint(_st_sq_e, _def_sq_e, env_dims=_ed_sq_e)
+                        )
+                        static_bp_dirty_rollout = False
                     if rollout_step_fn is not None:
                         torch.compiler.cudagraph_mark_step_begin()
                         nxt_parity = 1 - state_parity
@@ -16607,6 +17010,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             learner_state.prev_xy if need_prev_xy_active else None,
                             learner_state.h_revisit_mem if use_revisit_mem_active else None,
                             learner_state.h_gp_clr if use_gp_clr_active else None,
+                            cur_static_blueprint_sq if use_static_map_obs_active else None,
+                            cur_match_brief_base_env if use_match_brief_active else None,
                         )
                         s_i = 0
                         move_t = step_out[s_i]; s_i += 1
@@ -16853,9 +17258,34 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                             or use_spatial_mem_active
                                             or use_revisit_mem_active
                                             or use_grid_prop_active
+                                            or use_static_map_obs_active
                                         )
                                         and cur_swm_env_dims_env is not None
                                     )
+                                    else None
+                                ),
+                                static_blueprint=(
+                                    cur_static_blueprint_sq.unsqueeze(1)
+                                    .expand(n_squads, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                    .reshape(n_streams, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                    if (use_static_map_obs_active and cur_static_blueprint_sq is not None)
+                                    else None
+                                ),
+                                match_brief_base=(
+                                    torch.gather(
+                                        (
+                                            cur_match_brief_base_env.index_select(0, squad_to_env_t)
+                                            if has_dual_envs
+                                            else cur_match_brief_base_env
+                                        ),
+                                        1,
+                                        stream_team_ids_2d[:, 0].long().view(n_squads, 1, 1).expand(n_squads, 1, MATCH_BRIEF_DIM),
+                                    )
+                                    .squeeze(1)
+                                    .unsqueeze(1)
+                                    .expand(n_squads, team_size, MATCH_BRIEF_DIM)
+                                    .reshape(n_streams, MATCH_BRIEF_DIM)
+                                    if (use_match_brief_active and cur_match_brief_base_env is not None)
                                     else None
                                 ),
                             )
@@ -17241,6 +17671,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_state.prev_xy if use_slot_pxy_c else None,
                                     opp_state.h_revisit_mem if use_slot_rmem_c else None,
                                     opp_state.h_gp_clr if use_slot_gp_clr_c else None,
+                                    (
+                                        cur_static_tiles_env[opp_env_sl]
+                                        if (
+                                            bool(getattr(slot_model_c, "use_static_map_obs", False))
+                                            and cur_static_tiles_env is not None
+                                        )
+                                        else None
+                                    ),
+                                    (
+                                        cur_match_brief_base_env[opp_env_sl]
+                                        if (
+                                            bool(getattr(slot_model_c, "use_match_brief", False))
+                                            and cur_match_brief_base_env is not None
+                                        )
+                                        else None
+                                    ),
                                 )
                                 oi = 0
                                 o_acts_t = o_step_out[oi]; oi += 1
@@ -17478,6 +17924,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             or getattr(slot_model, "use_spatial_mem", False)
                             or getattr(slot_model, "use_revisit_mem", False)
                             or getattr(slot_model, "use_grid_prop", False)
+                            or getattr(slot_model, "use_static_map_obs", False)
                         ):
                             if cur_swm_env_dims_env is not None:
                                 oenv_dims_sub_t: torch.Tensor | None = cur_swm_env_dims_env.index_select(
@@ -17581,6 +18028,43 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     (sub_opp_mbus.timer >= MACRO_RADIO_INTERVAL).any()
                                 )
                             with amp_ctx:
+                                _opp_def_sub = (
+                                    (oso_t.view(k_slot, team_size, -1)[..., 9] > 0.5).any(dim=-1).to(dtype=torch.float32)
+                                )
+                                _opp_bp_sub: torch.Tensor | None = None
+                                if (
+                                    bool(getattr(slot_model, "use_static_map_obs", False))
+                                    and cur_static_tiles_env is not None
+                                ):
+                                    _opp_st_sub = cur_static_tiles_env.index_select(0, slot_glob_idx_t)
+                                    _opp_ed_env_sub = (
+                                        cur_swm_env_dims_env.index_select(0, slot_glob_idx_t)
+                                        if cur_swm_env_dims_env is not None
+                                        else None
+                                    )
+                                    _opp_bp_e = slot_model.encode_static_blueprint(
+                                        _opp_st_sub, _opp_def_sub, env_dims=_opp_ed_env_sub
+                                    )
+                                    _opp_bp_sub = (
+                                        _opp_bp_e.unsqueeze(1)
+                                        .expand(k_slot, team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                        .reshape(k_slot * team_size, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                                    )
+                                _opp_mb_sub: torch.Tensor | None = None
+                                if (
+                                    bool(getattr(slot_model, "use_match_brief", False))
+                                    and cur_match_brief_base_env is not None
+                                ):
+                                    _opp_mb_raw = cur_match_brief_base_env.index_select(0, slot_glob_idx_t)
+                                    _opp_ti_sub = (
+                                        (_opp_def_sub > 0.5).long().view(k_slot, 1, 1).expand(k_slot, 1, MATCH_BRIEF_DIM)
+                                    )
+                                    _opp_mb_e = torch.gather(_opp_mb_raw, 1, _opp_ti_sub).squeeze(1)
+                                    _opp_mb_sub = (
+                                        _opp_mb_e.unsqueeze(1)
+                                        .expand(k_slot, team_size, MATCH_BRIEF_DIM)
+                                        .reshape(k_slot * team_size, MATCH_BRIEF_DIM)
+                                    )
                                 o_out = slot_model.act(
                                     oso_t,
                                     oro_t,
@@ -17600,6 +18084,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     skip_macro_radio_tx=skip_opp_mr_tx,
                                     slam_obs=oslam_t,
                                     env_dims=oenv_dims_sub_t,
+                                    static_blueprint=_opp_bp_sub,
+                                    match_brief_base=_opp_mb_sub,
                                 )
                             new_sub_state = o_out["state"]
                             _index_copy_agent_state_(opp_state, slot_streams_t, new_sub_state)
@@ -18459,11 +18945,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     if np.any(normal_reset_u8):
                         next_obs = env.reset(reset_mask=normal_reset_u8)
                         static_tiles_dirty_rollout = True
+                        static_bp_dirty_rollout = True
+                        match_brief_dirty_rollout = True
                         env_dims_dirty_rollout = True
                     restored_hs: list[tuple[int, dict[str, np.ndarray]]] = []
                     if restore_idxs:
                         assert retake_bank is not None
                         static_tiles_dirty_rollout = True
+                        static_bp_dirty_rollout = True
+                        match_brief_dirty_rollout = True
                         env_dims_dirty_rollout = True
                         for idx_i in restore_idxs:
                             allow_cl = bool(env_is_single_red_np[idx_i] and (not env_is_dual_np[idx_i]))
@@ -18975,6 +19465,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             if (use_gp_clr_active and chunk_init_state.h_gp_clr is not None)
                             else None,
                             buf_rst_h_gp_clr[:, s_lo:s_hi] if buf_rst_h_gp_clr is not None else None,
+                            (
+                                (
+                                    buf_static_tiles_env[:, squad_to_env_t[q_lo:q_hi]]
+                                    if has_dual_envs
+                                    else buf_static_tiles_env[:, q_lo:q_hi]
+                                )
+                                if (use_static_map_obs_active and buf_static_tiles_env is not None)
+                                else None
+                            ),
+                            (
+                                (
+                                    buf_match_brief_base_env[:, squad_to_env_t[q_lo:q_hi]]
+                                    if has_dual_envs
+                                    else buf_match_brief_base_env[:, q_lo:q_hi]
+                                )
+                                if (use_match_brief_active and buf_match_brief_base_env is not None)
+                                else None
+                            ),
                         )
                         buf_ema_m[:, s_lo:s_hi].copy_(em_l)
                         buf_ema_a[:, s_lo:s_hi].copy_(ea_l)
@@ -19739,6 +20247,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_rst_h_revisit_mem,
                         init_h_gp_clr,
                         mb_rst_h_gp_clr,
+                        (
+                            buf_static_tiles_env[:, mb_env_idx_t.view(-1, team_size)[:, 0]]
+                            if (use_static_map_obs_active and buf_static_tiles_env is not None)
+                            else None
+                        ),
+                        (
+                            buf_match_brief_base_env[:, mb_env_idx_t.view(-1, team_size)[:, 0]]
+                            if (use_match_brief_active and buf_match_brief_base_env is not None)
+                            else None
+                        ),
                     )
                     out_i = 0
                     loss = fwd_out[out_i]; out_i += 1
@@ -20393,7 +20911,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         _apply_eval_result(update, global_step, frac, ev_sync, None, None, None)
                 total_eval_s += eval_s
             elif do_eval:
-                if use_compile and (not use_compile_blocked) and eval_runner is None:
+                if (
+                    use_compile
+                    and (not use_compile_blocked)
+                    and (not use_static_map_obs_active)
+                    and (not use_match_brief_active)
+                    and eval_runner is None
+                ):
                     eps_per_bot_eval = max(2, int(args.eval_episodes) // 6)
                     n_eval_envs_cfg = 2 * len(SCRIPTED_BOT_NAMES) * min(eps_per_bot_eval, 16)
                     eval_runner = _CompiledEvalRunner(

@@ -2378,6 +2378,18 @@ class MultiGameWorldModel(nn.Module):
                 "TactiSwarmAgent(use_grid_prop=True) because generic GamePolicyHead "
                 "cannot carry grid_prop weights without silent weight drop"
             )
+        if bool(getattr(agent, "use_static_map_obs", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_static_map_obs=True) because generic GamePolicyHead "
+                "cannot carry static_map_encoder weights without silent weight drop"
+            )
+        if bool(getattr(agent, "use_match_brief", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_match_brief=True) because generic GamePolicyHead "
+                "cannot carry match_brief_mlp weights without silent weight drop"
+            )
         if bool(getattr(agent, "nav_split_tile_flags", False)):
             raise NotImplementedError(
                 "MultiGameWorldModel.bind_tactiswarm_agent does not support "

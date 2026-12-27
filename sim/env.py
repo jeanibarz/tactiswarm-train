@@ -23,6 +23,8 @@ from .contract import (
     MAP_CELLS,
     MAP_H,
     MAP_W,
+    MATCH_BRIEF_DIM,
+    MATCH_BRIEF_RULE_BITS_HI_DIM,
     MAX_AGENTS,
     MAX_BULLETS,
     MAX_DROPS,
@@ -48,6 +50,8 @@ from .contract import (
     SELF_OBS_DIM,
     SLAM_CHANNELS,
     SLAM_GRID,
+    TILE_SPAWN_BLUE,
+    TILE_SPAWN_RED,
     TOKEN_DIM,
     VIS_C,
     VIS_H,
@@ -86,6 +90,128 @@ TOK_PING = 5
 
 # Geodesic BFS unreachable sentinel mirroring TS_BFS_UNREACHABLE in tactiswarm_core.h
 BFS_UNREACHABLE = 255
+
+
+def extract_rule_bits_hi(specs: Sequence[TSMutatorSpec]) -> np.ndarray:
+    """Return ``[n_envs, 24]`` float32 for ``rule_flags`` bits ``8..31``.
+
+    Strictly zeroed when ``spec.protocol_b_card == 0`` so blind-rule presets (4-5)
+    never leak active mutators.
+    """
+    n_envs = len(specs)
+    out = np.zeros((n_envs, MATCH_BRIEF_RULE_BITS_HI_DIM), dtype=np.float32)
+    for e, sp in enumerate(specs):
+        if int(sp.protocol_b_card) == 0:
+            continue
+        flags = int(sp.rule_flags)
+        for j in range(MATCH_BRIEF_RULE_BITS_HI_DIM):
+            if (flags >> (8 + j)) & 1:
+                out[e, j] = 1.0
+    return out
+
+
+def build_match_brief_base(
+    static_tiles: np.ndarray,
+    specs: Sequence[TSMutatorSpec],
+    env_dims_wh: np.ndarray,
+    site_radii: np.ndarray,
+    *,
+    known_map: bool = True,
+) -> np.ndarray:
+    """Build per-``(env, team)`` unprojected match brief ``[n_envs, 2, 12]`` float32.
+
+    Slots:
+      ``0`` team_size / MAX_PER_TEAM (clamped to [0, 1])
+      ``1`` is_defend (0.0 = internal blue / Attack / Red-T, 1.0 = internal red / Defend / Blue-CT)
+      ``2`` map_w / MAP_W
+      ``3`` map_h / MAP_H
+      ``4`` site_a_r / 16.0
+      ``5`` site_b_r / 16.0
+      ``6`` clamp(max_ticks / 1500.0, 0.0, 2.0)
+      ``7..8`` own_spawn centroid (cx, cy) in world meters (projected ego-relative inside the actor)
+      ``9..10`` enemy_spawn centroid (cx, cy) in world meters (projected ego-relative inside the actor)
+      ``11`` known_map_flag (1.0 default, 0.0 for opt-in unknown-map research mode)
+
+    Spawn centroids are computed strictly from in-bounds ``static_tiles[e, :mh, :mw]``
+    using tile centers ``(x + 0.5, y + 0.5)``, falling back to ``(mw * 0.5, mh * 0.5)``
+    if a synthetic arena paints no spawn pad tiles. Zero dynamic state is read.
+    """
+    n_envs = len(specs)
+    out = np.zeros((n_envs, 2, MATCH_BRIEF_DIM), dtype=np.float32)
+    km_f = np.float32(1.0 if known_map else 0.0)
+    inv_ts = np.float32(1.0 / float(MAX_PER_TEAM))
+    inv_mw = np.float32(1.0 / float(MAP_W))
+    inv_mh = np.float32(1.0 / float(MAP_H))
+    inv_sr = np.float32(1.0 / 16.0)
+    inv_mt = np.float32(1.0 / 1500.0)
+    for e in range(n_envs):
+        sp = specs[e]
+        ts_n = float(min(max(int(sp.team_size), 0), MAX_PER_TEAM)) * inv_ts
+        mw = max(1, min(int(env_dims_wh[e, 0]), MAP_W))
+        mh = max(1, min(int(env_dims_wh[e, 1]), MAP_H))
+        ra = float(site_radii[e, 0]) * inv_sr
+        rb = float(site_radii[e, 1]) * inv_sr
+        mt = float(np.clip(float(sp.max_ticks) * inv_mt, 0.0, 2.0))
+        if known_map:
+            st_in = static_tiles[e, :mh, :mw]
+            by, bx = np.nonzero(st_in == TILE_SPAWN_BLUE)
+            if by.size > 0:
+                b_cx = float(bx.mean()) + 0.5
+                b_cy = float(by.mean()) + 0.5
+            else:
+                b_cx, b_cy = 0.5 * float(mw), 0.5 * float(mh)
+            ry, rx = np.nonzero(st_in == TILE_SPAWN_RED)
+            if ry.size > 0:
+                r_cx = float(rx.mean()) + 0.5
+                r_cy = float(ry.mean()) + 0.5
+            else:
+                r_cx, r_cy = 0.5 * float(mw), 0.5 * float(mh)
+        else:
+            ra, rb = 0.0, 0.0
+            b_cx, b_cy, r_cx, r_cy = 0.0, 0.0, 0.0, 0.0
+        # team 0 = internal blue / Attack (displayed Red-T)
+        out[e, 0, 0] = ts_n
+        out[e, 0, 1] = 0.0
+        out[e, 0, 2] = float(mw) * inv_mw
+        out[e, 0, 3] = float(mh) * inv_mh
+        out[e, 0, 4] = ra
+        out[e, 0, 5] = rb
+        out[e, 0, 6] = mt
+        out[e, 0, 7] = b_cx
+        out[e, 0, 8] = b_cy
+        out[e, 0, 9] = r_cx
+        out[e, 0, 10] = r_cy
+        out[e, 0, 11] = km_f
+        # team 1 = internal red / Defend (displayed Blue-CT)
+        out[e, 1, 0] = ts_n
+        out[e, 1, 1] = 1.0
+        out[e, 1, 2] = float(mw) * inv_mw
+        out[e, 1, 3] = float(mh) * inv_mh
+        out[e, 1, 4] = ra
+        out[e, 1, 5] = rb
+        out[e, 1, 6] = mt
+        out[e, 1, 7] = r_cx
+        out[e, 1, 8] = r_cy
+        out[e, 1, 9] = b_cx
+        out[e, 1, 10] = b_cy
+        out[e, 1, 11] = km_f
+    return out
+
+
+def project_match_brief_ego(
+    match_brief_base: np.ndarray,
+    self_obs: np.ndarray,
+) -> np.ndarray:
+    """Project slots ``7..10`` from world-meter spawn centroids to ego-relative ``(dx/64, dy/64)``."""
+    out = np.array(match_brief_base, dtype=np.float32, copy=True)
+    known = out[..., 11:12] > np.float32(0.5)
+    ego_xy = self_obs[..., 0:2].astype(np.float32, copy=False) * np.float32(OBS_POS_SCALE)
+    inv_scale = np.float32(1.0 / OBS_POS_SCALE)
+    own_rel = (out[..., 7:9] - ego_xy) * inv_scale
+    en_rel = (out[..., 9:11] - ego_xy) * inv_scale
+    out[..., 7:9] = np.where(known, own_rel, np.float32(0.0))
+    out[..., 9:11] = np.where(known, en_rel, np.float32(0.0))
+    return out
 
 # ---------------------------------------------------------------------------
 # Private ctypes mirror of TSEnv solely to compute the exact 64-byte-aligned
@@ -1267,6 +1393,12 @@ class TactiSwarmVecEnv:
         self._static_tiles_dirty = np.ones((self.n_envs,), dtype=np.uint8)
         self._any_bfs_dirty: bool = True
         self._any_static_tiles_dirty: bool = True
+        self._static_tiles_version: int = 0
+        self._static_tiles_gen = np.zeros((self.n_envs,), dtype=np.int64)
+        self._site_radii: np.ndarray | None = None
+        self._site_radii_dirty = np.ones((self.n_envs,), dtype=np.uint8)
+        self._match_brief_base: np.ndarray | None = None
+        self._match_brief_dirty = np.ones((self.n_envs,), dtype=np.uint8)
         self._bfs_dist_a = np.full((self.n_envs, MAX_AGENTS), BFS_UNREACHABLE, dtype=np.uint8)
         self._bfs_dist_b = np.full((self.n_envs, MAX_AGENTS), BFS_UNREACHABLE, dtype=np.uint8)
         self._bfs_armed_dist = np.full((self.n_envs, MAX_AGENTS), BFS_UNREACHABLE, dtype=np.uint8)
@@ -1566,6 +1698,7 @@ class TactiSwarmVecEnv:
             self._static_tiles_dirty.fill(1)
             self._any_bfs_dirty = True
             self._any_static_tiles_dirty = True
+            self.invalidate_static_blueprint_cache()
             if self.include_slam_obs:
                 slam = self._ensure_slam_buffers()
                 assert self._slam_ones is not None
@@ -1586,6 +1719,7 @@ class TactiSwarmVecEnv:
         self._static_tiles_dirty[m_nz] = 1
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
+        self.invalidate_static_blueprint_cache(m_nz)
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_batch_update_slam_ledger(
@@ -1797,6 +1931,7 @@ class TactiSwarmVecEnv:
             self._static_tiles_dirty[done_m] = 1
             self._any_bfs_dirty = True
             self._any_static_tiles_dirty = True
+            self.invalidate_static_blueprint_cache(done_m)
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             null_u8 = ctypes.POINTER(ctypes.c_uint8)()
@@ -1997,6 +2132,9 @@ class TactiSwarmVecEnv:
         self._static_tiles_dirty[env_idx] = 1
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
+        inv_m = np.zeros((self.n_envs,), dtype=bool)
+        inv_m[env_idx] = True
+        self.invalidate_static_blueprint_cache(inv_m)
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_reset_slam_ledger_env(
@@ -2092,6 +2230,76 @@ class TactiSwarmVecEnv:
             self._any_static_tiles_dirty = False
             self._any_bfs_dirty = False
         return self._static_tiles, self._site_bfs
+
+    @property
+    def static_tiles_version(self) -> int:
+        """Monotonic counter bumped whenever static tiles / blueprint metadata are invalidated."""
+        return int(self._static_tiles_version)
+
+    def invalidate_static_blueprint_cache(self, env_mask: np.ndarray | None = None) -> int:
+        """Invalidate cached static blueprint & match-brief metadata (all or masked envs)."""
+        self._static_tiles_version += 1
+        if env_mask is None:
+            self._static_tiles_gen += 1
+            self._site_radii_dirty.fill(1)
+            self._match_brief_dirty.fill(1)
+        else:
+            m = np.asarray(env_mask, dtype=bool).reshape(-1)
+            if m.shape[0] != self.n_envs:
+                raise ValueError(f"env_mask length {m.shape[0]} != n_envs {self.n_envs}")
+            if bool(m.any()):
+                self._static_tiles_gen[m] += 1
+                self._site_radii_dirty[m] = 1
+                self._match_brief_dirty[m] = 1
+        return int(self._static_tiles_version)
+
+    def get_site_radii(self) -> np.ndarray:
+        """Return cached ``[n_envs, 2]`` float32 ``(site_a_r, site_b_r)`` in world meters."""
+        self._ensure_open()
+        if self._site_radii is None:
+            self._site_radii = np.zeros((self.n_envs, 2), dtype=np.float32)
+            self._site_radii_dirty.fill(1)
+        dirty_idx = np.flatnonzero(self._site_radii_dirty != 0)
+        if dirty_idx.size > 0:
+            for e in dirty_idx:
+                raw = _TSEnvRaw.from_address(self._env_ptr(int(e)).value)
+                self._site_radii[int(e), 0] = float(raw.site_a_r)
+                self._site_radii[int(e), 1] = float(raw.site_b_r)
+            self._site_radii_dirty[dirty_idx] = 0
+        return self._site_radii
+
+    def get_match_brief_base(self, *, known_map: bool = True) -> np.ndarray:
+        """Return cached per-``(env, team)`` unprojected match brief ``[n_envs, 2, 12]`` float32.
+
+        Slots ``7..10`` are world-meter spawn centroids; the actor projects them into
+        ego-relative ``(dx / 64, dy / 64)`` so no world-origin fingerprint enters the policy.
+        """
+        if not known_map:
+            dims_wh = np.asarray([map_dims(resolve_map_id(sp)) for sp in self._specs], dtype=np.int32)
+            radii = np.zeros((self.n_envs, 2), dtype=np.float32)
+            empty_st = np.empty((self.n_envs, 0, 0), dtype=np.uint8)
+            return build_match_brief_base(empty_st, self._specs, dims_wh, radii, known_map=False)
+        st, _ = self.ensure_static_nav_cache()
+        if self._match_brief_base is None:
+            self._match_brief_base = np.zeros((self.n_envs, 2, MATCH_BRIEF_DIM), dtype=np.float32)
+            self._match_brief_dirty.fill(1)
+        dirty_idx = np.flatnonzero(self._match_brief_dirty != 0)
+        if dirty_idx.size > 0:
+            radii = self.get_site_radii()
+            dims_wh = np.asarray(
+                [map_dims(resolve_map_id(self._specs[int(e)])) for e in dirty_idx],
+                dtype=np.int32,
+            )
+            sub_specs = [self._specs[int(e)] for e in dirty_idx]
+            self._match_brief_base[dirty_idx] = build_match_brief_base(
+                st[dirty_idx], sub_specs, dims_wh, radii[dirty_idx], known_map=True
+            )
+            self._match_brief_dirty[dirty_idx] = 0
+        return self._match_brief_base
+
+    def get_rule_bits_hi(self) -> np.ndarray:
+        """Return ``[n_envs, 24]`` float32 for ``rule_flags`` bits ``8..31`` (zero if blind-rule)."""
+        return extract_rule_bits_hi(self._specs)
 
     def compute_nav_obs(self) -> np.ndarray:
         """Compute per-agent honest navigation features ``[n_envs, MAX_AGENTS, 32]`` float32."""

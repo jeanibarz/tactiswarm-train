@@ -78,6 +78,7 @@ from sim.contract import (
     EVF_PISTOL,
     MAP_H,
     MAP_W,
+    MATCH_BRIEF_DIM,
     MAX_AGENTS,
     MAX_SMOKES,
     MAX_TOKENS,
@@ -200,6 +201,9 @@ from src.model import (
     ARMED_REL_NAV_DIM,
     CTDECritic,
     NAV_SPLIT_TILE_FLAGS_DIM,
+    STATIC_BP_CHANNELS,
+    STATIC_BP_GRID,
+    STATIC_MAP_CHANNELS,
     agent_env_rule_flags,
     SquadPolicyWrapper,
     TactiSwarmAgent,
@@ -9081,6 +9085,8 @@ def _sync_probe_nav_cache(env: TactiSwarmVecEnv) -> None:
     env.ensure_site_bfs()
     env._static_tiles_dirty.fill(0)
     env._any_static_tiles_dirty = False
+    if hasattr(env, "invalidate_static_blueprint_cache"):
+        env.invalidate_static_blueprint_cache()
 
 
 def _configure_memory_probe_arena(
@@ -12865,6 +12871,16 @@ def _make_nano_bench_aux_inputs(
         if getattr(cpu_agent, "pixel_stem", None) is not None
         else None
     )
+    static_blueprint: torch.Tensor | None = (
+        torch.rand(5, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID, generator=gen)
+        if bool(getattr(cpu_agent, "use_static_map_obs", False))
+        else None
+    )
+    match_brief_base: torch.Tensor | None = (
+        torch.rand(5, MATCH_BRIEF_DIM, generator=gen)
+        if bool(getattr(cpu_agent, "use_match_brief", False))
+        else None
+    )
     return {
         "nav": nav,
         "radio_prev_emb": radio_prev_emb,
@@ -12876,6 +12892,8 @@ def _make_nano_bench_aux_inputs(
         "slam_obs": slam_obs,
         "audio_obs": audio_obs,
         "vis_obs": vis_obs,
+        "static_blueprint": static_blueprint,
+        "match_brief_base": match_brief_base,
         "state": cpu_agent.init_state(5),
     }
 
@@ -13006,6 +13024,18 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         expected_params_ref += UNIT_BEARING_DIM * int(cpu_agent.d_model)
     if bool(getattr(cpu_agent, "armed_relative_nav", False)):
         expected_params_ref += ARMED_REL_NAV_DIM * 32
+    if bool(getattr(cpu_agent, "use_static_map_obs", False)):
+        bp_c = int(STATIC_BP_CHANNELS)
+        # conv1(10,32,3)+gn1(32) + conv2(32,32,3)+gn2(32) + conv3(32,32,3)+gn3(32) + dw4(32,3)+pw4(32,bp_c)+gn4(bp_c)
+        expected_params_ref += (
+            STATIC_MAP_CHANNELS * 32 * 9 + 64
+            + 32 * 32 * 9 + 64
+            + 32 * 32 * 9 + 64
+            + 32 * 9 + 32 * bp_c + 2 * bp_c
+            + 28 * bp_c * 32 + 64 + 32 * int(cpu_agent.d_model)
+        )
+    if bool(getattr(cpu_agent, "use_match_brief", False)):
+        expected_params_ref += MATCH_BRIEF_DIM * 32 + 64 + 32 * int(cpu_agent.d_model)
     if bool(getattr(cpu_agent, "nav_split_tile_flags", False)):
         expected_params_ref += NAV_SPLIT_TILE_FLAGS_DIM * 32
     if bool(getattr(cpu_agent, "use_structured_rays", False)):
@@ -13157,6 +13187,8 @@ def nano_audit(
         slam_obs = aux["slam_obs"]
         audio_obs = aux["audio_obs"]
         vis_obs = aux["vis_obs"]
+        static_blueprint = aux["static_blueprint"]
+        match_brief_base = aux["match_brief_base"]
         vis_stride = max(1, int(getattr(cpu_agent, "visual_refresh_stride", 1)))
         sensor_env = _nano_sensor_env(cpu_agent)
 
@@ -13195,6 +13227,8 @@ def nano_audit(
                     slam_obs=slam_obs,
                     audio_obs=audio_obs,
                     vis_obs=vis_obs,
+                    static_blueprint=static_blueprint,
+                    match_brief_base=match_brief_base,
                 )
                 t1 = time.perf_counter()
                 st = out["state"]
@@ -13253,6 +13287,9 @@ def nano_audit(
             "use_armed_site_mask": bool(getattr(cpu_agent, "use_armed_site_mask", False)),
             "use_grid_prop": bool(getattr(cpu_agent, "use_grid_prop", False)),
             "nav_split_tile_flags": bool(getattr(cpu_agent, "nav_split_tile_flags", False)),
+            "use_static_map_obs": bool(getattr(cpu_agent, "use_static_map_obs", False)),
+            "static_map_pool_mode": str(getattr(cpu_agent, "static_map_pool_mode", "adaptive")),
+            "use_match_brief": bool(getattr(cpu_agent, "use_match_brief", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),
@@ -13378,6 +13415,8 @@ def paired_nano_ab_bench(
             slam_obs = aux["slam_obs"]
             audio_obs = aux["audio_obs"]
             vis_obs = aux["vis_obs"]
+            static_blueprint = aux["static_blueprint"]
+            match_brief_base = aux["match_brief_base"]
             use_vq = bool(getattr(ag, "use_vq_radio", False))
             use_mr = bool(getattr(ag, "use_macro_radio", False))
             t0 = time.perf_counter()
@@ -13398,6 +13437,8 @@ def paired_nano_ab_bench(
                     slam_obs=slam_obs,
                     audio_obs=audio_obs,
                     vis_obs=vis_obs,
+                    static_blueprint=static_blueprint,
+                    match_brief_base=match_brief_base,
                 )
                 st = out["state"]
                 if use_vq and "radio_z_q" in out:

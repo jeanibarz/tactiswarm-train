@@ -25,6 +25,7 @@ from .contract import (
     GLOBAL_STATE_DIM,
     MAP_H,
     MAP_W,
+    MATCH_BRIEF_DIM,
     MAX_AGENTS,
     MAX_COMMS_EVENTS,
     MAX_EVENTS,
@@ -57,7 +58,10 @@ from .env import (
     COMMS_EVENT_DTYPE,
     EVENT_DTYPE,
     _TS_ENV_STRIDE,
+    _TSEnvRaw,
     _aligned_mutator_spec_array,
+    build_match_brief_base,
+    extract_rule_bits_hi,
     preset_mutator,
     resolve_map_id,
 )
@@ -556,6 +560,12 @@ class TactiSwarmCudaVecEnv:
         self._any_static_tiles_dirty: bool = True
         self._cache_initialized_static: bool = False
         self._cache_initialized_bfs: bool = False
+        self._static_tiles_version: int = 0
+        self._static_tiles_gen = np.zeros((self.n_envs,), dtype=np.int64)
+        self._site_radii: np.ndarray | None = None
+        self._site_radii_dirty = np.ones((self.n_envs,), dtype=np.uint8)
+        self._match_brief_base: np.ndarray | None = None
+        self._match_brief_dirty = np.ones((self.n_envs,), dtype=np.uint8)
 
         if self.include_slam_obs:
             self._ensure_slam_buffers()
@@ -890,8 +900,10 @@ class TactiSwarmCudaVecEnv:
 
         if mask_arr is None:
             self._sync_env_dims()
+            self.invalidate_static_blueprint_cache()
         else:
             self._sync_env_dims(mask_arr != 0)
+            self.invalidate_static_blueprint_cache(mask_arr != 0)
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
         if self.include_slam_obs:
@@ -1135,6 +1147,7 @@ class TactiSwarmCudaVecEnv:
             # on done envs without any host sync; mark host flags so next extras call checks device dirty bits.
             self._any_bfs_dirty = True
             self._any_static_tiles_dirty = True
+            self.invalidate_static_blueprint_cache()
 
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
@@ -1279,7 +1292,7 @@ class TactiSwarmCudaVecEnv:
         return self._bfs_dist_a, self._bfs_dist_b, self._bfs_armed_dist
 
     def get_site_bfs_maps(self) -> np.ndarray:
-        """Copy sidecar geodesic BFS grids ``[n_envs, 2, 64, 64]`` uint8 to CPU (inspection/tests)."""
+        """Copy sidecar geodesic BFS grids ``[n_envs, 2, MAP_H, MAP_W]`` (128x128) uint8 to CPU (inspection/tests)."""
         batch = self._ensure_open()
         out = np.empty((self.n_envs, 2, MAP_H, MAP_W), dtype=np.uint8)
         rc = self._lib.ts_cuda_get_site_bfs_maps(batch, _u8_ptr(out), self._stream_ptr())
@@ -1289,7 +1302,7 @@ class TactiSwarmCudaVecEnv:
         return out
 
     def get_static_tiles(self) -> np.ndarray:
-        """Copy pre-mutator static tile maps ``[n_envs, 64, 64]`` uint8 to CPU (inspection/tests)."""
+        """Copy pre-mutator static tile maps ``[n_envs, MAP_H, MAP_W]`` (128x128) uint8 to CPU (inspection/tests)."""
         batch = self._ensure_open()
         out = np.empty((self.n_envs, MAP_H, MAP_W), dtype=np.uint8)
         rc = self._lib.ts_cuda_get_static_tiles(batch, _u8_ptr(out), self._stream_ptr())
@@ -1299,7 +1312,7 @@ class TactiSwarmCudaVecEnv:
         return out
 
     def copy_static_tiles_to(self, out: torch.Tensor) -> torch.Tensor:
-        """Async zero-sync D2D copy of static tiles ``[n_envs, 64, 64]`` uint8 into ``out``."""
+        """Async zero-sync D2D copy of static tiles ``[n_envs, MAP_H, MAP_W]`` (128x128) uint8 into ``out``."""
         batch = self._ensure_open()
         if (
             out.shape != (self.n_envs, MAP_H, MAP_W)
@@ -1357,6 +1370,74 @@ class TactiSwarmCudaVecEnv:
         _check_rc(rc, "ts_cuda_copy_live_tiles_device")
         return out
 
+    @property
+    def static_tiles_version(self) -> int:
+        """Monotonic counter bumped whenever static tiles / blueprint metadata are invalidated."""
+        return int(self._static_tiles_version)
+
+    def invalidate_static_blueprint_cache(self, env_mask: np.ndarray | None = None) -> int:
+        """Invalidate cached static blueprint & match-brief metadata (all or masked envs)."""
+        self._static_tiles_version += 1
+        if env_mask is None:
+            self._static_tiles_gen += 1
+            self._site_radii_dirty.fill(1)
+            self._match_brief_dirty.fill(1)
+        else:
+            m = np.asarray(env_mask, dtype=bool).reshape(-1)
+            if m.shape[0] != self.n_envs:
+                raise ValueError(f"env_mask length {m.shape[0]} != n_envs {self.n_envs}")
+            if bool(m.any()):
+                self._static_tiles_gen[m] += 1
+                self._site_radii_dirty[m] = 1
+                self._match_brief_dirty[m] = 1
+        return int(self._static_tiles_version)
+
+    def get_site_radii(self) -> np.ndarray:
+        """Return cached ``[n_envs, 2]`` float32 ``(site_a_r, site_b_r)`` in world meters (zero ABI change)."""
+        self._ensure_open()
+        if self._site_radii is None:
+            self._site_radii = np.zeros((self.n_envs, 2), dtype=np.float32)
+            self._site_radii_dirty.fill(1)
+        dirty_idx = np.flatnonzero(self._site_radii_dirty != 0)
+        if dirty_idx.size > 0:
+            off_a = _TSEnvRaw.site_a_r.offset
+            off_b = _TSEnvRaw.site_b_r.offset
+            for e in dirty_idx:
+                buf = self.get_env_state(int(e))
+                self._site_radii[int(e), 0] = float(np.frombuffer(buf, dtype=np.float32, count=1, offset=off_a)[0])
+                self._site_radii[int(e), 1] = float(np.frombuffer(buf, dtype=np.float32, count=1, offset=off_b)[0])
+            self._site_radii_dirty[dirty_idx] = 0
+        return self._site_radii
+
+    def get_match_brief_base(self, *, known_map: bool = True) -> np.ndarray:
+        """Return cached per-``(env, team)`` unprojected match brief ``[n_envs, 2, 12]`` float32."""
+        if not known_map:
+            dims_wh = np.asarray([map_dims(resolve_map_id(sp)) for sp in self._specs], dtype=np.int32)
+            radii = np.zeros((self.n_envs, 2), dtype=np.float32)
+            empty_st = np.empty((self.n_envs, 0, 0), dtype=np.uint8)
+            return build_match_brief_base(empty_st, self._specs, dims_wh, radii, known_map=False)
+        if self._match_brief_base is None:
+            self._match_brief_base = np.zeros((self.n_envs, 2, MATCH_BRIEF_DIM), dtype=np.float32)
+            self._match_brief_dirty.fill(1)
+        dirty_idx = np.flatnonzero(self._match_brief_dirty != 0)
+        if dirty_idx.size > 0:
+            st = self.get_static_tiles()
+            radii = self.get_site_radii()
+            dims_wh = np.asarray(
+                [map_dims(resolve_map_id(self._specs[int(e)])) for e in dirty_idx],
+                dtype=np.int32,
+            )
+            sub_specs = [self._specs[int(e)] for e in dirty_idx]
+            self._match_brief_base[dirty_idx] = build_match_brief_base(
+                st[dirty_idx], sub_specs, dims_wh, radii[dirty_idx], known_map=True
+            )
+            self._match_brief_dirty[dirty_idx] = 0
+        return self._match_brief_base
+
+    def get_rule_bits_hi(self) -> np.ndarray:
+        """Return ``[n_envs, 24]`` float32 for ``rule_flags`` bits ``8..31`` (zero if blind-rule)."""
+        return extract_rule_bits_hi(self._specs)
+
     def get_env_state(self, env_idx: int = 0, out: np.ndarray | None = None) -> np.ndarray:
         """Bit-exact snapshot of one environment's full ``TSEnv`` (20160 bytes uint8 on CPU)."""
         batch = self._ensure_open()
@@ -1395,6 +1476,9 @@ class TactiSwarmCudaVecEnv:
         self._env_dims[env_idx] = float(map_dims(resolve_map_id(self._specs[env_idx]))[0])
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True
+        inv_m = np.zeros((self.n_envs,), dtype=bool)
+        inv_m[env_idx] = True
+        self.invalidate_static_blueprint_cache(inv_m)
         if self.include_slam_obs:
             slam = self._ensure_slam_buffers()
             self._lib.ts_cuda_reset_slam_ledger_env(
