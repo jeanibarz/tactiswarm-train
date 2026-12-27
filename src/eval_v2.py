@@ -10072,6 +10072,228 @@ def _step_loop64(
     return n_loop, n_loop_tr
 
 
+_AIM_MOVE_COS_30 = 0.8660254037844387
+_AIM_MOVE_COS_60 = 0.5
+_AIM_MOVE_COS_BACK = -0.2
+_AIM_MOVE_MIN_SPD = 0.5
+_AIM_MOVE_STRAFE_RUN_MIN_SPD = 1.5
+_AIM_MOVE_STRAFE_RUN_MIN_TICKS = 3
+_AIM_MOVE_WALL_STARE_M = 4.0
+_AIM_MOVE_FIRST_LOS_UNSEEN_TICKS = 20
+
+
+@dataclass
+class _AimMoveState:
+    """Per-env/agent counters for aim-velocity decoupling, strafing, wall-stare & threat pre-aim."""
+
+    unseen_streak: np.ndarray
+    combat_strafe_run: np.ndarray
+    noncombat_move_ticks: int = 0
+    nc_aim_vel_30: int = 0
+    nc_aim_vel_60: int = 0
+    nc_strafe: int = 0
+    nc_back: int = 0
+    combat_move_ticks: int = 0
+    c_fwd: int = 0
+    c_strafe: int = 0
+    c_back: int = 0
+    combat_strafe_runs: int = 0
+    shots_total: int = 0
+    shots_strafe: int = 0
+    wall_stare_samples: int = 0
+    wall_stare_4m: int = 0
+    perp_threat_ticks: int = 0
+    perp_threat_preaim_30: int = 0
+    first_los_errs_deg: list[float] = field(default_factory=list)
+
+    @classmethod
+    def zeros(cls, n_envs: int, n_agents: int) -> "_AimMoveState":
+        return cls(
+            unseen_streak=np.zeros((n_envs, n_agents), dtype=np.int32),
+            combat_strafe_run=np.zeros((n_envs, n_agents), dtype=np.int32),
+        )
+
+
+def _step_aim_move(
+    state: _AimMoveState,
+    *,
+    pre_so_tr: np.ndarray,
+    post_so_tr: np.ndarray,
+    pre_tok_tr: np.ndarray,
+    vis_tok_mask: np.ndarray,
+    pre_ray_tr: np.ndarray | None,
+    pre_gs: np.ndarray,
+    pre_alive_tr: np.ndarray,
+    post_alive_tr: np.ndarray,
+    cmd_stance_tr: np.ndarray,
+    is_combat_tr: np.ndarray,
+    has_vis_en_tr: np.ndarray,
+    base_vr_env: np.ndarray,
+    team_size: int,
+    n_act: int,
+    both_sides: bool,
+    blue_sl: slice,
+    red_sl: slice,
+    pre_turn_bloom_tr: np.ndarray | None = None,
+) -> None:
+    """Update aim-vs-velocity, strafe, wall-stare & ground-truth threat pre-aim diagnostics."""
+    n_total, n_tracked = pre_alive_tr.shape
+    if n_tracked == 0:
+        return
+    ca_tr = pre_so_tr[..., 4].astype(np.float64)
+    sa_tr = pre_so_tr[..., 5].astype(np.float64)
+    vx_tr = pre_so_tr[..., 2].astype(np.float64) * 10.0
+    vy_tr = pre_so_tr[..., 3].astype(np.float64) * 10.0
+    spd_tr = np.hypot(vx_tr, vy_tr)
+    vel_mov = pre_alive_tr & (spd_tr > _AIM_MOVE_MIN_SPD)
+    vel_dot = (vx_tr * ca_tr + vy_tr * sa_tr) / np.maximum(spd_tr, 1e-6)
+
+    is_fwd = vel_dot >= _AIM_MOVE_COS_60
+    is_strafe = (vel_dot >= _AIM_MOVE_COS_BACK) & (vel_dot < _AIM_MOVE_COS_60)
+    is_back = vel_dot < _AIM_MOVE_COS_BACK
+
+    nc_mov = vel_mov & (~is_combat_tr)
+    c_mov = vel_mov & is_combat_tr
+    state.noncombat_move_ticks += int(nc_mov.sum())
+    state.nc_aim_vel_30 += int((nc_mov & (vel_dot >= _AIM_MOVE_COS_30)).sum())
+    state.nc_aim_vel_60 += int((nc_mov & is_fwd).sum())
+    state.nc_strafe += int((nc_mov & is_strafe).sum())
+    state.nc_back += int((nc_mov & is_back).sum())
+
+    state.combat_move_ticks += int(c_mov.sum())
+    state.c_fwd += int((c_mov & is_fwd).sum())
+    state.c_strafe += int((c_mov & is_strafe).sum())
+    state.c_back += int((c_mov & is_back).sum())
+
+    # Contiguous combat strafe runs (>= 3 ticks at > 1.5 m/s within [-0.2, 0.5) cos).
+    c_strafe_run_ok = c_mov & is_strafe & (spd_tr > _AIM_MOVE_STRAFE_RUN_MIN_SPD)
+    state.combat_strafe_run = np.where(c_strafe_run_ok, state.combat_strafe_run + 1, 0)
+    state.combat_strafe_runs += int((state.combat_strafe_run == _AIM_MOVE_STRAFE_RUN_MIN_TICKS).sum())
+
+    # Actual shots fired (matches RealismStats ammo/reload transition check).
+    both_alive_tr = pre_alive_tr & post_alive_tr
+    fired = both_alive_tr & (cmd_stance_tr == 2) & (
+        (post_so_tr[..., 32] < pre_so_tr[..., 32] - 1e-4)
+        | ((pre_so_tr[..., 32] > 1e-4) & (pre_so_tr[..., 33] <= 1e-4) & (post_so_tr[..., 33] > 1e-4))
+        | (
+            (pre_so_tr[..., 32] <= 1e-4)
+            & (pre_so_tr[..., 33] > 1e-4)
+            & (post_so_tr[..., 33] <= 1e-4)
+            & (post_so_tr[..., 32] < 1.0 - 1e-4)
+        )
+    )
+    state.shots_total += int(fired.sum())
+    state.shots_strafe += int((fired & vel_mov & is_strafe).sum())
+
+    # Non-combat wall-stare: closest solid/thin/door hit among center FOV rays (11, 12) < 4.0 m.
+    # Excludes blind (so[40] > 0), in-smoke (so[55] > 0.5, reduced eff_vr), and slew-blur
+    # (turn_bloom > TS_SLEW_BLUR_START_RAD = 0.45) ticks so base_vr_env stays exact without
+    # dropping ordinary aim sweeps.
+    if pre_ray_tr is not None and pre_ray_tr.ndim == 4 and pre_ray_tr.shape[-2] >= 13 and pre_ray_tr.shape[-1] >= 2:
+        clear_vr = pre_so_tr[..., 40] <= 1e-5
+        if pre_so_tr.shape[-1] > 55:
+            clear_vr = clear_vr & (pre_so_tr[..., 55] <= 0.5)
+        if pre_turn_bloom_tr is not None:
+            clear_vr = clear_vr & (pre_turn_bloom_tr <= 0.45)
+        ws_ok = nc_mov & clear_vr
+        if bool(ws_ok.any()):
+            vr_col = np.asarray(base_vr_env, dtype=np.float64).reshape(n_total, 1)
+            r11_d = pre_ray_tr[..., 11, 0].astype(np.float64) * vr_col
+            r12_d = pre_ray_tr[..., 12, 0].astype(np.float64) * vr_col
+            r11_t = pre_ray_tr[..., 11, 1]
+            r12_t = pre_ray_tr[..., 12, 1]
+            r11_sol = (r11_t > 0.15) & (r11_t < 0.55)
+            r12_sol = (r12_t > 0.15) & (r12_t < 0.55)
+            d_sol = np.minimum(
+                np.where(r11_sol, r11_d, np.inf),
+                np.where(r12_sol, r12_d, np.inf),
+            )
+            state.wall_stare_samples += int(ws_ok.sum())
+            state.wall_stare_4m += int((ws_ok & (d_sol < _AIM_MOVE_WALL_STARE_M)).sum())
+
+    # Diagnostic-only perpendicular-threat pre-aim (privileged global_state; never fed to AI).
+    if bool(nc_mov.any()) and pre_gs.shape[-1] >= 16 + 4 * n_act and team_size > 0:
+        gs_ag = pre_gs[:, 16 : 16 + 4 * n_act].reshape(n_total, n_act, 4)
+        en_gs = np.empty((n_total, n_tracked, team_size, 4), dtype=np.float64)
+        if both_sides:
+            en_gs[:, :team_size] = gs_ag[:, None, team_size:n_act, :]
+            en_gs[:, team_size:n_act] = gs_ag[:, None, :team_size, :]
+        else:
+            en_gs[blue_sl] = gs_ag[blue_sl, None, team_size:n_act, :]
+            en_gs[red_sl] = gs_ag[red_sl, None, :team_size, :]
+        ego_x = pre_so_tr[..., 0:1].astype(np.float64) * float(OBS_POS_SCALE)
+        ego_y = pre_so_tr[..., 1:2].astype(np.float64) * float(OBS_POS_SCALE)
+        dx_e = en_gs[..., 0] * float(OBS_POS_SCALE) - ego_x
+        dy_e = en_gs[..., 1] * float(OBS_POS_SCALE) - ego_y
+        en_alive = en_gs[..., 2] > 1e-4
+        d2_e = np.where(en_alive, dx_e * dx_e + dy_e * dy_e, np.inf)
+        idx_n = np.argmin(d2_e, axis=-1)
+        min_d2 = np.take_along_axis(d2_e, idx_n[..., None], axis=-1)[..., 0]
+        ndx = np.take_along_axis(dx_e, idx_n[..., None], axis=-1)[..., 0]
+        ndy = np.take_along_axis(dy_e, idx_n[..., None], axis=-1)[..., 0]
+        has_en = np.isfinite(min_d2) & (min_d2 > 1e-6)
+        ndist = np.sqrt(np.where(has_en, min_d2, 1.0))
+        cos_ve = (vx_tr * ndx + vy_tr * ndy) / np.maximum(spd_tr * ndist, 1e-6)
+        cos_ae = (ca_tr * ndx + sa_tr * ndy) / ndist
+        perp = nc_mov & has_en & (cos_ve >= -0.5) & (cos_ve <= 0.5)
+        state.perp_threat_ticks += int(perp.sum())
+        state.perp_threat_preaim_30 += int((perp & (cos_ae >= _AIM_MOVE_COS_30)).sum())
+
+    # First-LOS aim error after >= 20 consecutive unseen ticks (exact honest ego-frame token bearing).
+    first_los = pre_alive_tr & has_vis_en_tr & (state.unseen_streak >= _AIM_MOVE_FIRST_LOS_UNSEEN_TICKS)
+    if bool(first_los.any()):
+        for e_i, a_i in np.argwhere(first_los):
+            vm = vis_tok_mask[int(e_i), int(a_i)]
+            vt = pre_tok_tr[int(e_i), int(a_i), vm]
+            if vt.shape[0] == 0:
+                continue
+            j_near = int(np.argmin(vt[:, 10]))
+            efwd = float(vt[j_near, 8])
+            eright = float(vt[j_near, 9])
+            err_deg = 0.0 if math.hypot(efwd, eright) < 1e-6 else math.degrees(abs(math.atan2(eright, efwd)))
+            state.first_los_errs_deg.append(err_deg)
+    state.unseen_streak = np.where(pre_alive_tr & (~has_vis_en_tr), state.unseen_streak + 1, 0)
+
+
+def _summarize_aim_move(state: _AimMoveState, n_team_rounds: int) -> dict[str, Any]:
+    """Summarize `_AimMoveState` into JSON-safe ratios and first-LOS aim error statistics.
+
+    Note: ``*_back_frac`` uses ``cos < -0.2`` to match C99 ``TS_BACKPEDAL_SPEED_MULT`` (and
+    pairs with ``*_strafe_frac`` in ``[-0.2, 0.5)``), whereas legacy ``backpedal_move_frac``
+    uses ``cos < -0.25``. ``perp_threat_preaim_30`` is a rough privileged ``global_state`` proxy
+    (rewards aiming through walls); prefer ``first_los_aim_err_p50_deg`` for gating.
+    """
+    nc = state.noncombat_move_ticks
+    cm = state.combat_move_ticks
+    ws = state.wall_stare_samples
+    pt = state.perp_threat_ticks
+    sh = state.shots_total
+    errs = state.first_los_errs_deg
+    denom_r = float(max(n_team_rounds, 1))
+    return {
+        "noncombat_move_ticks": int(nc),
+        "combat_move_ticks": int(cm),
+        "noncombat_aim_vel_align_30": round(state.nc_aim_vel_30 / nc, 4) if nc > 0 else None,
+        "noncombat_aim_vel_align_60": round(state.nc_aim_vel_60 / nc, 4) if nc > 0 else None,
+        "noncombat_strafe_frac": round(state.nc_strafe / nc, 4) if nc > 0 else None,
+        "noncombat_back_frac": round(state.nc_back / nc, 4) if nc > 0 else None,
+        "combat_fwd_frac": round(state.c_fwd / cm, 4) if cm > 0 else None,
+        "combat_strafe_frac": round(state.c_strafe / cm, 4) if cm > 0 else None,
+        "combat_back_frac": round(state.c_back / cm, 4) if cm > 0 else None,
+        "combat_strafe_runs": int(state.combat_strafe_runs),
+        "combat_strafe_runs_per_round": round(state.combat_strafe_runs / denom_r, 4),
+        "shots_total": int(sh),
+        "shots_strafe_frac": round(state.shots_strafe / sh, 4) if sh > 0 else None,
+        "noncombat_wall_stare_samples": int(ws),
+        "noncombat_wall_stare_4m_frac": round(state.wall_stare_4m / ws, 4) if ws > 0 else None,
+        "perp_threat_ticks": int(pt),
+        "perp_threat_preaim_30": round(state.perp_threat_preaim_30 / pt, 4) if pt > 0 else None,
+        "first_los_samples": int(len(errs)),
+        "first_los_aim_err_mean_deg": round(float(np.mean(errs)), 2) if errs else None,
+        "first_los_aim_err_p50_deg": round(float(np.median(errs)), 2) if errs else None,
+    }
+
+
 def _cmd_move_dot_aim_np(
     cmd_move: np.ndarray,
     ca: np.ndarray,
@@ -10892,6 +11114,8 @@ def _run_spatial_rollout(
         snag_streak = np.zeros((n_total, n_tracked), dtype=np.int32)
         bout16 = _Bout16State.zeros(n_total, n_tracked)
         loop64 = _Loop64State.zeros(n_total, n_tracked)
+        aim_move_state = _AimMoveState.zeros(n_total, n_tracked)
+        base_vr_env = np.asarray([_spec_vision_range(s) for s in specs], dtype=np.float64)
         cmd_move_ticks = 0
         cmd_move_combat_ticks = 0
         cmd_move_transit_ticks = 0
@@ -11059,6 +11283,7 @@ def _run_spatial_rollout(
                     move[red_sl, ts:n_act], aim[red_sl, ts:n_act], act[red_sl, ts:n_act] = rm, ra, rs_
 
             pre_so_all = obs.self_obs[:, :n_act].copy()
+            pre_ray_all = obs.ray_obs[:, :n_act].copy() if obs.ray_obs is not None else None
             pre_tm_all = obs.token_mask[:, :n_act].copy()
             pre_tok_all = obs.tokens[:, :n_act].copy()
             pre_gs = obs.global_state.copy()
@@ -11076,8 +11301,14 @@ def _run_spatial_rollout(
             )
 
             pre_so_tr = _extract_tracked_view(pre_so_all)
+            pre_ray_tr = _extract_tracked_view(pre_ray_all) if pre_ray_all is not None else None
             pre_tm_tr = _extract_tracked_view(pre_tm_all)
             pre_tok_tr = _extract_tracked_view(pre_tok_all)
+            pre_turn_bloom_tr = (
+                _extract_tracked_view(env_turn_bloom_v).copy()
+                if env_turn_bloom_v is not None
+                else None
+            )
             cmd_move_tr = _extract_tracked_view(move[:, :n_act])
             cmd_stance_tr = _extract_tracked_view(act[:, :n_act])
             pre_posture_tr = _extract_tracked_view(pre_posture_all) if pre_posture_all is not None else None
@@ -11823,6 +12054,27 @@ def _run_spatial_rollout(
             post_alive_tr = (post_so_tr[..., 8] > 0.5) & live_e[:, None]
             post_vault_tr = post_so_tr[..., 37] > 0.5
             both_alive_tr = pre_alive_tr & post_alive_tr
+            _step_aim_move(
+                aim_move_state,
+                pre_so_tr=pre_so_tr,
+                post_so_tr=post_so_tr,
+                pre_tok_tr=pre_tok_tr,
+                vis_tok_mask=vis_tok_mask,
+                pre_ray_tr=pre_ray_tr,
+                pre_gs=pre_gs,
+                pre_alive_tr=pre_alive_tr,
+                post_alive_tr=post_alive_tr,
+                cmd_stance_tr=cmd_stance_tr,
+                is_combat_tr=is_combat_tr,
+                has_vis_en_tr=has_vis_en_tr,
+                base_vr_env=base_vr_env,
+                team_size=ts,
+                n_act=n_act,
+                both_sides=both_sides,
+                blue_sl=blue_sl,
+                red_sl=red_sl,
+                pre_turn_bloom_tr=pre_turn_bloom_tr,
+            )
 
             pre_x_tr = pre_so_tr[..., 0].astype(np.float64) * float(OBS_POS_SCALE)
             pre_y_tr = pre_so_tr[..., 1].astype(np.float64) * float(OBS_POS_SCALE)
@@ -12479,6 +12731,7 @@ def _run_spatial_rollout(
             "snag": snag_summary,
             "cover_guards": cover_guards_summary,
             "backpedal": backpedal_summary,
+            "aim_move": _summarize_aim_move(aim_move_state, n_team_rounds),
             "belief_ghosts": ghosts_summary,
             "occupancy_belief": occupancy_summary,
             "h_t_probe": ht_probe_summary,
@@ -15600,6 +15853,30 @@ def format_report(rep: dict[str, Any]) -> str:
                 f"osc16/r={sn['osc_16t_bouts_per_round']:.2f} "
                 f"(transit {sn['osc_16t_transit_bouts_per_round']:.2f})"
                 f"{loop64_part}{doors_part}"
+            )
+        am = sp.get("aim_move")
+        if isinstance(am, dict):
+            def _fpct(v: Any) -> str:
+                return (
+                    f"{v*100:.1f}%"
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    else "n/a"
+                )
+            def _fdeg(v: Any) -> str:
+                return (
+                    f"{v:.1f}deg"
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    else "n/a"
+                )
+            lines.append(
+                f"  aim_move: nc_av30={_fpct(am.get('noncombat_aim_vel_align_30'))} "
+                f"nc_strf={_fpct(am.get('noncombat_strafe_frac'))} "
+                f"c_strf={_fpct(am.get('combat_strafe_frac'))} "
+                f"(runs/r={am.get('combat_strafe_runs_per_round', 0.0):.2f}) "
+                f"shot_strf={_fpct(am.get('shots_strafe_frac'))} "
+                f"wall4m={_fpct(am.get('noncombat_wall_stare_4m_frac'))} "
+                f"perp30={_fpct(am.get('perp_threat_preaim_30'))} "
+                f"1stLOS={_fdeg(am.get('first_los_aim_err_p50_deg'))} (n={am.get('first_los_samples', 0)})"
             )
         if bg.get("enabled"):
             oe = bg.get("occluded_err_m")
