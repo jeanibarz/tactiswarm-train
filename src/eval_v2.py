@@ -124,6 +124,10 @@ from sim.contract import (
     RULE_SMOKE_CQB_LOS,
     RULE_SMOOTH_NAV,
     RULE_TACTICAL_REALISM,
+    SO_ALIVE,
+    SO_BLIND,
+    SO_IN_SITE,
+    SO_ROLE_SCOUT,
     TILE_DOOR,
     TILE_EMPTY,
     TILE_LOW_COVER,
@@ -3355,6 +3359,111 @@ def ablate_nav_bfs_obs(obs: Any) -> Any:
     return replace(obs, nav_obs=nav_masked)
 
 
+def _env_unknown_map_params(env: Any) -> tuple[np.ndarray | float, np.ndarray | bool]:
+    """Read per-env ``(fov_deg, live_swept_nav)`` from ``env._specs`` (sanitized to C99 reset rules)."""
+    specs = getattr(env, "_specs", None)
+    if specs is None or len(specs) == 0:
+        return 100.0, True
+    fov_arr = np.empty(len(specs), dtype=np.float32)
+    live_arr = np.empty(len(specs), dtype=bool)
+    for e, sp in enumerate(specs):
+        raw_fov = float(getattr(sp, "fov_deg", 100.0))
+        fov_arr[e] = np.float32(100.0 if (not math.isfinite(raw_fov) or raw_fov <= 5.0) else raw_fov)
+        live_arr[e] = bool(int(getattr(sp, "rule_flags", 0)) & int(RULE_LIVE_SWEPT_NAV))
+    return fov_arr, live_arr
+
+
+def _broadcast_env_param(val: np.ndarray | float | bool, lead: tuple[int, ...], dtype: Any) -> np.ndarray:
+    arr = np.asarray(val, dtype=dtype)
+    if arr.ndim == 0:
+        return np.broadcast_to(arr, lead)
+    if arr.shape == lead:
+        return arr
+    if arr.ndim == 1 and len(lead) >= 1 and arr.shape[0] == lead[0]:
+        return np.broadcast_to(arr.reshape((lead[0],) + (1,) * (len(lead) - 1)), lead)
+    return np.broadcast_to(arr, lead)
+
+
+def ablate_unknown_map_obs(
+    obs: Any,
+    *,
+    fov_deg: np.ndarray | float = 100.0,
+    live_swept_nav: np.ndarray | bool = True,
+) -> Any:
+    """Return a shallow copy of ``obs`` under opt-in KM-3 ``--unknown-map`` (CS2-beacon variant).
+
+    Masks all pre-round static-map leakage outside live FOV without mutating ``obs`` in place:
+    - reuses :func:`ablate_nav_bfs_obs` for oracle BFS ``nav_obs[..., 16:26]`` (``TS_BFS_UNREACHABLE``);
+    - zeros K6 per-site knowledge ``nav_obs[..., 28:32]``;
+    - for ``nav_obs[..., 0:16]``, keeps only rays strictly inside the agent's live FOV cone
+      (``~blind & live_swept_nav & (EGO_DIR_COS >= cos(0.5 * eff_fov))``, with Scout ``+20 deg``
+      bonus matching ``sim/core_slam.inc``). Masked clearance slots ``0:8`` become ``1.0`` (unknown,
+      keeping ``compute_move_mask`` open so walls are never leaked or permanently lock movement; dead
+      agents stay ``0.0``), and masked cover/door flags ``8:16`` become ``0.0``. When
+      ``live_swept_nav`` is False, all 8 rays are masked because C99 casts them on ``static_tiles``;
+    - zeros radius-derived in-site flag ``self_obs[..., SO_IN_SITE]`` (``so[30]``).
+
+    Retains CS2 bomb-site beacon vectors and plant progress ``self_obs[..., 17:23]``; callers must
+    also pass ``known_map=False`` to :func:`_km_call_kwargs` so ``static_blueprint`` and
+    spawn/site-radius ``match_brief`` slots are zeroed.
+    """
+    nav = getattr(obs, "nav_obs", None)
+    so = getattr(obs, "self_obs", None)
+    if nav is None and so is None:
+        return obs
+
+    out_obs = ablate_nav_bfs_obs(obs) if nav is not None else obs
+    updates: dict[str, Any] = {}
+
+    if nav is not None:
+        nav_cur = getattr(out_obs, "nav_obs")
+        # Copy if ablate_nav_bfs_obs returned the original array unchanged (e.g. width <= 16).
+        nav_masked = np.array(nav_cur, copy=(nav_cur is nav))
+        d_nav = nav_masked.shape[-1]
+        lead = nav_masked.shape[:-1]
+        if d_nav > 28:
+            nav_masked[..., 28:32] = 0.0
+        n_rays = min(8, d_nav)
+        if n_rays > 0:
+            fov_b = _broadcast_env_param(fov_deg, lead, np.float32)
+            live_b = _broadcast_env_param(live_swept_nav, lead, bool)
+            if so is not None and so.shape[:-1] == lead:
+                is_scout = (so[..., SO_ROLE_SCOUT] > 0.5) if so.shape[-1] > SO_ROLE_SCOUT else False
+                blind = (so[..., SO_BLIND] > 0.0) if so.shape[-1] > SO_BLIND else False
+                alive = (so[..., SO_ALIVE] > 0.5) if so.shape[-1] > SO_ALIVE else True
+            else:
+                is_scout = False
+                blind = False
+                alive = True
+            scout_bonus = np.float32(_ROLE_FOV_BONUS[2])
+            eff_fov_deg = np.clip(
+                fov_b + np.where(is_scout, scout_bonus, np.float32(0.0)),
+                np.float32(10.0),
+                np.float32(360.0),
+            )
+            eff_fov_cos = np.cos(
+                np.float32(0.5) * eff_fov_deg * np.float32(math.pi / 180.0)
+            ).astype(np.float32)
+            ego_cos = np.asarray(EGO_DIR_COS[:n_rays], dtype=np.float32)
+            in_fov = (~np.asarray(blind, dtype=bool)[..., None]) & live_b[..., None] & (ego_cos >= eff_fov_cos[..., None])
+            alive_arr = np.asarray(alive, dtype=bool)[..., None]
+            nav_masked[..., :n_rays] = np.where(alive_arr & (~in_fov), np.float32(1.0), nav_masked[..., :n_rays])
+            if d_nav > 8:
+                f_end = min(16, d_nav)
+                f_cnt = f_end - 8
+                nav_masked[..., 8:f_end] = np.where(
+                    alive_arr & in_fov[..., :f_cnt], nav_masked[..., 8:f_end], np.float32(0.0)
+                )
+        updates["nav_obs"] = nav_masked
+
+    if so is not None and so.shape[-1] > SO_IN_SITE:
+        so_masked = np.array(so, copy=True)
+        so_masked[..., SO_IN_SITE] = 0.0
+        updates["self_obs"] = so_masked
+
+    return replace(out_obs, **updates) if updates else out_obs
+
+
 def _mask_ally_tokens_per_env(
     obs: BatchObs,
     learner_team: np.ndarray,
@@ -3896,6 +4005,7 @@ def play_matchup(
     *,
     mask_team: int | None = None,
     ablate_nav_bfs_team: int | None = None,
+    unknown_map_team: int | None = None,
     max_ticks: int = 2000,
     spread_stride: int = 4,
     map_pool: str = "classic",
@@ -4043,6 +4153,7 @@ def play_matchup(
         red_free_defuse_opps = 0
         red_free_defuse_convs = 0
         km_caches_h2h: dict[int, StaticBlueprintCache] = {}
+        unk_fov, unk_live_swept = _env_unknown_map_params(env) if unknown_map_team is not None else (100.0, True)
         loop_ticks = round_loop_ticks(specs)
         for t in range(loop_ticks):
             if t % spread_stride == 0:
@@ -4057,15 +4168,29 @@ def play_matchup(
                 r_cnt += (rv & live)
             obs_b = mask_ally_tokens(obs, team=0, team_size=ts) if mask_team == 0 else obs
             obs_r = mask_ally_tokens(obs, team=1, team_size=ts) if mask_team == 1 else obs
-            if ablate_nav_bfs_team == 0:
+            if unknown_map_team == 0:
+                obs_b = ablate_unknown_map_obs(obs_b, fov_deg=unk_fov, live_swept_nav=unk_live_swept)
+            elif ablate_nav_bfs_team == 0:
                 obs_b = ablate_nav_bfs_obs(obs_b)
+            if unknown_map_team == 1:
+                obs_r = ablate_unknown_map_obs(obs_r, fov_deg=unk_fov, live_swept_nav=unk_live_swept)
             elif ablate_nav_bfs_team == 1:
                 obs_r = ablate_nav_bfs_obs(obs_r)
             bm, ba, bs_ = blue.act_batch(
-                obs_b, team=0, team_size=ts, **_km_call_kwargs(blue, env, km_caches_h2h, team=0, team_size=ts)
+                obs_b,
+                team=0,
+                team_size=ts,
+                **_km_call_kwargs(
+                    blue, env, km_caches_h2h, team=0, team_size=ts, known_map=(unknown_map_team != 0)
+                ),
             )
             rm, ra, rs_ = red.act_batch(
-                obs_r, team=1, team_size=ts, **_km_call_kwargs(red, env, km_caches_h2h, team=1, team_size=ts)
+                obs_r,
+                team=1,
+                team_size=ts,
+                **_km_call_kwargs(
+                    red, env, km_caches_h2h, team=1, team_size=ts, known_map=(unknown_map_team != 1)
+                ),
             )
 
             live_e = ~done
@@ -4287,6 +4412,7 @@ def play_batched_matchups(
     *,
     mask_learner_allies: bool = False,
     ablate_nav_bfs: bool = False,
+    unknown_map: bool = False,
     radio_mode: str = "normal",
     radio_perm_seed: int | None = None,
     max_ticks: int = 2000,
@@ -4533,6 +4659,7 @@ def play_batched_matchups(
         mask_tk_buf = np.empty_like(obs.tokens) if mask_learner_allies else None
         mask_tm_buf = np.empty_like(obs.token_mask) if mask_learner_allies else None
 
+        unk_fov, unk_live_swept = _env_unknown_map_params(env) if unknown_map else (100.0, True)
         loop_ticks = round_loop_ticks(specs)
         for t in range(loop_ticks):
             if t % spread_stride == 0:
@@ -4557,7 +4684,11 @@ def play_batched_matchups(
                 if mask_learner_allies
                 else obs
             )
-            if ablate_nav_bfs:
+            if unknown_map:
+                obs_learner = ablate_unknown_map_obs(
+                    obs_learner, fov_deg=unk_fov, live_swept_nav=unk_live_swept
+                )
+            elif ablate_nav_bfs:
                 obs_learner = ablate_nav_bfs_obs(obs_learner)
             n_done = int(done.sum())
             # Compact to active envs only when deterministic (preserves paired CRN RNG alignment
@@ -4582,7 +4713,13 @@ def play_batched_matchups(
                 team_size=ts,
                 env_indices=active_idx,
                 **_km_call_kwargs(
-                    learner_pol, env, km_caches_bots, team=learner_team_arr, team_size=ts, env_indices=active_idx
+                    learner_pol,
+                    env,
+                    km_caches_bots,
+                    team=learner_team_arr,
+                    team_size=ts,
+                    env_indices=active_idx,
+                    known_map=(not unknown_map),
                 ),
             )
 
@@ -5062,6 +5199,7 @@ def eval_vs_bots(
     bots: tuple[str, ...] = BOT_NAMES,
     mask_learner_allies: bool = False,
     ablate_nav_bfs: bool = False,
+    unknown_map: bool = False,
     radio_mode: str = "normal",
     map_pool: str = "classic",
     map_id: int | None = None,
@@ -5126,6 +5264,7 @@ def eval_vs_bots(
             n_episodes,
             mask_learner_allies=mask_learner_allies,
             ablate_nav_bfs=ablate_nav_bfs,
+            unknown_map=unknown_map,
             radio_mode=radio_mode,
             radio_perm_seed=seed * 100 + 1,
             max_ticks=max_ticks,
@@ -5169,6 +5308,7 @@ def eval_vs_bots(
                 s_blue,
                 mask_team=0 if mask_learner_allies else None,
                 ablate_nav_bfs_team=0 if (ablate_nav_bfs and isinstance(learner, TactiSwarmAgent)) else None,
+                unknown_map_team=0 if (unknown_map and isinstance(learner, TactiSwarmAgent)) else None,
                 max_ticks=max_ticks,
                 map_pool=map_pool,
                 map_id=map_id,
@@ -5197,6 +5337,7 @@ def eval_vs_bots(
                 s_red,
                 mask_team=1 if mask_learner_allies else None,
                 ablate_nav_bfs_team=1 if (ablate_nav_bfs and isinstance(learner, TactiSwarmAgent)) else None,
+                unknown_map_team=1 if (unknown_map and isinstance(learner, TactiSwarmAgent)) else None,
                 max_ticks=max_ticks,
                 map_pool=map_pool,
                 map_id=map_id,
@@ -10439,6 +10580,7 @@ def _run_spatial_rollout(
     ghost_stride: int = 2,
     both_sides: bool = False,
     ablate_nav_bfs: bool = False,
+    unknown_map: bool = False,
     belief_head: Any = None,
     spatial_probes: bool = True,
 ) -> dict[str, Any]:
@@ -10824,6 +10966,7 @@ def _run_spatial_rollout(
             return np.concatenate((arr[blue_sl, :ts], arr[red_sl, ts:n_act]), axis=0)
 
         km_caches_sp: dict[int, StaticBlueprintCache] = {}
+        unk_fov, unk_live_swept = _env_unknown_map_params(env) if (unknown_map and is_neural) else (100.0, True)
         loop_ticks = round_loop_ticks(specs)
         for t in range(loop_ticks):
             live_e = ~done
@@ -10838,7 +10981,14 @@ def _run_spatial_rollout(
                 move[:, ts:n_act], aim[:, ts:n_act], act[:, ts:n_act] = rm, ra, rs_
             elif is_neural:
                 assert learner_pol is not None and opp_red is not None and opp_blue is not None
-                obs_learner = ablate_nav_bfs_obs(obs) if ablate_nav_bfs else obs
+                if unknown_map:
+                    obs_learner = ablate_unknown_map_obs(
+                        obs, fov_deg=unk_fov, live_swept_nav=unk_live_swept
+                    )
+                elif ablate_nav_bfs:
+                    obs_learner = ablate_nav_bfs_obs(obs)
+                else:
+                    obs_learner = obs
                 pending = learner_pol.act_batch_async(
                     obs_learner,
                     team=learner_team_arr,
@@ -10849,6 +10999,7 @@ def _run_spatial_rollout(
                         km_caches_sp,
                         team=learner_team_arr,
                         team_size=ts,
+                        known_map=(not unknown_map),
                         fallback_env_dims=env_dims_env_np,
                     ),
                 )
@@ -12326,6 +12477,8 @@ def _run_spatial_rollout(
         }
         if ablate_nav_bfs and is_neural:
             out_res["ablate_nav_bfs"] = True
+        if unknown_map and is_neural:
+            out_res["unknown_map"] = True
         return out_res
     finally:
         env.close()
@@ -12350,6 +12503,7 @@ def eval_spatial(
     ghost_stride: int = 2,
     include_bot_reference: bool = False,
     ablate_nav_bfs: bool = False,
+    unknown_map: bool = False,
     belief_head: Any = None,
     spatial_probes: bool = True,
 ) -> dict[str, Any]:
@@ -12373,6 +12527,7 @@ def eval_spatial(
         ghost_stride=ghost_stride,
         both_sides=False,
         ablate_nav_bfs=ablate_nav_bfs,
+        unknown_map=unknown_map,
         belief_head=belief_head,
         spatial_probes=spatial_probes,
     )
@@ -14462,6 +14617,7 @@ def evaluate_checkpoint(
     spatial_episodes: int | None = None,
     spatial_bot_ref: bool = False,
     ablate_nav_bfs: bool = False,
+    unknown_map: bool = False,
     map_pool: str = "classic",
     map_id: int | None = None,
     save_paired_wins: bool = False,
@@ -14668,6 +14824,22 @@ def evaluate_checkpoint(
                 "--ablate-nav-bfs only supports sections bots,spatial,realism,aim "
                 f"(refusing {unsupported} because paired/other sections would mix ablated and unablated arms)"
             )
+    if unknown_map:
+        if not (
+            _needs_nav_obs(agent)
+            or bool(getattr(agent, "use_static_map_obs", False))
+            or bool(getattr(agent, "use_match_brief", False))
+        ):
+            raise ValueError(
+                "--unknown-map requires a checkpoint that consumes nav_obs, static_map_obs, or match_brief "
+                "(refusing silent no-op)"
+            )
+        unsupported = sorted(s for s in sections if s not in {"bots", "spatial", "realism", "aim"})
+        if unsupported:
+            raise ValueError(
+                "--unknown-map only supports sections bots,spatial,realism,aim "
+                f"(refusing {unsupported} because paired/other sections would mix ablated and unablated arms)"
+            )
     if "bots" in sections or want_realism or want_aim:
         bots_full = eval_vs_bots(
             agent,
@@ -14676,6 +14848,7 @@ def evaluate_checkpoint(
             n_episodes,
             bots=bots_tuple,
             ablate_nav_bfs=ablate_nav_bfs,
+            unknown_map=unknown_map,
             map_pool=map_pool,
             map_id=map_id,
             rule_flags_or=rule_flags_or,
@@ -15028,6 +15201,7 @@ def evaluate_checkpoint(
             ghost_stride=int(spatial_ghost_stride),
             spatial_probes=bool(spatial_probes),
             ablate_nav_bfs=bool(ablate_nav_bfs),
+            unknown_map=bool(unknown_map),
             belief_head=ckpt_loaded.get("belief_head"),
         )
     if "memory_wipe" in sections:
@@ -15070,6 +15244,8 @@ def evaluate_checkpoint(
         report["nano"] = nano_audit(agent)
     if ablate_nav_bfs:
         report["ablate_nav_bfs"] = True
+    if unknown_map:
+        report["unknown_map"] = True
     report["eval_seconds"] = round(time.perf_counter() - t0, 1)
     return report
 
@@ -15596,6 +15772,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Diagnostic: mask oracle geodesic BFS channels (nav_obs[16,21]=1.0 TS_BFS_UNREACHABLE, [17:21,22:26]=0.0) for the neural learner (supports sections: bots, spatial, realism, aim)",
     )
+    ap.add_argument(
+        "--unknown-map",
+        action="store_true",
+        help="Opt-in KM-3 research mode (CS2-beacon variant): zero static_blueprint & spawn/site-radius match_brief slots, mask oracle BFS (nav_obs[16:26]), K6 site knowledge (nav_obs[28:32]), out-of-FOV/blind nav_obs[0:16], and so[30] (supports sections: bots, spatial, realism, aim)",
+    )
     ap.add_argument("--sections", type=str, default=None, help=f"Comma-separated sections (default: {DEFAULT_EVAL_SECTIONS}; opt-in: critic,realism,strategy,spatial,memory_wipe,aim,aim_dual,cqb_dual,hard_cqb,h2h,jam,camping,comms)")
     ap.add_argument(
         "--comms-episodes",
@@ -15873,6 +16054,7 @@ def main(*, _enforce_mirror: bool = False) -> None:
                 spatial_ghost_stride=int(args.spatial_ghost_stride),
                 spatial_probes=not bool(args.no_spatial_probes),
                 ablate_nav_bfs=bool(args.ablate_nav_bfs),
+                unknown_map=bool(args.unknown_map),
                 map_pool=args.map_pool,
                 map_id=args.map_id,
                 save_paired_wins=args.save_paired_wins,
