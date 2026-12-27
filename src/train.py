@@ -3600,33 +3600,33 @@ def run_stage_a_stem_alignment(
     stem_ids = {id(p) for p in stem_params}
     orig_training = bool(agent.training)
     orig_req_grad: dict[int, bool] = {}
-    for p in agent.parameters():
-        orig_req_grad[id(p)] = bool(p.requires_grad)
-        p.requires_grad_(id(p) in stem_ids)
-
-    amp_enabled = bool(use_amp and device.type == "cuda")
-    amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
-    amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if amp_enabled else nullcontext()
-
-    rng = np.random.default_rng(int(seed) + 4049)
-    specs = []
-    for _i in range(n_e):
-        sp = sample_mutator_spec(
-            preset_id,
-            rng,
-            mutator_mix=bool(mutator_mix),
-            fixed_map_seed=fixed_map_seed,
-            map_pool=map_pool,
-            map_id=map_id,
-            rule_flags_or=rule_flags_or,
-            rule_flags_clear=rule_flags_clear,
-        )
-        sp.team_size = ts
-        specs.append(sp)
-
-    use_cuda_sim = str(sim_backend).strip().lower() == "cuda" and device.type == "cuda"
     align_env: Any = None
     try:
+        for p in agent.parameters():
+            orig_req_grad[id(p)] = bool(p.requires_grad)
+            p.requires_grad_(id(p) in stem_ids)
+
+        amp_enabled = bool(use_amp and device.type == "cuda")
+        amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+        amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if amp_enabled else nullcontext()
+
+        rng = np.random.default_rng(int(seed) + 4049)
+        specs = []
+        for _i in range(n_e):
+            sp = sample_mutator_spec(
+                preset_id,
+                rng,
+                mutator_mix=bool(mutator_mix),
+                fixed_map_seed=fixed_map_seed,
+                map_pool=map_pool,
+                map_id=map_id,
+                rule_flags_or=rule_flags_or,
+                rule_flags_clear=rule_flags_clear,
+            )
+            sp.team_size = ts
+            specs.append(sp)
+
+        use_cuda_sim = str(sim_backend).strip().lower() == "cuda" and device.type == "cuda"
         if use_cuda_sim:
             from sim.cuda_env import TactiSwarmCudaVecEnv
 
@@ -3978,6 +3978,8 @@ _UNSUPPORTED_FINE_AIM_ALIGN_FLAGS: tuple[str, ...] = (
     "use_proprio_slip",
     "use_dynamic_map_planner",
     "use_voice_film",
+    "use_vq_radio",
+    "use_macro_radio",
 )
 
 
@@ -4028,6 +4030,10 @@ def run_fine_aim_alignment(
     bad_flags = [
         flag for flag in _UNSUPPORTED_FINE_AIM_ALIGN_FLAGS if bool(getattr(agent, flag, False))
     ]
+    if bool(getattr(agent, "use_visual_cross_attn", False)) and not bool(
+        getattr(agent, "use_pixel_stem", False)
+    ):
+        bad_flags.append("use_visual_cross_attn (without use_pixel_stem=True)")
     if bad_flags:
         raise ValueError(
             "run_fine_aim_alignment does not support "
@@ -4242,6 +4248,7 @@ def run_fine_aim_alignment(
             c_m_ref = torch.empty((cur_t, n_streams_align, NUM_MOVE_DIRS), device=device, dtype=torch.float32)
             c_a_ref = torch.empty((cur_t, n_streams_align, cur_num_aim), device=device, dtype=torch.float32)
             c_s_ref = torch.empty((cur_t, n_streams_align, cur_num_stance), device=device, dtype=torch.float32)
+            c_co_ref: torch.Tensor | None = None
             use_acm_align = bool(getattr(agent, "use_aim_comp_move", False))
             c_a_idx = torch.empty((cur_t, n_streams_align), device=device, dtype=torch.long) if use_acm_align else None
             c_cm: torch.Tensor | None = None
@@ -4376,6 +4383,16 @@ def run_fine_aim_alignment(
                     c_m_ref[t] = out["move_logits"].float()
                     c_a_ref[t] = out["aim_logits"].float()
                     c_s_ref[t] = out["stance_logits"].float()
+                    if use_callout:
+                        co_out = out.get("callout_logits")
+                        if co_out is not None:
+                            if c_co_ref is None:
+                                c_co_ref = torch.zeros(
+                                    (cur_t, n_streams_align, int(co_out.shape[-1])),
+                                    device=device,
+                                    dtype=torch.float32,
+                                )
+                            c_co_ref[t] = co_out.float()
                     if c_a_idx is not None:
                         c_a_idx[t] = out["aim_delta"].long()
 
@@ -4439,6 +4456,7 @@ def run_fine_aim_alignment(
             f_m_ref = c_m_ref.reshape(tb, NUM_MOVE_DIRS)
             f_a_ref = c_a_ref.reshape(tb, cur_num_aim)
             f_s_ref = c_s_ref.reshape(tb, cur_num_stance)
+            f_co_ref = c_co_ref.reshape(tb, int(c_co_ref.shape[-1])) if c_co_ref is not None else None
             f_a_idx = c_a_idx.reshape(tb) if c_a_idx is not None else None
             f_cm = c_cm.reshape(tb, int(c_cm.shape[-1])) if c_cm is not None else None
 
@@ -4471,6 +4489,7 @@ def run_fine_aim_alignment(
                     mref_mb = f_m_ref.index_select(0, idx)
                     aref_mb = f_a_ref.index_select(0, idx)
                     sref_mb = f_s_ref.index_select(0, idx)
+                    coref_mb = f_co_ref.index_select(0, idx) if f_co_ref is not None else None
                     aidx_mb = f_a_idx.index_select(0, idx) if f_a_idx is not None else None
                     cm_mb = f_cm.index_select(0, idx) if f_cm is not None else None
 
@@ -4508,6 +4527,7 @@ def run_fine_aim_alignment(
                         return_callout=use_callout,
                     )
                     m_logits_s, a_logits_s, s_logits_s = al_out[0], al_out[1], al_out[2]
+                    co_logits_s = al_out[3] if use_callout else None
 
                     vis_mask = (tm_mb > 0) & (tk_mb[..., 1] > 0.5)
                     has_vis = vis_mask.any(dim=-1)
@@ -4527,13 +4547,22 @@ def run_fine_aim_alignment(
                             sref_mb.index_select(0, al_idx).float(),
                             s_logits_s.index_select(0, al_idx).float(),
                         ).mean()
+                        c_kl = (
+                            masked_categorical_kl(
+                                coref_mb.index_select(0, al_idx).float(),
+                                co_logits_s.index_select(0, al_idx).float(),
+                                mask=cm_mb.index_select(0, al_idx) if cm_mb is not None else None,
+                            ).mean()
+                            if (co_logits_s is not None and coref_mb is not None)
+                            else a_logits_s.new_zeros((), dtype=torch.float32)
+                        )
                         h_cos_all = F.cosine_similarity(
                             h_s.index_select(0, al_idx).float(),
                             href_mb.index_select(0, al_idx).float(),
                             dim=-1,
                             eps=1e-8,
                         )
-                        loss = loss + 5.0 * (m_kl + s_kl) + 5.0 * (1.0 - h_cos_all).mean()
+                        loss = loss + 5.0 * (m_kl + s_kl + c_kl) + 5.0 * (1.0 - h_cos_all).mean()
                         has_loss = True
 
                     if bool(vis_alive.any()):
@@ -13203,14 +13232,25 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         gpu_scr_ray: torch.Tensor | None = None
         gpu_scr_tok: torch.Tensor | None = None
         gpu_scr_tmask: torch.Tensor | None = None
+        gpu_scr_nav: torch.Tensor | None = None
+        gpu_scr_cmask: torch.Tensor | None = None
         pin_scr_self: torch.Tensor | None = None
         pin_scr_ray: torch.Tensor | None = None
         pin_scr_tok: torch.Tensor | None = None
         pin_scr_tmask: torch.Tensor | None = None
+        pin_scr_nav: torch.Tensor | None = None
+        pin_scr_cmask: torch.Tensor | None = None
+        pin_scr_rc: torch.Tensor | None = None
         pin_scr_self_np: np.ndarray | None = None
         pin_scr_ray_np: np.ndarray | None = None
         pin_scr_tok_np: np.ndarray | None = None
         pin_scr_tmask_np: np.ndarray | None = None
+        pin_scr_nav_np: np.ndarray | None = None
+        pin_scr_cmask_np: np.ndarray | None = None
+        pin_scr_rc_np: np.ndarray | None = None
+        scr_staged_nav: bool = False
+        scr_staged_cmask: bool = False
+        scr_staged_rc: bool = False
         pin_scr_move: torch.Tensor | None = None
         pin_scr_aim: torch.Tensor | None = None
         pin_scr_act: torch.Tensor | None = None
@@ -13281,6 +13321,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     pin_scr_posture = torch.zeros((n_scr_max, team_size), dtype=torch.uint8, pin_memory=True)
                     pin_scr_posture_np = pin_scr_posture.numpy()
                     gpu_scr_posture = torch.zeros((n_scr_max, team_size), dtype=torch.uint8, device=device)
+                pin_scr_rc = torch.empty((n_scr_max, RULE_CARD_DIM), dtype=torch.float32, pin_memory=True)
+                pin_scr_rc_np = pin_scr_rc.numpy()
+                if collect_nav_obs:
+                    gpu_scr_nav = torch.empty((n_scr_max, team_size, NAV_OBS_DIM), dtype=torch.float32, device=device)
+                    pin_scr_nav = torch.empty((n_scr_max, team_size, NAV_OBS_DIM), dtype=torch.float32, pin_memory=True)
+                    pin_scr_nav_np = pin_scr_nav.numpy()
+                if use_callout_head_active:
+                    scr_n_co = int(getattr(agent, "num_callout_acts", NUM_CALLOUT_ACTS))
+                    gpu_scr_cmask = torch.empty((n_scr_max, team_size, scr_n_co), dtype=torch.uint8, device=device)
+                    pin_scr_cmask = torch.empty((n_scr_max, team_size, scr_n_co), dtype=torch.uint8, pin_memory=True)
+                    pin_scr_cmask_np = pin_scr_cmask.numpy()
                 dummy_scr_rc = np.zeros((n_scr_max, RULE_CARD_DIM), dtype=np.float32)
                 dummy_scr_gs = np.zeros((n_scr_max, GLOBAL_STATE_DIM), dtype=np.float32)
 
@@ -15366,7 +15417,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             mr_tx_mb = agent.macro_radio.transmit(mr_in.reshape(tb, -1))
                         mr_gt = mb_macro_opt.reshape(tb) if mb_macro_opt is not None else None
                         macro_radio_loss = agent.macro_radio.vq_loss(
-                            mr_tx_mb["z_e"], mr_tx_mb["z_q_hard"], mr_tx_mb["code_ids"], grounded_targets=mr_gt
+                            mr_tx_mb["z_e"], mr_tx_mb["z_q_hard"], grounded_targets=mr_gt
                         ).float()
 
                     # Pyramid decoder loss runs eagerly outside _ppo_fwd_loss_impl (no Dynamo graph breaks
@@ -16701,6 +16752,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
         def _launch_scripted_d2h_gpu(cur_obs: BatchObs) -> list[tuple[Any, slice, int, np.ndarray | None]]:
             """Pack active scripted opponent-team obs contiguously on GPU and queue async DMA on secondary stream."""
+            nonlocal scr_staged_nav, scr_staged_cmask, scr_staged_rc
+            nonlocal gpu_scr_nav, pin_scr_nav, pin_scr_nav_np
+            nonlocal gpu_scr_cmask, pin_scr_cmask, pin_scr_cmask_np
+            scr_staged_nav = False
+            scr_staged_cmask = False
+            scr_staged_rc = False
             assert (
                 scr_stream is not None
                 and gpu_scr_self is not None
@@ -16743,6 +16800,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if not active_jobs:
                 return active_jobs
 
+            stage_rc = cur_obs.rule_card is not None and pin_scr_rc is not None
+            stage_nav = cur_obs.nav_obs is not None
+            if stage_nav:
+                nav_dim = int(cur_obs.nav_obs.shape[-1])
+                if gpu_scr_nav is None or pin_scr_nav is None or int(gpu_scr_nav.shape[-1]) != nav_dim:
+                    gpu_scr_nav = torch.empty((n_scr_max, team_size, nav_dim), dtype=torch.float32, device=device)
+                    pin_scr_nav = torch.empty((n_scr_max, team_size, nav_dim), dtype=torch.float32, pin_memory=True)
+                    pin_scr_nav_np = pin_scr_nav.numpy()
+            stage_cmask = cur_obs.callout_mask is not None
+            if stage_cmask:
+                cm_dim = int(cur_obs.callout_mask.shape[-1])
+                if gpu_scr_cmask is None or pin_scr_cmask is None or int(gpu_scr_cmask.shape[-1]) != cm_dim:
+                    gpu_scr_cmask = torch.empty((n_scr_max, team_size, cm_dim), dtype=torch.uint8, device=device)
+                    pin_scr_cmask = torch.empty((n_scr_max, team_size, cm_dim), dtype=torch.uint8, pin_memory=True)
+                    pin_scr_cmask_np = pin_scr_cmask.numpy()
+
             main_stream = torch.cuda.current_stream(device)
             scr_stream.wait_stream(main_stream)
             with torch.cuda.stream(scr_stream):
@@ -16752,16 +16825,33 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     gpu_scr_ray[bsl].copy_(cur_obs.ray_obs[bsl, team_size:n_active])
                     gpu_scr_tok[bsl].copy_(cur_obs.tokens[bsl, team_size:n_active])
                     gpu_scr_tmask[bsl].copy_(cur_obs.token_mask[bsl, team_size:n_active])
+                    if stage_nav and gpu_scr_nav is not None and cur_obs.nav_obs is not None:
+                        gpu_scr_nav[bsl].copy_(cur_obs.nav_obs[bsl, team_size:n_active])
+                    if stage_cmask and gpu_scr_cmask is not None and cur_obs.callout_mask is not None:
+                        gpu_scr_cmask[bsl].copy_(cur_obs.callout_mask[bsl, team_size:n_active])
                 for bsl in blue_active_blocks:
                     gpu_scr_self[bsl].copy_(cur_obs.self_obs[bsl, :team_size])
                     gpu_scr_ray[bsl].copy_(cur_obs.ray_obs[bsl, :team_size])
                     gpu_scr_tok[bsl].copy_(cur_obs.tokens[bsl, :team_size])
                     gpu_scr_tmask[bsl].copy_(cur_obs.token_mask[bsl, :team_size])
+                    if stage_nav and gpu_scr_nav is not None and cur_obs.nav_obs is not None:
+                        gpu_scr_nav[bsl].copy_(cur_obs.nav_obs[bsl, :team_size])
+                    if stage_cmask and gpu_scr_cmask is not None and cur_obs.callout_mask is not None:
+                        gpu_scr_cmask[bsl].copy_(cur_obs.callout_mask[bsl, :team_size])
                 # 2. Single contiguous DMA per tensor for [0:hi_env] (overlaps with main_stream forwards!).
                 pin_scr_self[:hi_env].copy_(gpu_scr_self[:hi_env], non_blocking=True)
                 pin_scr_ray[:hi_env].copy_(gpu_scr_ray[:hi_env], non_blocking=True)
                 pin_scr_tok[:hi_env].copy_(gpu_scr_tok[:hi_env], non_blocking=True)
                 pin_scr_tmask[:hi_env].copy_(gpu_scr_tmask[:hi_env], non_blocking=True)
+                if stage_rc and pin_scr_rc is not None and cur_obs.rule_card is not None:
+                    pin_scr_rc[:hi_env].copy_(cur_obs.rule_card[:hi_env], non_blocking=True)
+                    scr_staged_rc = True
+                if stage_nav and pin_scr_nav is not None and gpu_scr_nav is not None:
+                    pin_scr_nav[:hi_env].copy_(gpu_scr_nav[:hi_env], non_blocking=True)
+                    scr_staged_nav = True
+                if stage_cmask and pin_scr_cmask is not None and gpu_scr_cmask is not None:
+                    pin_scr_cmask[:hi_env].copy_(gpu_scr_cmask[:hi_env], non_blocking=True)
+                    scr_staged_cmask = True
             return active_jobs
 
         def _exec_scripted_job(job: tuple[Any, slice, int, np.ndarray | None]) -> None:
@@ -16777,16 +16867,28 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 and dummy_scr_gs is not None
             )
             bot, sl, team, active_local = job
-            # NOTE: GPU scripted D2H staging (gpu_scr_*/pin_scr_*) does not yet stage nav_obs/callout_mask
-            # (or real rule_card); deferred from #1369 pending idle GPU for live CUDA verification.
             if active_local is None:
                 sub_obs = BatchObs(
                     self_obs=pin_scr_self_np[sl],
                     ray_obs=pin_scr_ray_np[sl],
                     tokens=pin_scr_tok_np[sl],
                     token_mask=pin_scr_tmask_np[sl],
-                    rule_card=dummy_scr_rc[sl],
+                    rule_card=(
+                        pin_scr_rc_np[sl]
+                        if (scr_staged_rc and pin_scr_rc_np is not None)
+                        else dummy_scr_rc[sl]
+                    ),
                     global_state=dummy_scr_gs[sl],
+                    nav_obs=(
+                        pin_scr_nav_np[sl]
+                        if (scr_staged_nav and pin_scr_nav_np is not None)
+                        else None
+                    ),
+                    callout_mask=(
+                        pin_scr_cmask_np[sl]
+                        if (scr_staged_cmask and pin_scr_cmask_np is not None)
+                        else None
+                    ),
                 )
                 bm, ba, bs = bot.act_batch(sub_obs, team=team, team_size=team_size)
                 pin_scr_move_np[sl] = bm
@@ -16802,8 +16904,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     ray_obs=pin_scr_ray_np[active_global],
                     tokens=pin_scr_tok_np[active_global],
                     token_mask=pin_scr_tmask_np[active_global],
-                    rule_card=dummy_scr_rc[active_global],
+                    rule_card=(
+                        pin_scr_rc_np[active_global]
+                        if (scr_staged_rc and pin_scr_rc_np is not None)
+                        else dummy_scr_rc[active_global]
+                    ),
                     global_state=dummy_scr_gs[active_global],
+                    nav_obs=(
+                        pin_scr_nav_np[active_global]
+                        if (scr_staged_nav and pin_scr_nav_np is not None)
+                        else None
+                    ),
+                    callout_mask=(
+                        pin_scr_cmask_np[active_global]
+                        if (scr_staged_cmask and pin_scr_cmask_np is not None)
+                        else None
+                    ),
                 )
                 bm, ba, bs = bot.act_batch(sub_obs, team=team, team_size=team_size, env_indices=active_local)
                 pin_scr_move_np[active_global] = bm

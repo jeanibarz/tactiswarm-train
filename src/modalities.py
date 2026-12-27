@@ -390,6 +390,40 @@ def unroll_staggered_pixel_stem(
     d_model = pixel_stem.d_model
     device = vis_seq.device
 
+    def _infer_out_dtype() -> torch.dtype:
+        param = next(pixel_stem.parameters(), None)
+        probe_dtype = param.dtype if param is not None else vis_seq.dtype
+        empty_probe = vis_seq.new_empty((0, *vis_seq.shape[2:]), dtype=probe_dtype)
+        with torch.no_grad():
+            return pixel_stem(empty_probe).dtype
+
+    if t_len == 0:
+        out_dtype = _infer_out_dtype()
+        vis_tokens_seq = vis_seq.new_zeros((0, bsz, k_vis, d_model), dtype=out_dtype)
+        vis_valid_seq = torch.zeros((0, bsz), device=device, dtype=torch.bool)
+        final_latched_tokens = (
+            init_latched_tokens.to(device=device, dtype=out_dtype).detach()
+            if init_latched_tokens is not None
+            else vis_seq.new_zeros((bsz, k_vis, d_model), dtype=out_dtype)
+        )
+        final_latched_valid = (
+            init_latched_valid.to(device=device, dtype=torch.bool).detach()
+            if init_latched_valid is not None
+            else torch.zeros((bsz,), device=device, dtype=torch.bool)
+        )
+        final_vis_tick = (
+            init_vis_tick.to(device=device, dtype=torch.long).detach()
+            if init_vis_tick is not None
+            else torch.zeros((bsz,), device=device, dtype=torch.long)
+        )
+        return (
+            vis_tokens_seq,
+            vis_valid_seq,
+            final_latched_tokens,
+            final_latched_valid,
+            final_vis_tick,
+        )
+
     refresh_mask, gather_idx, vis_valid_seq, final_vis_tick = compute_causal_vis_latch_plan(
         done_prev_seq,
         init_vis_tick,
@@ -420,7 +454,7 @@ def unroll_staggered_pixel_stem(
         encoded_table.index_copy_(0, ref_indices, encoded_ref)
         encoded_chunk = encoded_table.view(t_len, bsz, k_vis, d_model)
     else:
-        out_dtype = vis_seq.dtype
+        out_dtype = _infer_out_dtype()
         encoded_chunk = vis_seq.new_zeros((t_len, bsz, k_vis, d_model), dtype=out_dtype)
 
     zero_slot = encoded_chunk.new_zeros((1, bsz, k_vis, d_model))

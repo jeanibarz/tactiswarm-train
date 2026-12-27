@@ -75,7 +75,6 @@ from sim.contract import (
     RULE_FINE_AIM,
     RULE_HE_GRENADES,
     RULE_LIVE_SWEPT_NAV,
-    RULE_LEGACY_DEFUSE,
     RULE_SMOKE_CQB_LOS,
     RULE_SMOOTH_NAV,
     RULE_TACTICAL_REALISM,
@@ -2741,39 +2740,41 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             radio_anchor_embs.detach().cpu().to(torch.float32).contiguous().numpy().tobytes()
         ).hexdigest()[:16]
 
+    from src.eval_v2 import resolve_checkpoint_rule_flags
+
     he_grenades_arg = bool(getattr(args, "he_grenades", True))
-    rule_flags_or = (
-        int(args.rule_flags_or)
+    raw_cli_or = int(args.rule_flags_or)
+    caller_rf_or = (
+        raw_cli_or
         | (int(RULE_BALANCED_SPAWNS) if args.balanced_spawns else 0)
         | (int(RULE_TACTICAL_REALISM) if args.realism_rules else 0)
         | (int(RULE_LIVE_SWEPT_NAV) if args.live_swept_nav else 0)
-        | (int(RULE_LEGACY_DEFUSE) if args.legacy_defuse else 0)
         | (int(RULE_SMOOTH_NAV) if args.smooth_nav else 0)
         | (int(RULE_FINE_AIM) if args.fine_aim else 0)
         | (int(RULE_SMOKE_CQB_LOS) if smoke_cqb_los_arg else 0)
         | (int(RULE_AMMO_CQB) if ammo_cqb_arg else 0)
         | (int(RULE_DYNAMIC_MOVEMENT) if dynamic_movement_arg else 0)
-        | (int(RULE_TEAM_COMMS) if team_comms_arg else 0)
     )
-    rule_flags_clear = 0
-    for bit in (
-        RULE_BALANCED_SPAWNS,
-        RULE_TACTICAL_REALISM,
-        RULE_LIVE_SWEPT_NAV,
-        RULE_SMOOTH_NAV,
-        RULE_FINE_AIM,
-        RULE_SMOKE_CQB_LOS,
-        RULE_AMMO_CQB,
-    ):
-        if (rule_flags_or & int(bit)) == 0:
-            rule_flags_clear |= int(bit)
-    if not he_grenades_arg:
-        rule_flags_or &= ~int(RULE_HE_GRENADES)
-        rule_flags_clear |= int(RULE_HE_GRENADES)
-    if not team_comms_arg:
-        rule_flags_or &= ~int(RULE_TEAM_COMMS)
-        rule_flags_clear |= int(RULE_TEAM_COMMS)
-    resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    cli_clear_cfg = {
+        "balanced_spawns": bool(args.balanced_spawns),
+        "realism_rules": bool(args.realism_rules),
+        "live_swept_nav": bool(args.live_swept_nav),
+        "smooth_nav": bool(args.smooth_nav),
+        "smoke_cqb_los": bool(smoke_cqb_los_arg),
+    }
+    rf_res = resolve_checkpoint_rule_flags(
+        agent,
+        cli_clear_cfg,
+        caller_rule_flags_or=caller_rf_or,
+        fine_aim=True if args.fine_aim else (None if (raw_cli_or & int(RULE_FINE_AIM)) else False),
+        ammo_cqb=True if ammo_cqb_arg else (None if (raw_cli_or & int(RULE_AMMO_CQB)) else False),
+        team_comms=team_comms_arg,
+        he_grenades=he_grenades_arg,
+        legacy_defuse=bool(args.legacy_defuse),
+    )
+    rule_flags_or = rf_res.rule_flags_or
+    rule_flags_clear = rf_res.rule_flags_clear
+    resolved_rule_flags = rf_res.resolved
     agent.env_dynamic_movement = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))
     agent.env_realism_rules = bool(resolved_rule_flags & int(RULE_TACTICAL_REALISM))
     use_amp_eff = (not args.no_amp) and (dev.type == "cuda")

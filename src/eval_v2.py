@@ -42,7 +42,7 @@ import sys
 import time
 from dataclasses import dataclass, replace, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, NamedTuple, Sequence
 
 # Persist TorchInductor FX graphs across runs when --compile is enabled.
 os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
@@ -5466,6 +5466,7 @@ def eval_vs_bots(
         tot_snag_4t += bot_snag_4t
         wins = float(np.sum(r_blue.winners == 0) + np.sum(r_red.winners == 1))
         lo, hi = wilson_interval(wins, 2 * n_episodes)
+        paired_wins = np.concatenate([(r_blue.winners == 0), (r_red.winners == 1)]).astype(np.int8).tolist()
         out[bot] = {
             "win_rate": 0.5 * (blue_m["win_rate"] + red_m["win_rate"]),
             "win_rate_ci95": [lo, hi],
@@ -5477,8 +5478,10 @@ def eval_vs_bots(
             "learner_fire_cmds_per_round": 0.5 * (blue_m["learner_fire_cmds_per_round"] + red_m["learner_fire_cmds_per_round"]),
             "as_blue": blue_m,
             "as_red": red_m,
-            "_paired_wins": np.concatenate([(r_blue.winners == 0), (r_red.winners == 1)]).astype(np.int8).tolist(),
+            "_paired_wins": paired_wins,
         }
+        if save_paired_wins:
+            out[bot]["paired_wins"] = [int(x) for x in paired_wins]
     out["mean_win_rate"] = float(np.mean([out[b]["win_rate"] for b in bots]))
     out["snag_4t_rate"] = float(tot_snag_4t / max(tot_cmd_move, 1))
     out["p50_flash_tick"] = float(np.median(all_ticks)) if all_ticks else None
@@ -6078,6 +6081,11 @@ def teammate_mask_ablation(
             "masked_friendly_blinds_per_round": 0.5
             * (masked[b]["as_blue"]["friendly_blinds_per_round"] + masked[b]["as_red"]["friendly_blinds_per_round"]),
         }
+        if save_paired_wins:
+            res[b]["paired_wins"] = {
+                "full": [int(x) for x in f],
+                "masked": [int(x) for x in m],
+            }
     f_all = np.concatenate(all_full).astype(np.float64)
     m_all = np.concatenate(all_mask).astype(np.float64)
     d_all = f_all - m_all
@@ -6088,6 +6096,11 @@ def teammate_mask_ablation(
         "lift_pp": float(d_all.mean() * 100.0),
         "lift_se_pp": float(d_all.std(ddof=1) / math.sqrt(len(d_all)) * 100.0) if len(d_all) > 1 else 0.0,
     }
+    if save_paired_wins:
+        res["pooled"]["paired_wins"] = {
+            "full": [int(x) for x in f_all],
+            "masked": [int(x) for x in m_all],
+        }
     return res
 
 
@@ -6204,6 +6217,15 @@ def radio_ally_masked_ablation(
             d_tot = w_full - w_bo
             entry["full_radio_on_wr"] = float(w_full.mean())
             entry["total_coord_lift_pp"] = float(d_tot.mean() * 100.0)
+        if save_paired_wins:
+            pw_entry: dict[str, list[int]] = {
+                "masked_radio_on": [int(x) for x in w_on],
+                "masked_radio_blackout": [int(x) for x in w_bo],
+                "masked_radio_shuffled": [int(x) for x in w_sh],
+            }
+            if precomputed_full is not None and "_paired_wins" in precomputed_full.get(b, {}):
+                pw_entry["full_radio_on"] = [int(x) for x in w_full]
+            entry["paired_wins"] = pw_entry
         res[b] = entry
 
     on_all = np.concatenate(all_on)
@@ -6230,6 +6252,15 @@ def radio_ally_masked_ablation(
         pooled["total_coord_lift_se_pp"] = (
             float(d_tot_all.std(ddof=1) / math.sqrt(len(d_tot_all)) * 100.0) if len(d_tot_all) > 1 else 0.0
         )
+    if save_paired_wins:
+        pooled_pw: dict[str, list[int]] = {
+            "masked_radio_on": [int(x) for x in on_all],
+            "masked_radio_blackout": [int(x) for x in bo_all],
+            "masked_radio_shuffled": [int(x) for x in sh_all],
+        }
+        if all_full:
+            pooled_pw["full_radio_on"] = [int(x) for x in full_all]
+        pooled["paired_wins"] = pooled_pw
     res["pooled"] = pooled
     return res
 
@@ -6407,12 +6438,17 @@ def zero_shot_presets(
                 results_by_pid[pid] = (res_all[idx_p], res_all[n_p + idx_p])
         for pid in BENCHMARK_PRESET_IDS:
             rb, rr = results_by_pid[pid]
-            out[MUTATOR_PRESETS[pid]["id"]] = {
+            entry_p: dict[str, Any] = {
                 "name": MUTATOR_PRESETS[pid]["name"],
                 "win_rate": 0.5 * (rb.win_rate(0) + rr.win_rate(1)),
                 "as_blue": rb.win_rate(0),
                 "as_red": rr.win_rate(1),
             }
+            if save_paired_wins:
+                entry_p["paired_wins"] = [
+                    int(x) for x in np.concatenate([(rb.winners == 0), (rr.winners == 1)]).astype(np.int8)
+                ]
+            out[MUTATOR_PRESETS[pid]["id"]] = entry_p
         return out
 
     for pid in BENCHMARK_PRESET_IDS:
@@ -6459,12 +6495,17 @@ def zero_shot_presets(
             rule_flags_or=rule_flags_or,
             rule_flags_clear=rule_flags_clear,
         )
-        out[MUTATOR_PRESETS[pid]["id"]] = {
+        entry_p = {
             "name": MUTATOR_PRESETS[pid]["name"],
             "win_rate": 0.5 * (rb.win_rate(0) + rr.win_rate(1)),
             "as_blue": rb.win_rate(0),
             "as_red": rr.win_rate(1),
         }
+        if save_paired_wins:
+            entry_p["paired_wins"] = [
+                int(x) for x in np.concatenate([(rb.winners == 0), (rr.winners == 1)]).astype(np.int8)
+            ]
+        out[MUTATOR_PRESETS[pid]["id"]] = entry_p
     return out
 
 
@@ -7046,664 +7087,668 @@ def vq_radio_eval(
     if not agent.use_vq_radio or agent.vq_radio is None:
         return {"enabled": False}
 
-    agent.eval()
-    rng = np.random.default_rng(seed)
-    agent_rf = agent_env_rule_flags(agent) | int(rule_flags_or)
-    specs = [
-        preset_mutator(
-            0,
-            map_seed=int(rng.integers(1, 2**31 - 1)),
-            map_id=pool[i % len(pool)],
-            map_select=MAP_SELECT_EXPLICIT,
-        )
-        for i in range(n_envs)
-    ]
-    played_map_ids = {int(sp.map_id) for sp in specs}
-    if agent_rf or rule_flags_clear:
-        for sp in specs:
-            _apply_rule_flags(sp, agent_rf, rule_flags_clear)
-    opp = make_bot(
-        "tactical",
-        seed=seed + 3,
-        vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
-    )
-    use_nav = _needs_nav_obs(agent)
-    use_slam = bool(getattr(agent, "use_slam_obs", False))
-    any_comms_main = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
-    use_aud, use_vis = _multimodal_obs_flags([agent])
-    env = TactiSwarmVecEnv(
-        n_envs=n_envs,
-        seed=seed,
-        auto_reset=True,
-        specs=specs,
-        include_nav_obs=bool(use_nav or _bot_needs_nav_obs(opp)),
-        include_audio_obs=use_aud,
-        include_vis_obs=use_vis,
-        include_slam_obs=use_slam,
-        include_callout_mask=any_comms_main,
-        vis_refresh_stride=_shared_vis_refresh_stride([agent]),
-    )
-    _seed_everything(seed)
-    perm_gen = torch.Generator(device="cpu").manual_seed(int(seed) * 997 + 13)
+    was_training = agent.training
     try:
-        ts = env.team_size
-        obs = env.reset(seeds=seed * 11 + 5)
-        if hasattr(opp, "reset"):
-            opp.reset(n_envs=n_envs, team_size=ts)
-        state = agent.init_state(n_envs * ts, device=device)
-        radio_bus = RadioChannel.init_state(n_envs, ts, device=device)
-        rx_team = torch.zeros((n_envs, ts), dtype=torch.long, device=device)
-        env_radio_range_t = torch.tensor([float(s.radio_range) for s in env._specs], device=device, dtype=torch.float32)
-
-        move = np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
-        aim = np.full((n_envs, MAX_AGENTS), 3, dtype=np.uint8)
-        act = np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
-        call_all: np.ndarray | None = (
-            np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_main else None
+        agent.eval()
+        rng = np.random.default_rng(seed)
+        agent_rf = agent_env_rule_flags(agent) | int(rule_flags_or)
+        specs = [
+            preset_mutator(
+                0,
+                map_seed=int(rng.integers(1, 2**31 - 1)),
+                map_id=pool[i % len(pool)],
+                map_select=MAP_SELECT_EXPLICIT,
+            )
+            for i in range(n_envs)
+        ]
+        played_map_ids = {int(sp.map_id) for sp in specs}
+        if agent_rf or rule_flags_clear:
+            for sp in specs:
+                _apply_rule_flags(sp, agent_rf, rule_flags_clear)
+        opp = make_bot(
+            "tactical",
+            seed=seed + 3,
+            vision_range=_spec_vision_range(specs[0]) if specs else float(DEFAULT_VISION_RANGE),
         )
+        use_nav = _needs_nav_obs(agent)
+        use_slam = bool(getattr(agent, "use_slam_obs", False))
+        any_comms_main = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
+        use_aud, use_vis = _multimodal_obs_flags([agent])
+        env = TactiSwarmVecEnv(
+            n_envs=n_envs,
+            seed=seed,
+            auto_reset=True,
+            specs=specs,
+            include_nav_obs=bool(use_nav or _bot_needs_nav_obs(opp)),
+            include_audio_obs=use_aud,
+            include_vis_obs=use_vis,
+            include_slam_obs=use_slam,
+            include_callout_mask=any_comms_main,
+            vis_refresh_stride=_shared_vis_refresh_stride([agent]),
+        )
+        _seed_everything(seed)
+        perm_gen = torch.Generator(device="cpu").manual_seed(int(seed) * 997 + 13)
+        try:
+            ts = env.team_size
+            obs = env.reset(seeds=seed * 11 + 5)
+            if hasattr(opp, "reset"):
+                opp.reset(n_envs=n_envs, team_size=ts)
+            state = agent.init_state(n_envs * ts, device=device)
+            radio_bus = RadioChannel.init_state(n_envs, ts, device=device)
+            rx_team = torch.zeros((n_envs, ts), dtype=torch.long, device=device)
+            env_radio_range_t = torch.tensor([float(s.radio_range) for s in env._specs], device=device, dtype=torch.float32)
 
-        code_counts = torch.zeros(VQ_NUM_CODES, dtype=torch.long)
-        event_counts = torch.zeros(VQ_NUM_GROUNDED, dtype=torch.long)
-        event_match_counts = torch.zeros(VQ_NUM_GROUNDED, dtype=torch.long)
-        alive_total = 0
-        kl_bo_sum = 0.0
-        kl_sh_sum = 0.0
-        shuf_delta_sum = 0.0
-        has_rx_cnt = 0
-
-        so_hist = torch.empty((n_ticks, n_envs, ts, obs.self_obs.shape[-1]), dtype=torch.float32)
-        tk_hist = torch.empty((n_ticks, n_envs, ts, MAX_TOKENS, TOKEN_DIM), dtype=torch.float32)
-        tm_hist = torch.empty((n_ticks, n_envs, ts, MAX_TOKENS), dtype=torch.uint8)
-        rmask_hist = torch.zeros((n_ticks, n_envs, ts, ts), dtype=torch.bool)
-        r_true_hist = torch.zeros((n_ticks, n_envs, ts, VQ_OUT_DIM), dtype=torch.float32)
-        r_shuf_hist = torch.zeros((n_ticks, n_envs, ts, VQ_OUT_DIM), dtype=torch.float32)
-        km_caches_vr: dict[int, StaticBlueprintCache] = {}
-
-        for t in range(n_ticks):
-            so_hist[t].copy_(torch.from_numpy(obs.self_obs[:, :ts]))
-            tk_hist[t].copy_(torch.from_numpy(obs.tokens[:, :ts]))
-            tm_hist[t].copy_(torch.from_numpy(obs.token_mask[:, :ts]))
-
-            so = torch.from_numpy(obs.self_obs[:, :ts].reshape(-1, obs.self_obs.shape[-1]).copy()).to(device)
-            ro = torch.from_numpy(obs.ray_obs[:, :ts].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
-            tk = torch.from_numpy(obs.tokens[:, :ts].reshape(-1, MAX_TOKENS, TOKEN_DIM).copy()).to(device)
-            tm = torch.from_numpy(obs.token_mask[:, :ts].reshape(-1, MAX_TOKENS).copy()).to(device)
-            rc = torch.from_numpy(np.repeat(obs.rule_card, ts, axis=0)).to(device)
-            rc_phys = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
-            nav_t = (
-                torch.from_numpy(obs.nav_obs[:, :ts].reshape(-1, obs.nav_obs.shape[-1]).copy()).to(device)
-                if (use_nav and obs.nav_obs is not None)
-                else None
-            )
-            ed_raw = getattr(obs, "env_dims", None)
-            ed_ag = (
-                torch.from_numpy(np.repeat(np.asarray(ed_raw, dtype=np.float32), ts)).to(device)
-                if ed_raw is not None
-                else None
+            move = np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
+            aim = np.full((n_envs, MAX_AGENTS), 3, dtype=np.uint8)
+            act = np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
+            call_all: np.ndarray | None = (
+                np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_main else None
             )
 
-            rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(OBS_POS_SCALE)
-            rx_alive = so.view(n_envs, ts, -1)[..., 8] > 0.5
-            radio_mask = RadioChannel.compute_mask(
-                rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
-            )
-            rmask_hist[t].copy_(radio_mask.detach().cpu())
-            prev_emb = radio_bus.prev_emb
-            prev_act_in = state.prev_act * state.has_prev.to(state.prev_act.dtype).unsqueeze(-1)
-            prev_xy_in = state.prev_xy if bool(getattr(agent, "use_proprio_slip", False)) else None
-            slam_t = _extract_agent_slam_obs(obs, agent, slice(0, ts), device)
-            cm_act_t = _extract_agent_callout_mask(obs, agent, any_comms_main, slice(0, ts), device)
-            act_extra_r: dict[str, Any] = {}
-            if cm_act_t is not None:
-                act_extra_r["callout_mask"] = cm_act_t
-            km_kw_r = _km_agent_kwargs(agent, device, env, km_caches_vr, team=0, team_size=ts)
+            code_counts = torch.zeros(VQ_NUM_CODES, dtype=torch.long)
+            event_counts = torch.zeros(VQ_NUM_GROUNDED, dtype=torch.long)
+            event_match_counts = torch.zeros(VQ_NUM_GROUNDED, dtype=torch.long)
+            alive_total = 0
+            kl_bo_sum = 0.0
+            kl_sh_sum = 0.0
+            shuf_delta_sum = 0.0
+            has_rx_cnt = 0
 
-            out = agent.act(
-                so, ro, tk, tm, rc,
-                state=state, deterministic=False, return_beliefs=False,
-                radio_prev_emb=prev_emb, radio_mask=radio_mask,
-                nav_obs=nav_t,
-                slam_obs=slam_t,
-                team_size=ts,
-                env_dims=ed_ag,
-                **km_kw_r,
-                **_learner_modal_obs(obs, agent, slice(0, ts), device),
-                **act_extra_r,
-            )
-            state = out["state"]
+            so_hist = torch.empty((n_ticks, n_envs, ts, obs.self_obs.shape[-1]), dtype=torch.float32)
+            tk_hist = torch.empty((n_ticks, n_envs, ts, MAX_TOKENS, TOKEN_DIM), dtype=torch.float32)
+            tm_hist = torch.empty((n_ticks, n_envs, ts, MAX_TOKENS), dtype=torch.uint8)
+            rmask_hist = torch.zeros((n_ticks, n_envs, ts, ts), dtype=torch.bool)
+            r_true_hist = torch.zeros((n_ticks, n_envs, ts, VQ_OUT_DIM), dtype=torch.float32)
+            r_shuf_hist = torch.zeros((n_ticks, n_envs, ts, VQ_OUT_DIM), dtype=torch.float32)
+            km_caches_vr: dict[int, StaticBlueprintCache] = {}
 
-            # Codebook usage & grounding lift on alive ticks
-            alive_flat = so[:, 8] > 0.5
-            code_ids = out["radio_code_ids"].long()
-            alive_codes = code_ids[alive_flat].cpu()
-            if alive_codes.numel() > 0:
-                code_counts += torch.bincount(alive_codes, minlength=VQ_NUM_CODES)
-                alive_total += int(alive_codes.numel())
+            for t in range(n_ticks):
+                so_hist[t].copy_(torch.from_numpy(obs.self_obs[:, :ts]))
+                tk_hist[t].copy_(torch.from_numpy(obs.tokens[:, :ts]))
+                tm_hist[t].copy_(torch.from_numpy(obs.token_mask[:, :ts]))
 
-            gt, gm = infer_grounding_targets(so, tk, tm)
-            gm_alive = (gm & alive_flat).cpu()
-            if bool(gm_alive.any()):
-                gt_sel = gt.cpu()[gm_alive]
-                cid_sel = code_ids.cpu()[gm_alive]
-                in_grounded = (gt_sel >= 0) & (gt_sel < VQ_NUM_GROUNDED)
-                if bool(in_grounded.any()):
-                    gt_g = gt_sel[in_grounded]
-                    cid_g = cid_sel[in_grounded]
-                    event_counts += torch.bincount(gt_g, minlength=VQ_NUM_GROUNDED)
-                    matches = cid_g == gt_g
-                    if bool(matches.any()):
-                        event_match_counts += torch.bincount(gt_g[matches], minlength=VQ_NUM_GROUNDED)
-
-            # Causal policy KL on ticks where an alive agent actually hears >= 1 teammate
-            has_rx = radio_mask.any(dim=-1).reshape(-1) & alive_flat
-            if bool(has_rx.any()):
-                h_t = out["h_t"]
-                z_phys = out["z_phys"]
-                z_opp = out["z_opp"]
-                z_team_true = out["z_team"]
-                r_vec = out.get("radio_vec")
-                z_team_base = z_team_true - r_vec if r_vec is not None else z_team_true
-                n_stance_agent = int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS))
-                sm = (
-                    compute_stance_mask(
-                        so, rc, num_stance_acts=n_stance_agent, dynamic_movement=agent.env_dynamic_movement
-                    )
-                    if agent.use_stance_mask
+                so = torch.from_numpy(obs.self_obs[:, :ts].reshape(-1, obs.self_obs.shape[-1]).copy()).to(device)
+                ro = torch.from_numpy(obs.ray_obs[:, :ts].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
+                tk = torch.from_numpy(obs.tokens[:, :ts].reshape(-1, MAX_TOKENS, TOKEN_DIM).copy()).to(device)
+                tm = torch.from_numpy(obs.token_mask[:, :ts].reshape(-1, MAX_TOKENS).copy()).to(device)
+                rc = torch.from_numpy(np.repeat(obs.rule_card, ts, axis=0)).to(device)
+                rc_phys = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
+                nav_t = (
+                    torch.from_numpy(obs.nav_obs[:, :ts].reshape(-1, obs.nav_obs.shape[-1]).copy()).to(device)
+                    if (use_nav and obs.nav_obs is not None)
                     else None
                 )
-                mm = _resolve_move_mask(agent, so, nav_t, rc)
-                bp_r = km_kw_r.get("static_blueprint")
-                dyn_plan_r = _compute_dyn_map_plan_if_enabled(
-                    agent, bp_r, so, tk, tm, rule_card=rc, env_dims=ed_ag, team_size=ts
-                )
-                revisit_mem_r = state.h_revisit_mem
-                gp_ever_clr_r = state.h_gp_clr if slam_t is not None else None
-                fc_bo_kw = _compute_forecast_actor_kwargs(
-                    agent, h_t, z_opp, z_team_base, out.get("z_macro")
+                ed_raw = getattr(obs, "env_dims", None)
+                ed_ag = (
+                    torch.from_numpy(np.repeat(np.asarray(ed_raw, dtype=np.float32), ts)).to(device)
+                    if ed_raw is not None
+                    else None
                 )
 
-                # Blackout counterfactual: r = 0
-                m_bo, a_bo, s_bo = agent.actor_logits(
-                    h_t,
-                    z_phys,
-                    z_team_base,
-                    z_opp,
-                    self_obs=so,
-                    rule_card=rc,
-                    stance_mask=sm,
-                    move_mask=mm,
+                rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(OBS_POS_SCALE)
+                rx_alive = so.view(n_envs, ts, -1)[..., 8] > 0.5
+                radio_mask = RadioChannel.compute_mask(
+                    rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
+                )
+                rmask_hist[t].copy_(radio_mask.detach().cpu())
+                prev_emb = radio_bus.prev_emb
+                prev_act_in = state.prev_act * state.has_prev.to(state.prev_act.dtype).unsqueeze(-1)
+                prev_xy_in = state.prev_xy if bool(getattr(agent, "use_proprio_slip", False)) else None
+                slam_t = _extract_agent_slam_obs(obs, agent, slice(0, ts), device)
+                cm_act_t = _extract_agent_callout_mask(obs, agent, any_comms_main, slice(0, ts), device)
+                act_extra_r: dict[str, Any] = {}
+                if cm_act_t is not None:
+                    act_extra_r["callout_mask"] = cm_act_t
+                km_kw_r = _km_agent_kwargs(agent, device, env, km_caches_vr, team=0, team_size=ts)
+
+                out = agent.act(
+                    so, ro, tk, tm, rc,
+                    state=state, deterministic=False, return_beliefs=False,
+                    radio_prev_emb=prev_emb, radio_mask=radio_mask,
                     nav_obs=nav_t,
-                    prev_act=prev_act_in,
-                    z_macro=out.get("z_macro"),
-                    macro_option=out.get("macro_option"),
-                    macro_radio_vec=out.get("macro_radio_vec"),
                     slam_obs=slam_t,
-                    spatial_mem=out.get("spatial_mem"),
-                    revisit_mem=revisit_mem_r,
-                    gp_ever_clr=gp_ever_clr_r,
-                    prev_xy=prev_xy_in,
+                    team_size=ts,
                     env_dims=ed_ag,
-                    dynamic_map_plan=dyn_plan_r,
-                    aim_action=out["aim_delta"],
                     **km_kw_r,
-                    **fc_bo_kw,
+                    **_learner_modal_obs(obs, agent, slice(0, ts), device),
+                    **act_extra_r,
                 )
-                kl_bo = _factored_policy_kl(
-                    out["move_logits"], out["aim_logits"], out["stance_logits"], m_bo, a_bo, s_bo,
-                    stance_mask=sm,
-                    move_mask=mm,
+                state = out["state"]
+
+                # Codebook usage & grounding lift on alive ticks
+                alive_flat = so[:, 8] > 0.5
+                code_ids = out["radio_code_ids"].long()
+                alive_codes = code_ids[alive_flat].cpu()
+                if alive_codes.numel() > 0:
+                    code_counts += torch.bincount(alive_codes, minlength=VQ_NUM_CODES)
+                    alive_total += int(alive_codes.numel())
+
+                gt, gm = infer_grounding_targets(so, tk, tm)
+                gm_alive = (gm & alive_flat).cpu()
+                if bool(gm_alive.any()):
+                    gt_sel = gt.cpu()[gm_alive]
+                    cid_sel = code_ids.cpu()[gm_alive]
+                    in_grounded = (gt_sel >= 0) & (gt_sel < VQ_NUM_GROUNDED)
+                    if bool(in_grounded.any()):
+                        gt_g = gt_sel[in_grounded]
+                        cid_g = cid_sel[in_grounded]
+                        event_counts += torch.bincount(gt_g, minlength=VQ_NUM_GROUNDED)
+                        matches = cid_g == gt_g
+                        if bool(matches.any()):
+                            event_match_counts += torch.bincount(gt_g[matches], minlength=VQ_NUM_GROUNDED)
+
+                # Causal policy KL on ticks where an alive agent actually hears >= 1 teammate
+                has_rx = radio_mask.any(dim=-1).reshape(-1) & alive_flat
+                if bool(has_rx.any()):
+                    h_t = out["h_t"]
+                    z_phys = out["z_phys"]
+                    z_opp = out["z_opp"]
+                    z_team_true = out["z_team"]
+                    r_vec = out.get("radio_vec")
+                    z_team_base = z_team_true - r_vec if r_vec is not None else z_team_true
+                    n_stance_agent = int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS))
+                    sm = (
+                        compute_stance_mask(
+                            so, rc, num_stance_acts=n_stance_agent, dynamic_movement=agent.env_dynamic_movement
+                        )
+                        if agent.use_stance_mask
+                        else None
+                    )
+                    mm = _resolve_move_mask(agent, so, nav_t, rc)
+                    bp_r = km_kw_r.get("static_blueprint")
+                    dyn_plan_r = _compute_dyn_map_plan_if_enabled(
+                        agent, bp_r, so, tk, tm, rule_card=rc, env_dims=ed_ag, team_size=ts
+                    )
+                    revisit_mem_r = state.h_revisit_mem
+                    gp_ever_clr_r = state.h_gp_clr if slam_t is not None else None
+                    fc_bo_kw = _compute_forecast_actor_kwargs(
+                        agent, h_t, z_opp, z_team_base, out.get("z_macro")
+                    )
+
+                    # Blackout counterfactual: r = 0
+                    m_bo, a_bo, s_bo = agent.actor_logits(
+                        h_t,
+                        z_phys,
+                        z_team_base,
+                        z_opp,
+                        self_obs=so,
+                        rule_card=rc,
+                        stance_mask=sm,
+                        move_mask=mm,
+                        nav_obs=nav_t,
+                        prev_act=prev_act_in,
+                        z_macro=out.get("z_macro"),
+                        macro_option=out.get("macro_option"),
+                        macro_radio_vec=out.get("macro_radio_vec"),
+                        slam_obs=slam_t,
+                        spatial_mem=out.get("spatial_mem"),
+                        revisit_mem=revisit_mem_r,
+                        gp_ever_clr=gp_ever_clr_r,
+                        prev_xy=prev_xy_in,
+                        env_dims=ed_ag,
+                        dynamic_map_plan=dyn_plan_r,
+                        aim_action=out["aim_delta"],
+                        **km_kw_r,
+                        **fc_bo_kw,
+                    )
+                    kl_bo = _factored_policy_kl(
+                        out["move_logits"], out["aim_logits"], out["stance_logits"], m_bo, a_bo, s_bo,
+                        stance_mask=sm,
+                        move_mask=mm,
+                    )
+
+                    # Shuffled counterfactual: seeded permutation strictly across ALIVE senders
+                    # (prevents dead-sender zero-vector injection from inflating KL(shuffled)).
+                    shuf_prev = shuffle_alive_radio_embeddings(
+                        prev_emb, radio_bus.prev_alive, generator=perm_gen
+                    )
+                    r_shuf = gate_vq_radio_by_team_comms(
+                        agent.vq_radio.receive(h_t, shuf_prev, radio_mask), so
+                    )
+                    fc_sh_kw = _compute_forecast_actor_kwargs(
+                        agent, h_t, z_opp, z_team_base + r_shuf, out.get("z_macro")
+                    )
+                    m_sh, a_sh, s_sh = agent.actor_logits(
+                        h_t,
+                        z_phys,
+                        z_team_base + r_shuf,
+                        z_opp,
+                        self_obs=so,
+                        rule_card=rc,
+                        stance_mask=sm,
+                        move_mask=mm,
+                        nav_obs=nav_t,
+                        prev_act=prev_act_in,
+                        z_macro=out.get("z_macro"),
+                        macro_option=out.get("macro_option"),
+                        macro_radio_vec=out.get("macro_radio_vec"),
+                        slam_obs=slam_t,
+                        spatial_mem=out.get("spatial_mem"),
+                        revisit_mem=revisit_mem_r,
+                        gp_ever_clr=gp_ever_clr_r,
+                        prev_xy=prev_xy_in,
+                        env_dims=ed_ag,
+                        dynamic_map_plan=dyn_plan_r,
+                        aim_action=out["aim_delta"],
+                        **km_kw_r,
+                        **fc_sh_kw,
+                    )
+                    kl_sh = _factored_policy_kl(
+                        out["move_logits"], out["aim_logits"], out["stance_logits"], m_sh, a_sh, s_sh,
+                        stance_mask=sm,
+                        move_mask=mm,
+                    )
+
+                    r_true_t = r_vec if r_vec is not None else torch.zeros_like(r_shuf)
+                    shuf_delta_sum += float((r_true_t - r_shuf).norm(dim=-1)[has_rx].sum().item())
+                    r_true_hist[t].copy_(r_true_t.view(n_envs, ts, VQ_OUT_DIM).detach().cpu())
+                    r_shuf_hist[t].copy_(r_shuf.view(n_envs, ts, VQ_OUT_DIM).detach().cpu())
+
+                    kl_bo_sum += float(kl_bo[has_rx].sum().item())
+                    kl_sh_sum += float(kl_sh[has_rx].sum().item())
+                    has_rx_cnt += int(has_rx.sum().item())
+
+                radio_bus = RadioChannel.advance_state(
+                    radio_bus,
+                    out["radio_z_q"].view(n_envs, ts, -1),
+                    code_ids.view(n_envs, ts),
+                    rx_xy,
+                    rx_alive,
+                    rx_team,
                 )
 
-                # Shuffled counterfactual: seeded permutation strictly across ALIVE senders
-                # (prevents dead-sender zero-vector injection from inflating KL(shuffled)).
-                shuf_prev = shuffle_alive_radio_embeddings(
-                    prev_emb, radio_bus.prev_alive, generator=perm_gen
-                )
-                r_shuf = gate_vq_radio_by_team_comms(
-                    agent.vq_radio.receive(h_t, shuf_prev, radio_mask), so
-                )
-                fc_sh_kw = _compute_forecast_actor_kwargs(
-                    agent, h_t, z_opp, z_team_base + r_shuf, out.get("z_macro")
-                )
-                m_sh, a_sh, s_sh = agent.actor_logits(
-                    h_t,
-                    z_phys,
-                    z_team_base + r_shuf,
-                    z_opp,
-                    self_obs=so,
-                    rule_card=rc,
-                    stance_mask=sm,
-                    move_mask=mm,
-                    nav_obs=nav_t,
-                    prev_act=prev_act_in,
-                    z_macro=out.get("z_macro"),
-                    macro_option=out.get("macro_option"),
-                    macro_radio_vec=out.get("macro_radio_vec"),
-                    slam_obs=slam_t,
-                    spatial_mem=out.get("spatial_mem"),
-                    revisit_mem=revisit_mem_r,
-                    gp_ever_clr=gp_ever_clr_r,
-                    prev_xy=prev_xy_in,
-                    env_dims=ed_ag,
-                    dynamic_map_plan=dyn_plan_r,
-                    aim_action=out["aim_delta"],
-                    **km_kw_r,
-                    **fc_sh_kw,
-                )
-                kl_sh = _factored_policy_kl(
-                    out["move_logits"], out["aim_logits"], out["stance_logits"], m_sh, a_sh, s_sh,
-                    stance_mask=sm,
-                    move_mask=mm,
-                )
+                bm, ba, bs_ = opp.act_batch(obs, team=1, team_size=ts)
+                move[:, :ts] = out["sim_move_dir"].view(n_envs, ts).cpu().numpy()
+                aim[:, :ts] = out["aim_delta"].view(n_envs, ts).cpu().numpy()
+                act[:, :ts] = out["stance_act"].view(n_envs, ts).cpu().numpy()
+                move[:, ts : 2 * ts], aim[:, ts : 2 * ts], act[:, ts : 2 * ts] = bm, ba, bs_
+                if call_all is not None:
+                    call_all.fill(0)
+                    lc = out.get("callout_act")
+                    if lc is not None:
+                        call_all[:, :ts] = lc.view(n_envs, ts).cpu().numpy().astype(np.uint8, copy=False)
+                    oc = getattr(opp, "last_callouts", None)
+                    if oc is not None:
+                        call_all[:, ts : 2 * ts] = oc
+                    obs, _, d = env.step(move, aim, act, callouts=call_all)
+                else:
+                    obs, _, d = env.step(move, aim, act)
+                if d.any():
+                    d_b = d.astype(bool)
+                    state = state.reset_where(torch.from_numpy(np.repeat(d_b, ts)).to(device))
+                    radio_bus = radio_bus.reset_where(torch.from_numpy(d_b).to(device))
+                    if hasattr(opp, "reset_envs"):
+                        opp.reset_envs(d)
+        finally:
+            env.close()
 
-                r_true_t = r_vec if r_vec is not None else torch.zeros_like(r_shuf)
-                shuf_delta_sum += float((r_true_t - r_shuf).norm(dim=-1)[has_rx].sum().item())
-                r_true_hist[t].copy_(r_true_t.view(n_envs, ts, VQ_OUT_DIM).detach().cpu())
-                r_shuf_hist[t].copy_(r_shuf.view(n_envs, ts, VQ_OUT_DIM).detach().cpu())
+        if alive_total > 0:
+            probs = code_counts.float() / float(alive_total)
+            nz = probs > 0
+            perplexity = float(torch.exp(-(probs[nz] * probs[nz].log()).sum()).item())
+        else:
+            probs = torch.zeros(VQ_NUM_CODES, dtype=torch.float32)
+            perplexity = 0.0
 
-                kl_bo_sum += float(kl_bo[has_rx].sum().item())
-                kl_sh_sum += float(kl_sh[has_rx].sum().item())
-                has_rx_cnt += int(has_rx.sum().item())
+        active_grounded = int((code_counts[:VQ_NUM_GROUNDED] > 0).sum().item())
+        active_emergent = int((code_counts[VQ_NUM_GROUNDED:] > 0).sum().item())
+        active_codes = active_grounded + active_emergent
 
-            radio_bus = RadioChannel.advance_state(
-                radio_bus,
-                out["radio_z_q"].view(n_envs, ts, -1),
-                code_ids.view(n_envs, ts),
-                rx_xy,
-                rx_alive,
-                rx_team,
+        lifts: list[float] = []
+        for c in range(VQ_NUM_GROUNDED):
+            n_ev = int(event_counts[c].item())
+            if n_ev > 0:
+                p_cond = float(event_match_counts[c].item()) / float(n_ev)
+                p_marg = float(probs[c].item())
+                lifts.append(p_cond - p_marg)
+        mean_grounding_lift = float(np.mean(lifts)) if lifts else 0.0
+
+        # Protocol-A mask sanity check 1: Total Blackout with RULE_COMMS_BLACKOUT & protocol_b_card=0 -> mask sum == 0
+        n_chk_envs = min(8, n_envs)
+        n_chk_ticks = min(24, n_ticks)
+        bo_specs = [
+            preset_mutator(
+                1,
+                map_seed=int(rng.integers(1, 2**31 - 1)),
+                rule_flags=RULE_COMMS_BLACKOUT | agent_rf,
+                protocol_b_card=0,
+                map_id=pool[i % len(pool)],
+                map_select=MAP_SELECT_EXPLICIT,
             )
+            for i in range(n_chk_envs)
+        ]
+        bo_clear = int(rule_flags_clear) & ~int(RULE_COMMS_BLACKOUT)
+        if bo_clear:
+            for sp in bo_specs:
+                _apply_rule_flags(sp, int(RULE_COMMS_BLACKOUT), bo_clear)
+        played_map_ids.update(int(sp.map_id) for sp in bo_specs)
+        b_opp = make_bot(
+            "tactical",
+            seed=seed + 102,
+            vision_range=_spec_vision_range(bo_specs[0]) if bo_specs else float(DEFAULT_VISION_RANGE),
+        )
+        any_comms_bo = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in bo_specs)
+        bo_env = TactiSwarmVecEnv(
+            n_envs=n_chk_envs,
+            preset_id=1,
+            seed=seed + 101,
+            auto_reset=True,
+            specs=bo_specs,
+            include_nav_obs=bool(use_nav or _bot_needs_nav_obs(b_opp)),
+            include_audio_obs=use_aud,
+            include_vis_obs=use_vis,
+            include_slam_obs=use_slam,
+            include_callout_mask=any_comms_bo,
+            vis_refresh_stride=_shared_vis_refresh_stride([agent]),
+        )
+        blackout_mask_sum = 0
+        try:
+            ts_b = bo_env.team_size
+            b_obs = bo_env.reset(seeds=seed * 13 + 7)
+            if hasattr(b_opp, "reset"):
+                b_opp.reset(n_envs=n_chk_envs, team_size=ts_b)
+            b_state = agent.init_state(n_chk_envs * ts_b, device=device)
+            b_bus = RadioChannel.init_state(n_chk_envs, ts_b, device=device)
+            b_team = torch.zeros((n_chk_envs, ts_b), dtype=torch.long, device=device)
+            b_move = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
+            b_aim = np.full((n_chk_envs, MAX_AGENTS), 3, dtype=np.uint8)
+            b_act = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
+            b_call_all: np.ndarray | None = (
+                np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_bo else None
+            )
+            km_caches_bo: dict[int, StaticBlueprintCache] = {}
+            for _ in range(n_chk_ticks):
+                so = torch.from_numpy(b_obs.self_obs[:, :ts_b].reshape(-1, b_obs.self_obs.shape[-1]).copy()).to(device)
+                ro = torch.from_numpy(b_obs.ray_obs[:, :ts_b].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
+                tk = torch.from_numpy(b_obs.tokens[:, :ts_b].reshape(-1, MAX_TOKENS, TOKEN_DIM).copy()).to(device)
+                tm = torch.from_numpy(b_obs.token_mask[:, :ts_b].reshape(-1, MAX_TOKENS).copy()).to(device)
+                rc = torch.from_numpy(np.repeat(b_obs.rule_card, ts_b, axis=0)).to(device)
+                rc_phys = torch.from_numpy(np.ascontiguousarray(b_obs.global_state[:, 112:128])).to(device)
+                b_nav_t = (
+                    torch.from_numpy(b_obs.nav_obs[:, :ts_b].reshape(-1, b_obs.nav_obs.shape[-1]).copy()).to(device)
+                    if (use_nav and b_obs.nav_obs is not None)
+                    else None
+                )
+                b_ed_raw = getattr(b_obs, "env_dims", None)
+                b_ed_ag = (
+                    torch.from_numpy(np.repeat(np.asarray(b_ed_raw, dtype=np.float32), ts_b)).to(device)
+                    if b_ed_raw is not None
+                    else None
+                )
+                rx_xy = so.view(n_chk_envs, ts_b, -1)[..., :2] * float(OBS_POS_SCALE)
+                rx_alive = so.view(n_chk_envs, ts_b, -1)[..., 8] > 0.5
+                rmask = RadioChannel.compute_mask(rx_xy, rx_alive, b_team, b_bus, rule_card=rc_phys)
+                blackout_mask_sum += int(rmask.sum().item())
+                b_slam_t = _extract_agent_slam_obs(b_obs, agent, slice(0, ts_b), device)
+                b_cm_act_t = _extract_agent_callout_mask(b_obs, agent, any_comms_bo, slice(0, ts_b), device)
+                b_extra: dict[str, Any] = {}
+                if b_cm_act_t is not None:
+                    b_extra["callout_mask"] = b_cm_act_t
+                out = agent.act(
+                    so, ro, tk, tm, rc,
+                    state=b_state, deterministic=False, return_beliefs=False,
+                    radio_prev_emb=b_bus.prev_emb, radio_mask=rmask,
+                    nav_obs=b_nav_t,
+                    slam_obs=b_slam_t,
+                    team_size=ts_b,
+                    env_dims=b_ed_ag,
+                    **_km_agent_kwargs(agent, device, bo_env, km_caches_bo, team=0, team_size=ts_b),
+                    **_learner_modal_obs(b_obs, agent, slice(0, ts_b), device),
+                    **b_extra,
+                )
+                b_state = out["state"]
+                b_bus = RadioChannel.advance_state(
+                    b_bus,
+                    out["radio_z_q"].view(n_chk_envs, ts_b, -1),
+                    out["radio_code_ids"].view(n_chk_envs, ts_b),
+                    rx_xy,
+                    rx_alive,
+                    b_team,
+                )
+                bm, ba, bs_ = b_opp.act_batch(b_obs, team=1, team_size=ts_b)
+                b_move[:, :ts_b] = out["sim_move_dir"].view(n_chk_envs, ts_b).cpu().numpy()
+                b_aim[:, :ts_b] = out["aim_delta"].view(n_chk_envs, ts_b).cpu().numpy()
+                b_act[:, :ts_b] = out["stance_act"].view(n_chk_envs, ts_b).cpu().numpy()
+                b_move[:, ts_b : 2 * ts_b], b_aim[:, ts_b : 2 * ts_b], b_act[:, ts_b : 2 * ts_b] = bm, ba, bs_
+                if b_call_all is not None:
+                    b_call_all.fill(0)
+                    lc = out.get("callout_act")
+                    if lc is not None:
+                        b_call_all[:, :ts_b] = lc.view(n_chk_envs, ts_b).cpu().numpy().astype(np.uint8, copy=False)
+                    oc = getattr(b_opp, "last_callouts", None)
+                    if oc is not None:
+                        b_call_all[:, ts_b : 2 * ts_b] = oc
+                    b_obs, _, d = bo_env.step(b_move, b_aim, b_act, callouts=b_call_all)
+                else:
+                    b_obs, _, d = bo_env.step(b_move, b_aim, b_act)
+                if d.any():
+                    d_b = d.astype(bool)
+                    b_state = b_state.reset_where(torch.from_numpy(np.repeat(d_b, ts_b)).to(device))
+                    b_bus = b_bus.reset_where(torch.from_numpy(d_b).to(device))
+                    if hasattr(b_opp, "reset_envs"):
+                        b_opp.reset_envs(d)
+        finally:
+            bo_env.close()
 
-            bm, ba, bs_ = opp.act_batch(obs, team=1, team_size=ts)
-            move[:, :ts] = out["sim_move_dir"].view(n_envs, ts).cpu().numpy()
-            aim[:, :ts] = out["aim_delta"].view(n_envs, ts).cpu().numpy()
-            act[:, :ts] = out["stance_act"].view(n_envs, ts).cpu().numpy()
-            move[:, ts : 2 * ts], aim[:, ts : 2 * ts], act[:, ts : 2 * ts] = bm, ba, bs_
-            if call_all is not None:
-                call_all.fill(0)
-                lc = out.get("callout_act")
-                if lc is not None:
-                    call_all[:, :ts] = lc.view(n_envs, ts).cpu().numpy().astype(np.uint8, copy=False)
-                oc = getattr(opp, "last_callouts", None)
-                if oc is not None:
-                    call_all[:, ts : 2 * ts] = oc
-                obs, _, d = env.step(move, aim, act, callouts=call_all)
-            else:
-                obs, _, d = env.step(move, aim, act)
-            if d.any():
-                d_b = d.astype(bool)
-                state = state.reset_where(torch.from_numpy(np.repeat(d_b, ts)).to(device))
-                radio_bus = radio_bus.reset_where(torch.from_numpy(d_b).to(device))
-                if hasattr(opp, "reset_envs"):
-                    opp.reset_envs(d)
+        # Protocol-A mask sanity check 2: Proximity Radio (5.0 m range) under protocol_b_card=0 -> max heard dist <= 5.0
+        prox_specs = [
+            preset_mutator(
+                3,
+                map_seed=int(rng.integers(1, 2**31 - 1)),
+                rule_flags=RULE_PROXIMITY_RADIO | (agent_rf & ~int(RULE_COMMS_BLACKOUT)),
+                radio_range=5.0,
+                protocol_b_card=0,
+                map_id=pool[i % len(pool)],
+                map_select=MAP_SELECT_EXPLICIT,
+            )
+            for i in range(n_chk_envs)
+        ]
+        prox_clear = (int(rule_flags_clear) & ~int(RULE_PROXIMITY_RADIO)) | int(RULE_COMMS_BLACKOUT)
+        for sp in prox_specs:
+            _apply_rule_flags(sp, int(RULE_PROXIMITY_RADIO), prox_clear)
+        played_map_ids.update(int(sp.map_id) for sp in prox_specs)
+        p_opp = make_bot(
+            "tactical",
+            seed=seed + 202,
+            vision_range=_spec_vision_range(prox_specs[0]) if prox_specs else float(DEFAULT_VISION_RANGE),
+        )
+        any_comms_prox = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in prox_specs)
+        prox_env = TactiSwarmVecEnv(
+            n_envs=n_chk_envs,
+            preset_id=3,
+            seed=seed + 201,
+            auto_reset=True,
+            specs=prox_specs,
+            include_nav_obs=bool(use_nav or _bot_needs_nav_obs(p_opp)),
+            include_audio_obs=use_aud,
+            include_vis_obs=use_vis,
+            include_slam_obs=use_slam,
+            include_callout_mask=any_comms_prox,
+            vis_refresh_stride=_shared_vis_refresh_stride([agent]),
+        )
+        prox_5m_max_heard_dist = 0.0
+        try:
+            ts_p = prox_env.team_size
+            p_obs = prox_env.reset(seeds=seed * 17 + 11)
+            if hasattr(p_opp, "reset"):
+                p_opp.reset(n_envs=n_chk_envs, team_size=ts_p)
+            p_state = agent.init_state(n_chk_envs * ts_p, device=device)
+            p_bus = RadioChannel.init_state(n_chk_envs, ts_p, device=device)
+            p_team = torch.zeros((n_chk_envs, ts_p), dtype=torch.long, device=device)
+            p_move = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
+            p_aim = np.full((n_chk_envs, MAX_AGENTS), 3, dtype=np.uint8)
+            p_act = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
+            p_call_all: np.ndarray | None = (
+                np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_prox else None
+            )
+            km_caches_prox: dict[int, StaticBlueprintCache] = {}
+            for _ in range(min(32, n_ticks)):
+                so = torch.from_numpy(p_obs.self_obs[:, :ts_p].reshape(-1, p_obs.self_obs.shape[-1]).copy()).to(device)
+                ro = torch.from_numpy(p_obs.ray_obs[:, :ts_p].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
+                tk = torch.from_numpy(p_obs.tokens[:, :ts_p].reshape(-1, MAX_TOKENS, TOKEN_DIM).copy()).to(device)
+                tm = torch.from_numpy(p_obs.token_mask[:, :ts_p].reshape(-1, MAX_TOKENS).copy()).to(device)
+                rc = torch.from_numpy(np.repeat(p_obs.rule_card, ts_p, axis=0)).to(device)
+                rc_phys = torch.from_numpy(np.ascontiguousarray(p_obs.global_state[:, 112:128])).to(device)
+                p_nav_t = (
+                    torch.from_numpy(p_obs.nav_obs[:, :ts_p].reshape(-1, p_obs.nav_obs.shape[-1]).copy()).to(device)
+                    if (use_nav and p_obs.nav_obs is not None)
+                    else None
+                )
+                p_ed_raw = getattr(p_obs, "env_dims", None)
+                p_ed_ag = (
+                    torch.from_numpy(np.repeat(np.asarray(p_ed_raw, dtype=np.float32), ts_p)).to(device)
+                    if p_ed_raw is not None
+                    else None
+                )
+                rx_xy = so.view(n_chk_envs, ts_p, -1)[..., :2] * float(OBS_POS_SCALE)
+                rx_alive = so.view(n_chk_envs, ts_p, -1)[..., 8] > 0.5
+                rmask = RadioChannel.compute_mask(rx_xy, rx_alive, p_team, p_bus, rule_card=rc_phys, radio_range=5.0)
+                if bool(rmask.any()):
+                    dist = torch.linalg.vector_norm(rx_xy.unsqueeze(2) - p_bus.prev_xy.unsqueeze(1), dim=-1)
+                    prox_5m_max_heard_dist = max(prox_5m_max_heard_dist, float(dist[rmask].max().item()))
+                p_slam_t = _extract_agent_slam_obs(p_obs, agent, slice(0, ts_p), device)
+                p_cm_act_t = _extract_agent_callout_mask(p_obs, agent, any_comms_prox, slice(0, ts_p), device)
+                p_extra: dict[str, Any] = {}
+                if p_cm_act_t is not None:
+                    p_extra["callout_mask"] = p_cm_act_t
+                out = agent.act(
+                    so, ro, tk, tm, rc,
+                    state=p_state, deterministic=False, return_beliefs=False,
+                    radio_prev_emb=p_bus.prev_emb, radio_mask=rmask,
+                    nav_obs=p_nav_t,
+                    slam_obs=p_slam_t,
+                    team_size=ts_p,
+                    env_dims=p_ed_ag,
+                    **_km_agent_kwargs(agent, device, prox_env, km_caches_prox, team=0, team_size=ts_p),
+                    **_learner_modal_obs(p_obs, agent, slice(0, ts_p), device),
+                    **p_extra,
+                )
+                p_state = out["state"]
+                p_bus = RadioChannel.advance_state(
+                    p_bus,
+                    out["radio_z_q"].view(n_chk_envs, ts_p, -1),
+                    out["radio_code_ids"].view(n_chk_envs, ts_p),
+                    rx_xy,
+                    rx_alive,
+                    p_team,
+                )
+                bm, ba, bs_ = p_opp.act_batch(p_obs, team=1, team_size=ts_p)
+                p_move[:, :ts_p] = out["sim_move_dir"].view(n_chk_envs, ts_p).cpu().numpy()
+                p_aim[:, :ts_p] = out["aim_delta"].view(n_chk_envs, ts_p).cpu().numpy()
+                p_act[:, :ts_p] = out["stance_act"].view(n_chk_envs, ts_p).cpu().numpy()
+                p_move[:, ts_p : 2 * ts_p], p_aim[:, ts_p : 2 * ts_p], p_act[:, ts_p : 2 * ts_p] = bm, ba, bs_
+                if p_call_all is not None:
+                    p_call_all.fill(0)
+                    lc = out.get("callout_act")
+                    if lc is not None:
+                        p_call_all[:, :ts_p] = lc.view(n_chk_envs, ts_p).cpu().numpy().astype(np.uint8, copy=False)
+                    oc = getattr(p_opp, "last_callouts", None)
+                    if oc is not None:
+                        p_call_all[:, ts_p : 2 * ts_p] = oc
+                    p_obs, _, d = prox_env.step(p_move, p_aim, p_act, callouts=p_call_all)
+                else:
+                    p_obs, _, d = prox_env.step(p_move, p_aim, p_act)
+                if d.any():
+                    d_b = d.astype(bool)
+                    p_state = p_state.reset_where(torch.from_numpy(np.repeat(d_b, ts_p)).to(device))
+                    p_bus = p_bus.reset_where(torch.from_numpy(d_b).to(device))
+                    if hasattr(p_opp, "reset_envs"):
+                        p_opp.reset_envs(d)
+        finally:
+            prox_env.close()
+
+        causal_kl_bo = float(kl_bo_sum / max(has_rx_cnt, 1))
+        causal_kl_shuf = float(kl_sh_sum / max(has_rx_cnt, 1))
+        causal_kl_shuf_to_bo_ratio = float(causal_kl_shuf / max(causal_kl_bo, 1e-8))
+        rx_shuf_delta_norm = float(shuf_delta_sum / max(has_rx_cnt, 1))
+        rx_norm_weight_mean = float(agent.vq_radio.rx_norm.weight.detach().abs().mean().item())
+        rx_norm_bias_norm = float(agent.vq_radio.rx_norm.bias.detach().norm().item())
+
+        # Env-disjoint 50/50 held-out linear Ridge probe on r_true -> 10-bit heard teammate summary
+        rx_summary_probe_bacc = 0.5
+        rx_summary_probe_lift_vs_shuf = 0.0
+        rx_summary_probe_eligible_bits = 0
+        split_env = n_envs // 2
+        if n_ticks >= 2 and split_env >= 1 and (n_envs - split_env) >= 1:
+            summary_targets, summary_valid = extract_heard_teammate_summary_targets(
+                so_hist, tk_hist, tm_hist, rmask_hist
+            )
+            tr_mask = summary_valid[:, :split_env]
+            te_mask = summary_valid[:, split_env:]
+            if bool(tr_mask.any()) and bool(te_mask.any()):
+                x_tr = r_true_hist[1:, :split_env][tr_mask]
+                y_tr = summary_targets[:, :split_env][tr_mask]
+                x_te_true = r_true_hist[1:, split_env:][te_mask]
+                x_te_shuf = r_shuf_hist[1:, split_env:][te_mask]
+                y_te = summary_targets[:, split_env:][te_mask]
+
+                d_in = x_tr.shape[-1]
+                n_bits = y_tr.shape[-1]
+                n_tr = float(x_tr.shape[0])
+                x_sum = x_tr.sum(dim=0, dtype=torch.float64)
+                lhs = torch.eye(d_in + 1, dtype=torch.float64)
+                lhs[:d_in, :d_in].add_((x_tr.T @ x_tr).to(torch.float64))
+                lhs[:d_in, d_in] = x_sum
+                lhs[d_in, :d_in] = x_sum
+                lhs[d_in, d_in] = n_tr + 1.0
+
+                rhs = torch.empty((d_in + 1, n_bits), dtype=torch.float64)
+                rhs[:d_in] = (x_tr.T @ y_tr).to(torch.float64)
+                rhs[d_in] = y_tr.sum(dim=0, dtype=torch.float64)
+                w_ridge = torch.linalg.solve(lhs, rhs).to(torch.float32)
+                w_mat = w_ridge[:d_in]
+                w_bias = w_ridge[d_in]
+
+                pred_true = x_te_true @ w_mat + w_bias
+                pred_shuf = x_te_shuf @ w_mat + w_bias
+                thresh = y_tr.mean(dim=0)
+
+                y_pos = y_te > 0.5
+                n_pos = y_pos.sum(dim=0)
+                n_neg = y_pos.shape[0] - n_pos
+                eligible = (n_pos >= 10) & (n_neg >= 10)
+                rx_summary_probe_eligible_bits = int(eligible.sum().item())
+                if bool(eligible.any()):
+                    pt = pred_true > thresh
+                    ps = pred_shuf > thresh
+                    tp_t = (pt & y_pos).sum(dim=0)
+                    fp_t = pt.sum(dim=0) - tp_t
+                    tp_s = (ps & y_pos).sum(dim=0)
+                    fp_s = ps.sum(dim=0) - tp_s
+                    pos_f = n_pos[eligible].to(torch.float32)
+                    neg_f = n_neg[eligible].to(torch.float32)
+                    tpr_t = tp_t[eligible].to(torch.float32) / pos_f
+                    tnr_t = (neg_f - fp_t[eligible].to(torch.float32)) / neg_f
+                    tpr_s = tp_s[eligible].to(torch.float32) / pos_f
+                    tnr_s = (neg_f - fp_s[eligible].to(torch.float32)) / neg_f
+                    bacc_true = float((0.5 * (tpr_t + tnr_t)).mean().item())
+                    bacc_shuf = float((0.5 * (tpr_s + tnr_s)).mean().item())
+                    rx_summary_probe_bacc = bacc_true
+                    rx_summary_probe_lift_vs_shuf = bacc_true - bacc_shuf
+
+        return {
+            "enabled": True,
+            **_eval_map_report(map_pool, map_id, played_map_ids),
+            "perplexity": float(perplexity),
+            "active_codes": int(active_codes),
+            "active_grounded": int(active_grounded),
+            "active_emergent": int(active_emergent),
+            "mean_grounding_lift": float(mean_grounding_lift),
+            "causal_kl_true_vs_blackout": causal_kl_bo,
+            "causal_kl_true_vs_shuffled": causal_kl_shuf,
+            "causal_kl_shuf_to_bo_ratio": causal_kl_shuf_to_bo_ratio,
+            "rx_shuf_delta_norm": rx_shuf_delta_norm,
+            "rx_norm_weight_mean": rx_norm_weight_mean,
+            "rx_norm_bias_norm": rx_norm_bias_norm,
+            "rx_summary_probe_bacc": float(rx_summary_probe_bacc),
+            "rx_summary_probe_lift_vs_shuf": float(rx_summary_probe_lift_vs_shuf),
+            "rx_summary_probe_eligible_bits": int(rx_summary_probe_eligible_bits),
+            "has_rx_samples": int(has_rx_cnt),
+            "blackout_mask_sum": int(blackout_mask_sum),
+            "prox_5m_max_heard_dist": float(prox_5m_max_heard_dist),
+        }
     finally:
-        env.close()
-
-    if alive_total > 0:
-        probs = code_counts.float() / float(alive_total)
-        nz = probs > 0
-        perplexity = float(torch.exp(-(probs[nz] * probs[nz].log()).sum()).item())
-    else:
-        probs = torch.zeros(VQ_NUM_CODES, dtype=torch.float32)
-        perplexity = 0.0
-
-    active_grounded = int((code_counts[:VQ_NUM_GROUNDED] > 0).sum().item())
-    active_emergent = int((code_counts[VQ_NUM_GROUNDED:] > 0).sum().item())
-    active_codes = active_grounded + active_emergent
-
-    lifts: list[float] = []
-    for c in range(VQ_NUM_GROUNDED):
-        n_ev = int(event_counts[c].item())
-        if n_ev > 0:
-            p_cond = float(event_match_counts[c].item()) / float(n_ev)
-            p_marg = float(probs[c].item())
-            lifts.append(p_cond - p_marg)
-    mean_grounding_lift = float(np.mean(lifts)) if lifts else 0.0
-
-    # Protocol-A mask sanity check 1: Total Blackout with RULE_COMMS_BLACKOUT & protocol_b_card=0 -> mask sum == 0
-    n_chk_envs = min(8, n_envs)
-    n_chk_ticks = min(24, n_ticks)
-    bo_specs = [
-        preset_mutator(
-            1,
-            map_seed=int(rng.integers(1, 2**31 - 1)),
-            rule_flags=RULE_COMMS_BLACKOUT | agent_rf,
-            protocol_b_card=0,
-            map_id=pool[i % len(pool)],
-            map_select=MAP_SELECT_EXPLICIT,
-        )
-        for i in range(n_chk_envs)
-    ]
-    bo_clear = int(rule_flags_clear) & ~int(RULE_COMMS_BLACKOUT)
-    if bo_clear:
-        for sp in bo_specs:
-            _apply_rule_flags(sp, int(RULE_COMMS_BLACKOUT), bo_clear)
-    played_map_ids.update(int(sp.map_id) for sp in bo_specs)
-    b_opp = make_bot(
-        "tactical",
-        seed=seed + 102,
-        vision_range=_spec_vision_range(bo_specs[0]) if bo_specs else float(DEFAULT_VISION_RANGE),
-    )
-    any_comms_bo = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in bo_specs)
-    bo_env = TactiSwarmVecEnv(
-        n_envs=n_chk_envs,
-        preset_id=1,
-        seed=seed + 101,
-        auto_reset=True,
-        specs=bo_specs,
-        include_nav_obs=bool(use_nav or _bot_needs_nav_obs(b_opp)),
-        include_audio_obs=use_aud,
-        include_vis_obs=use_vis,
-        include_slam_obs=use_slam,
-        include_callout_mask=any_comms_bo,
-        vis_refresh_stride=_shared_vis_refresh_stride([agent]),
-    )
-    blackout_mask_sum = 0
-    try:
-        ts_b = bo_env.team_size
-        b_obs = bo_env.reset(seeds=seed * 13 + 7)
-        if hasattr(b_opp, "reset"):
-            b_opp.reset(n_envs=n_chk_envs, team_size=ts_b)
-        b_state = agent.init_state(n_chk_envs * ts_b, device=device)
-        b_bus = RadioChannel.init_state(n_chk_envs, ts_b, device=device)
-        b_team = torch.zeros((n_chk_envs, ts_b), dtype=torch.long, device=device)
-        b_move = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
-        b_aim = np.full((n_chk_envs, MAX_AGENTS), 3, dtype=np.uint8)
-        b_act = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
-        b_call_all: np.ndarray | None = (
-            np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_bo else None
-        )
-        km_caches_bo: dict[int, StaticBlueprintCache] = {}
-        for _ in range(n_chk_ticks):
-            so = torch.from_numpy(b_obs.self_obs[:, :ts_b].reshape(-1, b_obs.self_obs.shape[-1]).copy()).to(device)
-            ro = torch.from_numpy(b_obs.ray_obs[:, :ts_b].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
-            tk = torch.from_numpy(b_obs.tokens[:, :ts_b].reshape(-1, MAX_TOKENS, TOKEN_DIM).copy()).to(device)
-            tm = torch.from_numpy(b_obs.token_mask[:, :ts_b].reshape(-1, MAX_TOKENS).copy()).to(device)
-            rc = torch.from_numpy(np.repeat(b_obs.rule_card, ts_b, axis=0)).to(device)
-            rc_phys = torch.from_numpy(np.ascontiguousarray(b_obs.global_state[:, 112:128])).to(device)
-            b_nav_t = (
-                torch.from_numpy(b_obs.nav_obs[:, :ts_b].reshape(-1, b_obs.nav_obs.shape[-1]).copy()).to(device)
-                if (use_nav and b_obs.nav_obs is not None)
-                else None
-            )
-            b_ed_raw = getattr(b_obs, "env_dims", None)
-            b_ed_ag = (
-                torch.from_numpy(np.repeat(np.asarray(b_ed_raw, dtype=np.float32), ts_b)).to(device)
-                if b_ed_raw is not None
-                else None
-            )
-            rx_xy = so.view(n_chk_envs, ts_b, -1)[..., :2] * float(OBS_POS_SCALE)
-            rx_alive = so.view(n_chk_envs, ts_b, -1)[..., 8] > 0.5
-            rmask = RadioChannel.compute_mask(rx_xy, rx_alive, b_team, b_bus, rule_card=rc_phys)
-            blackout_mask_sum += int(rmask.sum().item())
-            b_slam_t = _extract_agent_slam_obs(b_obs, agent, slice(0, ts_b), device)
-            b_cm_act_t = _extract_agent_callout_mask(b_obs, agent, any_comms_bo, slice(0, ts_b), device)
-            b_extra: dict[str, Any] = {}
-            if b_cm_act_t is not None:
-                b_extra["callout_mask"] = b_cm_act_t
-            out = agent.act(
-                so, ro, tk, tm, rc,
-                state=b_state, deterministic=False, return_beliefs=False,
-                radio_prev_emb=b_bus.prev_emb, radio_mask=rmask,
-                nav_obs=b_nav_t,
-                slam_obs=b_slam_t,
-                team_size=ts_b,
-                env_dims=b_ed_ag,
-                **_km_agent_kwargs(agent, device, bo_env, km_caches_bo, team=0, team_size=ts_b),
-                **_learner_modal_obs(b_obs, agent, slice(0, ts_b), device),
-                **b_extra,
-            )
-            b_state = out["state"]
-            b_bus = RadioChannel.advance_state(
-                b_bus,
-                out["radio_z_q"].view(n_chk_envs, ts_b, -1),
-                out["radio_code_ids"].view(n_chk_envs, ts_b),
-                rx_xy,
-                rx_alive,
-                b_team,
-            )
-            bm, ba, bs_ = b_opp.act_batch(b_obs, team=1, team_size=ts_b)
-            b_move[:, :ts_b] = out["sim_move_dir"].view(n_chk_envs, ts_b).cpu().numpy()
-            b_aim[:, :ts_b] = out["aim_delta"].view(n_chk_envs, ts_b).cpu().numpy()
-            b_act[:, :ts_b] = out["stance_act"].view(n_chk_envs, ts_b).cpu().numpy()
-            b_move[:, ts_b : 2 * ts_b], b_aim[:, ts_b : 2 * ts_b], b_act[:, ts_b : 2 * ts_b] = bm, ba, bs_
-            if b_call_all is not None:
-                b_call_all.fill(0)
-                lc = out.get("callout_act")
-                if lc is not None:
-                    b_call_all[:, :ts_b] = lc.view(n_chk_envs, ts_b).cpu().numpy().astype(np.uint8, copy=False)
-                oc = getattr(b_opp, "last_callouts", None)
-                if oc is not None:
-                    b_call_all[:, ts_b : 2 * ts_b] = oc
-                b_obs, _, d = bo_env.step(b_move, b_aim, b_act, callouts=b_call_all)
-            else:
-                b_obs, _, d = bo_env.step(b_move, b_aim, b_act)
-            if d.any():
-                d_b = d.astype(bool)
-                b_state = b_state.reset_where(torch.from_numpy(np.repeat(d_b, ts_b)).to(device))
-                b_bus = b_bus.reset_where(torch.from_numpy(d_b).to(device))
-                if hasattr(b_opp, "reset_envs"):
-                    b_opp.reset_envs(d)
-    finally:
-        bo_env.close()
-
-    # Protocol-A mask sanity check 2: Proximity Radio (5.0 m range) under protocol_b_card=0 -> max heard dist <= 5.0
-    prox_specs = [
-        preset_mutator(
-            3,
-            map_seed=int(rng.integers(1, 2**31 - 1)),
-            rule_flags=RULE_PROXIMITY_RADIO | (agent_rf & ~int(RULE_COMMS_BLACKOUT)),
-            radio_range=5.0,
-            protocol_b_card=0,
-            map_id=pool[i % len(pool)],
-            map_select=MAP_SELECT_EXPLICIT,
-        )
-        for i in range(n_chk_envs)
-    ]
-    prox_clear = (int(rule_flags_clear) & ~int(RULE_PROXIMITY_RADIO)) | int(RULE_COMMS_BLACKOUT)
-    for sp in prox_specs:
-        _apply_rule_flags(sp, int(RULE_PROXIMITY_RADIO), prox_clear)
-    played_map_ids.update(int(sp.map_id) for sp in prox_specs)
-    p_opp = make_bot(
-        "tactical",
-        seed=seed + 202,
-        vision_range=_spec_vision_range(prox_specs[0]) if prox_specs else float(DEFAULT_VISION_RANGE),
-    )
-    any_comms_prox = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in prox_specs)
-    prox_env = TactiSwarmVecEnv(
-        n_envs=n_chk_envs,
-        preset_id=3,
-        seed=seed + 201,
-        auto_reset=True,
-        specs=prox_specs,
-        include_nav_obs=bool(use_nav or _bot_needs_nav_obs(p_opp)),
-        include_audio_obs=use_aud,
-        include_vis_obs=use_vis,
-        include_slam_obs=use_slam,
-        include_callout_mask=any_comms_prox,
-        vis_refresh_stride=_shared_vis_refresh_stride([agent]),
-    )
-    prox_5m_max_heard_dist = 0.0
-    try:
-        ts_p = prox_env.team_size
-        p_obs = prox_env.reset(seeds=seed * 17 + 11)
-        if hasattr(p_opp, "reset"):
-            p_opp.reset(n_envs=n_chk_envs, team_size=ts_p)
-        p_state = agent.init_state(n_chk_envs * ts_p, device=device)
-        p_bus = RadioChannel.init_state(n_chk_envs, ts_p, device=device)
-        p_team = torch.zeros((n_chk_envs, ts_p), dtype=torch.long, device=device)
-        p_move = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
-        p_aim = np.full((n_chk_envs, MAX_AGENTS), 3, dtype=np.uint8)
-        p_act = np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8)
-        p_call_all: np.ndarray | None = (
-            np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_prox else None
-        )
-        km_caches_prox: dict[int, StaticBlueprintCache] = {}
-        for _ in range(min(32, n_ticks)):
-            so = torch.from_numpy(p_obs.self_obs[:, :ts_p].reshape(-1, p_obs.self_obs.shape[-1]).copy()).to(device)
-            ro = torch.from_numpy(p_obs.ray_obs[:, :ts_p].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
-            tk = torch.from_numpy(p_obs.tokens[:, :ts_p].reshape(-1, MAX_TOKENS, TOKEN_DIM).copy()).to(device)
-            tm = torch.from_numpy(p_obs.token_mask[:, :ts_p].reshape(-1, MAX_TOKENS).copy()).to(device)
-            rc = torch.from_numpy(np.repeat(p_obs.rule_card, ts_p, axis=0)).to(device)
-            rc_phys = torch.from_numpy(np.ascontiguousarray(p_obs.global_state[:, 112:128])).to(device)
-            p_nav_t = (
-                torch.from_numpy(p_obs.nav_obs[:, :ts_p].reshape(-1, p_obs.nav_obs.shape[-1]).copy()).to(device)
-                if (use_nav and p_obs.nav_obs is not None)
-                else None
-            )
-            p_ed_raw = getattr(p_obs, "env_dims", None)
-            p_ed_ag = (
-                torch.from_numpy(np.repeat(np.asarray(p_ed_raw, dtype=np.float32), ts_p)).to(device)
-                if p_ed_raw is not None
-                else None
-            )
-            rx_xy = so.view(n_chk_envs, ts_p, -1)[..., :2] * float(OBS_POS_SCALE)
-            rx_alive = so.view(n_chk_envs, ts_p, -1)[..., 8] > 0.5
-            rmask = RadioChannel.compute_mask(rx_xy, rx_alive, p_team, p_bus, rule_card=rc_phys, radio_range=5.0)
-            if bool(rmask.any()):
-                dist = torch.linalg.vector_norm(rx_xy.unsqueeze(2) - p_bus.prev_xy.unsqueeze(1), dim=-1)
-                prox_5m_max_heard_dist = max(prox_5m_max_heard_dist, float(dist[rmask].max().item()))
-            p_slam_t = _extract_agent_slam_obs(p_obs, agent, slice(0, ts_p), device)
-            p_cm_act_t = _extract_agent_callout_mask(p_obs, agent, any_comms_prox, slice(0, ts_p), device)
-            p_extra: dict[str, Any] = {}
-            if p_cm_act_t is not None:
-                p_extra["callout_mask"] = p_cm_act_t
-            out = agent.act(
-                so, ro, tk, tm, rc,
-                state=p_state, deterministic=False, return_beliefs=False,
-                radio_prev_emb=p_bus.prev_emb, radio_mask=rmask,
-                nav_obs=p_nav_t,
-                slam_obs=p_slam_t,
-                team_size=ts_p,
-                env_dims=p_ed_ag,
-                **_km_agent_kwargs(agent, device, prox_env, km_caches_prox, team=0, team_size=ts_p),
-                **_learner_modal_obs(p_obs, agent, slice(0, ts_p), device),
-                **p_extra,
-            )
-            p_state = out["state"]
-            p_bus = RadioChannel.advance_state(
-                p_bus,
-                out["radio_z_q"].view(n_chk_envs, ts_p, -1),
-                out["radio_code_ids"].view(n_chk_envs, ts_p),
-                rx_xy,
-                rx_alive,
-                p_team,
-            )
-            bm, ba, bs_ = p_opp.act_batch(p_obs, team=1, team_size=ts_p)
-            p_move[:, :ts_p] = out["sim_move_dir"].view(n_chk_envs, ts_p).cpu().numpy()
-            p_aim[:, :ts_p] = out["aim_delta"].view(n_chk_envs, ts_p).cpu().numpy()
-            p_act[:, :ts_p] = out["stance_act"].view(n_chk_envs, ts_p).cpu().numpy()
-            p_move[:, ts_p : 2 * ts_p], p_aim[:, ts_p : 2 * ts_p], p_act[:, ts_p : 2 * ts_p] = bm, ba, bs_
-            if p_call_all is not None:
-                p_call_all.fill(0)
-                lc = out.get("callout_act")
-                if lc is not None:
-                    p_call_all[:, :ts_p] = lc.view(n_chk_envs, ts_p).cpu().numpy().astype(np.uint8, copy=False)
-                oc = getattr(p_opp, "last_callouts", None)
-                if oc is not None:
-                    p_call_all[:, ts_p : 2 * ts_p] = oc
-                p_obs, _, d = prox_env.step(p_move, p_aim, p_act, callouts=p_call_all)
-            else:
-                p_obs, _, d = prox_env.step(p_move, p_aim, p_act)
-            if d.any():
-                d_b = d.astype(bool)
-                p_state = p_state.reset_where(torch.from_numpy(np.repeat(d_b, ts_p)).to(device))
-                p_bus = p_bus.reset_where(torch.from_numpy(d_b).to(device))
-                if hasattr(p_opp, "reset_envs"):
-                    p_opp.reset_envs(d)
-    finally:
-        prox_env.close()
-
-    causal_kl_bo = float(kl_bo_sum / max(has_rx_cnt, 1))
-    causal_kl_shuf = float(kl_sh_sum / max(has_rx_cnt, 1))
-    causal_kl_shuf_to_bo_ratio = float(causal_kl_shuf / max(causal_kl_bo, 1e-8))
-    rx_shuf_delta_norm = float(shuf_delta_sum / max(has_rx_cnt, 1))
-    rx_norm_weight_mean = float(agent.vq_radio.rx_norm.weight.detach().abs().mean().item())
-    rx_norm_bias_norm = float(agent.vq_radio.rx_norm.bias.detach().norm().item())
-
-    # Env-disjoint 50/50 held-out linear Ridge probe on r_true -> 10-bit heard teammate summary
-    rx_summary_probe_bacc = 0.5
-    rx_summary_probe_lift_vs_shuf = 0.0
-    rx_summary_probe_eligible_bits = 0
-    split_env = n_envs // 2
-    if n_ticks >= 2 and split_env >= 1 and (n_envs - split_env) >= 1:
-        summary_targets, summary_valid = extract_heard_teammate_summary_targets(
-            so_hist, tk_hist, tm_hist, rmask_hist
-        )
-        tr_mask = summary_valid[:, :split_env]
-        te_mask = summary_valid[:, split_env:]
-        if bool(tr_mask.any()) and bool(te_mask.any()):
-            x_tr = r_true_hist[1:, :split_env][tr_mask]
-            y_tr = summary_targets[:, :split_env][tr_mask]
-            x_te_true = r_true_hist[1:, split_env:][te_mask]
-            x_te_shuf = r_shuf_hist[1:, split_env:][te_mask]
-            y_te = summary_targets[:, split_env:][te_mask]
-
-            d_in = x_tr.shape[-1]
-            n_bits = y_tr.shape[-1]
-            n_tr = float(x_tr.shape[0])
-            x_sum = x_tr.sum(dim=0, dtype=torch.float64)
-            lhs = torch.eye(d_in + 1, dtype=torch.float64)
-            lhs[:d_in, :d_in].add_((x_tr.T @ x_tr).to(torch.float64))
-            lhs[:d_in, d_in] = x_sum
-            lhs[d_in, :d_in] = x_sum
-            lhs[d_in, d_in] = n_tr + 1.0
-
-            rhs = torch.empty((d_in + 1, n_bits), dtype=torch.float64)
-            rhs[:d_in] = (x_tr.T @ y_tr).to(torch.float64)
-            rhs[d_in] = y_tr.sum(dim=0, dtype=torch.float64)
-            w_ridge = torch.linalg.solve(lhs, rhs).to(torch.float32)
-            w_mat = w_ridge[:d_in]
-            w_bias = w_ridge[d_in]
-
-            pred_true = x_te_true @ w_mat + w_bias
-            pred_shuf = x_te_shuf @ w_mat + w_bias
-            thresh = y_tr.mean(dim=0)
-
-            y_pos = y_te > 0.5
-            n_pos = y_pos.sum(dim=0)
-            n_neg = y_pos.shape[0] - n_pos
-            eligible = (n_pos >= 10) & (n_neg >= 10)
-            rx_summary_probe_eligible_bits = int(eligible.sum().item())
-            if bool(eligible.any()):
-                pt = pred_true > thresh
-                ps = pred_shuf > thresh
-                tp_t = (pt & y_pos).sum(dim=0)
-                fp_t = pt.sum(dim=0) - tp_t
-                tp_s = (ps & y_pos).sum(dim=0)
-                fp_s = ps.sum(dim=0) - tp_s
-                pos_f = n_pos[eligible].to(torch.float32)
-                neg_f = n_neg[eligible].to(torch.float32)
-                tpr_t = tp_t[eligible].to(torch.float32) / pos_f
-                tnr_t = (neg_f - fp_t[eligible].to(torch.float32)) / neg_f
-                tpr_s = tp_s[eligible].to(torch.float32) / pos_f
-                tnr_s = (neg_f - fp_s[eligible].to(torch.float32)) / neg_f
-                bacc_true = float((0.5 * (tpr_t + tnr_t)).mean().item())
-                bacc_shuf = float((0.5 * (tpr_s + tnr_s)).mean().item())
-                rx_summary_probe_bacc = bacc_true
-                rx_summary_probe_lift_vs_shuf = bacc_true - bacc_shuf
-
-    return {
-        "enabled": True,
-        **_eval_map_report(map_pool, map_id, played_map_ids),
-        "perplexity": float(perplexity),
-        "active_codes": int(active_codes),
-        "active_grounded": int(active_grounded),
-        "active_emergent": int(active_emergent),
-        "mean_grounding_lift": float(mean_grounding_lift),
-        "causal_kl_true_vs_blackout": causal_kl_bo,
-        "causal_kl_true_vs_shuffled": causal_kl_shuf,
-        "causal_kl_shuf_to_bo_ratio": causal_kl_shuf_to_bo_ratio,
-        "rx_shuf_delta_norm": rx_shuf_delta_norm,
-        "rx_norm_weight_mean": rx_norm_weight_mean,
-        "rx_norm_bias_norm": rx_norm_bias_norm,
-        "rx_summary_probe_bacc": float(rx_summary_probe_bacc),
-        "rx_summary_probe_lift_vs_shuf": float(rx_summary_probe_lift_vs_shuf),
-        "rx_summary_probe_eligible_bits": int(rx_summary_probe_eligible_bits),
-        "has_rx_samples": int(has_rx_cnt),
-        "blackout_mask_sum": int(blackout_mask_sum),
-        "prox_5m_max_heard_dist": float(prox_5m_max_heard_dist),
-    }
+        agent.train(was_training)
 
 
 # Move direction unit vectors matching MOVE_DX/MOVE_DY in sim/tactiswarm_core.c:
@@ -7994,6 +8039,8 @@ def voice_film_eval(
     hypernet, encoder, adapter_info = load_voice_adapter(
         ckpt_meta, device=device, strict_backend=strict_backend
     )
+    was_agent_training: bool | None = None
+    was_hypernet_training: bool | None = None
     try:
         if not agent.use_voice_film or hypernet is None or encoder is None:
             return {
@@ -8002,6 +8049,8 @@ def voice_film_eval(
                 **adapter_info,
             }
 
+        was_agent_training = agent.training
+        was_hypernet_training = hypernet.training
         agent.eval()
         hypernet.eval()
 
@@ -8869,6 +8918,10 @@ def voice_film_eval(
             "counter_tactic": counter_tactic,
         }
     finally:
+        if was_agent_training is not None:
+            agent.train(was_agent_training)
+        if was_hypernet_training is not None:
+            hypernet.train(was_hypernet_training)
         if encoder is not None and hasattr(encoder, "unload") and callable(encoder.unload):
             encoder.unload()
 
@@ -8915,530 +8968,536 @@ def critic_eval(
             raise ValueError(f"per-channel gamma entries must be finite in [0, 1], got {gamma_vec_f64.tolist()}")
         gamma_bc = gamma_vec_f64.reshape(1, 1, NUM_REW_COMPS)
 
-    agent.eval()
-    critic.eval()
-    n_tot = max(1, int(n_episodes))
-    n_blue = max(1, n_tot // 2)
-    n_red = n_tot - n_blue
-
-    all_v_list: list[np.ndarray] = []
-    all_g_list: list[np.ndarray] = []
-    all_alv_list: list[np.ndarray] = []
-    all_tick_list: list[np.ndarray] = []
-
-    use_radio = bool(agent.use_vq_radio and agent.vq_radio is not None)
-    use_macro_radio = bool(
-        getattr(agent, "use_macro_radio", False) and getattr(agent, "macro_radio", None) is not None
-    )
-    agent_rf = agent_env_rule_flags(agent) | int(rule_flags_or)
-    max_ticks = max(1, int(max_ticks))
-    n_unfinished_total = 0
-    # Maps actually played: fewer rounds than pool maps leaves some unplayed.
-    played_map_ids: set[int] = set()
-
-    # Batch Blue (0..n_blue-1) and Red (n_blue..n_blue+n_red-1) in ONE TactiSwarmVecEnv
-    # using sorted [0..0, 1..1] layout and two independent scripted opponent instances.
-    # NOTE: batching Blue+Red shifts stochastic sampling (deterministic=False) Red draws
-    # behind Blue within the shared RNG stream; EV stays unbiased and CRN across fixed
-    # (seed, n_episodes) is preserved.
-    specs: list[Any] = []
-    seeds_parts: list[np.ndarray] = []
-    bots_inst: list[tuple[Any, slice, int]] = []
-    learner_teams: list[int] = []
-    offset = 0
-    for team, n_ep in ((0, n_blue), (1, n_red)):
-        if n_ep <= 0:
-            continue
-        side_seed = int(seed) * 100 + 50 + team
-        rng = np.random.default_rng(side_seed)
-        for i in range(n_ep):
-            sp = preset_mutator(
-                0,
-                map_seed=int(rng.integers(1, 2**31 - 1)),
-                map_id=pool[i % len(pool)],
-                map_select=MAP_SELECT_EXPLICIT,
-            )
-            _apply_rule_flags(sp, agent_rf, rule_flags_clear)
-            if max_ticks < int(sp.max_ticks):
-                sp.max_ticks = max_ticks
-            specs.append(sp)
-            played_map_ids.add(int(sp.map_id))
-        s0 = side_seed * 1000 + 1
-        seeds_parts.append(np.arange(s0, s0 + n_ep, dtype=np.uint64))
-        bots_inst.append((
-            make_bot(
-                str(opponent),
-                seed=side_seed + 1,
-                vision_range=_spec_vision_range(specs[offset]),
-            ),
-            slice(offset, offset + n_ep),
-            1 - team,
-        ))
-        learner_teams.extend([team] * n_ep)
-        offset += n_ep
-
-    n_env_tot = len(specs)
-    seeds_all = np.concatenate(seeds_parts, axis=0)
-    use_nav = _needs_nav_obs(agent)
-    use_slam = bool(getattr(agent, "use_slam_obs", False))
-    use_aud, use_vis = _multimodal_obs_flags([agent])
-    any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
-    use_critic_v3 = int(getattr(critic, "critic_version", 1)) >= 3
-    use_armed_nav = bool(getattr(critic, "armed_relative_nav", False))
-    need_env_nav = bool(use_nav or any(_bot_needs_nav_obs(b) for b, _, _ in bots_inst))
-    env = TactiSwarmVecEnv(
-        n_envs=n_env_tot,
-        preset_id=0,
-        seed=int(seed) * 100 + 50,
-        auto_reset=False,
-        specs=specs,
-        include_nav_obs=need_env_nav,
-        include_audio_obs=use_aud,
-        include_vis_obs=use_vis,
-        include_slam_obs=use_slam,
-        include_callout_mask=any_comms_active,
-        vis_refresh_stride=_shared_vis_refresh_stride([agent]),
-    )
+    was_agent_training = agent.training
+    was_critic_training = critic.training
     try:
-        ts = env.team_size
-        n_act = 2 * ts
-        max_T = round_loop_ticks(specs)
-        fuse_extras = bool(
-            need_env_nav
-            and use_critic_v3
-            and hasattr(env, "enable_nav_obs")
-            and hasattr(env, "compute_rollout_extras")
-        )
-        if fuse_extras:
-            env.enable_nav_obs(True, defer=True)
-        obs = env.reset(seeds=seeds_all)
-        for opp_b, b_sl, _ in bots_inst:
-            if hasattr(opp_b, "reset"):
-                opp_b.reset(n_envs=b_sl.stop - b_sl.start, team_size=ts)
-        _seed_everything(int(seed) * 100 + 50)
+        agent.eval()
+        critic.eval()
+        n_tot = max(1, int(n_episodes))
+        n_blue = max(1, n_tot // 2)
+        n_red = n_tot - n_blue
 
-        state = agent.init_state(n_env_tot * ts, device=device)
-        radio_bus = RadioChannel.init_state(n_env_tot, ts, device=device) if use_radio else None
-        macro_radio_bus = MacroRadioChannel.init_state(n_env_tot, ts, device=device) if use_macro_radio else None
-        rx_team = (
-            torch.tensor(learner_teams, dtype=torch.long, device=device)
-            .unsqueeze(1)
-            .expand(n_env_tot, ts)
-            .contiguous()
-        )
-        env_radio_range_t = torch.tensor(
-            [float(s.radio_range) for s in env._specs], device=device, dtype=torch.float32
-        )
-        # Under auto_reset=False, rule_card, global_state[112:128], and env_dims are episode-invariant.
-        rc_env_t = torch.from_numpy(np.ascontiguousarray(obs.rule_card, dtype=np.float32)).to(device)
-        rc_ag_t = rc_env_t.repeat_interleave(ts, dim=0)
-        rc_phys_t = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
-        ed_raw_c = getattr(obs, "env_dims", None)
-        ed_ag_c = (
-            torch.from_numpy(np.ascontiguousarray(np.repeat(np.asarray(ed_raw_c, dtype=np.float32), ts))).to(device)
-            if ed_raw_c is not None
-            else None
-        )
+        all_v_list: list[np.ndarray] = []
+        all_g_list: list[np.ndarray] = []
+        all_alv_list: list[np.ndarray] = []
+        all_tick_list: list[np.ndarray] = []
 
-        done = np.zeros(n_env_tot, dtype=bool)
-        move = np.zeros((n_env_tot, MAX_AGENTS), dtype=np.uint8)
-        aim = np.full((n_env_tot, MAX_AGENTS), 3, dtype=np.uint8)
-        act = np.zeros((n_env_tot, MAX_AGENTS), dtype=np.uint8)
-        call_all: np.ndarray | None = (
-            np.zeros((n_env_tot, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+        use_radio = bool(agent.use_vq_radio and agent.vq_radio is not None)
+        use_macro_radio = bool(
+            getattr(agent, "use_macro_radio", False) and getattr(agent, "macro_radio", None) is not None
         )
-        act_packer = _ActionPackD2H(device)
+        agent_rf = agent_env_rule_flags(agent) | int(rule_flags_or)
+        max_ticks = max(1, int(max_ticks))
+        n_unfinished_total = 0
+        # Maps actually played: fewer rounds than pool maps leaves some unplayed.
+        played_map_ids: set[int] = set()
 
-        last_alive_h: torch.Tensor | None = None
-        last_alive_self: torch.Tensor | None = None
-        last_alive_z_social: torch.Tensor | None = None
-        last_alive_macro_ctx: torch.Tensor | None = None
-        critic_macro_dim = int(getattr(critic, "macro_ctx_dim", 0))
-        agent_use_mm = bool(getattr(agent, "use_macro_mingru", False))
-        agent_use_mgr = bool(getattr(agent, "use_macro_manager", False))
-        agent_macro_dim = int(getattr(agent, "macro_dim", 0))
-
-        # Preallocated unexpanded host buffers eliminate CPU aliasing & per-tick H2D copies.
-        gs_buf = np.empty((max_T, n_env_tot, obs.global_state.shape[-1]), dtype=np.float32)
-        rew_buf = np.empty((max_T, n_env_tot, ts, NUM_REW_COMPS), dtype=np.float32)
-        cm_buf = (
-            np.empty((max_T, n_env_tot, CRITIC_MAP_DIM), dtype=np.float32) if use_critic_v3 else None
-        )
-        active_buf = np.empty((max_T, n_env_tot), dtype=bool)
-        alive_buf = np.empty((max_T, n_env_tot, ts), dtype=bool)
-
-        # Keep deferred critic inputs on device when compact (~<=768 MiB); CPU fallback prevents OOM.
-        # z_social concatenates z_team and z_opp (team_dim + opp_dim, or ~2 * social_dim).
-        d_model_est = int(getattr(agent, "d_model", 128))
-        soc_est = max(
-            int(getattr(agent, "team_dim", 0)) + int(getattr(agent, "opp_dim", 0)),
-            2 * int(getattr(agent, "social_dim", 48)),
-        )
-        per_tick_agent_bytes = (d_model_est + obs.self_obs.shape[-1] + soc_est + critic_macro_dim + 5) * 4
-        store_dev = (
-            device
-            if (device.type == "cuda" and max_T * n_env_tot * ts * per_tick_agent_bytes <= 768 * 1024 * 1024)
-            else torch.device("cpu")
-        )
-        h_buf: torch.Tensor | None = None
-        self_buf: torch.Tensor | None = None
-        zsoc_buf: torch.Tensor | None = None
-        mc_buf: torch.Tensor | None = None
-        anav_buf: torch.Tensor | None = None
-        km_caches_c: dict[int, StaticBlueprintCache] = {}
-        learner_teams_arr = np.asarray(learner_teams, dtype=np.int64)
-
-        n_ticks_run = 0
-        for t_idx in range(max_T):
-            if fuse_extras:
-                assert cm_buf is not None
-                nav_filled = env.compute_rollout_extras(need_nav=True, out_cmap=cm_buf[t_idx])
-                if nav_filled is not None:
-                    obs.nav_obs = nav_filled
-            elif cm_buf is not None:
-                env.compute_critic_map_feats(out=cm_buf[t_idx])
-
-            so_np = _gather_split_team_array(obs.self_obs, n_blue, n_red, ts)
-            ro_np = _gather_split_team_array(obs.ray_obs, n_blue, n_red, ts)
-            tk_np = _gather_split_team_array(obs.tokens, n_blue, n_red, ts)
-            tm_np = _gather_split_team_array(obs.token_mask, n_blue, n_red, ts)
-            alive_now_np = so_np[..., 8] > 0.5
-            so = torch.from_numpy(so_np.reshape(-1, so_np.shape[-1])).to(device)
-            ro = torch.from_numpy(ro_np.reshape(-1, NUM_RAYS, RAY_FEAT_DIM)).to(device)
-            tk = torch.from_numpy(tk_np.reshape(-1, MAX_TOKENS, TOKEN_DIM)).to(device)
-            tm = torch.from_numpy(tm_np.reshape(-1, MAX_TOKENS)).to(device)
-            nav_t = (
-                torch.from_numpy(
-                    _gather_split_team_array(obs.nav_obs, n_blue, n_red, ts).reshape(-1, obs.nav_obs.shape[-1])
-                ).to(device)
-                if (use_nav and obs.nav_obs is not None)
-                else None
-            )
-
-            radio_prev_emb = None
-            radio_mask = None
-            mr_mask = None
-            mr_prev_emb = None
-            mr_prev_code = None
-            skip_mr_tx = True
-            rx_xy = None
-            rx_alive = None
-            if (use_radio and radio_bus is not None) or (use_macro_radio and macro_radio_bus is not None):
-                rx_xy = so.view(n_env_tot, ts, -1)[..., :2] * float(OBS_POS_SCALE)
-                rx_alive = so.view(n_env_tot, ts, -1)[..., 8] > 0.5
-            if use_radio and radio_bus is not None and rx_xy is not None and rx_alive is not None:
-                radio_mask = RadioChannel.compute_mask(
-                    rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys_t, radio_range=env_radio_range_t
+        # Batch Blue (0..n_blue-1) and Red (n_blue..n_blue+n_red-1) in ONE TactiSwarmVecEnv
+        # using sorted [0..0, 1..1] layout and two independent scripted opponent instances.
+        # NOTE: batching Blue+Red shifts stochastic sampling (deterministic=False) Red draws
+        # behind Blue within the shared RNG stream; EV stays unbiased and CRN across fixed
+        # (seed, n_episodes) is preserved.
+        specs: list[Any] = []
+        seeds_parts: list[np.ndarray] = []
+        bots_inst: list[tuple[Any, slice, int]] = []
+        learner_teams: list[int] = []
+        offset = 0
+        for team, n_ep in ((0, n_blue), (1, n_red)):
+            if n_ep <= 0:
+                continue
+            side_seed = int(seed) * 100 + 50 + team
+            rng = np.random.default_rng(side_seed)
+            for i in range(n_ep):
+                sp = preset_mutator(
+                    0,
+                    map_seed=int(rng.integers(1, 2**31 - 1)),
+                    map_id=pool[i % len(pool)],
+                    map_select=MAP_SELECT_EXPLICIT,
                 )
-                radio_prev_emb = radio_bus.prev_emb
-            if use_macro_radio and macro_radio_bus is not None and rx_xy is not None and rx_alive is not None:
-                mr_mask = MacroRadioChannel.compute_mask(
-                    rx_xy, rx_alive, rx_team, macro_radio_bus, rule_card=rc_phys_t, radio_range=env_radio_range_t
-                )
-                mr_prev_emb = macro_radio_bus.latched_emb
-                mr_prev_code = macro_radio_bus.latched_code
-                skip_mr_tx = (t_idx % MACRO_RADIO_INTERVAL) != 0
-
-            slam_raw_c = getattr(obs, "slam_obs", None)
-            slam_t = (
-                torch.from_numpy(
-                    _gather_split_team_array(slam_raw_c, n_blue, n_red, ts, copy=True, dtype=np.float32)
-                )
-                .to(device)
-                .reshape(n_env_tot * ts, *slam_raw_c.shape[2:])
-                if (use_slam and slam_raw_c is not None)
-                else None
-            )
-            cm_raw_c = getattr(obs, "callout_mask", None)
-            cm_act_t = (
-                torch.from_numpy(
-                    _gather_split_team_array(np.asarray(cm_raw_c), n_blue, n_red, ts) != 0
-                )
-                .to(device=device, dtype=torch.bool)
-                .reshape(n_env_tot * ts, -1)
-                if (
-                    any_comms_active
-                    and cm_raw_c is not None
-                    and bool(getattr(agent, "use_callout_head", False))
-                )
-                else None
-            )
-            act_extra_c: dict[str, Any] = {}
-            if cm_act_t is not None:
-                act_extra_c["callout_mask"] = cm_act_t
-            if use_macro_radio and macro_radio_bus is not None:
-                act_extra_c["macro_radio_prev_emb"] = mr_prev_emb
-                act_extra_c["macro_radio_prev_code"] = mr_prev_code
-                act_extra_c["macro_radio_mask"] = mr_mask
-                act_extra_c["skip_macro_radio_tx"] = skip_mr_tx
-            out = agent.act(
-                so, ro, tk, tm, rc_ag_t,
-                state=state, deterministic=False, return_beliefs=False,
-                radio_prev_emb=radio_prev_emb, radio_mask=radio_mask,
-                nav_obs=nav_t,
-                slam_obs=slam_t,
-                team_size=ts,
-                env_dims=ed_ag_c,
-                **_km_agent_kwargs(
-                    agent, device, env, km_caches_c, team=learner_teams_arr, team_size=ts
+                _apply_rule_flags(sp, agent_rf, rule_flags_clear)
+                if max_ticks < int(sp.max_ticks):
+                    sp.max_ticks = max_ticks
+                specs.append(sp)
+                played_map_ids.add(int(sp.map_id))
+            s0 = side_seed * 1000 + 1
+            seeds_parts.append(np.arange(s0, s0 + n_ep, dtype=np.uint64))
+            bots_inst.append((
+                make_bot(
+                    str(opponent),
+                    seed=side_seed + 1,
+                    vision_range=_spec_vision_range(specs[offset]),
                 ),
-                **_gather_split_modal_obs(obs, agent, n_blue, n_red, ts, device),
-                **act_extra_c,
+                slice(offset, offset + n_ep),
+                1 - team,
+            ))
+            learner_teams.extend([team] * n_ep)
+            offset += n_ep
+
+        n_env_tot = len(specs)
+        seeds_all = np.concatenate(seeds_parts, axis=0)
+        use_nav = _needs_nav_obs(agent)
+        use_slam = bool(getattr(agent, "use_slam_obs", False))
+        use_aud, use_vis = _multimodal_obs_flags([agent])
+        any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
+        use_critic_v3 = int(getattr(critic, "critic_version", 1)) >= 3
+        use_armed_nav = bool(getattr(critic, "armed_relative_nav", False))
+        need_env_nav = bool(use_nav or any(_bot_needs_nav_obs(b) for b, _, _ in bots_inst))
+        env = TactiSwarmVecEnv(
+            n_envs=n_env_tot,
+            preset_id=0,
+            seed=int(seed) * 100 + 50,
+            auto_reset=False,
+            specs=specs,
+            include_nav_obs=need_env_nav,
+            include_audio_obs=use_aud,
+            include_vis_obs=use_vis,
+            include_slam_obs=use_slam,
+            include_callout_mask=any_comms_active,
+            vis_refresh_stride=_shared_vis_refresh_stride([agent]),
+        )
+        try:
+            ts = env.team_size
+            n_act = 2 * ts
+            max_T = round_loop_ticks(specs)
+            fuse_extras = bool(
+                need_env_nav
+                and use_critic_v3
+                and hasattr(env, "enable_nav_obs")
+                and hasattr(env, "compute_rollout_extras")
             )
-            state = out["state"]
-            if (
-                use_radio
-                and radio_bus is not None
-                and "radio_z_q" in out
-                and rx_xy is not None
-                and rx_alive is not None
-            ):
-                radio_bus = RadioChannel.advance_state(
-                    radio_bus,
-                    out["radio_z_q"].view(n_env_tot, ts, -1),
-                    out["radio_code_ids"].view(n_env_tot, ts),
-                    rx_xy,
-                    rx_alive,
-                    rx_team,
+            if fuse_extras:
+                env.enable_nav_obs(True, defer=True)
+            obs = env.reset(seeds=seeds_all)
+            for opp_b, b_sl, _ in bots_inst:
+                if hasattr(opp_b, "reset"):
+                    opp_b.reset(n_envs=b_sl.stop - b_sl.start, team_size=ts)
+            _seed_everything(int(seed) * 100 + 50)
+
+            state = agent.init_state(n_env_tot * ts, device=device)
+            radio_bus = RadioChannel.init_state(n_env_tot, ts, device=device) if use_radio else None
+            macro_radio_bus = MacroRadioChannel.init_state(n_env_tot, ts, device=device) if use_macro_radio else None
+            rx_team = (
+                torch.tensor(learner_teams, dtype=torch.long, device=device)
+                .unsqueeze(1)
+                .expand(n_env_tot, ts)
+                .contiguous()
+            )
+            env_radio_range_t = torch.tensor(
+                [float(s.radio_range) for s in env._specs], device=device, dtype=torch.float32
+            )
+            # Under auto_reset=False, rule_card, global_state[112:128], and env_dims are episode-invariant.
+            rc_env_t = torch.from_numpy(np.ascontiguousarray(obs.rule_card, dtype=np.float32)).to(device)
+            rc_ag_t = rc_env_t.repeat_interleave(ts, dim=0)
+            rc_phys_t = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
+            ed_raw_c = getattr(obs, "env_dims", None)
+            ed_ag_c = (
+                torch.from_numpy(np.ascontiguousarray(np.repeat(np.asarray(ed_raw_c, dtype=np.float32), ts))).to(device)
+                if ed_raw_c is not None
+                else None
+            )
+
+            done = np.zeros(n_env_tot, dtype=bool)
+            move = np.zeros((n_env_tot, MAX_AGENTS), dtype=np.uint8)
+            aim = np.full((n_env_tot, MAX_AGENTS), 3, dtype=np.uint8)
+            act = np.zeros((n_env_tot, MAX_AGENTS), dtype=np.uint8)
+            call_all: np.ndarray | None = (
+                np.zeros((n_env_tot, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+            )
+            act_packer = _ActionPackD2H(device)
+
+            last_alive_h: torch.Tensor | None = None
+            last_alive_self: torch.Tensor | None = None
+            last_alive_z_social: torch.Tensor | None = None
+            last_alive_macro_ctx: torch.Tensor | None = None
+            critic_macro_dim = int(getattr(critic, "macro_ctx_dim", 0))
+            agent_use_mm = bool(getattr(agent, "use_macro_mingru", False))
+            agent_use_mgr = bool(getattr(agent, "use_macro_manager", False))
+            agent_macro_dim = int(getattr(agent, "macro_dim", 0))
+
+            # Preallocated unexpanded host buffers eliminate CPU aliasing & per-tick H2D copies.
+            gs_buf = np.empty((max_T, n_env_tot, obs.global_state.shape[-1]), dtype=np.float32)
+            rew_buf = np.empty((max_T, n_env_tot, ts, NUM_REW_COMPS), dtype=np.float32)
+            cm_buf = (
+                np.empty((max_T, n_env_tot, CRITIC_MAP_DIM), dtype=np.float32) if use_critic_v3 else None
+            )
+            active_buf = np.empty((max_T, n_env_tot), dtype=bool)
+            alive_buf = np.empty((max_T, n_env_tot, ts), dtype=bool)
+
+            # Keep deferred critic inputs on device when compact (~<=768 MiB); CPU fallback prevents OOM.
+            # z_social concatenates z_team and z_opp (team_dim + opp_dim, or ~2 * social_dim).
+            d_model_est = int(getattr(agent, "d_model", 128))
+            soc_est = max(
+                int(getattr(agent, "team_dim", 0)) + int(getattr(agent, "opp_dim", 0)),
+                2 * int(getattr(agent, "social_dim", 48)),
+            )
+            per_tick_agent_bytes = (d_model_est + obs.self_obs.shape[-1] + soc_est + critic_macro_dim + 5) * 4
+            store_dev = (
+                device
+                if (device.type == "cuda" and max_T * n_env_tot * ts * per_tick_agent_bytes <= 768 * 1024 * 1024)
+                else torch.device("cpu")
+            )
+            h_buf: torch.Tensor | None = None
+            self_buf: torch.Tensor | None = None
+            zsoc_buf: torch.Tensor | None = None
+            mc_buf: torch.Tensor | None = None
+            anav_buf: torch.Tensor | None = None
+            km_caches_c: dict[int, StaticBlueprintCache] = {}
+            learner_teams_arr = np.asarray(learner_teams, dtype=np.int64)
+
+            n_ticks_run = 0
+            for t_idx in range(max_T):
+                if fuse_extras:
+                    assert cm_buf is not None
+                    nav_filled = env.compute_rollout_extras(need_nav=True, out_cmap=cm_buf[t_idx])
+                    if nav_filled is not None:
+                        obs.nav_obs = nav_filled
+                elif cm_buf is not None:
+                    env.compute_critic_map_feats(out=cm_buf[t_idx])
+
+                so_np = _gather_split_team_array(obs.self_obs, n_blue, n_red, ts)
+                ro_np = _gather_split_team_array(obs.ray_obs, n_blue, n_red, ts)
+                tk_np = _gather_split_team_array(obs.tokens, n_blue, n_red, ts)
+                tm_np = _gather_split_team_array(obs.token_mask, n_blue, n_red, ts)
+                alive_now_np = so_np[..., 8] > 0.5
+                so = torch.from_numpy(so_np.reshape(-1, so_np.shape[-1])).to(device)
+                ro = torch.from_numpy(ro_np.reshape(-1, NUM_RAYS, RAY_FEAT_DIM)).to(device)
+                tk = torch.from_numpy(tk_np.reshape(-1, MAX_TOKENS, TOKEN_DIM)).to(device)
+                tm = torch.from_numpy(tm_np.reshape(-1, MAX_TOKENS)).to(device)
+                nav_t = (
+                    torch.from_numpy(
+                        _gather_split_team_array(obs.nav_obs, n_blue, n_red, ts).reshape(-1, obs.nav_obs.shape[-1])
+                    ).to(device)
+                    if (use_nav and obs.nav_obs is not None)
+                    else None
                 )
-            if use_macro_radio and macro_radio_bus is not None and rx_xy is not None and rx_alive is not None:
-                mr_tx_emb = out["macro_radio_z_q"].view(n_env_tot, ts, -1) if "macro_radio_z_q" in out else macro_radio_bus.latched_emb
-                mr_tx_code = out["macro_radio_code_ids"].view(n_env_tot, ts) if "macro_radio_code_ids" in out else macro_radio_bus.latched_code
-                macro_radio_bus = MacroRadioChannel.advance_state(
-                    macro_radio_bus, mr_tx_emb, mr_tx_code, rx_xy, rx_alive, rx_team, interval=MACRO_RADIO_INTERVAL
-                )
 
-            cols_pack: list[torch.Tensor] = [out["sim_move_dir"], out["aim_delta"], out["stance_act"]]
-            has_callout_act = call_all is not None and out.get("callout_act") is not None
-            if has_callout_act:
-                cols_pack.append(out["callout_act"])
-            sync_arr = act_packer.enqueue(cols_pack, n_env_tot, ts)
-
-            h_now = out["h_t"].float().view(n_env_tot, ts, -1)
-            so_now = so.float().view(n_env_tot, ts, -1)
-            z_soc_now = torch.cat([out["z_team"].float(), out["z_opp"].float()], dim=-1).view(n_env_tot, ts, -1)
-            alive_now_t = torch.from_numpy(alive_now_np).to(device)
-            al_m = alive_now_t.unsqueeze(-1)
-            if last_alive_h is None or last_alive_self is None or last_alive_z_social is None:
-                last_alive_h = h_now.clone()
-                last_alive_self = so_now.clone()
-                last_alive_z_social = z_soc_now.clone()
-                h_buf = torch.empty((max_T, n_env_tot, ts, last_alive_h.shape[-1]), dtype=torch.float32, device=store_dev)
-                self_buf = torch.empty((max_T, n_env_tot, ts, last_alive_self.shape[-1]), dtype=torch.float32, device=store_dev)
-                zsoc_buf = torch.empty((max_T, n_env_tot, ts, last_alive_z_social.shape[-1]), dtype=torch.float32, device=store_dev)
-            else:
-                last_alive_h = torch.where(al_m, h_now, last_alive_h)
-                last_alive_self = torch.where(al_m, so_now, last_alive_self)
-                last_alive_z_social = torch.where(al_m, z_soc_now, last_alive_z_social)
-
-            if critic_macro_dim > 0:
-                m_parts: list[torch.Tensor] = []
-                if agent_use_mm:
-                    zm_raw = out.get("z_macro")
-                    m_parts.append(
-                        zm_raw.detach().float().view(n_env_tot, ts, -1)
-                        if zm_raw is not None
-                        else torch.zeros((n_env_tot, ts, agent_macro_dim), dtype=torch.float32, device=device)
+                radio_prev_emb = None
+                radio_mask = None
+                mr_mask = None
+                mr_prev_emb = None
+                mr_prev_code = None
+                skip_mr_tx = True
+                rx_xy = None
+                rx_alive = None
+                if (use_radio and radio_bus is not None) or (use_macro_radio and macro_radio_bus is not None):
+                    rx_xy = so.view(n_env_tot, ts, -1)[..., :2] * float(OBS_POS_SCALE)
+                    rx_alive = so.view(n_env_tot, ts, -1)[..., 8] > 0.5
+                if use_radio and radio_bus is not None and rx_xy is not None and rx_alive is not None:
+                    radio_mask = RadioChannel.compute_mask(
+                        rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys_t, radio_range=env_radio_range_t
                     )
-                if agent_use_mgr:
-                    mo_raw = out.get("macro_option")
-                    m_parts.append(
-                        F.one_hot(mo_raw.long().clamp(0, MACRO_NUM_OPTIONS - 1), MACRO_NUM_OPTIONS)
-                        .to(torch.float32)
-                        .view(n_env_tot, ts, MACRO_NUM_OPTIONS)
-                        if mo_raw is not None
-                        else torch.zeros((n_env_tot, ts, MACRO_NUM_OPTIONS), dtype=torch.float32, device=device)
+                    radio_prev_emb = radio_bus.prev_emb
+                if use_macro_radio and macro_radio_bus is not None and rx_xy is not None and rx_alive is not None:
+                    mr_mask = MacroRadioChannel.compute_mask(
+                        rx_xy, rx_alive, rx_team, macro_radio_bus, rule_card=rc_phys_t, radio_range=env_radio_range_t
                     )
-                mc_now = (
-                    torch.zeros((n_env_tot, ts, 0), dtype=torch.float32, device=device)
-                    if not m_parts
-                    else (m_parts[0] if len(m_parts) == 1 else torch.cat(m_parts, dim=-1))
+                    mr_prev_emb = macro_radio_bus.latched_emb
+                    mr_prev_code = macro_radio_bus.latched_code
+                    skip_mr_tx = (t_idx % MACRO_RADIO_INTERVAL) != 0
+
+                slam_raw_c = getattr(obs, "slam_obs", None)
+                slam_t = (
+                    torch.from_numpy(
+                        _gather_split_team_array(slam_raw_c, n_blue, n_red, ts, copy=True, dtype=np.float32)
+                    )
+                    .to(device)
+                    .reshape(n_env_tot * ts, *slam_raw_c.shape[2:])
+                    if (use_slam and slam_raw_c is not None)
+                    else None
                 )
-                mc_dim = int(mc_now.shape[-1])
-                if mc_dim != critic_macro_dim:
-                    # Match src/free_defuse_probe.py: zero-pad only the removed 22-dim subgoal tail.
-                    if critic_macro_dim - mc_dim == 22:
-                        mc_now = F.pad(mc_now, (0, 22))
-                    else:
-                        raise RuntimeError(
-                            f"macro_ctx width {mc_dim} != critic macro_ctx_dim {critic_macro_dim}"
-                        )
-                if last_alive_macro_ctx is None:
-                    last_alive_macro_ctx = mc_now.clone()
-                    mc_buf = torch.empty((max_T, n_env_tot, ts, critic_macro_dim), dtype=torch.float32, device=store_dev)
+                cm_raw_c = getattr(obs, "callout_mask", None)
+                cm_act_t = (
+                    torch.from_numpy(
+                        _gather_split_team_array(np.asarray(cm_raw_c), n_blue, n_red, ts) != 0
+                    )
+                    .to(device=device, dtype=torch.bool)
+                    .reshape(n_env_tot * ts, -1)
+                    if (
+                        any_comms_active
+                        and cm_raw_c is not None
+                        and bool(getattr(agent, "use_callout_head", False))
+                    )
+                    else None
+                )
+                act_extra_c: dict[str, Any] = {}
+                if cm_act_t is not None:
+                    act_extra_c["callout_mask"] = cm_act_t
+                if use_macro_radio and macro_radio_bus is not None:
+                    act_extra_c["macro_radio_prev_emb"] = mr_prev_emb
+                    act_extra_c["macro_radio_prev_code"] = mr_prev_code
+                    act_extra_c["macro_radio_mask"] = mr_mask
+                    act_extra_c["skip_macro_radio_tx"] = skip_mr_tx
+                out = agent.act(
+                    so, ro, tk, tm, rc_ag_t,
+                    state=state, deterministic=False, return_beliefs=False,
+                    radio_prev_emb=radio_prev_emb, radio_mask=radio_mask,
+                    nav_obs=nav_t,
+                    slam_obs=slam_t,
+                    team_size=ts,
+                    env_dims=ed_ag_c,
+                    **_km_agent_kwargs(
+                        agent, device, env, km_caches_c, team=learner_teams_arr, team_size=ts
+                    ),
+                    **_gather_split_modal_obs(obs, agent, n_blue, n_red, ts, device),
+                    **act_extra_c,
+                )
+                state = out["state"]
+                if (
+                    use_radio
+                    and radio_bus is not None
+                    and "radio_z_q" in out
+                    and rx_xy is not None
+                    and rx_alive is not None
+                ):
+                    radio_bus = RadioChannel.advance_state(
+                        radio_bus,
+                        out["radio_z_q"].view(n_env_tot, ts, -1),
+                        out["radio_code_ids"].view(n_env_tot, ts),
+                        rx_xy,
+                        rx_alive,
+                        rx_team,
+                    )
+                if use_macro_radio and macro_radio_bus is not None and rx_xy is not None and rx_alive is not None:
+                    mr_tx_emb = out["macro_radio_z_q"].view(n_env_tot, ts, -1) if "macro_radio_z_q" in out else macro_radio_bus.latched_emb
+                    mr_tx_code = out["macro_radio_code_ids"].view(n_env_tot, ts) if "macro_radio_code_ids" in out else macro_radio_bus.latched_code
+                    macro_radio_bus = MacroRadioChannel.advance_state(
+                        macro_radio_bus, mr_tx_emb, mr_tx_code, rx_xy, rx_alive, rx_team, interval=MACRO_RADIO_INTERVAL
+                    )
+
+                cols_pack: list[torch.Tensor] = [out["sim_move_dir"], out["aim_delta"], out["stance_act"]]
+                has_callout_act = call_all is not None and out.get("callout_act") is not None
+                if has_callout_act:
+                    cols_pack.append(out["callout_act"])
+                sync_arr = act_packer.enqueue(cols_pack, n_env_tot, ts)
+
+                h_now = out["h_t"].float().view(n_env_tot, ts, -1)
+                so_now = so.float().view(n_env_tot, ts, -1)
+                z_soc_now = torch.cat([out["z_team"].float(), out["z_opp"].float()], dim=-1).view(n_env_tot, ts, -1)
+                alive_now_t = torch.from_numpy(alive_now_np).to(device)
+                al_m = alive_now_t.unsqueeze(-1)
+                if last_alive_h is None or last_alive_self is None or last_alive_z_social is None:
+                    last_alive_h = h_now.clone()
+                    last_alive_self = so_now.clone()
+                    last_alive_z_social = z_soc_now.clone()
+                    h_buf = torch.empty((max_T, n_env_tot, ts, last_alive_h.shape[-1]), dtype=torch.float32, device=store_dev)
+                    self_buf = torch.empty((max_T, n_env_tot, ts, last_alive_self.shape[-1]), dtype=torch.float32, device=store_dev)
+                    zsoc_buf = torch.empty((max_T, n_env_tot, ts, last_alive_z_social.shape[-1]), dtype=torch.float32, device=store_dev)
                 else:
-                    last_alive_macro_ctx = torch.where(al_m, mc_now, last_alive_macro_ctx)
-                assert mc_buf is not None
-                mc_buf[t_idx].copy_(last_alive_macro_ctx)
+                    last_alive_h = torch.where(al_m, h_now, last_alive_h)
+                    last_alive_self = torch.where(al_m, so_now, last_alive_self)
+                    last_alive_z_social = torch.where(al_m, z_soc_now, last_alive_z_social)
 
-            gs_buf[t_idx] = obs.global_state
-            active_buf[t_idx] = ~done
-            alive_buf[t_idx] = alive_now_np
-            assert h_buf is not None and self_buf is not None and zsoc_buf is not None
-            h_buf[t_idx].copy_(last_alive_h)
-            self_buf[t_idx].copy_(last_alive_self)
-            zsoc_buf[t_idx].copy_(last_alive_z_social)
-            if use_armed_nav and nav_t is not None:
-                anav_t = armed_relative_nav_features(so_now, nav_t.float().view(n_env_tot, ts, -1))
-                if anav_buf is None:
-                    anav_buf = torch.empty((max_T, n_env_tot, ts, anav_t.shape[-1]), dtype=torch.float32, device=store_dev)
-                anav_buf[t_idx].copy_(anav_t)
+                if critic_macro_dim > 0:
+                    m_parts: list[torch.Tensor] = []
+                    if agent_use_mm:
+                        zm_raw = out.get("z_macro")
+                        m_parts.append(
+                            zm_raw.detach().float().view(n_env_tot, ts, -1)
+                            if zm_raw is not None
+                            else torch.zeros((n_env_tot, ts, agent_macro_dim), dtype=torch.float32, device=device)
+                        )
+                    if agent_use_mgr:
+                        mo_raw = out.get("macro_option")
+                        m_parts.append(
+                            F.one_hot(mo_raw.long().clamp(0, MACRO_NUM_OPTIONS - 1), MACRO_NUM_OPTIONS)
+                            .to(torch.float32)
+                            .view(n_env_tot, ts, MACRO_NUM_OPTIONS)
+                            if mo_raw is not None
+                            else torch.zeros((n_env_tot, ts, MACRO_NUM_OPTIONS), dtype=torch.float32, device=device)
+                        )
+                    mc_now = (
+                        torch.zeros((n_env_tot, ts, 0), dtype=torch.float32, device=device)
+                        if not m_parts
+                        else (m_parts[0] if len(m_parts) == 1 else torch.cat(m_parts, dim=-1))
+                    )
+                    mc_dim = int(mc_now.shape[-1])
+                    if mc_dim != critic_macro_dim:
+                        # Match src/free_defuse_probe.py: zero-pad only the removed 22-dim subgoal tail.
+                        if critic_macro_dim - mc_dim == 22:
+                            mc_now = F.pad(mc_now, (0, 22))
+                        else:
+                            raise RuntimeError(
+                                f"macro_ctx width {mc_dim} != critic macro_ctx_dim {critic_macro_dim}"
+                            )
+                    if last_alive_macro_ctx is None:
+                        last_alive_macro_ctx = mc_now.clone()
+                        mc_buf = torch.empty((max_T, n_env_tot, ts, critic_macro_dim), dtype=torch.float32, device=store_dev)
+                    else:
+                        last_alive_macro_ctx = torch.where(al_m, mc_now, last_alive_macro_ctx)
+                    assert mc_buf is not None
+                    mc_buf[t_idx].copy_(last_alive_macro_ctx)
 
-            if call_all is not None:
-                call_all.fill(0)
-            for opp_b, b_sl, opp_team in bots_inst:
-                if bool(done[b_sl].all()):
-                    continue
-                om, oa, os_ = opp_b.act_batch(_slice_batch_obs(obs, b_sl), team=opp_team, team_size=ts)
-                o_lo = 0 if opp_team == 0 else ts
-                o_hi = o_lo + ts
-                move[b_sl, o_lo:o_hi] = om
-                aim[b_sl, o_lo:o_hi] = oa
-                act[b_sl, o_lo:o_hi] = os_
-                if call_all is not None:
-                    oc = getattr(opp_b, "last_callouts", None)
-                    if oc is not None:
-                        call_all[b_sl, o_lo:o_hi] = oc
-
-            packed_np = act_packer.finish(sync_arr)
-            if n_blue > 0:
-                move[:n_blue, :ts] = packed_np[:n_blue, :, 0]
-                aim[:n_blue, :ts] = packed_np[:n_blue, :, 1]
-                act[:n_blue, :ts] = packed_np[:n_blue, :, 2]
-                if has_callout_act and call_all is not None:
-                    call_all[:n_blue, :ts] = packed_np[:n_blue, :, 3]
-            if n_red > 0:
-                move[n_blue:, ts:n_act] = packed_np[n_blue:, :, 0]
-                aim[n_blue:, ts:n_act] = packed_np[n_blue:, :, 1]
-                act[n_blue:, ts:n_act] = packed_np[n_blue:, :, 2]
-                if has_callout_act and call_all is not None:
-                    call_all[n_blue:, ts:n_act] = packed_np[n_blue:, :, 3]
-
-            if call_all is not None:
-                obs, rew, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
-            else:
-                obs, rew, d = env.step(move, aim, act, auto_reset=False)
-            rew_buf[t_idx] = _gather_split_team_array(rew, n_blue, n_red, ts, dtype=np.float32)
-
-            n_ticks_run = t_idx + 1
-            done |= d.astype(bool)
-            if done.all():
-                break
-
-        # A round still running here has no terminal reward: its Monte Carlo
-        # return would be wrong, so drop all of its samples.
-        n_unfinished_total = int((~done).sum())
-        if n_ticks_run > 0:
-            act_arr = active_buf[:n_ticks_run] & done[None, :]
-            alv_arr = alive_buf[:n_ticks_run]
-            r_arr = rew_buf[:n_ticks_run].astype(np.float64)
-
-            g_arr = np.zeros_like(r_arr, dtype=np.float64)
-            running = np.zeros((n_env_tot, ts, NUM_REW_COMPS), dtype=np.float64)
-            for t_rev in range(n_ticks_run - 1, -1, -1):
-                am = act_arr[t_rev][:, None, None].astype(np.float64)
-                running = am * (r_arr[t_rev] + gamma_bc * running)
-                g_arr[t_rev] = running
-
-            ct_all, ce_all = np.nonzero(act_arr)
-            if ct_all.size > 0:
+                gs_buf[t_idx] = obs.global_state
+                active_buf[t_idx] = ~done
+                alive_buf[t_idx] = alive_now_np
                 assert h_buf is not None and self_buf is not None and zsoc_buf is not None
-                chunk_envs = max(1, 16384 // max(ts, 1))
-                h_chunks: list[np.ndarray] = []
-                for lo in range(0, int(ct_all.size), chunk_envs):
-                    hi = min(int(ct_all.size), lo + chunk_envs)
-                    ct = ct_all[lo:hi]
-                    ce = ce_all[lo:hi]
-                    cb = int(ct.size)
-                    ct_t = torch.from_numpy(ct).to(device=store_dev, dtype=torch.long)
-                    ce_t = torch.from_numpy(ce).to(device=store_dev, dtype=torch.long)
-                    h_c = h_buf[ct_t, ce_t].to(device)
-                    self_c = self_buf[ct_t, ce_t].to(device)
-                    zsoc_c = zsoc_buf[ct_t, ce_t].to(device)
-                    mc_c = mc_buf[ct_t, ce_t].to(device) if mc_buf is not None else None
-                    anav_c = anav_buf[ct_t, ce_t].to(device) if anav_buf is not None else None
-                    al_c = (
-                        torch.from_numpy(alv_arr[ct, ce])
-                        .to(device=device, dtype=torch.float32)
-                        .unsqueeze(-1)
-                    )
-                    gs_c = torch.from_numpy(gs_buf[ct, ce]).to(device).unsqueeze(1).expand(cb, ts, -1)
-                    rc_c = rc_env_t[torch.from_numpy(ce).to(device)].unsqueeze(1).expand(cb, ts, -1)
-                    cm_c = (
-                        torch.from_numpy(cm_buf[ct, ce]).to(device).unsqueeze(1).expand(cb, ts, -1)
-                        if cm_buf is not None
-                        else None
-                    )
-                    v_c = critic(
-                        gs_c,
-                        h_c,
-                        rc_c,
-                        self_obs=self_c,
-                        alive_now=al_c,
-                        z_social=zsoc_c,
-                        critic_map_feats=cm_c,
-                        armed_nav_feats=anav_c,
-                        macro_ctx=mc_c,
-                    ).float()
-                    h_chunks.append(v_c.cpu().numpy().reshape(-1, NUM_REW_COMPS))
-                all_v_list.append(np.concatenate(h_chunks, axis=0).astype(np.float64, copy=False))
-                all_g_list.append(g_arr[act_arr].reshape(-1, NUM_REW_COMPS))
-                all_alv_list.append(alv_arr[act_arr].reshape(-1))
-                all_tick_list.append(np.broadcast_to(ct_all[:, None], (int(ct_all.size), ts)).reshape(-1).astype(np.int32))
+                h_buf[t_idx].copy_(last_alive_h)
+                self_buf[t_idx].copy_(last_alive_self)
+                zsoc_buf[t_idx].copy_(last_alive_z_social)
+                if use_armed_nav and nav_t is not None:
+                    anav_t = armed_relative_nav_features(so_now, nav_t.float().view(n_env_tot, ts, -1))
+                    if anav_buf is None:
+                        anav_buf = torch.empty((max_T, n_env_tot, ts, anav_t.shape[-1]), dtype=torch.float32, device=store_dev)
+                    anav_buf[t_idx].copy_(anav_t)
+
+                if call_all is not None:
+                    call_all.fill(0)
+                for opp_b, b_sl, opp_team in bots_inst:
+                    if bool(done[b_sl].all()):
+                        continue
+                    om, oa, os_ = opp_b.act_batch(_slice_batch_obs(obs, b_sl), team=opp_team, team_size=ts)
+                    o_lo = 0 if opp_team == 0 else ts
+                    o_hi = o_lo + ts
+                    move[b_sl, o_lo:o_hi] = om
+                    aim[b_sl, o_lo:o_hi] = oa
+                    act[b_sl, o_lo:o_hi] = os_
+                    if call_all is not None:
+                        oc = getattr(opp_b, "last_callouts", None)
+                        if oc is not None:
+                            call_all[b_sl, o_lo:o_hi] = oc
+
+                packed_np = act_packer.finish(sync_arr)
+                if n_blue > 0:
+                    move[:n_blue, :ts] = packed_np[:n_blue, :, 0]
+                    aim[:n_blue, :ts] = packed_np[:n_blue, :, 1]
+                    act[:n_blue, :ts] = packed_np[:n_blue, :, 2]
+                    if has_callout_act and call_all is not None:
+                        call_all[:n_blue, :ts] = packed_np[:n_blue, :, 3]
+                if n_red > 0:
+                    move[n_blue:, ts:n_act] = packed_np[n_blue:, :, 0]
+                    aim[n_blue:, ts:n_act] = packed_np[n_blue:, :, 1]
+                    act[n_blue:, ts:n_act] = packed_np[n_blue:, :, 2]
+                    if has_callout_act and call_all is not None:
+                        call_all[n_blue:, ts:n_act] = packed_np[n_blue:, :, 3]
+
+                if call_all is not None:
+                    obs, rew, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+                else:
+                    obs, rew, d = env.step(move, aim, act, auto_reset=False)
+                rew_buf[t_idx] = _gather_split_team_array(rew, n_blue, n_red, ts, dtype=np.float32)
+
+                n_ticks_run = t_idx + 1
+                done |= d.astype(bool)
+                if done.all():
+                    break
+
+            # A round still running here has no terminal reward: its Monte Carlo
+            # return would be wrong, so drop all of its samples.
+            n_unfinished_total = int((~done).sum())
+            if n_ticks_run > 0:
+                act_arr = active_buf[:n_ticks_run] & done[None, :]
+                alv_arr = alive_buf[:n_ticks_run]
+                r_arr = rew_buf[:n_ticks_run].astype(np.float64)
+
+                g_arr = np.zeros_like(r_arr, dtype=np.float64)
+                running = np.zeros((n_env_tot, ts, NUM_REW_COMPS), dtype=np.float64)
+                for t_rev in range(n_ticks_run - 1, -1, -1):
+                    am = act_arr[t_rev][:, None, None].astype(np.float64)
+                    running = am * (r_arr[t_rev] + gamma_bc * running)
+                    g_arr[t_rev] = running
+
+                ct_all, ce_all = np.nonzero(act_arr)
+                if ct_all.size > 0:
+                    assert h_buf is not None and self_buf is not None and zsoc_buf is not None
+                    chunk_envs = max(1, 16384 // max(ts, 1))
+                    h_chunks: list[np.ndarray] = []
+                    for lo in range(0, int(ct_all.size), chunk_envs):
+                        hi = min(int(ct_all.size), lo + chunk_envs)
+                        ct = ct_all[lo:hi]
+                        ce = ce_all[lo:hi]
+                        cb = int(ct.size)
+                        ct_t = torch.from_numpy(ct).to(device=store_dev, dtype=torch.long)
+                        ce_t = torch.from_numpy(ce).to(device=store_dev, dtype=torch.long)
+                        h_c = h_buf[ct_t, ce_t].to(device)
+                        self_c = self_buf[ct_t, ce_t].to(device)
+                        zsoc_c = zsoc_buf[ct_t, ce_t].to(device)
+                        mc_c = mc_buf[ct_t, ce_t].to(device) if mc_buf is not None else None
+                        anav_c = anav_buf[ct_t, ce_t].to(device) if anav_buf is not None else None
+                        al_c = (
+                            torch.from_numpy(alv_arr[ct, ce])
+                            .to(device=device, dtype=torch.float32)
+                            .unsqueeze(-1)
+                        )
+                        gs_c = torch.from_numpy(gs_buf[ct, ce]).to(device).unsqueeze(1).expand(cb, ts, -1)
+                        rc_c = rc_env_t[torch.from_numpy(ce).to(device)].unsqueeze(1).expand(cb, ts, -1)
+                        cm_c = (
+                            torch.from_numpy(cm_buf[ct, ce]).to(device).unsqueeze(1).expand(cb, ts, -1)
+                            if cm_buf is not None
+                            else None
+                        )
+                        v_c = critic(
+                            gs_c,
+                            h_c,
+                            rc_c,
+                            self_obs=self_c,
+                            alive_now=al_c,
+                            z_social=zsoc_c,
+                            critic_map_feats=cm_c,
+                            armed_nav_feats=anav_c,
+                            macro_ctx=mc_c,
+                        ).float()
+                        h_chunks.append(v_c.cpu().numpy().reshape(-1, NUM_REW_COMPS))
+                    all_v_list.append(np.concatenate(h_chunks, axis=0).astype(np.float64, copy=False))
+                    all_g_list.append(g_arr[act_arr].reshape(-1, NUM_REW_COMPS))
+                    all_alv_list.append(alv_arr[act_arr].reshape(-1))
+                    all_tick_list.append(np.broadcast_to(ct_all[:, None], (int(ct_all.size), ts)).reshape(-1).astype(np.int32))
+        finally:
+            env.close()
+
+        def _ev(pred: np.ndarray, target: np.ndarray) -> float:
+            if pred.size < 2:
+                return 0.0
+            var_y = float(np.var(target))
+            if var_y <= 1e-12:
+                return 0.0
+            return float(1.0 - np.var(target - pred) / var_y)
+
+        if all_v_list:
+            all_v = np.concatenate(all_v_list, axis=0)
+            all_g = np.concatenate(all_g_list, axis=0)
+            all_alv = np.concatenate(all_alv_list, axis=0)
+            all_ticks = np.concatenate(all_tick_list, axis=0)
+        else:
+            all_v = np.zeros((0, NUM_REW_COMPS), dtype=np.float64)
+            all_g = np.zeros((0, NUM_REW_COMPS), dtype=np.float64)
+            all_alv = np.zeros((0,), dtype=bool)
+            all_ticks = np.zeros((0,), dtype=np.int32)
+
+        mid_mask = (all_ticks >= 100) & (all_ticks <= 250)
+        w = np.asarray(DEFAULT_REWARD_WEIGHTS, dtype=np.float64)
+        ev_dict: dict[str, float] = {
+            "round_win": _ev(all_v[:, 0], all_g[:, 0]),
+            "round_win_alive": _ev(all_v[all_alv, 0], all_g[all_alv, 0]),
+            "site_prog": _ev(all_v[:, 1], all_g[:, 1]),
+            "plant_defuse": _ev(all_v[:, 2], all_g[:, 2]),
+            "anti_stall": _ev(all_v[:, 3], all_g[:, 3]),
+            "utility": _ev(all_v[all_alv, 4], all_g[all_alv, 4]),
+            "combat": _ev(all_v[all_alv, 5], all_g[all_alv, 5]),
+            "weighted": _ev(all_v @ w, all_g @ w),
+        }
+        ev_rw_100_250t = _ev(all_v[mid_mask, 0], all_g[mid_mask, 0])
+        return {
+            "enabled": True,
+            "critic_version": int(getattr(critic, "critic_version", 1)),
+            "use_value_norm": bool(getattr(critic, "use_value_norm", False)),
+            "gamma_vec": [round(float(x), 6) for x in gamma_vec_f64.tolist()],
+            "n_episodes": int(n_blue + n_red),
+            "map_pool": str(map_pool or "classic"),
+            "map_id": map_id,
+            "map_ids": sorted(played_map_ids),
+            "round_horizon": "natural",
+            "n_unfinished": int(n_unfinished_total),
+            "n_samples": int(all_v.shape[0]),
+            "n_alive_samples": int(all_alv.sum()),
+            "n_mid_100_250t_samples": int(mid_mask.sum()),
+            "ev_round_win": ev_dict["round_win"],
+            "ev_round_win_alive": ev_dict["round_win_alive"],
+            "ev_round_win_100_250t": ev_rw_100_250t,
+            "explained_variance": ev_dict,
+        }
     finally:
-        env.close()
-
-    def _ev(pred: np.ndarray, target: np.ndarray) -> float:
-        if pred.size < 2:
-            return 0.0
-        var_y = float(np.var(target))
-        if var_y <= 1e-12:
-            return 0.0
-        return float(1.0 - np.var(target - pred) / var_y)
-
-    if all_v_list:
-        all_v = np.concatenate(all_v_list, axis=0)
-        all_g = np.concatenate(all_g_list, axis=0)
-        all_alv = np.concatenate(all_alv_list, axis=0)
-        all_ticks = np.concatenate(all_tick_list, axis=0)
-    else:
-        all_v = np.zeros((0, NUM_REW_COMPS), dtype=np.float64)
-        all_g = np.zeros((0, NUM_REW_COMPS), dtype=np.float64)
-        all_alv = np.zeros((0,), dtype=bool)
-        all_ticks = np.zeros((0,), dtype=np.int32)
-
-    mid_mask = (all_ticks >= 100) & (all_ticks <= 250)
-    w = np.asarray(DEFAULT_REWARD_WEIGHTS, dtype=np.float64)
-    ev_dict: dict[str, float] = {
-        "round_win": _ev(all_v[:, 0], all_g[:, 0]),
-        "round_win_alive": _ev(all_v[all_alv, 0], all_g[all_alv, 0]),
-        "site_prog": _ev(all_v[:, 1], all_g[:, 1]),
-        "plant_defuse": _ev(all_v[:, 2], all_g[:, 2]),
-        "anti_stall": _ev(all_v[:, 3], all_g[:, 3]),
-        "utility": _ev(all_v[all_alv, 4], all_g[all_alv, 4]),
-        "combat": _ev(all_v[all_alv, 5], all_g[all_alv, 5]),
-        "weighted": _ev(all_v @ w, all_g @ w),
-    }
-    ev_rw_100_250t = _ev(all_v[mid_mask, 0], all_g[mid_mask, 0])
-    return {
-        "enabled": True,
-        "critic_version": int(getattr(critic, "critic_version", 1)),
-        "use_value_norm": bool(getattr(critic, "use_value_norm", False)),
-        "gamma_vec": [round(float(x), 6) for x in gamma_vec_f64.tolist()],
-        "n_episodes": int(n_blue + n_red),
-        "map_pool": str(map_pool or "classic"),
-        "map_id": map_id,
-        "map_ids": sorted(played_map_ids),
-        "round_horizon": "natural",
-        "n_unfinished": int(n_unfinished_total),
-        "n_samples": int(all_v.shape[0]),
-        "n_alive_samples": int(all_alv.sum()),
-        "n_mid_100_250t_samples": int(mid_mask.sum()),
-        "ev_round_win": ev_dict["round_win"],
-        "ev_round_win_alive": ev_dict["round_win_alive"],
-        "ev_round_win_100_250t": ev_rw_100_250t,
-        "explained_variance": ev_dict,
-    }
+        agent.train(was_agent_training)
+        critic.train(was_critic_training)
 
 
 def _critic_map_label(c: dict[str, Any]) -> str:
@@ -15288,10 +15347,14 @@ def bot_reference(
             bots=bots,
             map_pool=map_pool,
             map_id=map_id,
+            save_paired_wins=save_paired_wins,
             rule_flags_or=rule_flags_or,
             rule_flags_clear=rule_flags_clear,
         )
-        out[stand_in] = {b: res[b]["win_rate"] for b in bots} | {"mean_win_rate": res["mean_win_rate"]}
+        entry_ref: dict[str, Any] = {b: res[b]["win_rate"] for b in bots} | {"mean_win_rate": res["mean_win_rate"]}
+        if save_paired_wins:
+            entry_ref["paired_wins"] = {b: [int(x) for x in res[b]["paired_wins"]] for b in bots}
+        out[stand_in] = entry_ref
     return out
 
 
@@ -15314,6 +15377,193 @@ def _current_git_sha() -> str:
     if proc.returncode != 0:
         return ""
     return proc.stdout.strip()
+
+
+class ResolvedRuleFlags(NamedTuple):
+    """Canonical rule flags resolved from a checkpoint's ``train_config`` and caller overrides."""
+
+    resolved: int
+    rule_flags_or: int
+    rule_flags_clear: int
+    explicit_rule_flags_clear: int
+
+
+def resolve_checkpoint_rule_flags(
+    agent: Any,
+    train_config: Mapping[str, Any] | None,
+    *,
+    base_rule_flags: int = DEFAULT_RULE_FLAGS,
+    caller_rule_flags_or: int = 0,
+    caller_rule_flags_clear: int = 0,
+    preserve_ckpt_or_bits: bool = False,
+    infer_dynamic_movement_from_head: bool = False,
+    live_swept_nav: bool | None = None,
+    smooth_nav: bool | None = None,
+    fine_aim: bool | None = None,
+    smoke_cqb_los: bool | None = None,
+    ammo_cqb: bool | None = None,
+    dynamic_movement: bool | None = None,
+    team_comms: bool | None = None,
+    he_grenades: bool | None = None,
+    legacy_defuse: bool = False,
+    legacy_acoustics: bool = False,
+    legacy_flash: bool = False,
+) -> ResolvedRuleFlags:
+    """Resolve ``(resolved, rule_flags_or, rule_flags_clear, explicit_rule_flags_clear)``.
+
+    Single canonical implementation shared by ``evaluate_checkpoint``,
+    ``src.nav_drill_bc._resolve_drill_rule_flags``,
+    ``src.train_duel2d.resolve_tactiswarm_eval_rule_flags``, ``src.bc_warmstart.main``, and
+    ``src.replay_collapse.evaluate_checkpoint_bits_per_tick``.
+
+    - Honors ``rule_flags_or_resolved`` (else ``rule_flags_or``) and
+      ``rule_flags_clear_resolved``, stripping ``RULE_HUMAN_CONT_AIM`` from checkpoint OR flags.
+    - Infers ``head_on`` for ``RULE_FINE_AIM`` (``num_aim_deltas > NUM_AIM_DELTAS``) and
+      ``RULE_AMMO_CQB`` (``num_stance_acts > NUM_STANCE_ACTS``), while keeping
+      ``RULE_DYNAMIC_MOVEMENT`` decoupled from 8-action heads (RFC #188).
+    - Auto-clears legacy default-ON bits when ``rule_flags_clear_resolved`` is absent:
+      ``RULE_TEAM_COMMS`` when ``comms_trained`` is missing/falsy; ``RULE_TACTICAL_REALISM``
+      when ``realism_rules_resolved`` (else ``realism_rules``) is literal ``False``;
+      ``RULE_BALANCED_SPAWNS`` when ``balanced_spawns`` is literal ``False``; and
+      ``RULE_HE_GRENADES`` when ``he_grenades`` is literal ``False``.
+    - Explicit caller overrides (``caller_rule_flags_or``, ``caller_rule_flags_clear``, and
+      non-``None`` tri-state kwargs) always take precedence over checkpoint-derived values.
+    """
+    cfg = train_config if isinstance(train_config, Mapping) else {}
+    raw_rf_val = cfg.get("rule_flags_or_resolved")
+    if raw_rf_val is None:
+        raw_rf_val = cfg.get("rule_flags_or", 0)
+    raw_ckpt_rf_or = int(raw_rf_val or 0) & ~int(RULE_HUMAN_CONT_AIM)
+    raw_ckpt_rf_clear = int(cfg.get("rule_flags_clear_resolved") or 0)
+    caller_rf_or = int(caller_rule_flags_or)
+    caller_rf_clear = int(caller_rule_flags_clear)
+    # Honor checkpoint-resolved clears except on bits explicitly forced ON by caller rule_flags_or;
+    # explicit_rf_clear tracks caller-supplied clears (and explicit False kwargs) separately so
+    # section-forced rules (aim_dual, cqb_dual, hard_cqb, strategy) are never disabled by
+    # checkpoint-derived clears while explicit caller clears still win.
+    rule_flags_or = (
+        (caller_rf_or | raw_ckpt_rf_or) if preserve_ckpt_or_bits else caller_rf_or
+    )
+    explicit_rf_clear = caller_rf_clear
+    rule_flags_clear = caller_rf_clear | (raw_ckpt_rf_clear & ~caller_rf_or)
+
+    def _resolve_tristate_flag(
+        override: bool | None,
+        bit: int,
+        cfg_key: str,
+        *,
+        head_on: bool = False,
+        default_on: bool = True,
+    ) -> None:
+        nonlocal rule_flags_or, rule_flags_clear, explicit_rf_clear
+        b = int(bit)
+        if override is True:
+            rule_flags_or |= b
+            rule_flags_clear &= ~b
+            explicit_rf_clear &= ~b
+            return
+        if override is False:
+            rule_flags_or &= ~b
+            rule_flags_clear |= b
+            explicit_rf_clear |= b
+            return
+        if (rule_flags_clear & b) != 0:
+            return
+        cfg_val = cfg.get(cfg_key)
+        if head_on or bool(cfg_val) or ((raw_ckpt_rf_or & b) != 0):
+            rule_flags_or |= b
+        elif default_on and cfg_val is False and (caller_rf_or & b) == 0:
+            rule_flags_clear |= b
+
+    _resolve_tristate_flag(live_swept_nav, RULE_LIVE_SWEPT_NAV, "live_swept_nav")
+    _resolve_tristate_flag(smooth_nav, RULE_SMOOTH_NAV, "smooth_nav")
+    _resolve_tristate_flag(
+        fine_aim,
+        RULE_FINE_AIM,
+        "fine_aim",
+        head_on=int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS,
+    )
+    _resolve_tristate_flag(smoke_cqb_los, RULE_SMOKE_CQB_LOS, "smoke_cqb_los")
+    _resolve_tristate_flag(
+        ammo_cqb,
+        RULE_AMMO_CQB,
+        "ammo_cqb",
+        head_on=int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) > NUM_STANCE_ACTS,
+    )
+    # RFC #188: TS_RULE_DYNAMIC_MOVEMENT (bit 24) is decoupled from AMMO_CQB; auto-enable it only when the
+    # checkpoint trained with it (train_config or resolved rule flags), unless a caller opts into matching
+    # agent_env_rule_flags() via infer_dynamic_movement_from_head=True (e.g. nav_drill_bc).
+    env_dyn = getattr(agent, "env_dynamic_movement", None)
+    dyn_head_on = bool(
+        infer_dynamic_movement_from_head
+        and (
+            (int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) == NUM_STANCE_ACTS_DYN)
+            if env_dyn is None
+            else bool(env_dyn)
+        )
+    )
+    _resolve_tristate_flag(
+        dynamic_movement,
+        RULE_DYNAMIC_MOVEMENT,
+        "dynamic_movement",
+        head_on=dyn_head_on,
+        default_on=False,
+    )
+    # Team Communication RFC v7 §6.9 / Slice 8b: bit 26 is default-ON in DEFAULT_RULE_FLAGS,
+    # so auto-mode clears it for legacy checkpoints lacking comms_trained or saved bit 26
+    # (unless the caller explicitly forced RULE_TEAM_COMMS via rule_flags_or).
+    _resolve_tristate_flag(team_comms, RULE_TEAM_COMMS, "comms_trained", default_on=False)
+    if (
+        team_comms is None
+        and (rule_flags_or & int(RULE_TEAM_COMMS)) == 0
+        and (caller_rf_or & int(RULE_TEAM_COMMS)) == 0
+    ):
+        rule_flags_clear |= int(RULE_TEAM_COMMS)
+
+    # Propagate explicit literal False for default-ON flags without a tri-state kwarg on
+    # evaluate_checkpoint; unlike viewer/server.py (which also clears omitted keys), omitted keys
+    # stay at DEFAULT_RULE_FLAGS for legacy checkpoints.
+    raw_ckpt_realism = cfg.get("realism_rules_resolved")
+    if raw_ckpt_realism is None:
+        raw_ckpt_realism = cfg.get("realism_rules")
+    if (
+        raw_ckpt_realism is False
+        and (raw_ckpt_rf_or & int(RULE_TACTICAL_REALISM)) == 0
+        and (caller_rf_or & int(RULE_TACTICAL_REALISM)) == 0
+    ):
+        rule_flags_clear |= int(RULE_TACTICAL_REALISM)
+    if (
+        cfg.get("balanced_spawns") is False
+        and (raw_ckpt_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
+        and (caller_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
+    ):
+        rule_flags_clear |= int(RULE_BALANCED_SPAWNS)
+    if legacy_defuse:
+        rule_flags_or |= int(RULE_LEGACY_DEFUSE)
+    if legacy_acoustics:
+        rule_flags_or |= int(RULE_LEGACY_ACOUSTICS)
+    if legacy_flash:
+        rule_flags_or |= int(RULE_LEGACY_FLASH)
+    if he_grenades is False:
+        rule_flags_clear |= int(RULE_HE_GRENADES)
+        explicit_rf_clear |= int(RULE_HE_GRENADES)
+    elif he_grenades is True:
+        rule_flags_clear &= ~int(RULE_HE_GRENADES)
+        explicit_rf_clear &= ~int(RULE_HE_GRENADES)
+    elif (
+        cfg.get("he_grenades") is False
+        and (caller_rf_or & int(RULE_HE_GRENADES)) == 0
+    ):
+        rule_flags_clear |= int(RULE_HE_GRENADES)
+    if rule_flags_clear:
+        rule_flags_or &= ~int(rule_flags_clear)
+    resolved_rule_flags = (int(base_rule_flags) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    return ResolvedRuleFlags(
+        resolved=int(resolved_rule_flags),
+        rule_flags_or=int(rule_flags_or),
+        rule_flags_clear=int(rule_flags_clear),
+        explicit_rule_flags_clear=int(explicit_rf_clear),
+    )
 
 
 def eval_physics_era(resolved_rule_flags: int) -> int:
@@ -15390,118 +15640,27 @@ def evaluate_checkpoint(
     ckpt_loaded = load_checkpoint(ckpt, device=dev, load_critic=("critic" in sections))
     agent: TactiSwarmAgent = ckpt_loaded["agent"]
     ckpt_train_cfg = ckpt_loaded.get("train_config") if isinstance(ckpt_loaded.get("train_config"), dict) else {}
-    raw_rf_val = ckpt_train_cfg.get("rule_flags_or_resolved")
-    if raw_rf_val is None:
-        raw_rf_val = ckpt_train_cfg.get("rule_flags_or", 0)
-    raw_ckpt_rf_or = int(raw_rf_val or 0) & ~int(RULE_HUMAN_CONT_AIM)
-    raw_ckpt_rf_clear = int(ckpt_train_cfg.get("rule_flags_clear_resolved") or 0)
-    caller_rf_or = int(rule_flags_or)
-    caller_rf_clear = int(rule_flags_clear)
-    # Honor checkpoint-resolved clears except on bits explicitly forced ON by caller rule_flags_or;
-    # explicit_rf_clear tracks caller-supplied clears (and explicit False kwargs) separately so
-    # section-forced rules (aim_dual, cqb_dual, hard_cqb, strategy) are never disabled by
-    # checkpoint-derived clears while explicit caller clears still win.
-    rule_flags_or = caller_rf_or
-    explicit_rf_clear = caller_rf_clear
-    rule_flags_clear = caller_rf_clear | (raw_ckpt_rf_clear & ~caller_rf_or)
-
-    def _resolve_tristate_flag(
-        override: bool | None,
-        bit: int,
-        cfg_key: str,
-        *,
-        head_on: bool = False,
-        default_on: bool = True,
-    ) -> None:
-        nonlocal rule_flags_or, rule_flags_clear, explicit_rf_clear
-        b = int(bit)
-        if override is True:
-            rule_flags_or |= b
-            rule_flags_clear &= ~b
-            explicit_rf_clear &= ~b
-            return
-        if override is False:
-            rule_flags_or &= ~b
-            rule_flags_clear |= b
-            explicit_rf_clear |= b
-            return
-        if (rule_flags_clear & b) != 0:
-            return
-        cfg_val = ckpt_train_cfg.get(cfg_key)
-        if head_on or bool(cfg_val) or ((raw_ckpt_rf_or & b) != 0):
-            rule_flags_or |= b
-        elif default_on and cfg_val is False and (caller_rf_or & b) == 0:
-            rule_flags_clear |= b
-
-    _resolve_tristate_flag(live_swept_nav, RULE_LIVE_SWEPT_NAV, "live_swept_nav")
-    _resolve_tristate_flag(smooth_nav, RULE_SMOOTH_NAV, "smooth_nav")
-    _resolve_tristate_flag(
-        fine_aim,
-        RULE_FINE_AIM,
-        "fine_aim",
-        head_on=int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS,
+    rf_res = resolve_checkpoint_rule_flags(
+        agent,
+        ckpt_train_cfg,
+        caller_rule_flags_or=rule_flags_or,
+        caller_rule_flags_clear=rule_flags_clear,
+        live_swept_nav=live_swept_nav,
+        smooth_nav=smooth_nav,
+        fine_aim=fine_aim,
+        smoke_cqb_los=smoke_cqb_los,
+        ammo_cqb=ammo_cqb,
+        dynamic_movement=dynamic_movement,
+        team_comms=team_comms,
+        he_grenades=he_grenades,
+        legacy_defuse=legacy_defuse,
+        legacy_acoustics=legacy_acoustics,
+        legacy_flash=legacy_flash,
     )
-    _resolve_tristate_flag(smoke_cqb_los, RULE_SMOKE_CQB_LOS, "smoke_cqb_los")
-    _resolve_tristate_flag(
-        ammo_cqb,
-        RULE_AMMO_CQB,
-        "ammo_cqb",
-        head_on=int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) > NUM_STANCE_ACTS,
-    )
-    # RFC #188: TS_RULE_DYNAMIC_MOVEMENT (bit 24) is decoupled from AMMO_CQB; auto-enable it only when the
-    # checkpoint trained with it (train_config or resolved rule flags).
-    _resolve_tristate_flag(
-        dynamic_movement, RULE_DYNAMIC_MOVEMENT, "dynamic_movement", default_on=False
-    )
-    # Team Communication RFC v7 §6.9 / Slice 8b: bit 26 is default-ON in DEFAULT_RULE_FLAGS,
-    # so auto-mode clears it for legacy checkpoints lacking comms_trained or saved bit 26
-    # (unless the caller explicitly forced RULE_TEAM_COMMS via rule_flags_or).
-    _resolve_tristate_flag(team_comms, RULE_TEAM_COMMS, "comms_trained", default_on=False)
-    if (
-        team_comms is None
-        and (rule_flags_or & int(RULE_TEAM_COMMS)) == 0
-        and (caller_rf_or & int(RULE_TEAM_COMMS)) == 0
-    ):
-        rule_flags_clear |= int(RULE_TEAM_COMMS)
-
-    # Propagate explicit literal False for default-ON flags without a tri-state kwarg on
-    # evaluate_checkpoint; unlike viewer/server.py (which also clears omitted keys), omitted keys
-    # stay at DEFAULT_RULE_FLAGS for legacy checkpoints.
-    raw_ckpt_realism = ckpt_train_cfg.get("realism_rules_resolved")
-    if raw_ckpt_realism is None:
-        raw_ckpt_realism = ckpt_train_cfg.get("realism_rules")
-    if (
-        raw_ckpt_realism is False
-        and (raw_ckpt_rf_or & int(RULE_TACTICAL_REALISM)) == 0
-        and (caller_rf_or & int(RULE_TACTICAL_REALISM)) == 0
-    ):
-        rule_flags_clear |= int(RULE_TACTICAL_REALISM)
-    if (
-        ckpt_train_cfg.get("balanced_spawns") is False
-        and (raw_ckpt_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
-        and (caller_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
-    ):
-        rule_flags_clear |= int(RULE_BALANCED_SPAWNS)
-    if legacy_defuse:
-        rule_flags_or |= int(RULE_LEGACY_DEFUSE)
-    if legacy_acoustics:
-        rule_flags_or |= int(RULE_LEGACY_ACOUSTICS)
-    if legacy_flash:
-        rule_flags_or |= int(RULE_LEGACY_FLASH)
-    if he_grenades is False:
-        rule_flags_clear |= int(RULE_HE_GRENADES)
-        explicit_rf_clear |= int(RULE_HE_GRENADES)
-    elif he_grenades is True:
-        rule_flags_clear &= ~int(RULE_HE_GRENADES)
-        explicit_rf_clear &= ~int(RULE_HE_GRENADES)
-    elif (
-        ckpt_train_cfg.get("he_grenades") is False
-        and (caller_rf_or & int(RULE_HE_GRENADES)) == 0
-    ):
-        rule_flags_clear |= int(RULE_HE_GRENADES)
-    if rule_flags_clear:
-        rule_flags_or &= ~int(rule_flags_clear)
-    resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    resolved_rule_flags = rf_res.resolved
+    rule_flags_or = rf_res.rule_flags_or
+    rule_flags_clear = rf_res.rule_flags_clear
+    explicit_rf_clear = rf_res.explicit_rule_flags_clear
     _assert_no_km2_voice_only(agent, resolved_rule_flags, context="evaluate_checkpoint")
     he_grenades_active = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
     # No observation carries bit 24: tell the agent, so its stance masks drop EVADE when the rule is off.
@@ -15624,6 +15783,7 @@ def evaluate_checkpoint(
             precomputed_masked=bots_masked_on,
             map_pool=map_pool,
             map_id=map_id,
+            save_paired_wins=save_paired_wins,
             rule_flags_or=rule_flags_or,
             rule_flags_clear=rule_flags_clear,
             temperature=temperature,
@@ -15641,6 +15801,7 @@ def evaluate_checkpoint(
             precomputed_masked_on=bots_masked_on,
             map_pool=map_pool,
             map_id=map_id,
+            save_paired_wins=save_paired_wins,
             rule_flags_or=rule_flags_or,
             rule_flags_clear=rule_flags_clear,
             temperature=temperature,
@@ -15832,6 +15993,7 @@ def evaluate_checkpoint(
             preset_episodes,
             map_pool=map_pool,
             map_id=map_id,
+            save_paired_wins=save_paired_wins,
             rule_flags_or=rule_flags_or,
             rule_flags_clear=rule_flags_clear,
             temperature=temperature,
@@ -16788,6 +16950,7 @@ def main(*, _enforce_mirror: bool = False) -> None:
                 dev,
                 map_pool=args.map_pool,
                 map_id=args.map_id,
+                save_paired_wins=args.save_paired_wins,
                 rule_flags_or=eval_rule_flags_or,
                 rule_flags_clear=eval_rule_flags_clear,
                 bots=eval_bots,

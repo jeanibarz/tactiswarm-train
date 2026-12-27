@@ -1022,16 +1022,16 @@ def harvest_multigame_replay_bank(
     """Harvest ``num_chunks`` trajectory chunks from a ``MultiGameWorldModel`` on any vectorized env."""
     dev = torch.device(device)
     was_training = model.training
-    model.eval()
-    adapter = model.get_adapter(game_id)
-    out_bank = bank if bank is not None else WorldReplayBank(
-        max_chunks=num_chunks, chunk_len=chunk_len, burn_in=burn_in
-    )
-
-    n_envs = int(env.n_envs)
-    n_rounds = math.ceil(float(num_chunks) / float(n_envs))
-    collected = 0
     try:
+        model.eval()
+        adapter = model.get_adapter(game_id)
+        out_bank = bank if bank is not None else WorldReplayBank(
+            max_chunks=num_chunks, chunk_len=chunk_len, burn_in=burn_in
+        )
+
+        n_envs = int(env.n_envs)
+        n_rounds = math.ceil(float(num_chunks) / float(n_envs))
+        collected = 0
         for r_idx in range(n_rounds):
             obs_np = env.reset(seed=seed + r_idx * 997)
             st = model.init_state(game_id, n_envs, device=dev)

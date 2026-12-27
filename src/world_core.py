@@ -573,6 +573,9 @@ class MaskedCrossAttentionBlock(nn.Module):
             and not torch.compiler.is_compiling()
             and not torch.is_autocast_enabled("cpu")
             and q.device.type == "cpu"
+            and entities.device.type == "cpu"
+            and mask_bool_3d.device.type == "cpu"
+            and mask_f_3d.device.type == "cpu"
             and q.dtype == torch.float32
             and entities.dtype == torch.float32
         ):
@@ -1569,30 +1572,15 @@ class WorldCore(nn.Module):
             if h_macro_init is not None
             else h_seq.new_zeros((h_seq.shape[1], self.macro_dim))
         )
-        if restore_h_macro is None:
-            return self.macro_mingru.unroll(h_seq, done_prev_seq, h_init, clock_ratio=clock_ratio)
-        cell = self.macro_mingru
-        t_len = h_seq.shape[0]
-        in_dtype = h_seq.dtype
-        u_gate_all, cand_all = cell.proj(h_seq).chunk(2, dim=-1)
-        g_all = cell._bounded_gate(u_gate_all, clock_ratio=clock_ratio)
-        u_all = cand_all.float()
-        keep = (~done_prev_seq.bool()).to(torch.float32).unsqueeze(-1)
-
-        a = (1.0 - g_all) * keep
-        b = g_all * u_all + (1.0 - g_all) * (1.0 - keep) * restore_h_macro.float()
-        b0 = a[0] * h_init.float() + b[0]
-        if t_len == 1:
-            return cell.norm(b0.to(in_dtype)).unsqueeze(0), b0
-        b = torch.cat([b0.unsqueeze(0), b[1:]], dim=0)
-
-        step = 1
-        while step < t_len:
-            b = torch.cat([b[:step], a[step:] * b[:-step] + b[step:]], dim=0)
-            if (step << 1) < t_len:
-                a = torch.cat([a[:step], a[step:] * a[:-step]], dim=0)
-            step <<= 1
-        return cell.norm(b.to(in_dtype)), b[-1]
+        # Delegate both restore and non-restore paths to BoundedMacroMinGRUCell.unroll, which
+        # intentionally returns fp32 recurrent state h_macro_last on both paths under AMP.
+        return self.macro_mingru.unroll(
+            h_seq,
+            done_prev_seq,
+            h_init,
+            restore_h_macro=restore_h_macro,
+            clock_ratio=clock_ratio,
+        )
 
     def predict_next(
         self,

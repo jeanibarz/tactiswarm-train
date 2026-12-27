@@ -36,6 +36,7 @@ from sim.contract import (
     EGO_DIR_COS,
     EGO_DIR_SIN,
     OBS_POS_SCALE,
+    POLICY_HZ,
     RULE_COMMS_BLACKOUT,
     RULE_PROXIMITY_RADIO,
     SLAM_CELLS,
@@ -112,7 +113,7 @@ REVISIT_MEM_HALF_LIVES_S: tuple[float, ...] = (4.0, 45.0, 30.0, 30.0, 30.0)
 # Per-tick charge rates (decoupled from retention decay): ch0=0.15, ch1=0.10, ch2..4=0.25*slip_mag.
 REVISIT_MEM_ALPHAS: tuple[float, ...] = (0.15, 0.10, 0.25, 0.25, 0.25)
 REVISIT_MEM_HIDDEN_DIM = 32
-_REVISIT_TICK_HZ = 20.0
+_REVISIT_TICK_HZ = float(POLICY_HZ)
 _REVISIT_V_REF = 2.2  # matches DirectionalMoveHead / proprio_slip floor (crouch/backpedal-safe)
 _REVISIT_WORLD_DX: tuple[float, ...] = (1.0, 0.70710678, 0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678)
 _REVISIT_WORLD_DY: tuple[float, ...] = (0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678, 1.0, 0.70710678)
@@ -2124,7 +2125,6 @@ class MacroVQRadio(nn.Module):
         self,
         z_e: torch.Tensor,
         z_q_hard: torch.Tensor,
-        code_ids: torch.Tensor,
         grounded_targets: torch.Tensor | None = None,
         beta: float = 0.25,
     ) -> torch.Tensor:
@@ -3467,11 +3467,19 @@ def compute_revisit_slip_write(
     if ego_move_frame:
         ca_raw = so[..., 4]
         sa_raw = so[..., 5]
-        hn_raw = torch.hypot(ca_raw, sa_raw)
-        valid_b = valid_b & torch.isfinite(ca_raw) & torch.isfinite(sa_raw) & torch.isfinite(hn_raw)
+        # Guard non-finite heading AND (0, 0) before hypot:
+        # d(hypot(0, 0))/da = 0/0 = NaN even behind clamp_min(1e-6).
+        valid_b = valid_b & torch.isfinite(ca_raw) & torch.isfinite(sa_raw)
+        nz = (ca_raw != 0.0) | (sa_raw != 0.0)
+        ca_s = torch.where(valid_b, ca_raw, zeros)
+        sa_s = torch.where(valid_b, sa_raw, zeros)
+        ca_h = torch.where(valid_b & nz, ca_s, torch.ones_like(ca_s))
+        sa_h = torch.where(valid_b & nz, sa_s, zeros)
+        hn_raw = torch.hypot(ca_h, sa_h)
+        valid_b = valid_b & torch.isfinite(hn_raw)
         hn = torch.where(valid_b, hn_raw, torch.ones_like(hn_raw)).clamp_min(1e-6)
-        ca = torch.where(valid_b, ca_raw, zeros) / hn
-        sa = torch.where(valid_b, sa_raw, zeros) / hn
+        ca = torch.where(valid_b & nz, ca_s, zeros) / hn
+        sa = torch.where(valid_b & nz, sa_s, zeros) / hn
         with torch.autocast(device_type=so.device.type, enabled=False):
             cmd_el = torch.matmul(safe_pa.float(), mat)
         wx_raw = (cmd_el[..., 0] * ca - cmd_el[..., 1] * sa) * was_moving
@@ -5065,14 +5073,19 @@ class GridPropPlanner(nn.Module):
 
         ca_raw = so[:, 4]
         sa_raw = so[:, 5]
+        # Guard non-finite heading AND (0, 0) before hypot:
+        # d(hypot(0, 0))/da = 0/0 = NaN even behind clamp_min(1e-6).
         head_ok = torch.isfinite(ca_raw) & torch.isfinite(sa_raw)
         ca_s = torch.where(head_ok, ca_raw, torch.zeros_like(ca_raw))
         sa_s = torch.where(head_ok, sa_raw, torch.zeros_like(sa_raw))
-        h_raw = torch.hypot(ca_s, sa_s)
+        nz = (ca_s != 0.0) | (sa_s != 0.0)
+        ca_h = torch.where(nz, ca_s, torch.ones_like(ca_s))
+        sa_h = torch.where(nz, sa_s, torch.zeros_like(sa_s))
+        h_raw = torch.hypot(ca_h, sa_h)
         head_ok = head_ok & torch.isfinite(h_raw)
         h_norm = torch.where(head_ok, h_raw, torch.ones_like(h_raw)).clamp_min(1e-6)
-        ca = torch.where(head_ok, ca_s, torch.zeros_like(ca_s)) / h_norm
-        sa = torch.where(head_ok, sa_s, torch.zeros_like(sa_s)) / h_norm
+        ca = torch.where(head_ok & nz, ca_s, torch.zeros_like(ca_s)) / h_norm
+        sa = torch.where(head_ok & nz, sa_s, torch.zeros_like(sa_s)) / h_norm
 
         fwd_u = self.dir_cos.unsqueeze(0)  # (1, 8)
         lat_u = self.dir_sin.unsqueeze(0)
