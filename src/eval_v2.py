@@ -485,6 +485,20 @@ def _assert_no_human_cont_aim(rule_flags_or: int, *, context: str | None = None)
         )
 
 
+def _assert_no_km2_voice_only(
+    agent: Any, resolved_rule_flags: int, *, context: str | None = None
+) -> None:
+    """Reject KM-2 dynamic overlay planner under TS_RULE_COMMS_VOICE_ONLY (bit 28 not in rule_card)."""
+    if bool(getattr(agent, "use_dynamic_map_planner", False)) and (
+        int(resolved_rule_flags) & int(RULE_COMMS_VOICE_ONLY)
+    ):
+        where = f" ({context})" if context else ""
+        raise ValueError(
+            f"use_dynamic_map_planner=True cannot run with TS_RULE_COMMS_VOICE_ONLY{where} "
+            "(bit 28 is not represented in rule_card[0..15])"
+        )
+
+
 def _apply_rule_flags(spec: Any, rule_flags_or: int = 0, rule_flags_clear: int = 0) -> None:
     """Apply additive OR bits and subtractive CLEAR bits onto a TSMutatorSpec."""
     rf = int(spec.rule_flags)
@@ -5356,6 +5370,8 @@ def eval_vs_checkpoints(
 ) -> dict[str, Any]:
     """Batched GPU side-swapped AI-vs-AI head-to-head evaluation against checkpoint(s)."""
     _assert_no_human_cont_aim(rule_flags_or, context="eval_vs_checkpoints")
+    resolved_rf_h2h = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    _assert_no_km2_voice_only(learner, resolved_rf_h2h, context="eval_vs_checkpoints learner")
     if not isinstance(learner, TactiSwarmAgent):
         raise TypeError(f"eval_vs_checkpoints requires TactiSwarmAgent learner, got {type(learner).__name__}")
     opp_paths = [Path(p) for p in opponent_ckpts]
@@ -5377,6 +5393,7 @@ def eval_vs_checkpoints(
         else:
             ckpt_opp = load_checkpoint(opp_path, device=device, load_critic=False)
             opp_agent = ckpt_opp["agent"]
+            _assert_no_km2_voice_only(opp_agent, resolved_rf_h2h, context=f"eval_vs_checkpoints opponent {lbl}")
             opp_agent.env_dynamic_movement = bool(
                 int(rule_flags_or) & int(RULE_DYNAMIC_MOVEMENT) & ~int(rule_flags_clear)
             )
@@ -14586,6 +14603,7 @@ def evaluate_checkpoint(
     if rule_flags_clear:
         rule_flags_or &= ~int(rule_flags_clear)
     resolved_rule_flags = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    _assert_no_km2_voice_only(agent, resolved_rule_flags, context="evaluate_checkpoint")
     he_grenades_active = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
     # No observation carries bit 24: tell the agent, so its stance masks drop EVADE when the rule is off.
     agent.env_dynamic_movement = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))

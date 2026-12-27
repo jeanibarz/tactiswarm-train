@@ -1308,8 +1308,8 @@ class KnownMapBlueprintEncoder(nn.Module):
         offs = torch.tensor([-16.0, -8.0, 0.0, 8.0, 16.0], dtype=torch.float32)
         fwd, lat = torch.meshgrid(offs, offs, indexing="ij")
         self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)
-        self._fwd_flat_np = fwd.reshape(-1).numpy().copy()
-        self._lat_flat_np = lat.reshape(-1).numpy().copy()
+        self.register_buffer("_fwd_o", fwd.reshape(1, 25).contiguous(), persistent=False)
+        self.register_buffer("_lat_o", lat.reshape(1, 25).contiguous(), persistent=False)
 
         # 32x32 -> 16x16 static conv tower (~22.3k params)
         self.conv1 = nn.Conv2d(STATIC_MAP_CHANNELS, 32, kernel_size=3, padding=1, bias=False)
@@ -1368,43 +1368,6 @@ class KnownMapBlueprintEncoder(nn.Module):
         )
         return self.encode_grid(grid)
 
-    def _sample_world_xy_cpu(
-        self,
-        bp_np: np.ndarray,
-        wx_np: np.ndarray,
-        wy_np: np.ndarray,
-        inv_span: np.ndarray,
-    ) -> np.ndarray:
-        """Bilinear align_corners=False sample of ``bp_np (B, C, G, G)`` at ``(wx, wy) (B, K)``."""
-        bsz, ch, g, _ = bp_np.shape
-        gx = wx_np * inv_span[:, None] * np.float32(g) - np.float32(0.5)
-        gy = wy_np * inv_span[:, None] * np.float32(g) - np.float32(0.5)
-        x0 = np.floor(gx).astype(np.int64)
-        y0 = np.floor(gy).astype(np.int64)
-        fx = (gx - x0).astype(np.float32)
-        fy = (gy - y0).astype(np.float32)
-        x1 = x0 + 1
-        y1 = y0 + 1
-        v00 = (x0 >= 0) & (x0 < g) & (y0 >= 0) & (y0 < g)
-        v10 = (x1 >= 0) & (x1 < g) & (y0 >= 0) & (y0 < g)
-        v01 = (x0 >= 0) & (x0 < g) & (y1 >= 0) & (y1 < g)
-        v11 = (x1 >= 0) & (x1 < g) & (y1 >= 0) & (y1 < g)
-        x0c = np.clip(x0, 0, g - 1)
-        x1c = np.clip(x1, 0, g - 1)
-        y0c = np.clip(y0, 0, g - 1)
-        y1c = np.clip(y1, 0, g - 1)
-        bi = np.arange(bsz, dtype=np.int64)[:, None]
-        w00 = ((1.0 - fx) * (1.0 - fy) * v00)[:, None, :]
-        w10 = (fx * (1.0 - fy) * v10)[:, None, :]
-        w01 = ((1.0 - fx) * fy * v01)[:, None, :]
-        w11 = (fx * fy * v11)[:, None, :]
-        p00 = bp_np[bi, :, y0c, x0c].transpose(0, 2, 1)
-        p10 = bp_np[bi, :, y0c, x1c].transpose(0, 2, 1)
-        p01 = bp_np[bi, :, y1c, x0c].transpose(0, 2, 1)
-        p11 = bp_np[bi, :, y1c, x1c].transpose(0, 2, 1)
-        out = p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11
-        return out  # (B, C, K)
-
     def read_actor(
         self,
         blueprint: torch.Tensor,
@@ -1420,57 +1383,14 @@ class KnownMapBlueprintEncoder(nn.Module):
         w = self.read_net[0].weight
         out_dtype = w.dtype if isinstance(w, torch.Tensor) else torch.float32
 
-        if (
-            bp_flat.device.type == "cpu"
-            and so_flat.device.type == "cpu"
-            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-        ):
-            bp_np = bp_flat.detach().numpy() if bp_flat.dtype == torch.float32 else bp_flat.detach().float().numpy()
-            so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
-            ego_x = so_np[:, 0] * np.float32(OBS_POS_SCALE)
-            ego_y = so_np[:, 1] * np.float32(OBS_POS_SCALE)
-            ca = so_np[:, 4]
-            sa = so_np[:, 5]
-            if self.pool_mode == "fixed4m":
-                inv_span = np.full((bsz,), np.float32(1.0 / float(MAP_W)), dtype=np.float32)
-            else:
-                dims_np = _normalize_env_dims_np(env_dims, lead)
-                if dims_np is None:
-                    dims_np = np.full((bsz,), np.float32(OBS_POS_SCALE), dtype=np.float32)
-                inv_span = np.float32(1.0) / np.maximum(dims_np.reshape(bsz), np.float32(1.0))
-            wx_st = ego_x[:, None] + ca[:, None] * self._fwd_flat_np[None, :] - sa[:, None] * self._lat_flat_np[None, :]
-            wy_st = ego_y[:, None] + sa[:, None] * self._fwd_flat_np[None, :] + ca[:, None] * self._lat_flat_np[None, :]
-            if so_np.shape[1] > 21:
-                sax = ego_x + so_np[:, 17] * np.float32(OBS_POS_SCALE)
-                say = ego_y + so_np[:, 18] * np.float32(OBS_POS_SCALE)
-                sbx = ego_x + so_np[:, 20] * np.float32(OBS_POS_SCALE)
-                sby = ego_y + so_np[:, 21] * np.float32(OBS_POS_SCALE)
-            else:
-                sax, say, sbx, sby = ego_x, ego_y, ego_x, ego_y
-            wx_all = np.concatenate([wx_st, sax[:, None], sbx[:, None]], axis=1)
-            wy_all = np.concatenate([wy_st, say[:, None], sby[:, None]], axis=1)
-            samp = self._sample_world_xy_cpu(bp_np, wx_all, wy_all, inv_span).reshape(bsz, 27 * self.bp_channels)
-            gmean = bp_np.mean(axis=(2, 3))
-            feats = torch.from_numpy(np.concatenate([samp, gmean], axis=1))
-            if out_dtype != torch.float32:
-                feats = feats.to(dtype=out_dtype)
-            out = self.read_net(feats)
-            if so_np.shape[1] > 8:
-                alive_np = so_np[:, 8] > np.float32(0.5)
-                if not bool(alive_np.all()):
-                    out = out * torch.from_numpy(alive_np.astype(np.float32)).to(dtype=out.dtype).unsqueeze(-1)
-            return out.reshape(*lead, self.d_model)
-
-        bp_f = bp_flat.float() if bp_flat.dtype != torch.float32 else bp_flat
-        so_f = so_flat.float() if so_flat.dtype != torch.float32 else so_flat
+        bp_f = bp_flat if bp_flat.dtype == torch.float32 else bp_flat.float()
+        so_f = so_flat if so_flat.dtype == torch.float32 else so_flat.float()
         ego_x = so_f[:, 0:1] * float(OBS_POS_SCALE)
         ego_y = so_f[:, 1:2] * float(OBS_POS_SCALE)
         ca = so_f[:, 4:5]
         sa = so_f[:, 5:6]
-        fwd_o = self.stencil_offsets[..., 0].reshape(1, 25).to(device=so_f.device)
-        lat_o = self.stencil_offsets[..., 1].reshape(1, 25).to(device=so_f.device)
+        fwd_o = self._fwd_o if self._fwd_o.device == so_f.device else self._fwd_o.to(device=so_f.device)
+        lat_o = self._lat_o if self._lat_o.device == so_f.device else self._lat_o.to(device=so_f.device)
         wx_st = ego_x + ca * fwd_o - sa * lat_o
         wy_st = ego_y + sa * fwd_o + ca * lat_o
         if so_f.shape[1] > 21:
@@ -1524,42 +1444,6 @@ def team_map_planner_param_count(
     dw2 = bc * 9 + bc * bc + 2 * bc
     read = 28 * bc * 32 + 64 + 32 * dm
     return fuse + dw1 + dw2 + read
-
-
-def _sample_grid_world_xy_cpu(
-    grid_np: np.ndarray,
-    wx_np: np.ndarray,
-    wy_np: np.ndarray,
-    inv_span: np.ndarray,
-) -> np.ndarray:
-    """Bilinear align_corners=False sample of ``grid_np (B, C, G, G)`` at ``(wx, wy) (B, K)``."""
-    bsz, _ch, g, _ = grid_np.shape
-    gx = wx_np * inv_span[:, None] * np.float32(g) - np.float32(0.5)
-    gy = wy_np * inv_span[:, None] * np.float32(g) - np.float32(0.5)
-    x0 = np.floor(gx).astype(np.int64)
-    y0 = np.floor(gy).astype(np.int64)
-    fx = (gx - x0).astype(np.float32)
-    fy = (gy - y0).astype(np.float32)
-    x1 = x0 + 1
-    y1 = y0 + 1
-    v00 = (x0 >= 0) & (x0 < g) & (y0 >= 0) & (y0 < g)
-    v10 = (x1 >= 0) & (x1 < g) & (y0 >= 0) & (y0 < g)
-    v01 = (x0 >= 0) & (x0 < g) & (y1 >= 0) & (y1 < g)
-    v11 = (x1 >= 0) & (x1 < g) & (y1 >= 0) & (y1 < g)
-    x0c = np.clip(x0, 0, g - 1)
-    x1c = np.clip(x1, 0, g - 1)
-    y0c = np.clip(y0, 0, g - 1)
-    y1c = np.clip(y1, 0, g - 1)
-    bi = np.arange(bsz, dtype=np.int64)[:, None]
-    w00 = ((1.0 - fx) * (1.0 - fy) * v00)[:, None, :]
-    w10 = (fx * (1.0 - fy) * v10)[:, None, :]
-    w01 = ((1.0 - fx) * fy * v01)[:, None, :]
-    w11 = (fx * fy * v11)[:, None, :]
-    p00 = grid_np[bi, :, y0c, x0c].transpose(0, 2, 1)
-    p10 = grid_np[bi, :, y0c, x1c].transpose(0, 2, 1)
-    p01 = grid_np[bi, :, y1c, x0c].transpose(0, 2, 1)
-    p11 = grid_np[bi, :, y1c, x1c].transpose(0, 2, 1)
-    return p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11
 
 
 def _compute_in_bounds_grid_mask(
@@ -1641,10 +1525,32 @@ def build_team_dynamic_overlay_grid(
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
     ):
-        so_np = so_in.reshape(flat_n, a_sz, so_d).detach().float().numpy()
-        tk_np = tk_in.reshape(flat_n, a_sz, k_tok, d_tok).detach().float().numpy()
-        tm_np = tm_in.reshape(flat_n, a_sz, k_tok).detach().float().numpy()
         out_np = np.zeros((flat_n, DYNAMIC_MAP_OVERLAY_CHANNELS, g * g), dtype=np.float32)
+        if rule_card is None or rule_card.shape[-1] <= 10:
+            return torch.from_numpy(out_np.reshape(*lead, DYNAMIC_MAP_OVERLAY_CHANNELS, g, g))
+        rc_t0 = rule_card.detach()
+        rc_np = rc_t0.numpy() if rc_t0.dtype == torch.float32 else rc_t0.float().numpy()
+        rc_d = int(rule_card.shape[-1])
+        if rc_np.size == flat_n * a_sz * rc_d:
+            rc_team = rc_np.reshape(flat_n, a_sz, rc_d)[:, 0, :]
+        elif rc_np.size == rc_d:
+            rc_team = np.broadcast_to(rc_np.reshape(1, rc_d), (flat_n, rc_d))
+        else:
+            rc_team = rc_np.reshape(flat_n, rc_d)
+        # Hidden rule card is all zeros (sim/core_obs.inc:8-10); visible cards guarantee speed_mult > 0 (sim/core_reset.inc:8 clamps > 0.05, sim/core_batch_api.inc:855 rejects <= 0.0).
+        card_visible = rc_team[:, 0] > 0.0
+        share_ok = card_visible & (rc_team[:, 9] <= 0.5) & (rc_team[:, 10] <= 0.5)
+        if not bool(share_ok.any()):
+            return torch.from_numpy(out_np.reshape(*lead, DYNAMIC_MAP_OVERLAY_CHANNELS, g, g))
+        so_t0 = so_in.reshape(flat_n, a_sz, so_d).detach()
+        so_np = so_t0.numpy() if so_t0.dtype == torch.float32 else so_t0.float().numpy()
+        alive = so_np[:, :, 8:9] > np.float32(0.5)
+        if not bool(alive.any()):
+            return torch.from_numpy(out_np.reshape(*lead, DYNAMIC_MAP_OVERLAY_CHANNELS, g, g))
+        tk_t0 = tk_in.reshape(flat_n, a_sz, k_tok, d_tok).detach()
+        tm_t0 = tm_in.reshape(flat_n, a_sz, k_tok).detach()
+        tk_np = tk_t0.numpy() if tk_t0.dtype == torch.float32 else tk_t0.float().numpy()
+        tm_np = tm_t0.numpy() if tm_t0.dtype == torch.float32 else tm_t0.float().numpy()
         dims_np = _normalize_env_dims_np(env_dims, lead)
         if dims_np is None:
             dim_m = np.full((flat_n,), np.float32(OBS_POS_SCALE), dtype=np.float32)
@@ -1652,25 +1558,10 @@ def build_team_dynamic_overlay_grid(
             dim_m = np.clip(dims_np.reshape(flat_n), np.float32(1.0), np.float32(MAP_W))
         span = np.full((flat_n,), np.float32(MAP_W), dtype=np.float32) if pool_mode == "fixed4m" else dim_m
         scale = np.float32(g) / span[:, None, None]
-        share_ok = np.zeros((flat_n,), dtype=bool)
-        if rule_card is not None and rule_card.shape[-1] > 10:
-            rc_np = rule_card.detach().float().numpy()
-            rc_d = int(rule_card.shape[-1])
-            if rc_np.size == flat_n * a_sz * rc_d:
-                rc_team = rc_np.reshape(flat_n, a_sz, rc_d)[:, 0, :]
-            elif rc_np.size == rc_d:
-                rc_team = np.broadcast_to(rc_np.reshape(1, rc_d), (flat_n, rc_d))
-            else:
-                rc_team = rc_np.reshape(flat_n, rc_d)
-            card_visible = rc_team[:, 0] > 0.0
-            share_ok = card_visible & (rc_team[:, 9] <= 0.5) & (rc_team[:, 10] <= 0.5)
         ax = so_np[:, :, 0:1] * np.float32(OBS_POS_SCALE)
         ay = so_np[:, :, 1:2] * np.float32(OBS_POS_SCALE)
-        alive = so_np[:, :, 8:9] > np.float32(0.5)
         tx = ax + tk_np[:, :, :, 6] * np.float32(32.0)
         ty = ay + tk_np[:, :, :, 7] * np.float32(32.0)
-        gx = np.floor(tx * scale).astype(np.int64)
-        gy = np.floor(ty * scale).astype(np.int64)
         lim = dim_m[:, None, None]
         valid = (
             (tm_np > np.float32(0.5))
@@ -1680,26 +1571,31 @@ def build_team_dynamic_overlay_grid(
             & (tx < lim)
             & (ty >= np.float32(0.0))
             & (ty < lim)
-            & (gx >= 0)
-            & (gx < g)
-            & (gy >= 0)
-            & (gy < g)
         )
-        if bool(valid.any()):
-            fidx = (gy.clip(0, g - 1) * g + gx.clip(0, g - 1)).reshape(flat_n, a_sz * k_tok)
-            vf = valid.reshape(flat_n, a_sz * k_tok).astype(np.float32)
-            tkf = tk_np.reshape(flat_n, a_sz * k_tok, d_tok)
-            c0 = (tkf[:, :, 0] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 11], 0.0, 1.0) * vf
-            c1 = (tkf[:, :, 1] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 11], 0.0, 1.0) * vf
-            c2 = (tkf[:, :, 2] > 0.5).astype(np.float32) * np.clip(1.0 - tkf[:, :, 15], 0.0, 1.0) * vf
-            c3 = (tkf[:, :, 3] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 14], 0.0, 1.0) * vf
-            c4 = (tkf[:, :, 4] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 15], 0.0, 1.0) * vf
-            bi = np.broadcast_to(np.arange(flat_n, dtype=np.int64)[:, None], fidx.shape)
-            v_flat = valid.reshape(flat_n, a_sz * k_tok)
-            b_sel = bi[v_flat]
-            i_sel = fidx[v_flat]
-            for ch_i, arr in enumerate((c0, c1, c2, c3, c4)):
-                np.maximum.at(out_np[:, ch_i, :], (b_sel, i_sel), arr[v_flat])
+        bi, ai, ki = np.nonzero(valid)
+        if bi.size:
+            sc_sel = scale[bi, 0, 0]
+            gx = np.floor(tx[bi, ai, ki] * sc_sel).astype(np.intp)
+            gy = np.floor(ty[bi, ai, ki] * sc_sel).astype(np.intp)
+            ok = (gx >= 0) & (gx < g) & (gy >= 0) & (gy < g)
+            if not bool(ok.all()):
+                bi = bi[ok]
+                ai = ai[ok]
+                ki = ki[ok]
+                gx = gx[ok]
+                gy = gy[ok]
+            if bi.size:
+                sel = tk_np[bi, ai, ki]
+                idx = gy * g + gx
+                for ch_i, mask, vals in (
+                    (0, sel[:, 0] > 0.5, np.clip(sel[:, 11], 0.0, 1.0)),
+                    (1, sel[:, 1] > 0.5, np.clip(sel[:, 11], 0.0, 1.0)),
+                    (2, sel[:, 2] > 0.5, np.clip(1.0 - sel[:, 15], 0.0, 1.0)),
+                    (3, sel[:, 3] > 0.5, np.clip(sel[:, 14], 0.0, 1.0)),
+                    (4, sel[:, 4] > 0.5, np.clip(sel[:, 15], 0.0, 1.0)),
+                ):
+                    if bool(mask.any()):
+                        np.maximum.at(out_np[:, ch_i, :], (bi[mask], idx[mask]), vals[mask])
         return torch.from_numpy(out_np.reshape(*lead, DYNAMIC_MAP_OVERLAY_CHANNELS, g, g))
 
     dev = tokens.device
@@ -1722,6 +1618,7 @@ def build_team_dynamic_overlay_grid(
             rc_team = rc_f.reshape(1, rc_d).expand(flat_n, rc_d)
         else:
             rc_team = rc_f.reshape(flat_n, rc_d)
+        # Hidden rule card is all zeros (sim/core_obs.inc:8-10); visible cards guarantee speed_mult > 0 (sim/core_reset.inc:8 clamps > 0.05, sim/core_batch_api.inc:855 rejects <= 0.0).
         card_visible = rc_team[:, 0] > 0.0
         share_ok = (card_visible & (rc_team[:, 9] <= 0.5) & (rc_team[:, 10] <= 0.5)).view(flat_n, 1, 1)
     else:
@@ -1800,8 +1697,8 @@ class TeamMapPlanner(nn.Module):
         offs = torch.tensor([-16.0, -8.0, 0.0, 8.0, 16.0], dtype=torch.float32)
         fwd, lat = torch.meshgrid(offs, offs, indexing="ij")
         self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)
-        self._fwd_flat_np = fwd.reshape(-1).numpy().copy()
-        self._lat_flat_np = lat.reshape(-1).numpy().copy()
+        self.register_buffer("_fwd_o", fwd.reshape(1, 25).contiguous(), persistent=False)
+        self.register_buffer("_lat_o", lat.reshape(1, 25).contiguous(), persistent=False)
 
         self.fuse = nn.Conv2d(self.bp_channels + self.dyn_channels, self.bp_channels, kernel_size=1, bias=False)
         self.gn_fuse = nn.GroupNorm(4, self.bp_channels)
@@ -1838,13 +1735,65 @@ class TeamMapPlanner(nn.Module):
             bp = bp.to(dtype=w.dtype)
         if dyn.dtype != w.dtype:
             dyn = dyn.to(dtype=w.dtype)
-        ib = _compute_in_bounds_grid_mask(
-            lead, self.bp_grid, env_dims=env_dims, pool_mode=self.pool_mode, device=bp.device
-        ).to(dtype=w.dtype)
-        x = torch.cat([bp * ib, dyn * ib], dim=1)
-        h = F.silu(self.gn_fuse(self.fuse(x))) * ib
-        h = (h + F.silu(self.gn1(self.pw1(self.dw1(h))))) * ib
-        h = (h + F.silu(self.gn2(self.pw2(self.dw2(h))))) * ib
+        nn_mod = torch.nn.modules.module
+        use_direct = (
+            not nn_mod._global_forward_hooks
+            and not nn_mod._global_forward_pre_hooks
+            and not nn_mod._global_backward_hooks
+            and not nn_mod._global_backward_pre_hooks
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and not self._backward_hooks
+            and not self._backward_pre_hooks
+            and not any(
+                m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+                for m in (
+                    self.fuse,
+                    self.gn_fuse,
+                    self.dw1,
+                    self.pw1,
+                    self.gn1,
+                    self.dw2,
+                    self.pw2,
+                    self.gn2,
+                )
+            )
+        )
+        is_fixed4m = self.pool_mode == "fixed4m"
+        ib = (
+            _compute_in_bounds_grid_mask(
+                lead, self.bp_grid, env_dims=env_dims, pool_mode=self.pool_mode, device=bp.device
+            ).to(dtype=w.dtype)
+            if is_fixed4m
+            else None
+        )
+        x = torch.cat([bp * ib, dyn * ib], dim=1) if ib is not None else torch.cat([bp, dyn], dim=1)
+        if use_direct:
+            h = F.silu(
+                F.group_norm(F.conv2d(x, self.fuse.weight), 4, self.gn_fuse.weight, self.gn_fuse.bias, self.gn_fuse.eps)
+            )
+            if ib is not None:
+                h = h * ib
+            h1 = F.conv2d(h, self.dw1.weight, padding=1, groups=self.bp_channels)
+            h1 = F.conv2d(h1, self.pw1.weight)
+            h = h + F.silu(F.group_norm(h1, 4, self.gn1.weight, self.gn1.bias, self.gn1.eps))
+            if ib is not None:
+                h = h * ib
+            h2 = F.conv2d(h, self.dw2.weight, padding=1, groups=self.bp_channels)
+            h2 = F.conv2d(h2, self.pw2.weight)
+            h = h + F.silu(F.group_norm(h2, 4, self.gn2.weight, self.gn2.bias, self.gn2.eps))
+            if ib is not None:
+                h = h * ib
+        else:
+            h = F.silu(self.gn_fuse(self.fuse(x)))
+            if ib is not None:
+                h = h * ib
+            h = h + F.silu(self.gn1(self.pw1(self.dw1(h))))
+            if ib is not None:
+                h = h * ib
+            h = h + F.silu(self.gn2(self.pw2(self.dw2(h))))
+            if ib is not None:
+                h = h * ib
         return h.reshape(*lead, self.bp_channels, self.bp_grid, self.bp_grid)
 
     def read_actor(
@@ -1862,59 +1811,14 @@ class TeamMapPlanner(nn.Module):
         w = self.read_net[0].weight
         out_dtype = w.dtype if isinstance(w, torch.Tensor) else torch.float32
 
-        if (
-            pg_flat.device.type == "cpu"
-            and so_flat.device.type == "cpu"
-            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-        ):
-            pg_np = pg_flat.detach().numpy() if pg_flat.dtype == torch.float32 else pg_flat.detach().float().numpy()
-            so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
-            ego_x = so_np[:, 0] * np.float32(OBS_POS_SCALE)
-            ego_y = so_np[:, 1] * np.float32(OBS_POS_SCALE)
-            ca = so_np[:, 4]
-            sa = so_np[:, 5]
-            if self.pool_mode == "fixed4m":
-                inv_span = np.full((bsz,), np.float32(1.0 / float(MAP_W)), dtype=np.float32)
-            else:
-                dims_np = _normalize_env_dims_np(env_dims, lead)
-                if dims_np is None:
-                    dims_np = np.full((bsz,), np.float32(OBS_POS_SCALE), dtype=np.float32)
-                inv_span = np.float32(1.0) / np.maximum(dims_np.reshape(bsz), np.float32(1.0))
-            wx_st = ego_x[:, None] + ca[:, None] * self._fwd_flat_np[None, :] - sa[:, None] * self._lat_flat_np[None, :]
-            wy_st = ego_y[:, None] + sa[:, None] * self._fwd_flat_np[None, :] + ca[:, None] * self._lat_flat_np[None, :]
-            if so_np.shape[1] > 21:
-                sax = ego_x + so_np[:, 17] * np.float32(OBS_POS_SCALE)
-                say = ego_y + so_np[:, 18] * np.float32(OBS_POS_SCALE)
-                sbx = ego_x + so_np[:, 20] * np.float32(OBS_POS_SCALE)
-                sby = ego_y + so_np[:, 21] * np.float32(OBS_POS_SCALE)
-            else:
-                sax, say, sbx, sby = ego_x, ego_y, ego_x, ego_y
-            wx_all = np.concatenate([wx_st, sax[:, None], sbx[:, None]], axis=1)
-            wy_all = np.concatenate([wy_st, say[:, None], sby[:, None]], axis=1)
-            samp = _sample_grid_world_xy_cpu(pg_np, wx_all, wy_all, inv_span).reshape(
-                bsz, 27 * self.bp_channels
-            )
-            gmean = pg_np.mean(axis=(2, 3))
-            feats = torch.from_numpy(np.concatenate([samp, gmean], axis=1))
-            if out_dtype != torch.float32:
-                feats = feats.to(dtype=out_dtype)
-            out = self.read_net(feats)
-            if so_np.shape[1] > 8:
-                alive_np = so_np[:, 8] > np.float32(0.5)
-                if not bool(alive_np.all()):
-                    out = out * torch.from_numpy(alive_np.astype(np.float32)).to(dtype=out.dtype).unsqueeze(-1)
-            return out.reshape(*lead, self.d_model)
-
-        pg_f = pg_flat.float() if pg_flat.dtype != torch.float32 else pg_flat
-        so_f = so_flat.float() if so_flat.dtype != torch.float32 else so_flat
+        pg_f = pg_flat if pg_flat.dtype == torch.float32 else pg_flat.float()
+        so_f = so_flat if so_flat.dtype == torch.float32 else so_flat.float()
         ego_x = so_f[:, 0:1] * float(OBS_POS_SCALE)
         ego_y = so_f[:, 1:2] * float(OBS_POS_SCALE)
         ca = so_f[:, 4:5]
         sa = so_f[:, 5:6]
-        fwd_o = self.stencil_offsets[..., 0].reshape(1, 25).to(device=so_f.device)
-        lat_o = self.stencil_offsets[..., 1].reshape(1, 25).to(device=so_f.device)
+        fwd_o = self._fwd_o if self._fwd_o.device == so_f.device else self._fwd_o.to(device=so_f.device)
+        lat_o = self._lat_o if self._lat_o.device == so_f.device else self._lat_o.to(device=so_f.device)
         wx_st = ego_x + ca * fwd_o - sa * lat_o
         wy_st = ego_y + sa * fwd_o + ca * lat_o
         if so_f.shape[1] > 21:
@@ -2036,7 +1940,33 @@ class MatchBriefMLP(nn.Module):
             x = project_match_brief_ego_torch(x, self_obs)
         if x.dtype != out_dtype:
             x = x.to(dtype=out_dtype)
-        out = self.net(x)
+        nn_mod = torch.nn.modules.module
+        net = self.net
+        if (
+            not nn_mod._global_forward_hooks
+            and not nn_mod._global_forward_pre_hooks
+            and not nn_mod._global_backward_hooks
+            and not nn_mod._global_backward_pre_hooks
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and not self._backward_hooks
+            and not self._backward_pre_hooks
+            and not net._forward_hooks
+            and not net._forward_pre_hooks
+            and not net._backward_hooks
+            and not net._backward_pre_hooks
+            and not any(
+                m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+                for m in net
+            )
+        ):
+            l0, ln, _act, l3 = net[0], net[1], net[2], net[3]
+            h = F.linear(x, l0.weight, l0.bias)
+            h = F.layer_norm(h, ln.normalized_shape, ln.weight, ln.bias, ln.eps)
+            h = F.silu(h)
+            out = F.linear(h, l3.weight, l3.bias)
+        else:
+            out = net(x)
         if self_obs is not None and self_obs.shape[-1] > 8:
             alive = (self_obs[..., 8] > 0.5).to(dtype=out.dtype).unsqueeze(-1)
             out = out * alive
