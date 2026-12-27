@@ -3381,7 +3381,7 @@ def _broadcast_env_param(val: np.ndarray | float | bool, lead: tuple[int, ...], 
         return arr
     if arr.ndim == 1 and len(lead) >= 1 and arr.shape[0] == lead[0]:
         return np.broadcast_to(arr.reshape((lead[0],) + (1,) * (len(lead) - 1)), lead)
-    return np.broadcast_to(arr, lead)
+    raise ValueError(f"cannot broadcast env param shape {arr.shape} to lead {lead}")
 
 
 def ablate_unknown_map_obs(
@@ -3403,7 +3403,8 @@ def ablate_unknown_map_obs(
       ``live_swept_nav`` is False, all 8 rays are masked because C99 casts them on ``static_tiles``;
     - zeros radius-derived in-site flag ``self_obs[..., SO_IN_SITE]`` (``so[30]``).
 
-    Retains CS2 bomb-site beacon vectors and plant progress ``self_obs[..., 17:23]``; callers must
+    Retains CS2 bomb-site beacon vectors and plant progress ``self_obs[..., 17:23]`` (progress at
+    ``19``/``22``), armed-site flags ``23:25``, and defuse progress ``25``; callers must
     also pass ``known_map=False`` to :func:`_km_call_kwargs` so ``static_blueprint`` and
     spawn/site-radius ``match_brief`` slots are zeroed.
     """
@@ -3427,7 +3428,11 @@ def ablate_unknown_map_obs(
         if n_rays > 0:
             fov_b = _broadcast_env_param(fov_deg, lead, np.float32)
             live_b = _broadcast_env_param(live_swept_nav, lead, bool)
-            if so is not None and so.shape[:-1] == lead:
+            if so is not None:
+                if so.shape[:-1] != lead:
+                    raise ValueError(
+                        f"ablate_unknown_map_obs self_obs lead shape {so.shape[:-1]} != nav_obs lead shape {lead}"
+                    )
                 is_scout = (so[..., SO_ROLE_SCOUT] > 0.5) if so.shape[-1] > SO_ROLE_SCOUT else False
                 blind = (so[..., SO_BLIND] > 0.0) if so.shape[-1] > SO_BLIND else False
                 alive = (so[..., SO_ALIVE] > 0.5) if so.shape[-1] > SO_ALIVE else True
@@ -3447,7 +3452,11 @@ def ablate_unknown_map_obs(
             ego_cos = np.asarray(EGO_DIR_COS[:n_rays], dtype=np.float32)
             in_fov = (~np.asarray(blind, dtype=bool)[..., None]) & live_b[..., None] & (ego_cos >= eff_fov_cos[..., None])
             alive_arr = np.asarray(alive, dtype=bool)[..., None]
-            nav_masked[..., :n_rays] = np.where(alive_arr & (~in_fov), np.float32(1.0), nav_masked[..., :n_rays])
+            nav_masked[..., :n_rays] = np.where(
+                alive_arr,
+                np.where(in_fov, nav_masked[..., :n_rays], np.float32(1.0)),
+                np.float32(0.0),
+            )
             if d_nav > 8:
                 f_end = min(16, d_nav)
                 f_cnt = f_end - 8
@@ -10662,12 +10671,14 @@ def _run_spatial_rollout(
         else getattr(learner_or_name, "spatial_wm", None)
     )
     occ_is_only = bool(getattr(occ_head, "occ_only", False))
-    track_occ = bool(
+    occ_eligible = bool(
         spatial_probes
         and (not both_sides)
         and is_neural
         and (occ_head is not None)
     )
+    occ_skipped_unknown_map = bool(occ_eligible and unknown_map)
+    track_occ = bool(occ_eligible and (not unknown_map))
     track_ht_probe = bool(spatial_probes and (not both_sides) and is_neural)
     probe_stride = max(4, 2 * g_stride)
 
@@ -12402,7 +12413,11 @@ def _run_spatial_rollout(
                 "blindside_los_auroc": round(blind_los_auroc, 4) if blind_los_auroc is not None else None,
             }
         else:
-            occupancy_summary = {"enabled": False}
+            occupancy_summary = (
+                {"enabled": False, "skipped_reason": "unknown_map"}
+                if occ_skipped_unknown_map
+                else {"enabled": False}
+            )
 
         # Finalize R2 h_t linear-probe summary (stratified 2-fold episode CV)
         if track_ht_probe and len(ht_probe_h) >= 20:
@@ -15620,6 +15635,8 @@ def format_report(rep: dict[str, Any]) -> str:
                 f"topk_viol={tkv.get('any_violation_rate', 0.0)*100:.1f}% "
                 f"los_auc[all={_f4(ob.get('in_enemy_los_auroc'))} blind={_f4(ob.get('blindside_los_auroc'))}]"
             )
+        elif ob.get("skipped_reason") == "unknown_map":
+            lines.append("    occ: skipped (unknown_map)")
         hp = sp.get("h_t_probe") or {}
         if hp.get("enabled"):
             def _fp(v: Any) -> str:

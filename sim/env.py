@@ -167,7 +167,7 @@ def build_match_brief_base(
             else:
                 r_cx, r_cy = 0.5 * float(mw), 0.5 * float(mh)
         else:
-            ra, rb = 0.0, 0.0
+            ra, rb = np.float32(0.0), np.float32(0.0)
             b_cx, b_cy, r_cx, r_cy = 0.0, 0.0, 0.0, 0.0
         # team 0 = internal blue / Attack (displayed Red-T)
         out[e, 0, 0] = ts_n
@@ -2262,7 +2262,10 @@ class TactiSwarmVecEnv:
         dirty_idx = np.flatnonzero(self._site_radii_dirty != 0)
         if dirty_idx.size > 0:
             for e in dirty_idx:
-                raw = _TSEnvRaw.from_address(self._env_ptr(int(e)).value)
+                addr = self._env_ptr(int(e)).value
+                if not addr:
+                    raise RuntimeError(f"null env pointer for env_idx={int(e)}")
+                raw = _TSEnvRaw.from_address(addr)
                 self._site_radii[int(e), 0] = float(raw.site_a_r)
                 self._site_radii[int(e), 1] = float(raw.site_b_r)
             self._site_radii_dirty[dirty_idx] = 0
