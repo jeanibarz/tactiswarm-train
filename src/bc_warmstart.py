@@ -81,6 +81,9 @@ from sim.contract import (
     RULE_TACTICAL_REALISM,
     RULE_TEAM_COMMS,
     SELF_OBS_DIM,
+    SO_EVADE_KIND,
+    SO_EVADE_TICKS,
+    SO_POSTURE,
     TOKEN_DIM,
     BatchObs,
     encode_sim_move_dir,
@@ -824,6 +827,20 @@ def load_bc_cache(
     return out_summary
 
 
+BC_UNSUPPORTED_AGENT_FLAGS: tuple[str, ...] = (
+    "use_slam_obs",
+    "use_spatial_mem",
+    "use_revisit_mem",
+    "use_grid_prop",
+    "use_proprio_slip",
+    "use_audio_stem",
+    "use_pixel_stem",
+    "use_macro_manager",
+    "use_macro_radio",
+    "use_vq_radio",
+)
+
+
 def run_bc_warmstart(
     agent: TactiSwarmAgent,
     *,
@@ -871,6 +888,14 @@ def run_bc_warmstart(
     teacher_ammo_cqb: bool = False,
 ) -> dict[str, Any]:
     """Run BC + online shadow-step DAgger warm-start directly on ``agent`` in-place."""
+    active_unsupported = [
+        flag for flag in BC_UNSUPPORTED_AGENT_FLAGS if bool(getattr(agent, flag, False))
+    ]
+    if active_unsupported:
+        raise ValueError(
+            "run_bc_warmstart does not yet wire rollout/Phase-B support for agent flags: "
+            + ", ".join(active_unsupported)
+        )
     # Lazy import from src.train avoids any circular import when src.train imports this module.
     from src.train import (
         clip_disjoint_grad_norms_,
@@ -1239,6 +1264,10 @@ def run_bc_warmstart(
             [(int(s.rule_flags) & int(RULE_TACTICAL_REALISM)) != 0 for s in specs],
             dtype=bool,
         )
+        env_dyn = np.array(
+            [(int(s.rule_flags) & int(RULE_DYNAMIC_MOVEMENT)) != 0 for s in specs],
+            dtype=bool,
+        )
 
         # Optimizer & disjoint gradient clipping groups.
         use_fused = (dev.type == "cuda") and ("fused" in inspect.signature(torch.optim.Adam).parameters)
@@ -1365,6 +1394,9 @@ def run_bc_warmstart(
         env_realism[:] = [
             (int(s.rule_flags) & int(RULE_TACTICAL_REALISM)) != 0 for s in init_round_specs
         ]
+        env_dyn[:] = [
+            (int(s.rule_flags) & int(RULE_DYNAMIC_MOVEMENT)) != 0 for s in init_round_specs
+        ]
         for bot, sl in all_bot_slices:
             bot.reset(n_envs=sl.stop - sl.start, team_size=team_size)
         cur_done_prev = np.ones((n_streams,), dtype=bool)
@@ -1400,6 +1432,10 @@ def run_bc_warmstart(
                             stamina=sub_so[..., 7],
                             suppression=sub_so[..., 35],
                             realism=env_realism[sl, None],
+                            dynamic_movement=env_dyn[sl, None],
+                            posture=sub_so[..., SO_POSTURE],
+                            evade_ticks=sub_so[..., SO_EVADE_TICKS],
+                            evade_kind=sub_so[..., SO_EVADE_KIND],
                             fine_aim=bool(teacher_fine_aim or getattr(bot, "fine_aim", False)),
                         )
                         stagger_ego_m[sl.start * team_size : sl.stop * team_size] = ego_bm.reshape(-1)
@@ -1421,6 +1457,10 @@ def run_bc_warmstart(
                             stamina=sub_so[..., 7],
                             suppression=sub_so[..., 35],
                             realism=env_realism[sl, None],
+                            dynamic_movement=env_dyn[sl, None],
+                            posture=sub_so[..., SO_POSTURE],
+                            evade_ticks=sub_so[..., SO_EVADE_TICKS],
+                            evade_kind=sub_so[..., SO_EVADE_KIND],
                             fine_aim=bool(teacher_fine_aim or getattr(bot, "fine_aim", False)),
                         )
                         stagger_ego_m[sl.start * team_size : sl.stop * team_size] = ego_bm.reshape(-1)
@@ -1450,6 +1490,7 @@ def run_bc_warmstart(
                         )
                         env._specs[int(idx)] = new_spec
                         env_realism[int(idx)] = (int(new_spec.rule_flags) & int(RULE_TACTICAL_REALISM)) != 0
+                        env_dyn[int(idx)] = (int(new_spec.rule_flags) & int(RULE_DYNAMIC_MOVEMENT)) != 0
                     obs = env.reset(reset_mask=rst_w.astype(np.uint8))
                 if is_last_stagger:
                     done_st_w = np.repeat(rst_w, team_size)
@@ -1532,6 +1573,10 @@ def run_bc_warmstart(
                                 stamina=sub_so[..., 7],
                                 suppression=sub_so[..., 35],
                                 realism=env_realism[sl, None],
+                                dynamic_movement=env_dyn[sl, None],
+                                posture=sub_so[..., SO_POSTURE],
+                                evade_ticks=sub_so[..., SO_EVADE_TICKS],
+                                evade_kind=sub_so[..., SO_EVADE_KIND],
                                 fine_aim=bool(teacher_fine_aim or getattr(bot, "fine_aim", False)),
                             )
                             tgt_m_t[s0:s1] = ego_bm.reshape(-1)
@@ -1563,6 +1608,10 @@ def run_bc_warmstart(
                                 stamina=sub_so[..., 7],
                                 suppression=sub_so[..., 35],
                                 realism=env_realism[sl, None],
+                                dynamic_movement=env_dyn[sl, None],
+                                posture=sub_so[..., SO_POSTURE],
+                                evade_ticks=sub_so[..., SO_EVADE_TICKS],
+                                evade_kind=sub_so[..., SO_EVADE_KIND],
                                 fine_aim=bool(teacher_fine_aim or getattr(bot, "fine_aim", False)),
                             )
                             tgt_m_t[s0:s1] = ego_bm.reshape(-1)
@@ -1775,6 +1824,7 @@ def run_bc_warmstart(
                             )
                             env._specs[int(idx)] = new_spec
                             env_realism[int(idx)] = (int(new_spec.rule_flags) & int(RULE_TACTICAL_REALISM)) != 0
+                            env_dyn[int(idx)] = (int(new_spec.rule_flags) & int(RULE_DYNAMIC_MOVEMENT)) != 0
                         next_obs = env.reset(reset_mask=dones_u8)
 
                     obs = next_obs
@@ -2776,9 +2826,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             device=dev,
         )
         if summary is not None:
-            if use_vq_radio_active and radio_anchor_embs is not None:
-                assert agent.vq_radio is not None
-                agent.vq_radio.init_from_anchors(radio_anchor_embs)
+            # load_bc_cache() already restores the trained vq_radio.codebook; do not overwrite it.
             print(
                 f"[BC Cache] HIT {cache_file} "
                 f"(key={cache_key}, load={float(summary.get('bc_wall_sec', 0.0)):.3f}s)",

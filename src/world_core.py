@@ -2487,6 +2487,12 @@ class MultiGameWorldModel(nn.Module):
                 "TactiSwarmAgent(use_aim_comp_move=True) because generic GamePolicyHead "
                 "cannot carry aim_comp_move_proj weights without silent weight drop"
             )
+        if bool(getattr(agent, "use_vq_radio", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_vq_radio=True) because GameState, step(), and "
+                "unroll_sequence() do not wire VQ-radio bus state or radio_vec inputs"
+            )
         # Note: use_pixel_stem is intentionally allowed here so WorldReplayBank can replay
         # pre-encoded latched vis_tokens straight into adapter.stems.visual_cross_attn.
         # macro_cf_planner weights also round-trip without running in generic step/unroll

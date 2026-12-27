@@ -70,8 +70,10 @@ TS_HD static inline void resolve_tile_collision(const uint8_t *tiles, float *px,
  * an actively moving agent (exec_move != 0) and stalls forward progress.
  * Probes laterally in two wall-safe steps (+0.65m for doorframes/corners, +1.05m
  * for 1-tile LOW_COVER pillars) so it never tunnels through thin walls and never
- * jitters along flat walls (>= 3 tiles wide). Always finishes with resolve_tile_collision. */
-TS_HD static void apply_smooth_nav_corner_slide_dim(
+ * jitters along flat walls (>= 3 tiles wide). Always finishes with resolve_tile_collision.
+ * TS_NOINLINE keeps the cold stall-only corner-slide (and its 5 tile-collision probes)
+ * out of step_env; empty on C99 host builds so CPU codegen is unchanged. */
+TS_HD TS_NOINLINE static void apply_smooth_nav_corner_slide_dim(
     const uint8_t *tiles,
     int dim,
     float pre_x, float pre_y,
@@ -91,6 +93,9 @@ TS_HD static void apply_smooth_nav_corner_slide_dim(
     float l1x = cur_x, l1y = cur_y;
     float l2x = cur_x, l2y = cur_y;
     const float lat_steps[2] = { 0.65f, 0.40f }; /* cumulative: 0.65m, 1.05m */
+#ifdef __CUDACC__
+    #pragma unroll 1
+#endif
     for (int p = 0; p < 2; ++p) {
         float step_lat = lat_steps[p];
         float dvx = 0.0f, dvy = 0.0f;
@@ -177,7 +182,8 @@ TS_HD static inline uint8_t ts_sound_priority_tier(uint8_t kind) {
     }
 }
 
-TS_HD static void emit_sound(
+/* TS_NOINLINE keeps the sound-slot scan out of 20+ step_env/combat call sites; empty on C99. */
+TS_HD TS_NOINLINE static void emit_sound(
     TSEnv *env, float x, float y, float radius,
     uint16_t ttl, uint8_t team, uint8_t kind, uint8_t owner
 ) {
@@ -187,6 +193,9 @@ TS_HD static void emit_sound(
         const uint8_t new_tier = ts_sound_priority_tier(kind);
         uint8_t best_tier = 0xFFu;
         uint16_t best_ttl = 0xFFFFu;
+#ifdef __CUDACC__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < TS_MAX_SOUNDS; ++i) {
             if (!env->sounds[i].active) {
                 slot = i;
@@ -206,6 +215,9 @@ TS_HD static void emit_sound(
         if (slot < 0) return;
     } else {
         uint16_t min_ttl = 0xFFFFu;
+#ifdef __CUDACC__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < TS_MAX_SOUNDS; ++i) {
             if (!env->sounds[i].active) {
                 slot = i;
@@ -230,9 +242,13 @@ TS_HD static void emit_sound(
     }
 }
 
-TS_HD static void spawn_smoke(TSEnv *env, float x, float y, float radius, uint16_t ttl, uint8_t team) {
+/* TS_NOINLINE keeps the smoke-slot scan out of step_env; empty on C99. */
+TS_HD TS_NOINLINE static void spawn_smoke(TSEnv *env, float x, float y, float radius, uint16_t ttl, uint8_t team) {
     int slot = -1;
     uint16_t min_ttl = 0xFFFFu;
+#ifdef __CUDACC__
+    #pragma unroll 1
+#endif
     for (int i = 0; i < TS_MAX_SMOKES; ++i) {
         if (!env->smokes[i].active) {
             slot = i;
@@ -254,7 +270,8 @@ TS_HD static void spawn_smoke(TSEnv *env, float x, float y, float radius, uint16
     }
 }
 
-TS_HD static void spawn_ping(TSEnv *env, float x, float y, uint16_t ttl, uint8_t team) {
+/* TS_NOINLINE keeps the ping dedup/slot scan out of step_env; empty on C99. */
+TS_HD TS_NOINLINE static void spawn_ping(TSEnv *env, float x, float y, uint16_t ttl, uint8_t team) {
     int start = 0;
     int end = TS_MAX_PINGS;
     if (env->spec.rule_flags & TS_RULE_TACTICAL_REALISM) {
@@ -263,6 +280,9 @@ TS_HD static void spawn_ping(TSEnv *env, float x, float y, uint16_t ttl, uint8_t
         start = (team == 0u) ? 0 : half;
         end = start + half;
         const float dedup_r2 = TS_PING_DEDUP_RADIUS * TS_PING_DEDUP_RADIUS;
+#ifdef __CUDACC__
+        #pragma unroll 1
+#endif
         for (int i = start; i < end; ++i) {
             TSPing *p = &env->pings[i];
             if (!p->active || p->team != team) continue;
@@ -278,6 +298,9 @@ TS_HD static void spawn_ping(TSEnv *env, float x, float y, uint16_t ttl, uint8_t
     }
     int slot = -1;
     uint16_t min_ttl = 0xFFFFu;
+#ifdef __CUDACC__
+    #pragma unroll 1
+#endif
     for (int i = start; i < end; ++i) {
         if (!env->pings[i].active) {
             slot = i;
@@ -441,8 +464,9 @@ TS_HD static void emit_site_event(TSEnv *env, uint8_t kind, uint8_t site_id, uin
     ev->detail = TS_EVD_NONE;
 }
 
-/* Returns 1 if the doorway shattered on this call (0 if already shattered or still intact). */
-TS_HD static int damage_door_cell(
+/* Returns 1 if the doorway shattered on this call (0 if already shattered or still intact).
+ * TS_NOINLINE keeps the 4-neighbor door sync loops out of step_env/ballistics/HE; empty on C99. */
+TS_HD TS_NOINLINE static int damage_door_cell(
     TSEnv *env, int tx, int ty, uint8_t dmg, uint8_t team, int actor, uint8_t ev_detail
 ) {
     if ((unsigned)tx >= TS_MAP_W || (unsigned)ty >= TS_MAP_H) return 0;

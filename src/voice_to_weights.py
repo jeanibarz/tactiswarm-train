@@ -633,7 +633,8 @@ class OllamaTextEncoder:
 
     By default (when neither ``fallback`` nor ``fallback_encoder`` is passed), falls back
     gracefully to ``OfflineCanonicalEncoder`` if Ollama is unreachable. Passing
-    ``fallback_encoder=None`` disables silent fallback and raises ``RuntimeError`` instead.
+    ``fallback_encoder=None`` or ``fallback=None`` disables silent fallback and raises
+    ``RuntimeError`` instead.
     """
 
     def __init__(
@@ -662,7 +663,7 @@ class OllamaTextEncoder:
         if fallback_encoder is not _UNSET:
             self.fallback: Any = fallback_encoder
         elif fallback is not _UNSET:
-            self.fallback = fallback if fallback is not None else OfflineCanonicalEncoder(dim=dim)
+            self.fallback = fallback
         else:
             self.fallback = OfflineCanonicalEncoder(dim=dim)
         self.fallback_encoder = self.fallback
@@ -1492,6 +1493,8 @@ def train_voice_film_adapter(
         "use_horizon_pyramid",
         "use_proprio_slip",
         "use_aim_comp_move",
+        "use_audio_stem",
+        "use_callout_head",
     )
     active_unsupported = [flag for flag in unsupported_flags if bool(getattr(agent, flag, False))]
     if active_unsupported:
@@ -1520,6 +1523,7 @@ def train_voice_film_adapter(
         apply_stance_mask,
         compute_move_mask,
         compute_stance_mask,
+        gate_vq_radio_by_team_comms,
     )
     from src.vq_radio import RadioChannel
 
@@ -1833,7 +1837,12 @@ def train_voice_film_adapter(
                         else:
                             rc_phys = rc_env
                         radio_mask = RadioChannel.compute_mask(
-                            rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys
+                            rx_xy,
+                            rx_alive,
+                            rx_team,
+                            radio_bus,
+                            rule_card=rc_phys,
+                            radio_range=float(env_spec.radio_range),
                         )
                         radio_prev_emb = radio_bus.prev_emb.clone()
 
@@ -1985,6 +1994,9 @@ def train_voice_film_adapter(
                 rp_c = buf_r_prev[sl][:, env_ids]
                 rm_c = buf_r_mask[sl][:, env_ids]
                 r_seq = agent.vq_radio.receive(h_tma, rp_c, rm_c).reshape(t_len, m_cnt * team_size, -1)
+                r_seq = gate_vq_radio_by_team_comms(
+                    r_seq, so_c.reshape(t_len, m_cnt * team_size, self_obs_dim)
+                )
 
             h_seq = h_tma.reshape(t_len, m_cnt * team_size, d_model)
             pa_seq = buf_prev_act[sl][:, env_ids].reshape(t_len, m_cnt * team_size, ACTION_OH_DIM)

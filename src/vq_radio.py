@@ -1475,12 +1475,16 @@ class SemanticallyAnchoredVQRadio(nn.Module):
             loss_sem = z_e.new_zeros(())
 
         # 3. Marginal codebook utilization entropy regularization (maximize entropy -> minimize max_ent - H)
+        # Compute strictly in fp32 so clamp_min(1e-8) cannot underflow to 0.0 under fp16 autocast (0 * -inf = NaN).
         has_alive = alive_sum > 0.0
-        p_soft = F.softmax(-dists_sq / max(tau_q, 1e-4), dim=-1)
-        p_bar = (p_soft * alive_f.unsqueeze(-1)).sum(dim=0) / denom
-        ent = -(p_bar * p_bar.clamp_min(1e-8).log()).sum()
-        loss_ent_raw = (math.log(self.num_codes) - ent).clamp_min(0.0)
-        loss_ent = torch.where(has_alive, loss_ent_raw, z_e.new_zeros(()))
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            alive_f32 = alive_f.float()
+            denom_f32 = alive_f32.sum().clamp_min(1.0)
+            p_soft = F.softmax(-dists_sq.float() / max(tau_q, 1e-4), dim=-1)
+            p_bar = (p_soft * alive_f32.unsqueeze(-1)).sum(dim=0) / denom_f32
+            ent = -(p_bar * p_bar.clamp_min(1e-8).log()).sum()
+            loss_ent_raw = (math.log(self.num_codes) - ent).clamp_min(0.0)
+            loss_ent = torch.where(has_alive, loss_ent_raw, loss_ent_raw.new_zeros(()))
 
         # 4. Weak grounding cross-entropy on honest tactical states
         if ground_targets is not None:

@@ -171,6 +171,7 @@ from src.horizon_pyramid import (
     slice_horizon_pyramid_targets,
 )
 from src.macro import (
+    DEFAULT_MACRO_RADIO_RANGE,
     EpisodeMacroBuffer,
     GPUEpisodeMacroBuffer,
     MACRO_AUX_HORIZON_TICKS,
@@ -226,6 +227,7 @@ from src.model import (
     upgrade_critic_checkpoint,
 )
 from src.vq_radio import (
+    DEFAULT_RADIO_RANGE,
     VQ_CODE_DIM,
     RadioBusState,
     RadioChannel,
@@ -2527,6 +2529,258 @@ def init_teacher_rollout_state(
     return TeacherRolloutState(agent_state=st, radio_bus=rbus, macro_radio_bus=mbus)
 
 
+_UNSUPPORTED_TEACHER_FLAGS: tuple[str, ...] = (
+    "use_spatial_mem",
+    "use_revisit_mem",
+    "use_grid_prop",
+    "use_proprio_slip",
+    "use_pixel_stem",
+    "use_audio_stem",
+    "use_slam_obs",
+    "use_static_map_obs",
+    "use_match_brief",
+    "use_dynamic_map_planner",
+    "use_callout_head",
+)
+
+
+def _validate_teacher_agent_supported(teacher: TactiSwarmAgent) -> None:
+    """Fail fast if a distillation teacher enables flags not threaded through teacher rollout."""
+    bad = [flag for flag in _UNSUPPORTED_TEACHER_FLAGS if bool(getattr(teacher, flag, False))]
+    if bad:
+        raise ValueError(
+            "Unsupported --teacher-checkpoint feature flag(s) for cross-architecture distillation: "
+            + ", ".join(bad)
+            + ". Teacher distillation only supports base obs, nav_obs, macro_mingru, "
+            "macro_manager, vq_radio, and macro_radio."
+        )
+
+
+def _gather_retake_state_entries_impl(
+    src_state: AgentState,
+    entries: list[tuple[int, str, np.ndarray]],
+    out: dict[int, dict[str, np.ndarray]],
+    *,
+    team_size: int,
+) -> None:
+    """Copy recurrent and memory state slices for eligible retake snapshot envs.
+
+    Visual-latch fields (``latched_vis_tokens``, ``latched_vis_valid``, ``vis_tick``) are
+    intentionally omitted: ``sim/env.py`` resets ``_vis_tick[env_idx] = 0`` in both
+    ``set_env_state`` and ``prepare_retake_state``, and ``compute_causal_vis_latch_plan``
+    resets the latch on every ``done_prev`` during PPO replay.
+    """
+    if not entries:
+        return
+    all_idx = np.concatenate([s for _, _, s in entries], axis=0)
+    idx_t = torch.from_numpy(all_idx).to(device=src_state.h_phys.device, dtype=torch.long)
+    hp_np = src_state.h_phys.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+    hs_np = src_state.h_social.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+    ph_np = src_state.prev_h.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+    pa_np = src_state.prev_act.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+    hprev_np = src_state.has_prev.index_select(0, idx_t).detach().to(torch.bool).cpu().numpy()
+    hm_np = (
+        src_state.h_macro.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+        if src_state.h_macro is not None
+        else None
+    )
+    mopt_np = (
+        src_state.macro_option.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
+        if src_state.macro_option is not None
+        else None
+    )
+    mtmr_np = (
+        src_state.macro_timer.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
+        if src_state.macro_timer is not None
+        else None
+    )
+    marm_np = (
+        src_state.macro_prev_armed.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
+        if src_state.macro_prev_armed is not None
+        else None
+    )
+    malv_np = (
+        src_state.macro_prev_alive.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
+        if src_state.macro_prev_alive is not None
+        else None
+    )
+    hsm_np = (
+        src_state.h_spatial_mem.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+        if src_state.h_spatial_mem is not None
+        else None
+    )
+    hrm_np = (
+        src_state.h_revisit_mem.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+        if src_state.h_revisit_mem is not None
+        else None
+    )
+    hgc_np = (
+        src_state.h_gp_clr.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+        if src_state.h_gp_clr is not None
+        else None
+    )
+    pxy_np = (
+        src_state.prev_xy.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
+        if src_state.prev_xy is not None
+        else None
+    )
+    for k, (e, pfx, _s) in enumerate(entries):
+        lo = k * team_size
+        hi = lo + team_size
+        snap_d = out.setdefault(e, {})
+        snap_d[pfx + "h_phys"] = np.ascontiguousarray(hp_np[lo:hi])
+        snap_d[pfx + "h_social"] = np.ascontiguousarray(hs_np[lo:hi])
+        snap_d[pfx + "prev_h"] = np.ascontiguousarray(ph_np[lo:hi])
+        snap_d[pfx + "prev_act"] = np.ascontiguousarray(pa_np[lo:hi])
+        snap_d[pfx + "has_prev"] = np.ascontiguousarray(hprev_np[lo:hi])
+        if hm_np is not None:
+            snap_d[pfx + "h_macro"] = np.ascontiguousarray(hm_np[lo:hi])
+        if mopt_np is not None:
+            snap_d[pfx + "macro_option"] = np.ascontiguousarray(mopt_np[lo:hi])
+        if mtmr_np is not None:
+            snap_d[pfx + "macro_timer"] = np.ascontiguousarray(mtmr_np[lo:hi])
+        if marm_np is not None:
+            snap_d[pfx + "macro_prev_armed"] = np.ascontiguousarray(marm_np[lo:hi])
+        if malv_np is not None:
+            snap_d[pfx + "macro_prev_alive"] = np.ascontiguousarray(malv_np[lo:hi])
+        if hsm_np is not None:
+            snap_d[pfx + "h_spatial_mem"] = np.ascontiguousarray(hsm_np[lo:hi])
+        if hrm_np is not None:
+            snap_d[pfx + "h_revisit_mem"] = np.ascontiguousarray(hrm_np[lo:hi])
+        if hgc_np is not None:
+            snap_d[pfx + "h_gp_clr"] = np.ascontiguousarray(hgc_np[lo:hi])
+        if pxy_np is not None:
+            snap_d[pfx + "prev_xy"] = np.ascontiguousarray(pxy_np[lo:hi])
+
+
+def _apply_retake_state_restore_impl(
+    dst_state: AgentState,
+    entries: list[tuple[np.ndarray, str, dict[str, np.ndarray]]],
+    *,
+    team_size: int,
+    rst_h_phys: torch.Tensor | None = None,
+    rst_h_social: torch.Tensor | None = None,
+    rst_prev_h: torch.Tensor | None = None,
+    rst_has_prev: torch.Tensor | None = None,
+    rst_h_macro: torch.Tensor | None = None,
+    rst_h_spatial_mem: torch.Tensor | None = None,
+    rst_h_revisit_mem: torch.Tensor | None = None,
+    rst_h_gp_clr: torch.Tensor | None = None,
+) -> bool:
+    """Restore saved recurrent and memory snapshot slices into ``dst_state``.
+
+    Visual-latch fields remain reset (zeroed by ``reset_where(buf_done[t])``) to match
+    ``sim/env.py`` (``_vis_tick = 0`` on retake restore) and ``compute_causal_vis_latch_plan``.
+    """
+    if not entries:
+        return False
+    exp_hp = (team_size, int(dst_state.h_phys.shape[1]))
+    exp_hs = (team_size, int(dst_state.h_social.shape[1]))
+    exp_ph = (team_size, int(dst_state.prev_h.shape[1]))
+    exp_pa = (team_size, int(dst_state.prev_act.shape[1]))
+    exp_hprev = (team_size,)
+    valid_entries: list[tuple[np.ndarray, str, dict[str, np.ndarray]]] = []
+    for streams, pfx, snap_d in entries:
+        hp = snap_d.get(pfx + "h_phys")
+        hs = snap_d.get(pfx + "h_social")
+        ph = snap_d.get(pfx + "prev_h")
+        pa = snap_d.get(pfx + "prev_act")
+        hprev = snap_d.get(pfx + "has_prev")
+        if (
+            hp is None
+            or hs is None
+            or ph is None
+            or pa is None
+            or hprev is None
+            or hp.shape != exp_hp
+            or hs.shape != exp_hs
+            or ph.shape != exp_ph
+            or pa.shape != exp_pa
+            or hprev.shape != exp_hprev
+        ):
+            continue
+        valid_entries.append((streams, pfx, snap_d))
+    if not valid_entries:
+        return False
+    dev = dst_state.h_phys.device
+    all_streams = np.concatenate([s for s, _, _ in valid_entries], axis=0)
+    idx_t = torch.from_numpy(all_streams).to(device=dev, dtype=torch.long)
+    hp_t = torch.from_numpy(
+        np.concatenate([d[p + "h_phys"] for _, p, d in valid_entries], axis=0)
+    ).to(device=dev, dtype=dst_state.h_phys.dtype)
+    hs_t = torch.from_numpy(
+        np.concatenate([d[p + "h_social"] for _, p, d in valid_entries], axis=0)
+    ).to(device=dev, dtype=dst_state.h_social.dtype)
+    ph_t = torch.from_numpy(
+        np.concatenate([d[p + "prev_h"] for _, p, d in valid_entries], axis=0)
+    ).to(device=dev, dtype=dst_state.prev_h.dtype)
+    hprev_t = torch.from_numpy(
+        np.concatenate([d[p + "has_prev"] for _, p, d in valid_entries], axis=0)
+    ).to(device=dev, dtype=torch.bool)
+    pa_t = (
+        torch.from_numpy(
+            np.concatenate([d[p + "prev_act"] for _, p, d in valid_entries], axis=0)
+        ).to(device=dev, dtype=dst_state.prev_act.dtype)
+        * hprev_t.to(dst_state.prev_act.dtype).unsqueeze(-1)
+    )
+    dst_state.h_phys.index_copy_(0, idx_t, hp_t)
+    dst_state.h_social.index_copy_(0, idx_t, hs_t)
+    dst_state.prev_h.index_copy_(0, idx_t, ph_t)
+    dst_state.prev_act.index_copy_(0, idx_t, pa_t)
+    dst_state.has_prev.index_copy_(0, idx_t, hprev_t)
+    if rst_h_phys is not None and rst_h_social is not None and rst_prev_h is not None and rst_has_prev is not None:
+        rst_h_phys.index_copy_(0, idx_t, hp_t.to(torch.float32))
+        rst_h_social.index_copy_(0, idx_t, hs_t.to(torch.float32))
+        rst_prev_h.index_copy_(0, idx_t, ph_t.to(torch.float32))
+        rst_has_prev.index_copy_(0, idx_t, hprev_t)
+    for attr_name, carry_buf in (
+        ("h_macro", rst_h_macro),
+        ("macro_option", None),
+        ("macro_timer", None),
+        ("macro_prev_armed", None),
+        ("macro_prev_alive", None),
+        ("h_spatial_mem", rst_h_spatial_mem),
+        ("h_revisit_mem", rst_h_revisit_mem),
+        ("h_gp_clr", rst_h_gp_clr),
+        ("prev_xy", None),
+    ):
+        dst_f = getattr(dst_state, attr_name, None)
+        if dst_f is None:
+            continue
+        exp_shape = (team_size, *tuple(int(x) for x in dst_f.shape[1:]))
+        sub_streams: list[np.ndarray] = []
+        sub_arrs: list[np.ndarray] = []
+        for streams, pfx, snap_d in valid_entries:
+            arr = snap_d.get(pfx + attr_name)
+            if arr is not None and arr.shape == exp_shape:
+                sub_streams.append(streams)
+                sub_arrs.append(arr)
+        if sub_streams:
+            sub_idx_t = torch.from_numpy(np.concatenate(sub_streams, axis=0)).to(
+                device=dev, dtype=torch.long
+            )
+            sub_val_t = torch.from_numpy(np.concatenate(sub_arrs, axis=0)).to(
+                device=dev, dtype=dst_f.dtype
+            )
+            dst_f.index_copy_(0, sub_idx_t, sub_val_t)
+            if carry_buf is not None:
+                carry_buf.index_copy_(0, sub_idx_t, sub_val_t.to(carry_buf.dtype))
+        if attr_name == "prev_xy":
+            # Defensive guard for external/legacy snapshots taken without prev_xy;
+            # within a --use-proprio-slip run every snapshot written by _gather_retake_state_entries carries it.
+            miss_streams = [
+                streams
+                for streams, pfx, snap_d in valid_entries
+                if snap_d.get(pfx + "prev_xy") is None or snap_d.get(pfx + "prev_xy").shape != exp_shape
+            ]
+            if miss_streams:
+                miss_idx_t = torch.from_numpy(np.concatenate(miss_streams, axis=0)).to(
+                    device=dev, dtype=torch.long
+                )
+                dst_state.prev_act.index_fill_(0, miss_idx_t, 0.0)
+    return True
+
+
 def _slice_teacher_rollout_state(
     state: TeacherRolloutState,
     q_lo: int,
@@ -2548,6 +2802,13 @@ def _slice_teacher_rollout_state(
         macro_timer=st.macro_timer[s_lo:s_hi] if st.macro_timer is not None else None,
         macro_prev_armed=st.macro_prev_armed[s_lo:s_hi] if st.macro_prev_armed is not None else None,
         macro_prev_alive=st.macro_prev_alive[s_lo:s_hi] if st.macro_prev_alive is not None else None,
+        latched_vis_tokens=st.latched_vis_tokens[s_lo:s_hi] if st.latched_vis_tokens is not None else None,
+        latched_vis_valid=st.latched_vis_valid[s_lo:s_hi] if st.latched_vis_valid is not None else None,
+        vis_tick=st.vis_tick[s_lo:s_hi] if st.vis_tick is not None else None,
+        h_spatial_mem=st.h_spatial_mem[s_lo:s_hi] if st.h_spatial_mem is not None else None,
+        h_revisit_mem=st.h_revisit_mem[s_lo:s_hi] if st.h_revisit_mem is not None else None,
+        h_gp_clr=st.h_gp_clr[s_lo:s_hi] if st.h_gp_clr is not None else None,
+        prev_xy=st.prev_xy[s_lo:s_hi] if st.prev_xy is not None else None,
     )
     sub_rbus: RadioBusState | None = None
     if state.radio_bus is not None:
@@ -2602,6 +2863,20 @@ def _write_teacher_rollout_state_(
         d_st.macro_prev_armed[s_lo:s_hi].copy_(s_st.macro_prev_armed)
     if d_st.macro_prev_alive is not None and s_st.macro_prev_alive is not None:
         d_st.macro_prev_alive[s_lo:s_hi].copy_(s_st.macro_prev_alive)
+    if d_st.latched_vis_tokens is not None and s_st.latched_vis_tokens is not None:
+        d_st.latched_vis_tokens[s_lo:s_hi].copy_(s_st.latched_vis_tokens)
+    if d_st.latched_vis_valid is not None and s_st.latched_vis_valid is not None:
+        d_st.latched_vis_valid[s_lo:s_hi].copy_(s_st.latched_vis_valid)
+    if d_st.vis_tick is not None and s_st.vis_tick is not None:
+        d_st.vis_tick[s_lo:s_hi].copy_(s_st.vis_tick)
+    if d_st.h_spatial_mem is not None and s_st.h_spatial_mem is not None:
+        d_st.h_spatial_mem[s_lo:s_hi].copy_(s_st.h_spatial_mem)
+    if d_st.h_revisit_mem is not None and s_st.h_revisit_mem is not None:
+        d_st.h_revisit_mem[s_lo:s_hi].copy_(s_st.h_revisit_mem)
+    if d_st.h_gp_clr is not None and s_st.h_gp_clr is not None:
+        d_st.h_gp_clr[s_lo:s_hi].copy_(s_st.h_gp_clr)
+    if d_st.prev_xy is not None and s_st.prev_xy is not None:
+        d_st.prev_xy[s_lo:s_hi].copy_(s_st.prev_xy)
     if dst.radio_bus is not None and src.radio_bus is not None:
         d_rb = dst.radio_bus
         s_rb = src.radio_bus
@@ -2743,6 +3018,7 @@ def precompute_teacher_chunk(
     Returns:
         ``(t_move_logits, t_aim_logits, t_stance_raw_logits, t_h_seq, next_state)`` in fp32.
     """
+    _validate_teacher_agent_supported(teacher)
     if stages is None:
         stages = build_teacher_chunk_stages(teacher)
     t_len, c_b, stu_so_dim = c_self.shape
@@ -4318,6 +4594,16 @@ def _env_vision_range(env: Any, env_idx: int = 0) -> float:
     return float(DEFAULT_VISION_RANGE)
 
 
+def _env_radio_ranges(env: Any) -> np.ndarray | None:
+    """Read per-env ``radio_range`` from a vec env or ``_EvalVecEnvAdapter``."""
+    specs = getattr(env, "_specs", None)
+    if specs is None and hasattr(env, "_env"):
+        specs = getattr(env._env, "_specs", None)
+    if specs is None:
+        return None
+    return np.asarray([float(s.radio_range) for s in specs], dtype=np.float32)
+
+
 def sample_mutator_spec(
     preset_id: int,
     rng: np.random.Generator,
@@ -5205,6 +5491,18 @@ class _CompiledEvalRunner:
         self.gpu_tmask = torch.zeros((n_streams, MAX_TOKENS), dtype=torch.uint8, device=device)
         self.gpu_rc_env = torch.zeros((n_envs, RULE_CARD_DIM), dtype=torch.float32, device=device)
         self.gpu_rc_phys = torch.zeros((n_envs, RULE_CARD_DIM), dtype=torch.float32, device=device)
+        if self.need_rc_phys:
+            self.pin_radio_range: torch.Tensor | None = torch.full(
+                (n_envs,), float(DEFAULT_RADIO_RANGE), dtype=torch.float32, pin_memory=True
+            )
+            self.pin_radio_range_np: np.ndarray | None = self.pin_radio_range.numpy()
+            self.gpu_radio_range: torch.Tensor | None = torch.full(
+                (n_envs,), float(DEFAULT_RADIO_RANGE), dtype=torch.float32, device=device
+            )
+        else:
+            self.pin_radio_range = None
+            self.pin_radio_range_np = None
+            self.gpu_radio_range = None
         if self.use_nav_obs:
             self.pin_nav: torch.Tensor | None = torch.empty(
                 (n_streams, NAV_OBS_DIM), dtype=torch.float32, pin_memory=True
@@ -5311,6 +5609,7 @@ class _CompiledEvalRunner:
             prev_xy: torch.Tensor | None = None,
             h_revisit_mem: torch.Tensor | None = None,
             h_gp_clr: torch.Tensor | None = None,
+            radio_range_t: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_t = rc_env_t.unsqueeze(1).expand(n_envs, ts, RULE_CARD_DIM).reshape(n_streams, RULE_CARD_DIM)
             st = AgentState(
@@ -5351,7 +5650,9 @@ class _CompiledEvalRunner:
                     prev_team=r_prev_team,
                     has_prev=r_has_prev,
                 )
-                r_mask = RadioChannel.compute_mask(rx_xy, rx_alive, teams_2d, bus, rule_card=rc_phys_t)
+                r_mask = RadioChannel.compute_mask(
+                    rx_xy, rx_alive, teams_2d, bus, rule_card=rc_phys_t, radio_range=radio_range_t
+                )
             mr_mask: torch.Tensor | None = None
             mbus: MacroRadioBusState | None = None
             if use_macro_radio_static:
@@ -5373,7 +5674,14 @@ class _CompiledEvalRunner:
                     timer=mr_timer,
                     has_prev=mr_has_prev,
                 )
-                mr_mask = MacroRadioChannel.compute_mask(rx_xy, rx_alive, teams_2d, mbus, rule_card=rc_phys_t)
+                mr_mask = MacroRadioChannel.compute_mask(
+                    rx_xy,
+                    rx_alive,
+                    teams_2d,
+                    mbus,
+                    rule_card=rc_phys_t,
+                    radio_range=(radio_range_t if radio_range_t is not None else DEFAULT_MACRO_RADIO_RANGE),
+                )
             slam_f = (
                 slam_u8_t.to(torch.float32) * (1.0 / 255.0)
                 if (use_slam_obs_static and slam_u8_t is not None)
@@ -5536,7 +5844,11 @@ class _CompiledEvalRunner:
             _copy_macro_radio_bus_(mb, mb.reset_where(done_envs))
 
     @torch.no_grad()
-    def act_all(self, obs: BatchObs) -> np.ndarray:
+    def act_all(
+        self,
+        obs: BatchObs,
+        radio_range: np.ndarray | torch.Tensor | float | int | None = None,
+    ) -> np.ndarray:
         half_eval = self.n_eval_envs // 2
         ts = self.team_size
         n_act = 2 * ts
@@ -5591,6 +5903,31 @@ class _CompiledEvalRunner:
         if self.need_rc_phys:
             np.copyto(self.pin_rc_phys_np, obs.global_state[:, 112:128])
             self.gpu_rc_phys.copy_(self.pin_rc_phys, non_blocking=True)
+            if (
+                self.pin_radio_range_np is not None
+                and self.pin_radio_range is not None
+                and self.gpu_radio_range is not None
+            ):
+                rr_in = radio_range if radio_range is not None else getattr(obs, "radio_range", None)
+                if rr_in is None:
+                    self.pin_radio_range_np.fill(float(DEFAULT_RADIO_RANGE))
+                elif isinstance(rr_in, (int, float, np.floating, np.integer)):
+                    self.pin_radio_range_np.fill(float(rr_in))
+                else:
+                    rr_np = (
+                        rr_in.detach().cpu().numpy().astype(np.float32, copy=False)
+                        if isinstance(rr_in, torch.Tensor)
+                        else np.asarray(rr_in, dtype=np.float32)
+                    )
+                    if rr_np.ndim == 0 or rr_np.size == 1:
+                        self.pin_radio_range_np.fill(float(rr_np.reshape(-1)[0]))
+                    elif rr_np.reshape(-1).size == self.n_eval_envs:
+                        np.copyto(self.pin_radio_range_np, rr_np.reshape(-1))
+                    else:
+                        raise ValueError(
+                            f"radio_range length {rr_np.reshape(-1).size} does not match n_eval_envs ({self.n_eval_envs})"
+                        )
+                self.gpu_radio_range.copy_(self.pin_radio_range, non_blocking=True)
 
         cur_st = self.state_bufs[self.parity]
         nxt_parity = 1 - self.parity
@@ -5638,6 +5975,7 @@ class _CompiledEvalRunner:
             cur_st.prev_xy if (self.use_proprio_slip or self.use_revisit_mem) else None,
             cur_st.h_revisit_mem if self.use_revisit_mem else None,
             cur_st.h_gp_clr if self.use_gp_clr else None,
+            self.gpu_radio_range if self.need_rc_phys else None,
         )
         idx = 0
         acts_t = step_out[idx]; idx += 1
@@ -5801,6 +6139,7 @@ def run_eval_suite(
         aim_full = np.full((n_eval_envs, MAX_AGENTS), AIM_IDX_ZERO, dtype=np.uint8)
         act_full = np.zeros((n_eval_envs, MAX_AGENTS), dtype=np.uint8)
 
+        eval_radio_range_np = _env_radio_ranges(env)
         total_steps = 0
         max_total_steps = max(2000 * max(1, (eps_per_bot + envs_per_bucket - 1) // envs_per_bucket) * 2, 2000)
 
@@ -5823,7 +6162,7 @@ def run_eval_suite(
 
             if use_compiled_runner:
                 assert _eval_runner is not None
-                acts_all = _eval_runner.act_all(obs)
+                acts_all = _eval_runner.act_all(obs, radio_range=eval_radio_range_np)
                 half_eval = n_eval_envs // 2
                 move_full[:half_eval, :team_size] = acts_all[:half_eval, :, 0]
                 aim_full[:half_eval, :team_size] = acts_all[:half_eval, :, 1]
@@ -5861,6 +6200,7 @@ def run_eval_suite(
                     team=learner_teams_np,
                     team_size=team_size,
                     env_indices=active_envs,
+                    radio_range=eval_radio_range_np,
                     static_blueprint=eval_bp_ag,
                     match_brief_base=eval_mb_ag,
                 )
@@ -6195,6 +6535,42 @@ class MixedTeamController:
         return bot_mask
 
 
+def _compute_critic_last_alive_idx(
+    alive: torch.Tensor,
+    done_prev: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(last_idx, has_ep_alive)`` resetting ``cummax`` at every ``done_prev`` boundary.
+
+    Matches rollout collection, where ``last_alive_*`` tensors are zeroed on episode termination.
+    ``alive`` and ``done_prev`` have shape ``(T, B)``.
+    """
+    t_len, bsz = alive.shape
+    t_idx = (
+        torch.arange(1, t_len + 1, device=alive.device, dtype=torch.long)
+        .unsqueeze(1)
+        .expand(t_len, bsz)
+    )
+    zeros = torch.zeros_like(t_idx)
+    alive_idx = torch.where(alive.bool(), t_idx, zeros)
+    ep_start = torch.cummax(torch.where(done_prev.bool(), t_idx, zeros), dim=0).values
+    last_idx = torch.cummax(alive_idx, dim=0).values
+    return last_idx, last_idx >= ep_start
+
+
+def _gather_critic_context(
+    pool: torch.Tensor,
+    last_idx: torch.Tensor,
+    has_ep_alive: torch.Tensor,
+) -> torch.Tensor:
+    """Gather ``(T, B, D)`` last-alive critic context from ``(T + 1, B, D)`` pool, zeroing pre-alive ticks."""
+    gathered = torch.gather(pool, 0, last_idx.unsqueeze(-1).expand(-1, -1, pool.shape[-1]))
+    return torch.where(
+        has_ep_alive.unsqueeze(-1),
+        gathered,
+        torch.zeros((), dtype=pool.dtype, device=pool.device),
+    )
+
+
 class CalloutBCTeacher:
     """Lightweight vectorized talking-bot callout teacher for Slice 8a auxiliary BC.
 
@@ -6226,6 +6602,7 @@ class CalloutBCTeacher:
         token_mask: np.ndarray,
         callout_mask: np.ndarray,
         stance_acts: np.ndarray,
+        done_prev: np.ndarray | None = None,
     ) -> np.ndarray:
         n = self.n_streams
         out = np.zeros((n,), dtype=np.int64)
@@ -6235,6 +6612,8 @@ class CalloutBCTeacher:
         comms_on = (self_obs[:, 66] > 0.5) & alive
         cur_time = self_obs[:, 27].astype(np.float32, copy=False)
         ep_rst = (self.last_time < 0.0) | (cur_time + np.float32(1e-4) < self.last_time)
+        if done_prev is not None:
+            ep_rst = ep_rst | np.asarray(done_prev, dtype=bool).reshape(n)
         prev_vis = np.where(ep_rst, False, self.prev_vis)
         cd = np.where(ep_rst, np.int16(0), np.maximum(self.cd - np.int16(1), np.int16(0)))
         caller_cd = np.where(ep_rst, np.int16(25), np.maximum(self.caller_cd - np.int16(1), np.int16(0)))
@@ -8620,6 +8999,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "--init-from cannot be combined with --bc-warmstart-steps > 0; "
                 "omit --bc-warmstart-steps when warm-starting from an existing checkpoint"
             )
+        if not args.resume and not init_from_arg and bc_warmstart_steps_early > 0:
+            from src.bc_warmstart import BC_UNSUPPORTED_AGENT_FLAGS
+
+            active_bc_unsupported = [
+                flag for flag in BC_UNSUPPORTED_AGENT_FLAGS if bool(getattr(args, flag, False))
+            ]
+            if active_bc_unsupported:
+                raise ValueError(
+                    "--bc-warmstart-steps > 0 does not yet support agent flags: "
+                    + ", ".join(active_bc_unsupported)
+                )
         bc_n_envs_arg = getattr(args, "bc_n_envs", None)
         if bc_n_envs_arg is not None and int(bc_n_envs_arg) <= 0:
             raise ValueError(f"--bc-n-envs must be > 0, got {bc_n_envs_arg}")
@@ -10398,6 +10788,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 p.requires_grad_(False)
             if isinstance(t_ckpt.get("meta"), dict):
                 teacher_ckpt_meta = dict(t_ckpt["meta"])
+            _validate_teacher_agent_supported(teacher_agent)
             if int(agent.self_obs_dim) < int(teacher_agent.self_obs_dim):
                 raise ValueError(
                     f"--teacher-checkpoint self_obs_dim ({teacher_agent.self_obs_dim}) exceeds student "
@@ -14630,14 +15021,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     zsoc_pool = torch.cat(
                         [mb_init_critic_z_social.to(z_social_det.dtype).unsqueeze(0), z_social_det], dim=0
                     )
-                    t_idx = torch.arange(1, t_len + 1, device=device, dtype=torch.long).unsqueeze(1).expand(t_len, mb_b)
-                    alive_idx = torch.where(mb_alive, t_idx, torch.zeros_like(t_idx))
-                    last_idx = torch.cummax(alive_idx, dim=0).values
-                    h_for_critic = torch.gather(h_pool, 0, last_idx.unsqueeze(-1).expand(-1, -1, agent.d_model))
-                    self_for_critic = torch.gather(self_pool, 0, last_idx.unsqueeze(-1).expand(-1, -1, SELF_OBS_DIM))
-                    z_social_for_critic = torch.gather(
-                        zsoc_pool, 0, last_idx.unsqueeze(-1).expand(-1, -1, agent.social_dim)
-                    )
+                    last_idx, has_ep_alive = _compute_critic_last_alive_idx(mb_alive, mb_done_prev)
+                    h_for_critic = _gather_critic_context(h_pool, last_idx, has_ep_alive)
+                    self_for_critic = _gather_critic_context(self_pool, last_idx, has_ep_alive)
+                    z_social_for_critic = _gather_critic_context(zsoc_pool, last_idx, has_ep_alive)
                     macro_ctx_for_critic: torch.Tensor | None = None
                     if use_critic_macro_active:
                         assert mb_init_critic_macro_ctx is not None
@@ -14653,9 +15040,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mc_pool = torch.cat(
                             [mb_init_critic_macro_ctx.to(mc_seq.dtype).unsqueeze(0), mc_seq], dim=0
                         )
-                        macro_ctx_for_critic = torch.gather(
-                            mc_pool, 0, last_idx.unsqueeze(-1).expand(-1, -1, critic_macro_dim_active)
-                        )
+                        macro_ctx_for_critic = _gather_critic_context(mc_pool, last_idx, has_ep_alive)
                     v_loss = critic.compute_value_loss(
                         mb_gs,
                         h_for_critic,
@@ -16100,87 +16485,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             entries: list[tuple[int, str, np.ndarray]],
             out: dict[int, dict[str, np.ndarray]],
         ) -> None:
-            if not entries:
-                return
-            all_idx = np.concatenate([s for _, _, s in entries], axis=0)
-            idx_t = torch.from_numpy(all_idx).to(device=src_state.h_phys.device, dtype=torch.long)
-            hp_np = src_state.h_phys.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-            hs_np = src_state.h_social.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-            ph_np = src_state.prev_h.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-            pa_np = src_state.prev_act.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-            hprev_np = src_state.has_prev.index_select(0, idx_t).detach().to(torch.bool).cpu().numpy()
-            hm_np = (
-                src_state.h_macro.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-                if src_state.h_macro is not None
-                else None
-            )
-            mopt_np = (
-                src_state.macro_option.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
-                if src_state.macro_option is not None
-                else None
-            )
-            mtmr_np = (
-                src_state.macro_timer.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
-                if src_state.macro_timer is not None
-                else None
-            )
-            marm_np = (
-                src_state.macro_prev_armed.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
-                if src_state.macro_prev_armed is not None
-                else None
-            )
-            malv_np = (
-                src_state.macro_prev_alive.index_select(0, idx_t).detach().to(torch.long).cpu().numpy()
-                if src_state.macro_prev_alive is not None
-                else None
-            )
-            hsm_np = (
-                src_state.h_spatial_mem.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-                if src_state.h_spatial_mem is not None
-                else None
-            )
-            hrm_np = (
-                src_state.h_revisit_mem.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-                if src_state.h_revisit_mem is not None
-                else None
-            )
-            hgc_np = (
-                src_state.h_gp_clr.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-                if src_state.h_gp_clr is not None
-                else None
-            )
-            pxy_np = (
-                src_state.prev_xy.index_select(0, idx_t).detach().to(torch.float32).cpu().numpy()
-                if src_state.prev_xy is not None
-                else None
-            )
-            for k, (e, pfx, _s) in enumerate(entries):
-                lo = k * team_size
-                hi = lo + team_size
-                snap_d = out.setdefault(e, {})
-                snap_d[pfx + "h_phys"] = np.ascontiguousarray(hp_np[lo:hi])
-                snap_d[pfx + "h_social"] = np.ascontiguousarray(hs_np[lo:hi])
-                snap_d[pfx + "prev_h"] = np.ascontiguousarray(ph_np[lo:hi])
-                snap_d[pfx + "prev_act"] = np.ascontiguousarray(pa_np[lo:hi])
-                snap_d[pfx + "has_prev"] = np.ascontiguousarray(hprev_np[lo:hi])
-                if hm_np is not None:
-                    snap_d[pfx + "h_macro"] = np.ascontiguousarray(hm_np[lo:hi])
-                if mopt_np is not None:
-                    snap_d[pfx + "macro_option"] = np.ascontiguousarray(mopt_np[lo:hi])
-                if mtmr_np is not None:
-                    snap_d[pfx + "macro_timer"] = np.ascontiguousarray(mtmr_np[lo:hi])
-                if marm_np is not None:
-                    snap_d[pfx + "macro_prev_armed"] = np.ascontiguousarray(marm_np[lo:hi])
-                if malv_np is not None:
-                    snap_d[pfx + "macro_prev_alive"] = np.ascontiguousarray(malv_np[lo:hi])
-                if hsm_np is not None:
-                    snap_d[pfx + "h_spatial_mem"] = np.ascontiguousarray(hsm_np[lo:hi])
-                if hrm_np is not None:
-                    snap_d[pfx + "h_revisit_mem"] = np.ascontiguousarray(hrm_np[lo:hi])
-                if hgc_np is not None:
-                    snap_d[pfx + "h_gp_clr"] = np.ascontiguousarray(hgc_np[lo:hi])
-                if pxy_np is not None:
-                    snap_d[pfx + "prev_xy"] = np.ascontiguousarray(pxy_np[lo:hi])
+            _gather_retake_state_entries_impl(src_state, entries, out, team_size=team_size)
 
         def _extract_retake_hidden_snapshots(
             elig_idxs: np.ndarray,
@@ -16225,113 +16530,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             rst_h_revisit_mem: torch.Tensor | None = None,
             rst_h_gp_clr: torch.Tensor | None = None,
         ) -> bool:
-            if not entries:
-                return False
-            exp_hp = (team_size, int(dst_state.h_phys.shape[1]))
-            exp_hs = (team_size, int(dst_state.h_social.shape[1]))
-            exp_ph = (team_size, int(dst_state.prev_h.shape[1]))
-            exp_pa = (team_size, int(dst_state.prev_act.shape[1]))
-            exp_hprev = (team_size,)
-            valid_entries: list[tuple[np.ndarray, str, dict[str, np.ndarray]]] = []
-            for streams, pfx, snap_d in entries:
-                hp = snap_d.get(pfx + "h_phys")
-                hs = snap_d.get(pfx + "h_social")
-                ph = snap_d.get(pfx + "prev_h")
-                pa = snap_d.get(pfx + "prev_act")
-                hprev = snap_d.get(pfx + "has_prev")
-                if (
-                    hp is None
-                    or hs is None
-                    or ph is None
-                    or pa is None
-                    or hprev is None
-                    or hp.shape != exp_hp
-                    or hs.shape != exp_hs
-                    or ph.shape != exp_ph
-                    or pa.shape != exp_pa
-                    or hprev.shape != exp_hprev
-                ):
-                    continue
-                valid_entries.append((streams, pfx, snap_d))
-            if not valid_entries:
-                return False
-            dev = dst_state.h_phys.device
-            all_streams = np.concatenate([s for s, _, _ in valid_entries], axis=0)
-            idx_t = torch.from_numpy(all_streams).to(device=dev, dtype=torch.long)
-            hp_t = torch.from_numpy(
-                np.concatenate([d[p + "h_phys"] for _, p, d in valid_entries], axis=0)
-            ).to(device=dev, dtype=dst_state.h_phys.dtype)
-            hs_t = torch.from_numpy(
-                np.concatenate([d[p + "h_social"] for _, p, d in valid_entries], axis=0)
-            ).to(device=dev, dtype=dst_state.h_social.dtype)
-            ph_t = torch.from_numpy(
-                np.concatenate([d[p + "prev_h"] for _, p, d in valid_entries], axis=0)
-            ).to(device=dev, dtype=dst_state.prev_h.dtype)
-            hprev_t = torch.from_numpy(
-                np.concatenate([d[p + "has_prev"] for _, p, d in valid_entries], axis=0)
-            ).to(device=dev, dtype=torch.bool)
-            pa_t = (
-                torch.from_numpy(
-                    np.concatenate([d[p + "prev_act"] for _, p, d in valid_entries], axis=0)
-                ).to(device=dev, dtype=dst_state.prev_act.dtype)
-                * hprev_t.to(dst_state.prev_act.dtype).unsqueeze(-1)
+            return _apply_retake_state_restore_impl(
+                dst_state,
+                entries,
+                team_size=team_size,
+                rst_h_phys=rst_h_phys,
+                rst_h_social=rst_h_social,
+                rst_prev_h=rst_prev_h,
+                rst_has_prev=rst_has_prev,
+                rst_h_macro=rst_h_macro,
+                rst_h_spatial_mem=rst_h_spatial_mem,
+                rst_h_revisit_mem=rst_h_revisit_mem,
+                rst_h_gp_clr=rst_h_gp_clr,
             )
-            dst_state.h_phys.index_copy_(0, idx_t, hp_t)
-            dst_state.h_social.index_copy_(0, idx_t, hs_t)
-            dst_state.prev_h.index_copy_(0, idx_t, ph_t)
-            dst_state.prev_act.index_copy_(0, idx_t, pa_t)
-            dst_state.has_prev.index_copy_(0, idx_t, hprev_t)
-            if rst_h_phys is not None and rst_h_social is not None and rst_prev_h is not None and rst_has_prev is not None:
-                rst_h_phys.index_copy_(0, idx_t, hp_t.to(torch.float32))
-                rst_h_social.index_copy_(0, idx_t, hs_t.to(torch.float32))
-                rst_prev_h.index_copy_(0, idx_t, ph_t.to(torch.float32))
-                rst_has_prev.index_copy_(0, idx_t, hprev_t)
-            for attr_name, carry_buf in (
-                ("h_macro", rst_h_macro),
-                ("macro_option", None),
-                ("macro_timer", None),
-                ("macro_prev_armed", None),
-                ("macro_prev_alive", None),
-                ("h_spatial_mem", rst_h_spatial_mem),
-                ("h_revisit_mem", rst_h_revisit_mem),
-                ("h_gp_clr", rst_h_gp_clr),
-                ("prev_xy", None),
-            ):
-                dst_f = getattr(dst_state, attr_name, None)
-                if dst_f is None:
-                    continue
-                exp_shape = (team_size, *tuple(int(x) for x in dst_f.shape[1:]))
-                sub_streams: list[np.ndarray] = []
-                sub_arrs: list[np.ndarray] = []
-                for streams, pfx, snap_d in valid_entries:
-                    arr = snap_d.get(pfx + attr_name)
-                    if arr is not None and arr.shape == exp_shape:
-                        sub_streams.append(streams)
-                        sub_arrs.append(arr)
-                if sub_streams:
-                    sub_idx_t = torch.from_numpy(np.concatenate(sub_streams, axis=0)).to(
-                        device=dev, dtype=torch.long
-                    )
-                    sub_val_t = torch.from_numpy(np.concatenate(sub_arrs, axis=0)).to(
-                        device=dev, dtype=dst_f.dtype
-                    )
-                    dst_f.index_copy_(0, sub_idx_t, sub_val_t)
-                    if carry_buf is not None:
-                        carry_buf.index_copy_(0, sub_idx_t, sub_val_t.to(carry_buf.dtype))
-                if attr_name == "prev_xy":
-                    # Defensive guard for external/legacy snapshots taken without prev_xy;
-                    # within a --use-proprio-slip run every snapshot written by _gather_retake_state_entries carries it.
-                    miss_streams = [
-                        streams
-                        for streams, pfx, snap_d in valid_entries
-                        if snap_d.get(pfx + "prev_xy") is None or snap_d.get(pfx + "prev_xy").shape != exp_shape
-                    ]
-                    if miss_streams:
-                        miss_idx_t = torch.from_numpy(np.concatenate(miss_streams, axis=0)).to(
-                            device=dev, dtype=torch.long
-                        )
-                        dst_state.prev_act.index_fill_(0, miss_idx_t, 0.0)
-            return True
 
         def _slice_learner_rew_gpu(rew_gpu: torch.Tensor, dst_rew: torch.Tensor) -> None:
             if all_dual_sp:
@@ -17640,7 +17851,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 cb_tm = buf_tmask[t].detach().cpu().numpy() if use_cuda_sim else pin_tmask_np
                                 cb_cm = buf_callout_mask[t].detach().cpu().numpy()
                                 cb_st = stance_t.detach().cpu().numpy()
-                                cb_tgt = callout_bc_teacher.compute_targets(cb_so, cb_tk, cb_tm, cb_cm, cb_st)
+                                cb_dp = buf_done_prev[t].detach().cpu().numpy()
+                                cb_tgt = callout_bc_teacher.compute_targets(cb_so, cb_tk, cb_tm, cb_cm, cb_st, done_prev=cb_dp)
                                 buf_callout_bc_tgt[t].copy_(torch.from_numpy(cb_tgt).to(device=device, dtype=torch.int64))
                             elif use_callout_bc_static and buf_callout_bc_tgt is not None:
                                 buf_callout_bc_tgt[t].zero_()
@@ -17958,7 +18170,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 cb_tm = buf_tmask[t].detach().cpu().numpy() if use_cuda_sim else pin_tmask_np
                                 cb_cm = buf_callout_mask[t].detach().cpu().numpy()
                                 cb_st = stance_t.detach().cpu().numpy()
-                                cb_tgt = callout_bc_teacher.compute_targets(cb_so, cb_tk, cb_tm, cb_cm, cb_st)
+                                cb_dp = buf_done_prev[t].detach().cpu().numpy()
+                                cb_tgt = callout_bc_teacher.compute_targets(cb_so, cb_tk, cb_tm, cb_cm, cb_st, done_prev=cb_dp)
                                 buf_callout_bc_tgt[t].copy_(torch.from_numpy(cb_tgt).to(device=device, dtype=torch.int64))
                             elif use_callout_bc_static and buf_callout_bc_tgt is not None:
                                 buf_callout_bc_tgt[t].zero_()

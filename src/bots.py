@@ -45,6 +45,8 @@ from sim.contract import (
     DEFAULT_VISION_RANGE,
     EGO_DIR_COS,
     EGO_DIR_SIN,
+    EVADE_SHIELD_RUSH,
+    EVADE_VAULT,
     MAP_H,
     MAP_W,
     NUM_AIM_DELTAS,
@@ -302,6 +304,7 @@ _MAP_W_F = np.float32(OBS_POS_SCALE)
 _MAP_H_F = np.float32(OBS_POS_SCALE)
 _INF_D2 = np.float32(1e12)
 _FOUND_D2_THRESH = np.float32(1e11)
+_DEG_5 = np.float32(np.deg2rad(5.0))
 _DEG_9 = np.float32(np.deg2rad(9.0))
 _DEG_10 = np.float32(np.deg2rad(10.0))
 _DEG_15 = np.float32(np.deg2rad(15.0))
@@ -565,15 +568,21 @@ def world_to_ego_move_dir(
     stamina: np.ndarray | None = None,
     suppression: np.ndarray | None = None,
     realism: bool | np.ndarray = False,
+    dynamic_movement: bool | np.ndarray = False,
+    posture: np.ndarray | None = None,
+    evade_ticks: np.ndarray | None = None,
+    evade_kind: np.ndarray | None = None,
     fine_aim: bool = False,
 ) -> np.ndarray:
     """Convert world-frame discrete ``move_dir`` (0..8) to egocentric heading-frame ``move_dir`` (0..8).
 
     Exact inverse of ``sim/tactiswarm_core.c`` post-turn ego rotation
-    ``R(post_aim) * [EGO_DIR_COS, EGO_DIR_SIN]^T``. When ``realism`` is active, mirrors
-    ``step_env`` Step A/B ``±15 deg`` turn cap on forward sprinting
+    ``R(post_aim) * [EGO_DIR_COS, EGO_DIR_SIN]^T``. Mirrors ``sim/core_step.inc`` turn caps:
+    when ``realism`` is active, ``±15 deg`` on forward sprinting
     (``stance == ACT_SPRINT``, ``stamina > 0.05``, ``pre_align >= 0.5``) and heavy suppression
-    (``suppression >= 0.50``).
+    (``suppression >= 0.50``); when ``dynamic_movement`` is active, ``±15 deg`` on heavy
+    suppression and prone posture (``posture >= 0.75``), and during active evade maneuvers
+    (``evade_ticks > 0``) ``±15 deg`` for shield_rush/vault or ``±5 deg`` for other evades.
     """
     m_raw = np.asarray(move_dirs, dtype=np.uint8)
     m_safe = np.where(m_raw < np.uint8(NUM_MOVE_DIRS), m_raw, _U8_0)
@@ -595,12 +604,19 @@ def world_to_ego_move_dir(
         realism_mask = np.asarray(realism, dtype=bool)
         realism_on = bool(np.any(realism_mask))
 
-    if realism_on:
-        capped = np.zeros(
+    if isinstance(dynamic_movement, (bool, np.bool_)):
+        dyn_mask: np.ndarray | None = None
+        dyn_on = bool(dynamic_movement)
+    else:
+        dyn_mask = np.asarray(dynamic_movement, dtype=bool)
+        dyn_on = bool(np.any(dyn_mask))
+
+    if realism_on or dyn_on:
+        cap_15 = np.zeros(
             np.broadcast_shapes(m_safe.shape, ca.shape, sa.shape, ad_safe.shape),
             dtype=bool,
         )
-        if stance_acts is not None and stamina is not None:
+        if realism_on and stance_acts is not None and stamina is not None:
             st_u8 = np.asarray(stance_acts, dtype=np.uint8)
             stam_f = np.asarray(stamina, dtype=np.float32)
             pre_align = wx * ca + wy * sa
@@ -610,14 +626,35 @@ def world_to_ego_move_dir(
                 & (stam_f > _F005)
                 & (pre_align >= _F05)
             )
-            capped = capped | want_fwd_sprint
+            if realism_mask is not None:
+                want_fwd_sprint = want_fwd_sprint & realism_mask
+            cap_15 = cap_15 | want_fwd_sprint
         if suppression is not None:
-            supp_f = np.asarray(suppression, dtype=np.float32)
-            capped = capped | (supp_f >= _F05)
-        if realism_mask is not None:
-            capped = capped & realism_mask
-        if np.any(capped):
-            d_aim = np.where(capped, np.clip(d_aim, -_DEG_15, _DEG_15), d_aim)
+            supp_hit = np.asarray(suppression, dtype=np.float32) >= _F05
+            if realism_on and dyn_on:
+                if realism_mask is not None and dyn_mask is not None:
+                    supp_hit = supp_hit & (realism_mask | dyn_mask)
+            elif realism_on and realism_mask is not None:
+                supp_hit = supp_hit & realism_mask
+            elif dyn_on and dyn_mask is not None:
+                supp_hit = supp_hit & dyn_mask
+            cap_15 = cap_15 | supp_hit
+        if dyn_on and posture is not None:
+            prone_hit = np.asarray(posture, dtype=np.float32) >= np.float32(0.75)
+            if dyn_mask is not None:
+                prone_hit = prone_hit & dyn_mask
+            cap_15 = cap_15 | prone_hit
+        if np.any(cap_15):
+            d_aim = np.where(cap_15, np.clip(d_aim, -_DEG_15, _DEG_15), d_aim)
+        if dyn_on and evade_ticks is not None and evade_kind is not None:
+            ev_on = np.asarray(evade_ticks, dtype=np.float32) > np.float32(0.0)
+            if dyn_mask is not None:
+                ev_on = ev_on & dyn_mask
+            if np.any(ev_on):
+                ev_k = np.rint(np.asarray(evade_kind, dtype=np.float32) * np.float32(6.0))
+                wide_ev = (ev_k == np.float32(EVADE_SHIELD_RUSH)) | (ev_k == np.float32(EVADE_VAULT))
+                ev_cap = np.where(wide_ev, _DEG_15, _DEG_5)
+                d_aim = np.where(ev_on, np.clip(d_aim, -ev_cap, ev_cap), d_aim)
 
     post_aim = np.arctan2(sa, ca) + d_aim
     pc = np.cos(post_aim)

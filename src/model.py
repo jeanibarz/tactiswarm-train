@@ -107,6 +107,7 @@ from src.modalities import (
 from src.macro import (
     BoundedMacroMinGRUCell,
     MACRO_DECISION_INTERVAL,
+    DEFAULT_MACRO_RADIO_RANGE,
     MACRO_MINGRU_DIM,
     MACRO_NUM_OPTIONS,
     MACRO_OPTION_EMBED_DIM,
@@ -11786,6 +11787,7 @@ class SquadPolicyWrapper:
         env_indices: np.ndarray | None = None,
         ammo_cqb: bool | None = None,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        radio_range: torch.Tensor | np.ndarray | float | int | None = None,
         static_blueprint: torch.Tensor | None = None,
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
@@ -12159,6 +12161,7 @@ class SquadPolicyWrapper:
         rx_alive: torch.Tensor | None = None
         rx_team: torch.Tensor | None = None
         rc_phys: torch.Tensor | None = None
+        rr_t: torch.Tensor | float | None = None
         sub_bus: RadioBusState | None = None
         sub_macro_bus: MacroRadioBusState | None = None
         need_any_radio = bool(
@@ -12166,6 +12169,66 @@ class SquadPolicyWrapper:
             or (self.agent.use_macro_radio and self.agent.macro_radio is not None)
         )
         if need_any_radio:
+            rr_raw = radio_range if radio_range is not None else getattr(obs, "radio_range", None)
+            if rr_raw is not None:
+                if isinstance(rr_raw, (int, float, np.floating, np.integer)):
+                    rr_t = float(rr_raw)
+                elif isinstance(rr_raw, torch.Tensor):
+                    if rr_raw.ndim == 0:
+                        rr_t = rr_raw.to(device=self.device, dtype=torch.float32)
+                    else:
+                        rr_flat = rr_raw.reshape(-1)
+                        if int(rr_flat.numel()) == 1:
+                            rr_t = rr_flat.to(device=self.device, dtype=torch.float32)
+                        elif is_subset and env_idx is not None:
+                            if int(rr_flat.shape[0]) == n_envs:
+                                idx_rr = (
+                                    torch.from_numpy(env_idx)
+                                    if rr_flat.device.type == "cpu"
+                                    else (
+                                        env_idx_t.to(device=rr_flat.device)
+                                        if env_idx_t is not None
+                                        else torch.from_numpy(env_idx).to(device=rr_flat.device)
+                                    )
+                                )
+                                rr_sel = rr_flat[idx_rr]
+                            elif int(rr_flat.shape[0]) == k_envs:
+                                rr_sel = rr_flat
+                            else:
+                                raise ValueError(
+                                    f"radio_range length {int(rr_flat.shape[0])} does not match env_indices ({k_envs}) or n_envs ({n_envs})"
+                                )
+                            rr_t = rr_sel.to(device=self.device, dtype=torch.float32)
+                        else:
+                            if int(rr_flat.shape[0]) != n_envs:
+                                raise ValueError(
+                                    f"radio_range length {int(rr_flat.shape[0])} does not match n_envs ({n_envs})"
+                                )
+                            rr_t = rr_flat.to(device=self.device, dtype=torch.float32)
+                else:
+                    rr_arr = np.asarray(rr_raw, dtype=np.float32)
+                    if rr_arr.ndim == 0:
+                        rr_t = float(rr_arr.item())
+                    else:
+                        rr_flat_np = rr_arr.reshape(-1)
+                        if rr_flat_np.size == 1:
+                            rr_t = float(rr_flat_np[0])
+                        elif is_subset and env_idx is not None:
+                            if rr_flat_np.size == n_envs:
+                                rr_sub = rr_flat_np[env_idx]
+                            elif rr_flat_np.size == k_envs:
+                                rr_sub = rr_flat_np
+                            else:
+                                raise ValueError(
+                                    f"radio_range length {rr_flat_np.size} does not match env_indices ({k_envs}) or n_envs ({n_envs})"
+                                )
+                            rr_t = torch.from_numpy(np.ascontiguousarray(rr_sub, dtype=np.float32)).to(self.device)
+                        else:
+                            if rr_flat_np.size != n_envs:
+                                raise ValueError(
+                                    f"radio_range length {rr_flat_np.size} does not match n_envs ({n_envs})"
+                                )
+                            rr_t = torch.from_numpy(np.ascontiguousarray(rr_flat_np, dtype=np.float32)).to(self.device)
             rx_xy = so[..., :2].float() * float(OBS_POS_SCALE)
             rx_alive = so[..., 8] > 0.5
             if team_scalar is not None:
@@ -12217,7 +12280,7 @@ class SquadPolicyWrapper:
                 sub_bus = self.radio_bus
             assert rx_xy is not None and rx_alive is not None and rx_team is not None
             radio_mask = RadioChannel.compute_mask(
-                rx_xy, rx_alive, rx_team, sub_bus, rule_card=rc_phys
+                rx_xy, rx_alive, rx_team, sub_bus, rule_card=rc_phys, radio_range=rr_t
             )
             radio_prev_emb = sub_bus.prev_emb
             if self.radio_mode == "blackout":
@@ -12270,7 +12333,12 @@ class SquadPolicyWrapper:
                 sub_macro_bus = self.macro_radio_bus
             assert rx_xy is not None and rx_alive is not None and rx_team is not None
             macro_radio_mask = MacroRadioChannel.compute_mask(
-                rx_xy, rx_alive, rx_team, sub_macro_bus, rule_card=rc_phys
+                rx_xy,
+                rx_alive,
+                rx_team,
+                sub_macro_bus,
+                rule_card=rc_phys,
+                radio_range=(rr_t if rr_t is not None else DEFAULT_MACRO_RADIO_RANGE),
             )
             if self.radio_mode == "blackout":
                 macro_radio_mask = torch.zeros_like(macro_radio_mask)
@@ -12821,6 +12889,7 @@ class SquadPolicyWrapper:
         ammo_cqb: bool | None = None,
         return_callout: bool = False,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        radio_range: torch.Tensor | np.ndarray | float | int | None = None,
         static_blueprint: torch.Tensor | None = None,
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
@@ -12833,6 +12902,7 @@ class SquadPolicyWrapper:
             env_indices=env_indices,
             ammo_cqb=ammo_cqb,
             env_dims=env_dims,
+            radio_range=radio_range,
             static_blueprint=static_blueprint,
             static_tiles=static_tiles,
             match_brief_base=match_brief_base,
