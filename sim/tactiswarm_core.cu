@@ -1820,6 +1820,8 @@ int ts_cuda_sizeof_mutator_spec(void) { return (int)sizeof(TSMutatorSpec); }
 int ts_cuda_sizeof_episode_stats(void) { return (int)sizeof(TSEpisodeStats); }
 int ts_cuda_sizeof_env(void) { return (int)sizeof(TSEnv); }
 int ts_cuda_sizeof_event(void) { return (int)sizeof(TSEvent); }
+int ts_cuda_sizeof_comms_event(void) { return (int)sizeof(TSCommsEvent); }
+int ts_cuda_sizeof_comms_stats(void) { return (int)sizeof(TSCommsStats); }
 int ts_cuda_abi_version(void) { return TS_ABI_VERSION; }
 
 TSCudaBatch *ts_cuda_batch_create(int n_envs, int device_id) {
@@ -2249,7 +2251,7 @@ int ts_cuda_set_env_state(
     TSCudaBatch *b, int env_idx, const uint8_t *h_src, int src_bytes, void *cuda_stream
 ) {
     if (!b || !h_src || env_idx < 0 || env_idx >= b->n_envs || src_bytes < (int)sizeof(TSEnv)) {
-        return -1;
+        return TS_ERR_INVALID_ARG;
     }
     TSEnv tmp;
     memcpy(&tmp, h_src, sizeof(TSEnv));
@@ -2257,16 +2259,16 @@ int ts_cuda_set_env_state(
     if (vrc != 0) return vrc;
 
     ScopedCudaDevice dev_guard(b->device_id);
-    if (!dev_guard.ok()) return -2;
+    if (!dev_guard.ok()) return TS_ERR_DEVICE;
     cudaStream_t stream = to_stream(cuda_stream);
     cudaError_t err = cudaMemcpyAsync(
         &b->d_envs[env_idx], &tmp, sizeof(TSEnv), cudaMemcpyHostToDevice, stream
     );
-    if (err != cudaSuccess) return -2;
+    if (err != cudaSuccess) return TS_ERR_DEVICE;
     k_mark_dirty_single<<<1, 1, 0, stream>>>(
         b->d_bfs_dirty, b->d_static_dirty, env_idx
     );
-    if (cudaGetLastError() != cudaSuccess) return -3;
+    if (cudaGetLastError() != cudaSuccess) return TS_ERR_LAUNCH;
     return (int)sizeof(TSEnv);
 }
 

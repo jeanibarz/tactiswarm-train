@@ -22,9 +22,7 @@ from .contract import (
     AUDIO_DIM,
     AUDIO_EARS,
     CRITIC_MAP_DIM,
-    EVENT_DTYPE_FIELDS,
     GLOBAL_STATE_DIM,
-    MAP_CELLS,
     MAP_H,
     MAP_W,
     MAX_AGENTS,
@@ -33,7 +31,6 @@ from .contract import (
     MAX_TOKENS,
     NAV_OBS_DIM,
     NUM_CALLOUT_ACTS,
-    NUM_POSTURE_ACTS,
     NUM_RAYS,
     NUM_REW_COMPS,
     OBS_POS_SCALE,
@@ -55,7 +52,15 @@ from .contract import (
     TSMutatorSpec,
     map_dims,
 )
-from .env import BFS_UNREACHABLE, COMMS_EVENT_DTYPE, EVENT_DTYPE, _TS_ENV_STRIDE, preset_mutator, resolve_map_id
+from .env import (
+    BFS_UNREACHABLE,
+    COMMS_EVENT_DTYPE,
+    EVENT_DTYPE,
+    _TS_ENV_STRIDE,
+    _aligned_mutator_spec_array,
+    preset_mutator,
+    resolve_map_id,
+)
 
 _CUDA_LIB: ctypes.CDLL | None = None
 _CUDA_LIB_PATH = Path(__file__).resolve().parent / "libtactiswarm_cuda.so"
@@ -105,6 +110,10 @@ def load_cuda_lib() -> ctypes.CDLL:
     lib.ts_cuda_sizeof_env.restype = ctypes.c_int
     lib.ts_cuda_sizeof_event.argtypes = []
     lib.ts_cuda_sizeof_event.restype = ctypes.c_int
+    lib.ts_cuda_sizeof_comms_event.argtypes = []
+    lib.ts_cuda_sizeof_comms_event.restype = ctypes.c_int
+    lib.ts_cuda_sizeof_comms_stats.argtypes = []
+    lib.ts_cuda_sizeof_comms_stats.restype = ctypes.c_int
 
     # Batch lifecycle
     lib.ts_cuda_batch_create.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -404,6 +413,16 @@ def load_cuda_lib() -> ctypes.CDLL:
     c_ev = lib.ts_cuda_sizeof_event()
     if c_ev != ctypes.sizeof(TSEvent) or c_ev != EVENT_DTYPE.itemsize:
         raise RuntimeError(f"CUDA ABI mismatch for TSEvent: CUDA={c_ev}, Python={ctypes.sizeof(TSEvent)}")
+    c_cev = lib.ts_cuda_sizeof_comms_event()
+    if c_cev != ctypes.sizeof(TSCommsEvent) or c_cev != COMMS_EVENT_DTYPE.itemsize:
+        raise RuntimeError(
+            f"CUDA ABI mismatch for TSCommsEvent: CUDA={c_cev}, Python={ctypes.sizeof(TSCommsEvent)}"
+        )
+    c_cst = lib.ts_cuda_sizeof_comms_stats()
+    if c_cst != ctypes.sizeof(TSCommsStats):
+        raise RuntimeError(
+            f"CUDA ABI mismatch for TSCommsStats: CUDA={c_cst}, Python={ctypes.sizeof(TSCommsStats)}"
+        )
     c_env = lib.ts_cuda_sizeof_env()
     if c_env != _TS_ENV_STRIDE:
         raise RuntimeError(f"CUDA ABI mismatch for TSEnv: CUDA={c_env}, expected={_TS_ENV_STRIDE}")
@@ -412,15 +431,15 @@ def load_cuda_lib() -> ctypes.CDLL:
     return lib
 
 
-def _u8_ptr(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_uint8):
+def _u8_ptr(arr: np.ndarray) -> ctypes._Pointer[ctypes.c_uint8]:
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
 
-def _u64_ptr(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_uint64):
+def _u64_ptr(arr: np.ndarray) -> ctypes._Pointer[ctypes.c_uint64]:
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
 
 
-def _i32_ptr(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_int):
+def _i32_ptr(arr: np.ndarray) -> ctypes._Pointer[ctypes.c_int]:
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
 
 
@@ -482,9 +501,9 @@ class TactiSwarmCudaVecEnv:
             raise MemoryError(f"ts_cuda_batch_create({self.n_envs}, device={self.device_id}) failed")
         self._batch: int | None = int(ptr)
 
-        # Host-side per-env TSMutatorSpec mirror (matches TactiSwarmVecEnv._specs contract)
+        # Host-side 64-byte-aligned per-env TSMutatorSpec mirror (matches TactiSwarmVecEnv._specs contract)
         self._specs_array_type = TSMutatorSpec * self.n_envs
-        self._specs = self._specs_array_type()
+        self._specs_buf, self._specs = _aligned_mutator_spec_array(self.n_envs)
         if specs is not None:
             self.set_mutators(specs)
         elif spec is not None:

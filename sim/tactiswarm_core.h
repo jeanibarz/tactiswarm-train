@@ -993,6 +993,7 @@ void ts_preset_mutator(TSMutatorSpec *spec, int preset_id, uint32_t map_seed);
 int ts_num_maps(void);
 int ts_num_small_maps(void);
 int ts_num_large_maps(void);
+int ts_num_custom_maps(void);
 int ts_map_dim(uint8_t map_id);
 uint16_t ts_map_max_ticks(uint8_t map_id);
 uint8_t ts_resolve_map_id(const TSMutatorSpec *spec);
@@ -1125,8 +1126,14 @@ void ts_batch_get_agent_posture(const TSEnv *envs, int n_envs, uint8_t *out_post
  * Writes uint8 [n_envs, TS_MAX_AGENTS]. */
 void ts_batch_get_auto_posture_flags(const TSEnv *envs, int n_envs, uint8_t *out_flags);
 
+/* Validation & backend error codes (ts_validate_env_state / ts_*_set_env_state) */
+#define TS_ERR_INVALID_ARG      (-1)  /* NULL pointer, bad env_idx, or undersized buffer */
+#define TS_ERR_DEVICE           (-2)  /* CUDA device or memcpy failure */
+#define TS_ERR_LAUNCH           (-3)  /* CUDA kernel launch failure */
+#define TS_ERR_INVALID_STATE    (-4)  /* Invalid/corrupted TSEnv state snapshot */
+
 /* Phase 2 LDCB: bit-exact TSEnv snapshot/restore (plain memcpy of sizeof(TSEnv); TSEnv holds no pointers).
- * Returns bytes copied, or -1 on invalid arguments / undersized buffer. */
+ * Returns bytes copied, or TS_ERR_INVALID_ARG (-1) / TS_ERR_INVALID_STATE (-4). */
 int ts_get_env_state(const TSEnv *envs, int env_idx, uint8_t *dst, int dst_bytes);
 int ts_set_env_state(TSEnv *envs, int env_idx, const uint8_t *src, int src_bytes);
 

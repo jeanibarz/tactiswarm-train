@@ -826,43 +826,286 @@ void ts_batch_get_auto_posture_flags(const TSEnv *envs, int n_envs, uint8_t *out
 }
 
 int ts_get_env_state(const TSEnv *envs, int env_idx, uint8_t *dst, int dst_bytes) {
-    if (!envs || !dst || env_idx < 0 || dst_bytes < (int)sizeof(TSEnv)) return -1;
+    if (!envs || !dst || env_idx < 0 || dst_bytes < (int)sizeof(TSEnv)) return TS_ERR_INVALID_ARG;
     memcpy(dst, &envs[env_idx], sizeof(TSEnv));
     return (int)sizeof(TSEnv);
 }
 
 #endif /* !TS_CUDA_CORE_ONLY */
 
+TS_HD_BOTH static inline int ts_validate_call_payload(const TSCallPayload *c) {
+    if (c->kind >= TS_NUM_CALLOUT_ACTS) return TS_ERR_INVALID_STATE;
+    if (!isfinite(c->anchor_x) || !isfinite(c->anchor_y) ||
+        !isfinite(c->sender_x) || !isfinite(c->sender_y)) {
+        return TS_ERR_INVALID_STATE;
+    }
+    return 0;
+}
+
 TS_HD_BOTH static inline int ts_validate_env_state(const TSEnv *tmp) {
-    if (tmp->spec.team_size < 1u || tmp->spec.team_size > TS_MAX_PER_TEAM) return -1;
-    if (tmp->n_agents > TS_MAX_AGENTS) return -1;
-    if (tmp->hist_idx >= 10u) return -1;
-    if (tmp->spec.max_ticks == 0u || tmp->spec.capture_ticks == 0u || tmp->spec.defuse_ticks == 0u) return -1;
-    if (tmp->event_count > TS_MAX_EVENTS || tmp->tracer_count > TS_MAX_TRACERS) return -1;
-    if (tmp->n_agents != 2u * tmp->spec.team_size) return -4;
-    if (tmp->spec.action_delay_ticks > 3u) return -4;
-    if (tmp->armed_site > 2u) return -4;
-    if (!isfinite(tmp->armed_x) || !isfinite(tmp->armed_y)) return -4;
+    if (!tmp) return TS_ERR_INVALID_ARG;
+    /* Spec scalars, timers & enum bounds */
+    if (!isfinite(tmp->spec.speed_mult) || !isfinite(tmp->spec.hp_mult) ||
+        !isfinite(tmp->spec.flank_dmg_mult) || !isfinite(tmp->spec.fov_deg) ||
+        !isfinite(tmp->spec.vision_range) || !isfinite(tmp->spec.sound_range_mult) ||
+        !isfinite(tmp->spec.radio_range) || !isfinite(tmp->spec.friction) ||
+        !isfinite(tmp->spec.smoke_radius)) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->spec.speed_mult <= 0.0f || tmp->spec.hp_mult <= 0.0f ||
+        tmp->spec.flank_dmg_mult < 1.0f || tmp->spec.fov_deg <= 0.0f ||
+        tmp->spec.vision_range <= 0.0f || tmp->spec.sound_range_mult < 0.0f ||
+        tmp->spec.radio_range <= 0.0f || tmp->spec.friction <= 0.0f ||
+        tmp->spec.smoke_radius <= 0.0f) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->spec.team_size < 1u || tmp->spec.team_size > TS_MAX_PER_TEAM) return TS_ERR_INVALID_STATE;
+    if (tmp->spec.max_ticks == 0u || tmp->spec.capture_ticks == 0u ||
+        tmp->spec.defuse_ticks == 0u || tmp->spec.plant_fuse_ticks == 0u) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->spec.action_delay_ticks > 3u || tmp->spec.smoke_duration_s == 0u ||
+        tmp->spec.protocol_b_card > 1u || tmp->spec.map_select > TS_MAPSEL_POOL_ALL ||
+        tmp->spec.map_id >= TS_NUM_TOTAL_MAPS || tmp->spec.weapon_lock > 5u) {
+        return TS_ERR_INVALID_STATE;
+    }
+
+    /* Core environment counts, flags, sites & progress */
+    if (tmp->n_agents > TS_MAX_AGENTS || tmp->n_agents != 2u * tmp->spec.team_size) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->hist_idx >= 10u || tmp->drop_head >= TS_MAX_DROPS ||
+        tmp->event_count > TS_MAX_EVENTS || tmp->event_overflow > 1u ||
+        tmp->tracer_count > TS_MAX_TRACERS || tmp->has_active_drops > 1u ||
+        tmp->map_dirty > 1u || tmp->done > 1u || tmp->armed_site > 2u) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->fuse_remaining > tmp->spec.plant_fuse_ticks) return TS_ERR_INVALID_STATE;
+    if (!isfinite(tmp->site_a_x) || !isfinite(tmp->site_a_y) || !isfinite(tmp->site_a_r) ||
+        !isfinite(tmp->site_b_x) || !isfinite(tmp->site_b_y) || !isfinite(tmp->site_b_r) ||
+        !isfinite(tmp->site_a_prog) || !isfinite(tmp->site_b_prog) || !isfinite(tmp->defuse_prog) ||
+        !isfinite(tmp->armed_x) || !isfinite(tmp->armed_y)) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->site_a_r < 0.0f || tmp->site_b_r < 0.0f ||
+        tmp->site_a_prog < 0.0f || tmp->site_a_prog > 1.0f ||
+        tmp->site_b_prog < 0.0f || tmp->site_b_prog > 1.0f ||
+        tmp->defuse_prog < 0.0f || tmp->defuse_prog > 1.0f) {
+        return TS_ERR_INVALID_STATE;
+    }
+
+    /* Agents: finite floats, vitals/timers, enums & indices */
     for (uint32_t i = 0; i < tmp->n_agents; ++i) {
-        if (tmp->agents[i].delay_head >= 4u) return -4;
-        if (tmp->agents[i].weapon >= TS_NUM_WEAPONS ||
-            tmp->agents[i].primary_weapon >= 3u ||
-            tmp->agents[i].active_slot >= 3u) {
-            return -4;
+        const TSAgent *a = &tmp->agents[i];
+        if (!isfinite(a->x) || !isfinite(a->y) || !isfinite(a->vx) || !isfinite(a->vy) ||
+            !isfinite(a->aim_rad) || !isfinite(a->hp) || !isfinite(a->max_hp) ||
+            !isfinite(a->stamina) || !isfinite(a->recoil_bloom) || !isfinite(a->turn_bloom) ||
+            !isfinite(a->spread_rad) || !isfinite(a->suppression) || !isfinite(a->armor) ||
+            !isfinite(a->max_armor) || !isfinite(a->med_pool) ||
+            !isfinite(a->vault_start_x) || !isfinite(a->vault_start_y) ||
+            !isfinite(a->vault_end_x) || !isfinite(a->vault_end_y) ||
+            !isfinite(a->shield_hp) || !isfinite(a->max_shield_hp) ||
+            !isfinite(a->radio_x) || !isfinite(a->radio_y) ||
+            !isfinite(a->evade_dx) || !isfinite(a->evade_dy)) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (a->hp < 0.0f || a->max_hp <= 0.0f || a->hp > a->max_hp + 1e-3f ||
+            a->armor < 0.0f || a->max_armor < 0.0f || a->armor > a->max_armor + 1e-3f ||
+            a->shield_hp < 0.0f || a->max_shield_hp < 0.0f || a->shield_hp > a->max_shield_hp + 1e-3f ||
+            a->med_pool < 0.0f ||
+            a->stamina < -1e-5f || a->stamina > 1.0f + 1e-5f ||
+            a->suppression < -1e-5f || a->suppression > 1.0f + 1e-5f) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (a->team > 1u || a->role > 2u || a->alive > 1u || a->crouched > TS_POSTURE_PRONE ||
+            a->has_helmet > 1u || a->in_cover > 1u || a->shield_up > 1u) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (a->ammo > a->max_ammo || a->delay_head >= 4u) return TS_ERR_INVALID_STATE;
+        if (a->weapon >= TS_NUM_WEAPONS || a->primary_weapon >= 3u || a->active_slot >= 3u) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (a->last_suppressor != 0xFFu && a->last_suppressor >= tmp->n_agents) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (a->healing_target != -1 &&
+            (a->healing_target < 0 || a->healing_target >= (int8_t)tmp->n_agents)) {
+            return TS_ERR_INVALID_STATE;
         }
         /* RFC #188 ABI v3 dynamic-movement bounds */
-        if (tmp->agents[i].evade_kind > 6u || tmp->agents[i].evade_ticks > 12u || tmp->agents[i].evade_cd > 32u) {
-            return -4;
+        if (a->evade_kind > 6u || a->evade_ticks > 12u || a->evade_cd > 32u) {
+            return TS_ERR_INVALID_STATE;
         }
-        if (!isfinite(tmp->agents[i].evade_dx) || !isfinite(tmp->agents[i].evade_dy)) return -4;
         /* Team Communication RFC v7 ABI v4 bounds */
-        if (tmp->agents[i].site_know_state[0] > TS_SITE_KNOW_CLEAR ||
-            tmp->agents[i].site_know_state[1] > TS_SITE_KNOW_CLEAR) {
-            return -4;
+        if (a->site_know_state[0] > TS_SITE_KNOW_CLEAR ||
+            a->site_know_state[1] > TS_SITE_KNOW_CLEAR) {
+            return TS_ERR_INVALID_STATE;
+        }
+        for (uint32_t k = 0; k < TS_MAX_PER_TEAM; ++k) {
+            if (!isfinite(a->mem_enemy_x[k]) || !isfinite(a->mem_enemy_y[k])) {
+                return TS_ERR_INVALID_STATE;
+            }
+        }
+    }
+
+    /* World entities: smokes, sounds, pings, flashes, drops, tracers, events & history rings */
+    for (uint32_t s = 0; s < TS_MAX_SMOKES; ++s) {
+        const TSSmoke *sm = &tmp->smokes[s];
+        if (!isfinite(sm->x) || !isfinite(sm->y) || !isfinite(sm->radius)) return TS_ERR_INVALID_STATE;
+        if (sm->active > 1u || sm->team > 1u || (sm->active && sm->radius < 0.0f)) return TS_ERR_INVALID_STATE;
+    }
+    for (uint32_t s = 0; s < TS_MAX_SOUNDS; ++s) {
+        const TSSound *sn = &tmp->sounds[s];
+        if (!isfinite(sn->x) || !isfinite(sn->y) || !isfinite(sn->radius)) return TS_ERR_INVALID_STATE;
+        if (sn->active > 1u || sn->team > 1u || (sn->owner != 0xFFu && sn->owner >= TS_MAX_AGENTS)) {
+            return TS_ERR_INVALID_STATE;
+        }
+    }
+    for (uint32_t p = 0; p < TS_MAX_PINGS; ++p) {
+        const TSPing *pg = &tmp->pings[p];
+        if (!isfinite(pg->x) || !isfinite(pg->y)) return TS_ERR_INVALID_STATE;
+        if (pg->active > 1u || pg->team > 1u) return TS_ERR_INVALID_STATE;
+    }
+    for (uint32_t f = 0; f < TS_MAX_FLASHES; ++f) {
+        const TSFlash *fl = &tmp->flashes[f];
+        if (!isfinite(fl->x) || !isfinite(fl->y) || !isfinite(fl->vx) || !isfinite(fl->vy)) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (fl->active > 1u || fl->popped > 1u || fl->team > 1u || fl->_pad > 2u ||
+            (fl->owner != 0xFFu && fl->owner >= TS_MAX_AGENTS)) {
+            return TS_ERR_INVALID_STATE;
         }
     }
     for (uint32_t d = 0; d < TS_MAX_DROPS; ++d) {
-        if (tmp->drops[d].active && tmp->drops[d].weapon >= 3u) return -4;
+        const TSDroppedWeapon *dr = &tmp->drops[d];
+        if (!isfinite(dr->x) || !isfinite(dr->y)) return TS_ERR_INVALID_STATE;
+        if (dr->active > 1u || (dr->active && dr->weapon >= 3u)) return TS_ERR_INVALID_STATE;
+    }
+    for (uint32_t t = 0; t < tmp->tracer_count; ++t) {
+        const TSTracer *tr = &tmp->tracers[t];
+        if (!isfinite(tr->x0) || !isfinite(tr->y0) || !isfinite(tr->x1) || !isfinite(tr->y1)) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (tr->hit_kind > TS_TRACER_MELEE_MISS || tr->weapon >= TS_NUM_WEAPONS ||
+            tr->team > 1u || (tr->owner != 0xFFu && tr->owner >= TS_MAX_AGENTS)) {
+            return TS_ERR_INVALID_STATE;
+        }
+    }
+    for (uint32_t h = 0; h < 10u; ++h) {
+        for (uint32_t i = 0; i < TS_MAX_AGENTS; ++i) {
+            if (!isfinite(tmp->hist_x[h][i]) || !isfinite(tmp->hist_y[h][i])) return TS_ERR_INVALID_STATE;
+        }
+    }
+    for (uint32_t e = 0; e < tmp->event_count; ++e) {
+        const TSEvent *ev = &tmp->events[e];
+        if (!isfinite(ev->x) || !isfinite(ev->y) || ev->kind >= TS_NUM_EVENT_KINDS) {
+            return TS_ERR_INVALID_STATE;
+        }
+    }
+    if (!isfinite(tmp->bomb_beep_sound.x) || !isfinite(tmp->bomb_beep_sound.y) ||
+        !isfinite(tmp->bomb_beep_sound.radius) || tmp->bomb_beep_sound.active > 1u ||
+        tmp->bomb_beep_sound.team > 1u ||
+        (tmp->bomb_beep_sound.owner != 0xFFu && tmp->bomb_beep_sound.owner >= TS_MAX_AGENTS)) {
+        return TS_ERR_INVALID_STATE;
+    }
+
+    /* Stats & terminal-state consistency */
+    if (!isfinite(tmp->stats.hp_healed) || !isfinite(tmp->stats.he_enemy_dmg_blue) ||
+        !isfinite(tmp->stats.he_enemy_dmg_red) || !isfinite(tmp->stats.he_self_dmg) ||
+        !isfinite(tmp->stats.he_ff_dmg)) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->stats.armed_site != tmp->armed_site) return TS_ERR_INVALID_STATE;
+    if (tmp->stats.defused > 1u || tmp->stats.detonated > 1u ||
+        (tmp->stats.defused && tmp->stats.detonated)) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->stats.win_reason > 5u || tmp->stats.winner < -1 || tmp->stats.winner > 2) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (!tmp->done) {
+        if (tmp->stats.winner != -1 || tmp->stats.win_reason != 0u ||
+            tmp->stats.defused || tmp->stats.detonated) {
+            return TS_ERR_INVALID_STATE;
+        }
+    } else if (tmp->stats.win_reason == 0u) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->stats.defused && (!tmp->done || tmp->stats.winner != 1 || tmp->stats.win_reason != 4u)) {
+        return TS_ERR_INVALID_STATE;
+    }
+    if (tmp->stats.detonated && (!tmp->done || tmp->stats.winner != 0 || tmp->stats.win_reason != 3u)) {
+        return TS_ERR_INVALID_STATE;
+    }
+
+    /* Team Communication RFC v7 ABI v5: TSCommsState ring indices, speakers & payloads */
+    const TSCommsState *cs = &tmp->comms;
+    if (cs->event_count > TS_MAX_COMMS_EVENTS || cs->event_overflow > 1u) return TS_ERR_INVALID_STATE;
+    if ((cs->caller_idx[0] != 0xFFu && cs->caller_idx[0] >= tmp->n_agents) ||
+        (cs->caller_idx[1] != 0xFFu && cs->caller_idx[1] >= tmp->n_agents)) {
+        return TS_ERR_INVALID_STATE;
+    }
+    for (uint32_t n = 0; n < TS_VOICE_MAX_NETS; ++n) {
+        const TSVoiceNet *net = &cs->nets[n];
+        if (net->tx_active > 1u || net->tx_direct_done > 1u || net->keyup_active > 1u) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if ((net->tx_speaker != 0xFFu && net->tx_speaker >= tmp->n_agents) ||
+            (net->tx_addressee != 0xFFu && net->tx_addressee >= tmp->n_agents)) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (ts_validate_call_payload(&net->active_call) != 0) return TS_ERR_INVALID_STATE;
+        const TSPendingCall *ep = &cs->caller_extra_pending[n];
+        if (ep->active > 1u || (ep->addressee != 0xFFu && ep->addressee >= tmp->n_agents)) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (ts_validate_call_payload(&ep->call) != 0) return TS_ERR_INVALID_STATE;
+    }
+    for (uint32_t i = 0; i < TS_MAX_AGENTS; ++i) {
+        if (cs->rx_call_count[i] > TS_VOICE_MAX_RX_CALLS ||
+            cs->heard_head[i] >= TS_VOICE_MAX_HEARD_TRACK ||
+            cs->repeat_head[i] >= TS_VOICE_MAX_REPEAT_TRACK ||
+            cs->last_outcome[i] > TS_OUTCOME_DROPPED ||
+            cs->dead_auto_queued[i] > 1u) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (!isfinite(cs->death_seen_x[i]) || !isfinite(cs->death_seen_y[i])) {
+            return TS_ERR_INVALID_STATE;
+        }
+        const TSPendingCall *pc = &cs->pending[i];
+        if (pc->active > 1u || (pc->addressee != 0xFFu && pc->addressee >= tmp->n_agents)) {
+            return TS_ERR_INVALID_STATE;
+        }
+        if (ts_validate_call_payload(&pc->call) != 0) return TS_ERR_INVALID_STATE;
+        for (uint32_t r = 0; r < TS_VOICE_MAX_RX_CALLS; ++r) {
+            if (ts_validate_call_payload(&cs->rx_calls[i][r]) != 0) return TS_ERR_INVALID_STATE;
+        }
+        for (uint32_t h = 0; h < TS_VOICE_MAX_HEARD_TRACK; ++h) {
+            if (!isfinite(cs->heard_x[i][h]) || !isfinite(cs->heard_y[i][h])) {
+                return TS_ERR_INVALID_STATE;
+            }
+        }
+        for (uint32_t r = 0; r < TS_VOICE_MAX_REPEAT_TRACK; ++r) {
+            if (cs->repeat_hist[i][r].kind >= TS_NUM_CALLOUT_ACTS) return TS_ERR_INVALID_STATE;
+        }
+    }
+    for (uint32_t t = 0; t < 2u; ++t) {
+        if (ts_validate_call_payload(&cs->standing_cmd[t]) != 0) return TS_ERR_INVALID_STATE;
+        const TSSound *vs = &cs->voice_sounds[t];
+        if (!isfinite(vs->x) || !isfinite(vs->y) || !isfinite(vs->radius)) return TS_ERR_INVALID_STATE;
+        if (vs->active > 1u || vs->team > 1u || (vs->owner != 0xFFu && vs->owner >= TS_MAX_AGENTS)) {
+            return TS_ERR_INVALID_STATE;
+        }
+    }
+    for (uint32_t e = 0; e < cs->event_count; ++e) {
+        const TSCommsEvent *ce = &cs->events[e];
+        if (!isfinite(ce->anchor_x) || !isfinite(ce->anchor_y)) return TS_ERR_INVALID_STATE;
+        if (ce->kind >= TS_NUM_CALLOUT_ACTS || ce->outcome > TS_COMMS_EV_MASK_FAILED ||
+            ce->team > 1u || ce->net_id >= TS_VOICE_MAX_NETS ||
+            (ce->speaker != 0xFFu && ce->speaker >= TS_MAX_AGENTS) ||
+            (ce->addressee != 0xFFu && ce->addressee >= TS_MAX_AGENTS)) {
+            return TS_ERR_INVALID_STATE;
+        }
     }
     return 0;
 }
@@ -913,7 +1156,7 @@ TS_HD static inline void ts_prepare_retake_state_env(TSEnv *env, uint64_t seed) 
 
 #ifndef TS_CUDA_CORE_ONLY
 int ts_set_env_state(TSEnv *envs, int env_idx, const uint8_t *src, int src_bytes) {
-    if (!envs || !src || env_idx < 0 || src_bytes < (int)sizeof(TSEnv)) return -1;
+    if (!envs || !src || env_idx < 0 || src_bytes < (int)sizeof(TSEnv)) return TS_ERR_INVALID_ARG;
     TSEnv tmp;
     memcpy(&tmp, src, sizeof(TSEnv));
     int vrc = ts_validate_env_state(&tmp);

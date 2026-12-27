@@ -34,20 +34,12 @@ from .contract import (
     MAX_TOKENS,
     MAX_TRACERS,
     NAV_OBS_DIM,
-    NUM_AIM_DELTAS,
     NUM_CALLOUT_ACTS,
     NUM_CUSTOM_MAPS,
     default_max_ticks,
-    NUM_MOVE_DIRS,
-    NUM_POSTURE_ACTS,
     NUM_RAYS,
     NUM_REW_COMPS,
-    NUM_STANCE_ACTS,
-    POSTURE_ACT_CROUCH,
     POSTURE_ACT_KEEP,
-    POSTURE_ACT_PRONE,
-    POSTURE_ACT_STAND,
-    POSTURE_CROUCH,
     POSTURE_PRONE,
     POSTURE_STAND,
     OBS_POS_SCALE,
@@ -475,13 +467,15 @@ def load_lib() -> ctypes.CDLL:
         lib.ts_num_large_maps.argtypes = []
         lib.ts_num_large_maps.restype = ctypes.c_int
 
-    if hasattr(lib, "ts_num_custom_maps"):
-        lib.ts_num_custom_maps.argtypes = []
-        lib.ts_num_custom_maps.restype = ctypes.c_int
-        c_custom_maps = int(lib.ts_num_custom_maps())
-    else:
-        c_custom_maps = 0
-    if NUM_CUSTOM_MAPS and c_custom_maps != NUM_CUSTOM_MAPS:
+    if not hasattr(lib, "ts_num_custom_maps"):
+        raise RuntimeError(
+            f"Shared library {_LIB_PATH} is missing ts_num_custom_maps. "
+            f"Rebuild with `make -C {_LIB_PATH.parent}`."
+        )
+    lib.ts_num_custom_maps.argtypes = []
+    lib.ts_num_custom_maps.restype = ctypes.c_int
+    c_custom_maps = int(lib.ts_num_custom_maps())
+    if c_custom_maps != NUM_CUSTOM_MAPS:
         raise RuntimeError(
             f"Custom map count mismatch for {_LIB_PATH}: C={c_custom_maps}, "
             f"Python={NUM_CUSTOM_MAPS}. Rebuild with `make -C {_LIB_PATH.parent}`."
@@ -1087,6 +1081,22 @@ def ts_get_max_threads() -> int:
     return int(load_lib().ts_get_max_threads())
 
 
+def _aligned_mutator_spec() -> TSMutatorSpec:
+    """Allocate a single 64-byte-aligned TSMutatorSpec matching C alignof(TSMutatorSpec) == 64."""
+    sz = ctypes.sizeof(TSMutatorSpec)
+    buf = np.zeros(sz + 63, dtype=np.uint8)
+    off = (-int(buf.ctypes.data)) & 63
+    return TSMutatorSpec.from_buffer(buf, off)
+
+
+def _aligned_mutator_spec_array(n: int) -> tuple[np.ndarray, Any]:
+    """Allocate a 64-byte-aligned ctypes array of n TSMutatorSpec structs (caller retains backing buf)."""
+    sz = ctypes.sizeof(TSMutatorSpec)
+    buf = np.zeros(sz * n + 63, dtype=np.uint8)
+    off = (-int(buf.ctypes.data)) & 63
+    return buf, (TSMutatorSpec * n).from_buffer(buf, off)
+
+
 def default_mutator(
     map_seed: int = 0,
     map_id: int = 0,
@@ -1095,7 +1105,7 @@ def default_mutator(
 ) -> TSMutatorSpec:
     """Return a default TSMutatorSpec populated by the C99 core."""
     lib = load_lib()
-    spec = TSMutatorSpec()
+    spec = _aligned_mutator_spec()
     lib.ts_default_mutator(ctypes.byref(spec), ctypes.c_uint32(map_seed))
     spec.map_id = int(map_id) & 0xFF
     spec.map_select = int(map_select) & 0xFF
@@ -1115,7 +1125,7 @@ def preset_mutator(
 ) -> TSMutatorSpec:
     """Return a preset TSMutatorSpec with optional field overrides."""
     lib = load_lib()
-    spec = TSMutatorSpec()
+    spec = _aligned_mutator_spec()
     lib.ts_preset_mutator(ctypes.byref(spec), ctypes.c_int(preset_id), ctypes.c_uint32(map_seed))
     spec.map_id = int(map_id) & 0xFF
     spec.map_select = int(map_select) & 0xFF
@@ -1133,25 +1143,29 @@ def preset_mutator(
 
 def resolve_map_id(spec: TSMutatorSpec) -> int:
     """Resolve the active map_id (0..NUM_MAPS-1) deterministically via the C99 core."""
+    if (ctypes.addressof(spec) & 63) != 0:
+        aligned = _aligned_mutator_spec()
+        ctypes.memmove(ctypes.byref(aligned), ctypes.byref(spec), ctypes.sizeof(TSMutatorSpec))
+        spec = aligned
     return int(load_lib().ts_resolve_map_id(ctypes.byref(spec)))
 
 
 def clone_mutator(spec: TSMutatorSpec) -> TSMutatorSpec:
     """Create a deep byte-exact copy of a TSMutatorSpec."""
-    copy = TSMutatorSpec()
+    copy = _aligned_mutator_spec()
     ctypes.memmove(ctypes.byref(copy), ctypes.byref(spec), ctypes.sizeof(TSMutatorSpec))
     return copy
 
 
-def _f32_ptr(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_float):
+def _f32_ptr(arr: np.ndarray) -> ctypes._Pointer[ctypes.c_float]:
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
 
-def _u8_ptr(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_uint8):
+def _u8_ptr(arr: np.ndarray) -> ctypes._Pointer[ctypes.c_uint8]:
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
 
-def _u64_ptr(arr: np.ndarray) -> ctypes.POINTER(ctypes.c_uint64):
+def _u64_ptr(arr: np.ndarray) -> ctypes._Pointer[ctypes.c_uint64]:
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
 
 
@@ -1203,9 +1217,9 @@ class TactiSwarmVecEnv:
             raise MemoryError(f"ts_batch_create({self.n_envs}) failed")
         self._envs: int | None = int(ptr)
 
-        # Per-env TSMutatorSpec C array
+        # Per-env 64-byte-aligned TSMutatorSpec C array
         self._specs_array_type = TSMutatorSpec * self.n_envs
-        self._specs = self._specs_array_type()
+        self._specs_buf, self._specs = _aligned_mutator_spec_array(self.n_envs)
         if specs is not None:
             self.set_mutators(specs)
         elif spec is not None:
@@ -1617,7 +1631,7 @@ class TactiSwarmVecEnv:
         When ``observe_mask`` is provided, only slots with ``observe_mask[i] != 0`` are
         recomputed; unmasked slots are left untouched in-place.
         """
-        base = self._ensure_open()
+        self._ensure_open()
         if observe_mask is not None:
             mask_arr = self._normalize_mask(observe_mask, "observe_mask")
             if not mask_arr.any():
@@ -1917,10 +1931,10 @@ class TactiSwarmVecEnv:
         """
         base = self._ensure_open()
         off = _TSEnvRaw.agents.offset + _TSAgent.prev_vis_mask.offset
-        raw = np.ndarray(
+        raw: np.ndarray[Any, Any] = np.ndarray(
             shape=(self.n_envs, MAX_AGENTS),
             dtype=np.uint16,
-            buffer=(ctypes.c_uint8 * (self.n_envs * _TS_ENV_STRIDE)).from_address(base),
+            buffer=memoryview((ctypes.c_uint8 * (self.n_envs * _TS_ENV_STRIDE)).from_address(base)),
             offset=off,
             strides=(_TS_ENV_STRIDE, ctypes.sizeof(_TSAgent)),
         )
@@ -2733,11 +2747,11 @@ def pack_actions(
     if callouts is None:
         c = np.zeros_like(m_raw, dtype=np.uint32)
     else:
-        c = np.asarray(callouts, dtype=np.uint32) & 0x1F
+        c = np.asarray(callouts, dtype=np.uint32) & np.uint32(0x1F)
     if postures is None:
         p = np.zeros_like(m_raw, dtype=np.uint32)
     else:
-        p = np.asarray(postures, dtype=np.uint32) & 0x03
+        p = np.asarray(postures, dtype=np.uint32) & np.uint32(0x03)
     return (m | (s << 4) | ego | (a << 8) | (c << 16) | (p << 21)).astype("<u4", copy=False)
 
 
