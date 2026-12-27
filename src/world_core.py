@@ -1850,6 +1850,7 @@ class GamePolicyHead(nn.Module):
         *,
         z_macro: torch.Tensor | None = None,
         extra_context: Sequence[torch.Tensor] | None = None,
+        feat_residual: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         zp = z_phys.detach() if self.detach_z_phys else z_phys
         parts: list[torch.Tensor] = [h_t, zp, z_team, z_opp]
@@ -1858,6 +1859,8 @@ class GamePolicyHead(nn.Module):
         if extra_context:
             parts.extend(extra_context)
         feat = self.trunk(torch.cat(parts, dim=-1))
+        if feat_residual is not None:
+            feat = feat + feat_residual.to(dtype=feat.dtype)
         out: dict[str, torch.Tensor] = {}
         for name, head in self.heads.items():
             raw = head(feat)
@@ -1875,6 +1878,7 @@ class GamePolicyHead(nn.Module):
         *,
         deterministic: bool = False,
         action_masks: Mapping[str, torch.Tensor] | None = None,
+        self_obs: torch.Tensor | None = None,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         """Sample (or take argmax/mean) actions and encode the concatenated ``action_vec``."""
         actions: dict[str, torch.Tensor] = {}
@@ -1898,12 +1902,17 @@ class GamePolicyHead(nn.Module):
                     else None
                 )
                 if self.adapter_kind == "tactiswarm" and name == "callout":
-                    from src.model import TactiSwarmAgent, apply_callout_mask
+                    from src.model import (
+                        TactiSwarmAgent,
+                        _apply_resolved_callout_mask,
+                        _resolve_callout_mask,
+                    )
 
-                    c_logits = apply_callout_mask(logits, h_mask)
+                    cm = _resolve_callout_mask(logits, h_mask, self_obs)
+                    c_logits = _apply_resolved_callout_mask(logits, cm)
                     dist = torch.distributions.Categorical(logits=c_logits.float())
                     act = c_logits.argmax(dim=-1) if deterministic else dist.sample()
-                    lp, _ = TactiSwarmAgent.callout_log_prob_and_entropy(logits, act, callout_mask=h_mask)
+                    lp, _ = TactiSwarmAgent.callout_log_prob_and_entropy(logits, act, callout_mask=cm)
                 else:
                     if h_mask is not None:
                         m = h_mask.bool()
@@ -2074,15 +2083,48 @@ class GameAdapter(nn.Module):
             + (world_core.macro_dim if use_macro else 0)
             + extra_actor_dim
         )
+        detach_z_phys = (
+            bool(spec.extra_config.get("use_jepa", True)) if spec.adapter_kind == "tactiswarm" else True
+        )
         self.policy_head = GamePolicyHead(
             policy_in_dim,
             d_model,
             spec.action_heads,
             continuous_heads=spec.continuous_heads,
-            detach_z_phys=True,
+            detach_z_phys=detach_z_phys,
             action_dim=spec.action_dim,
             adapter_kind=spec.adapter_kind,
         )
+
+        self.num_callout_acts = int(
+            spec.extra_config.get("num_callout_acts", spec.action_heads.get("callout", 20))
+        )
+        self.call_kind_emb: nn.Embedding | None = None
+        if spec.adapter_kind == "tactiswarm" and bool(spec.extra_config.get("use_callout_head", False)):
+            self.call_kind_emb = nn.Embedding(self.num_callout_acts, d_model)
+            nn.init.zeros_(self.call_kind_emb.weight)
+
+        self.macro_manager: nn.Module | None = None
+        if spec.adapter_kind == "tactiswarm" and bool(spec.extra_config.get("use_macro_manager", False)):
+            from src.macro import MACRO_RADIO_DIM, MacroManager
+
+            mgr_in_dim = (
+                d_model
+                + (world_core.macro_dim if world_core.use_macro_mingru else 0)
+                + (MACRO_RADIO_DIM if world_core.use_macro_radio else 0)
+            )
+            self.macro_manager = MacroManager(in_dim=mgr_in_dim)
+
+        self.voice_film_attn: FiLMModulator | None = None
+        self.voice_film_social_in: FiLMModulator | None = None
+        self.voice_film_social_out: FiLMModulator | None = None
+        self.voice_film_actor: FiLMModulator | None = None
+        if spec.adapter_kind == "tactiswarm" and bool(spec.extra_config.get("use_voice_film", False)):
+            tactic_dim = int(spec.extra_config.get("tactic_dim", 64))
+            self.voice_film_attn = FiLMModulator(tactic_dim, d_model, bias=False)
+            self.voice_film_social_in = FiLMModulator(tactic_dim, 2 * d_model, bias=False)
+            self.voice_film_social_out = FiLMModulator(tactic_dim, world_core.social_dim, bias=False)
+            self.voice_film_actor = FiLMModulator(tactic_dim, d_model, bias=False)
 
         self.spatial_aux_head: nn.Module | None = None
         if spec.spatial_aux_dim > 0:
@@ -2211,6 +2253,17 @@ class GameAdapter(nn.Module):
                 else tokens
             )
             ent = self.entity_encoder(tok_in)
+            if self.call_kind_emb is not None and tokens.shape[-1] > 12:
+                is_call = (
+                    token_mask.bool()
+                    & (tokens[..., 5] > 0.5)
+                    & (tokens[..., 11] > 0.25)
+                    & (tokens[..., 11] < 0.75)
+                )
+                scale = float(max(1, self.num_callout_acts - 1))
+                kind_idx = (tokens[..., 12] * scale).round().clamp(0.0, scale).long()
+                emb = self.call_kind_emb(kind_idx).to(dtype=ent.dtype)
+                ent = ent + emb * is_call.unsqueeze(-1).to(dtype=ent.dtype)
             tmask = token_mask
         return world_core.fuse_entities(q, ent, tmask)
 
@@ -2396,6 +2449,47 @@ class MultiGameWorldModel(nn.Module):
                 "TactiSwarmAgent(nav_split_tile_flags=True) because generic GamePolicyHead "
                 "cannot carry nav_door_proj weights without silent weight drop"
             )
+        if bool(getattr(agent, "use_slam_obs", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_slam_obs=True) because generic GamePolicyHead "
+                "cannot carry slam_encoder weights without silent weight drop"
+            )
+        if bool(getattr(agent, "use_spatial_mem", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_spatial_mem=True) because generic GamePolicyHead "
+                "cannot carry spatial_mem weights without silent weight drop"
+            )
+        if bool(getattr(agent, "armed_relative_nav", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(armed_relative_nav=True) because generic GameAdapter "
+                "cannot carry armed_nav_proj weights without silent weight drop"
+            )
+        if bool(getattr(agent, "use_dynamic_map_planner", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_dynamic_map_planner=True) because generic GamePolicyHead "
+                "cannot carry dynamic_map_planner weights without silent weight drop"
+            )
+        if bool(getattr(agent, "use_aim_comp_move", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_aim_comp_move=True) because generic GamePolicyHead "
+                "cannot carry aim_comp_move_proj weights without silent weight drop"
+            )
+        # Note: use_pixel_stem is intentionally allowed here so WorldReplayBank can replay
+        # pre-encoded latched vis_tokens straight into adapter.stems.visual_cross_attn.
+        # macro_cf_planner weights also round-trip without running in generic step/unroll
+        # because CounterfactualMacroPlanner only biases MacroManager on SMDP trigger ticks.
+        # call_listener_head is training-only auxiliary supervision and is not carried here.
+        if bool(getattr(agent, "use_spatial_wm", False)) and not bool(getattr(agent, "strip_jepa_dyn", False)):
+            raise NotImplementedError(
+                "MultiGameWorldModel.bind_tactiswarm_agent does not support "
+                "TactiSwarmAgent(use_spatial_wm=True, strip_jepa_dyn=False) because generic "
+                "GameAdapter cannot carry spatial_wm weights without silent weight drop"
+            )
         if bool(getattr(agent, "use_macro_manager", False)) or bool(getattr(agent, "use_macro_radio", False)):
             extra_actor_dim = (16 if bool(getattr(agent, "use_macro_manager", False)) else 0) + (
                 16 if bool(getattr(agent, "use_macro_radio", False)) else 0
@@ -2412,6 +2506,7 @@ class MultiGameWorldModel(nn.Module):
         obs_specs["rule"] = int(agent.rule_card_dim)
 
         num_ghosts = int(getattr(agent, "num_ghosts", 0))
+        strip_belief_ghost = bool(getattr(agent, "strip_belief_ghost", False))
         use_callout_head = bool(getattr(agent, "use_callout_head", False)) and getattr(agent, "callout_head", None) is not None
         action_heads: dict[str, int] = {
             "move": int(agent.move_head.out_features),
@@ -2428,7 +2523,7 @@ class MultiGameWorldModel(nn.Module):
             action_dim=int(agent.action_encoder.in_dim),
             action_heads=action_heads,
             action_space_type="discrete",
-            spatial_aux_dim=num_ghosts * 3 if num_ghosts > 0 else 0,
+            spatial_aux_dim=num_ghosts * 3 if (num_ghosts > 0 and not strip_belief_ghost) else 0,
             critic_obs_dim=0,
             use_macro_context=bool(agent.use_macro_mingru),
             adapter_kind="tactiswarm",
@@ -2441,7 +2536,10 @@ class MultiGameWorldModel(nn.Module):
                 "use_nav_obs": bool(agent.use_nav_obs),
                 "nav_obs_dim": int(agent.nav_obs_dim),
                 "num_ghosts": num_ghosts,
+                "strip_belief_ghost": strip_belief_ghost,
                 "use_jepa": bool(agent.use_jepa),
+                "use_voice_film": bool(getattr(agent, "use_voice_film", False)),
+                "tactic_dim": int(getattr(agent, "tactic_dim", 64)),
                 "use_stance_mask": bool(agent.use_stance_mask),
                 "use_move_mask": bool(getattr(agent, "use_move_mask", False)),
                 "use_macro_manager": bool(getattr(agent, "use_macro_manager", False)),
@@ -2495,6 +2593,24 @@ class MultiGameWorldModel(nn.Module):
             adapter.policy_head.heads["stance"].load_state_dict(agent.stance_head.state_dict(), strict=True)
             if use_callout_head and "callout" in adapter.policy_head.heads:
                 adapter.policy_head.heads["callout"].load_state_dict(agent.callout_head.state_dict(), strict=True)
+            if (
+                use_callout_head
+                and adapter.call_kind_emb is not None
+                and getattr(agent, "call_kind_emb", None) is not None
+            ):
+                adapter.call_kind_emb.load_state_dict(agent.call_kind_emb.state_dict(), strict=True)
+            if adapter.macro_manager is not None and getattr(agent, "macro_manager", None) is not None:
+                adapter.macro_manager.load_state_dict(agent.macro_manager.state_dict(), strict=True)
+            for vf_attr in (
+                "voice_film_attn",
+                "voice_film_social_in",
+                "voice_film_social_out",
+                "voice_film_actor",
+            ):
+                dst_vf = getattr(adapter, vf_attr, None)
+                src_vf = getattr(agent, vf_attr, None)
+                if dst_vf is not None and src_vf is not None:
+                    dst_vf.load_state_dict(src_vf.state_dict(), strict=True)
             if adapter.spatial_aux_head is not None and getattr(agent, "jepa", None) is not None:
                 if getattr(agent.jepa, "belief_ghost_head", None) is not None:
                     adapter.spatial_aux_head.load_state_dict(
@@ -2546,6 +2662,24 @@ class MultiGameWorldModel(nn.Module):
                 and "callout" in adapter.policy_head.heads
             ):
                 agent.callout_head.load_state_dict(adapter.policy_head.heads["callout"].state_dict(), strict=True)
+            if (
+                bool(getattr(agent, "use_callout_head", False))
+                and adapter.call_kind_emb is not None
+                and getattr(agent, "call_kind_emb", None) is not None
+            ):
+                agent.call_kind_emb.load_state_dict(adapter.call_kind_emb.state_dict(), strict=True)
+            if adapter.macro_manager is not None and getattr(agent, "macro_manager", None) is not None:
+                agent.macro_manager.load_state_dict(adapter.macro_manager.state_dict(), strict=True)
+            for vf_attr in (
+                "voice_film_attn",
+                "voice_film_social_in",
+                "voice_film_social_out",
+                "voice_film_actor",
+            ):
+                src_vf = getattr(adapter, vf_attr, None)
+                dst_vf = getattr(agent, vf_attr, None)
+                if src_vf is not None and dst_vf is not None:
+                    dst_vf.load_state_dict(src_vf.state_dict(), strict=True)
             if adapter.spatial_aux_head is not None and getattr(agent.jepa, "belief_ghost_head", None) is not None:
                 agent.jepa.belief_ghost_head.load_state_dict(
                     adapter.spatial_aux_head.state_dict(), strict=True
@@ -2596,7 +2730,10 @@ class MultiGameWorldModel(nn.Module):
             opp_dim=wc.opp_dim,
             dyn_hidden=wc.dyn_hidden,
             num_ghosts=int(ec.get("num_ghosts", 3)),
+            strip_belief_ghost=bool(ec.get("strip_belief_ghost", False)),
             use_jepa=bool(ec.get("use_jepa", True)),
+            use_voice_film=bool(ec.get("use_voice_film", False)),
+            tactic_dim=int(ec.get("tactic_dim", 64)),
             use_vq_radio=wc.use_vq_radio,
             use_stance_mask=bool(ec.get("use_stance_mask", False)),
             use_move_mask=bool(ec.get("use_move_mask", False)),
@@ -2726,13 +2863,27 @@ class MultiGameWorldModel(nn.Module):
             z_macro, next_h_macro = self.world_core.step_macro(h_t, state.h_macro, clock_ratio=rho)
 
         pol_macro = z_macro if adapter.spec.use_macro_context else None
+        fc_res: torch.Tensor | None = None
+        if adapter.horizon_pyramid_bottleneck is not None:
+            fc_zm = z_macro if self.world_core.use_macro_mingru else None
+            fc_sum = adapter.horizon_pyramid_bottleneck(h_t, z_opp, z_team, fc_zm)["summary"]
+            fc_res = adapter.horizon_pyramid_bottleneck.actor_residual(fc_sum)
         extra_actor_dim = int(adapter.spec.extra_config.get("extra_actor_dim", 0))
         extra_ctx = [h_t.new_zeros((bsz, extra_actor_dim))] if extra_actor_dim > 0 else None
-        policy_out = adapter.policy_head(h_t, z_phys, z_team, z_opp, z_macro=pol_macro, extra_context=extra_ctx)
+        policy_out = adapter.policy_head(
+            h_t,
+            z_phys,
+            z_team,
+            z_opp,
+            z_macro=pol_macro,
+            extra_context=extra_ctx,
+            feat_residual=fc_res,
+        )
         actions, action_vec, log_prob = adapter.policy_head.sample_actions(
             policy_out,
             deterministic=deterministic,
             action_masks=action_masks,
+            self_obs=obs.get("proprio", obs.get("self_obs")),
         )
 
         spatial_aux: torch.Tensor | None = None
@@ -2833,10 +2984,21 @@ class MultiGameWorldModel(nn.Module):
             )
 
         pol_macro = z_macro_seq if adapter.spec.use_macro_context else None
+        fc_res_seq: torch.Tensor | None = None
+        if adapter.horizon_pyramid_bottleneck is not None:
+            fc_zm_seq = z_macro_seq if self.world_core.use_macro_mingru else None
+            fc_sum_seq = adapter.horizon_pyramid_bottleneck(h_seq, z_opp_seq, z_team_seq, fc_zm_seq)["summary"]
+            fc_res_seq = adapter.horizon_pyramid_bottleneck.actor_residual(fc_sum_seq)
         extra_actor_dim = int(adapter.spec.extra_config.get("extra_actor_dim", 0))
         extra_ctx = [h_seq.new_zeros((t_len, bsz, extra_actor_dim))] if extra_actor_dim > 0 else None
         policy_out = adapter.policy_head(
-            h_seq, z_phys_seq, z_team_seq, z_opp_seq, z_macro=pol_macro, extra_context=extra_ctx
+            h_seq,
+            z_phys_seq,
+            z_team_seq,
+            z_opp_seq,
+            z_macro=pol_macro,
+            extra_context=extra_ctx,
+            feat_residual=fc_res_seq,
         )
 
         spatial_aux_seq: torch.Tensor | None = None

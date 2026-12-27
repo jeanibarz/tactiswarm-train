@@ -370,8 +370,15 @@ _AXIS_PATTERNS: dict[str, tuple[tuple[re.Pattern[str], float], ...]] = {
         # Positive: Site B / Flank B / Rotate B
         (re.compile(r"\b(flank\s+b|site\s+b|b\s+site|rotate\s+(?:to\s+)?b|push\s+b|hit\s+b|go\s+b|attack\s+b|split\s+b|rush\s+b|breach\s+b|take\s+b|onto\s+b|toward\s+b)\b"), 1.3),
         (re.compile(r"\b(b\s+lane|b\s+side|bomb\s+b)\b"), 1.0),
-        # Negative: Site A / Flank A / Rotate A
-        (re.compile(r"\b(flank\s+a|site\s+a|a\s+site|rotate\s+(?:to\s+)?a|push\s+a|hit\s+a|go\s+a|attack\s+a|split\s+a|rush\s+a|breach\s+a|take\s+a|onto\s+a|toward\s+a)\b"), -1.3),
+        # Negative: Site A / Flank A / Rotate A (guard bare "a" after verbs/prepositions against indefinite articles)
+        (
+            re.compile(
+                r"\b(?:flank\s+a|site\s+a|a\s+site|rotate\s+to\s+a"
+                r"|(?:rotate|push|hit|go|attack|split|rush|breach|take|onto|toward)\s+a"
+                r"(?=\s*(?:$|[,.;:!?·)\]\-]|\b(?:site|bombsite|bomb|lane|side|corridor|wing|and|or|but|then|now|via|through|from|with|without|for|to|onto|in|at|before|after|first|instead|while|when|if|cleanly|directly|immediately|again)\b)))\b"
+            ),
+            -1.3,
+        ),
         (re.compile(r"\b(a\s+lane|a\s+side|bomb\s+a)\b"), -1.0),
     ),
     "flash_safety": (
@@ -692,13 +699,18 @@ class OllamaTextEncoder:
         arr = np.asarray(embs, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] != len(texts):
             raise RuntimeError(f"Unexpected Ollama embed shape {arr.shape}")
+        if not np.isfinite(arr).all():
+            raise RuntimeError("Non-finite Ollama embedding")
         if arr.shape[1] != self.dim:
             gen = torch.Generator(device="cpu").manual_seed(1337)
             proj = torch.randn((arr.shape[1], self.dim), generator=gen, dtype=torch.float32) / math.sqrt(arr.shape[1])
             t = torch.from_numpy(arr) @ proj
         else:
             t = torch.from_numpy(arr)
-        return F.normalize(t, dim=-1, eps=1e-8)
+        out = F.normalize(t, dim=-1, eps=1e-8)
+        if not torch.isfinite(out).all():
+            raise RuntimeError("Non-finite normalized Ollama embedding")
+        return out
 
     def encode_clauses(self, clauses: Sequence[str]) -> torch.Tensor:
         """Encode clauses into ``(L, 1024)`` L2-normalized float32 tensor with LRU cache & fallback."""
@@ -726,7 +738,8 @@ class OllamaTextEncoder:
                 fetched = self.fallback.encode_clauses(miss_texts)
                 self.last_used_fallback = True
             for pos, vec in zip(miss_indices, fetched):
-                self._cache_put(keys[pos], vec)
+                if not self.last_used_fallback:
+                    self._cache_put(keys[pos], vec)
                 results[pos] = vec
 
         return torch.stack([r for r in results if r is not None], dim=0)
@@ -1167,6 +1180,8 @@ def _build_honest_tilted_targets(
     beta_tilt: float,
     eps: float = 0.02,
     stance_mask: torch.Tensor | None = None,
+    move_mask: torch.Tensor | None = None,
+    ego_move_frame: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build combat-preserving conditional-subspace tilted targets ``(q_move, q_aim, q_stance)``.
 
@@ -1228,8 +1243,31 @@ def _build_honest_tilted_targets(
     q_s_sum = q_stance.sum(dim=-1, keepdim=True)
     q_stance = torch.where(q_s_sum > 0.0, q_stance / q_s_sum.clamp_min(1e-8), q_stance)
 
-    # 3. Move head (9 dirs matching MOVE_DX / MOVE_DY in sim/tactiswarm_core.c).
+    # 3. Move head (9 dirs: world-frame MOVE_DX/DY or heading-relative EGO_DIR_COS/SIN).
     u_move = torch.zeros_like(pi_base_move)
+    if ego_move_frame:
+        from sim.contract import EGO_DIR_COS, EGO_DIR_SIN
+
+        ego_xy = torch.tensor(
+            [(0.0, 0.0)] + list(zip(EGO_DIR_COS, EGO_DIR_SIN)),
+            device=self_obs.device,
+            dtype=dtype,
+        )
+        ca_raw = self_obs[..., 4]
+        sa_raw = self_obs[..., 5]
+        hn = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
+        ca = ca_raw / hn
+        sa = sa_raw / hn
+
+        def _project_move(vec_w: torch.Tensor) -> torch.Tensor:
+            fwd = vec_w[..., 0] * ca + vec_w[..., 1] * sa
+            lat = -vec_w[..., 0] * sa + vec_w[..., 1] * ca
+            return torch.matmul(torch.stack((fwd, lat), dim=-1), ego_xy.T)
+    else:
+        proj_xy = move_unit_xy.to(device=self_obs.device, dtype=dtype)
+
+        def _project_move(vec_w: torch.Tensor) -> torch.Tensor:
+            return torch.matmul(vec_w, proj_xy.T)
 
     # 3a. flank_b: pure target-site unit vector (unit_b for a_fb > 0, unit_a for a_fb < 0)
     # so agents advance INTO the target site without being shoved into map perimeter walls,
@@ -1257,9 +1295,7 @@ def _build_honest_tilted_targets(
     coh_gain = 0.45
     combat_damp = 1.0 - 0.7 * (p_fire > 0.25).to(dtype)
 
-    u_move = u_move + (a_fb * fb_gate * fb_gain * combat_damp).unsqueeze(-1) * torch.matmul(
-        fb_dir, move_unit_xy.T
-    )
+    u_move = u_move + (a_fb * fb_gate * fb_gain * combat_damp).unsqueeze(-1) * _project_move(fb_dir)
 
     # 3b. cohesion: mean relative vector to visible/radio alive ally tokens (t[6:8]).
     ally_f = ally_tok.to(dtype)
@@ -1268,11 +1304,11 @@ def _build_honest_tilted_targets(
     ally_norm = ally_vec.norm(dim=-1, keepdim=True)
     has_ally = (ally_cnt > 0.5) & (ally_norm > 1e-4)
     unit_ally = torch.where(has_ally, ally_vec / ally_norm.clamp_min(1e-5), torch.zeros_like(ally_vec))
-    u_move = u_move + (a_coh * coh_gain * combat_damp).unsqueeze(-1) * torch.matmul(
-        unit_ally, move_unit_xy.T
-    )
+    u_move = u_move + (a_coh * coh_gain * combat_damp).unsqueeze(-1) * _project_move(unit_ally)
 
-    q_move = _tilted_target_distribution(pi_base_move, u_move, beta_tilt=beta_tilt, eps=eps)
+    q_move = _tilted_target_distribution(
+        pi_base_move, u_move, beta_tilt=beta_tilt, eps=eps, valid_mask=move_mask
+    )
     return q_move, q_aim, q_stance
 
 
@@ -1284,13 +1320,29 @@ def _forward_kl_components(
     aim_logits: torch.Tensor,
     stance_logits: torch.Tensor,
     stance_mask: torch.Tensor | None = None,
+    move_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per-head forward KL ``(kl_move, kl_aim, kl_stance)`` clamped ``>= 0.0`` and NaN-safe."""
-    log_pm = F.log_softmax(move_logits.float(), dim=-1)
-    log_pa = F.log_softmax(aim_logits.float(), dim=-1)
     qm = q_move.float()
+    if move_mask is not None:
+        from src.model import apply_move_mask
+
+        mm = move_mask.to(device=move_logits.device, dtype=torch.bool)
+        log_pm = F.log_softmax(apply_move_mask(move_logits.float(), mm), dim=-1)
+        kl_m = (
+            torch.where(
+                mm,
+                qm * (torch.log(qm.clamp_min(1e-8)) - log_pm),
+                torch.zeros_like(qm),
+            )
+            .sum(dim=-1)
+            .clamp_min(0.0)
+        )
+    else:
+        log_pm = F.log_softmax(move_logits.float(), dim=-1)
+        kl_m = (qm * (torch.log(qm.clamp_min(1e-8)) - log_pm)).sum(dim=-1).clamp_min(0.0)
+    log_pa = F.log_softmax(aim_logits.float(), dim=-1)
     qa = q_aim.float()
-    kl_m = (qm * (torch.log(qm.clamp_min(1e-8)) - log_pm)).sum(dim=-1).clamp_min(0.0)
     kl_a = (qa * (torch.log(qa.clamp_min(1e-8)) - log_pa)).sum(dim=-1).clamp_min(0.0)
     qs = q_stance.float()
     if stance_mask is not None:
@@ -1322,6 +1374,7 @@ def _forward_kl_per_agent(
     stance_logits: torch.Tensor,
     stance_mask: torch.Tensor | None = None,
     aim_weight: float | torch.Tensor = 1.0,
+    move_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Weighted sum of forward KL ``KL(q || softmax(logits))`` across the 3 factored action heads."""
     kl_m, kl_a, kl_s = _forward_kl_components(
@@ -1332,6 +1385,7 @@ def _forward_kl_per_agent(
         aim_logits,
         stance_logits,
         stance_mask=stance_mask,
+        move_mask=move_mask,
     )
     return (kl_m + aim_weight * kl_a + kl_s).clamp_min(0.0)
 
@@ -1344,13 +1398,20 @@ def _kl_from_logits_per_agent(
     aim_logits: torch.Tensor,
     stance_logits: torch.Tensor,
     stance_mask: torch.Tensor | None = None,
+    move_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact ``KL(softmax(base_logits) || softmax(logits))``; bit-exact 0.0 when logits match."""
-    from src.model import masked_categorical_kl
+    from src.model import apply_move_mask, masked_categorical_kl
 
-    lbm = F.log_softmax(base_move_logits.float(), dim=-1)
+    if move_mask is not None:
+        mm = move_mask.to(device=move_logits.device, dtype=torch.bool)
+        lbm = F.log_softmax(apply_move_mask(base_move_logits.float(), mm), dim=-1)
+        lpm = F.log_softmax(apply_move_mask(move_logits.float(), mm), dim=-1)
+        kl_m = torch.where(mm, lbm.exp() * (lbm - lpm), torch.zeros_like(lbm)).sum(dim=-1)
+    else:
+        lbm = F.log_softmax(base_move_logits.float(), dim=-1)
+        kl_m = (lbm.exp() * (lbm - F.log_softmax(move_logits.float(), dim=-1))).sum(dim=-1)
     lba = F.log_softmax(base_aim_logits.float(), dim=-1)
-    kl_m = (lbm.exp() * (lbm - F.log_softmax(move_logits.float(), dim=-1))).sum(dim=-1)
     kl_a = (lba.exp() * (lba - F.log_softmax(aim_logits.float(), dim=-1))).sum(dim=-1)
     kl_s = masked_categorical_kl(base_stance_logits, stance_logits, stance_mask)
     return (kl_m + kl_a + kl_s).clamp_min(0.0)
@@ -1416,6 +1477,29 @@ def train_voice_film_adapter(
     if not getattr(agent, "use_voice_film", False):
         raise ValueError("train_voice_film_adapter requires agent.use_voice_film=True")
 
+    unsupported_flags = (
+        "use_macro_mingru",
+        "use_macro_manager",
+        "use_macro_radio",
+        "use_pixel_stem",
+        "use_slam_obs",
+        "use_spatial_mem",
+        "use_revisit_mem",
+        "use_grid_prop",
+        "use_static_map_obs",
+        "use_match_brief",
+        "use_dynamic_map_planner",
+        "use_horizon_pyramid",
+        "use_proprio_slip",
+        "use_aim_comp_move",
+    )
+    active_unsupported = [flag for flag in unsupported_flags if bool(getattr(agent, flag, False))]
+    if active_unsupported:
+        raise NotImplementedError(
+            "train_voice_film_adapter does not yet thread state/obs for agent flags: "
+            + ", ".join(active_unsupported)
+        )
+
     film_modules = (
         getattr(agent, "voice_film_attn", None),
         getattr(agent, "voice_film_social_in", None),
@@ -1429,7 +1513,14 @@ def train_voice_film_adapter(
     from sim.contract import DEFAULT_VISION_RANGE, NUM_STANCE_ACTS, OBS_POS_SCALE, SELF_OBS_DIM
     from sim.env import TactiSwarmVecEnv, preset_mutator
     from src.bots import make_bot
-    from src.model import ACTION_OH_DIM, AgentState, agent_env_rule_flags, apply_stance_mask, compute_stance_mask
+    from src.model import (
+        ACTION_OH_DIM,
+        AgentState,
+        agent_env_rule_flags,
+        apply_stance_mask,
+        compute_move_mask,
+        compute_stance_mask,
+    )
     from src.vq_radio import RadioChannel
 
     t_start = time.perf_counter()
@@ -1611,7 +1702,13 @@ def train_voice_film_adapter(
         self_obs_dim = int(getattr(agent, "self_obs_dim", SELF_OBS_DIM))
         use_radio = bool(getattr(agent, "use_vq_radio", False) and getattr(agent, "vq_radio", None) is not None)
         use_stance_mask = bool(getattr(agent, "use_stance_mask", False))
-        use_nav_obs = bool(getattr(agent, "use_nav_obs", False) or getattr(agent, "use_dir_move_head", False))
+        ego_move_frame = bool(getattr(agent, "ego_move_frame", False))
+        use_move_mask = bool(getattr(agent, "use_move_mask", False) and ego_move_frame)
+        use_nav_obs = bool(
+            getattr(agent, "use_nav_obs", False)
+            or getattr(agent, "use_dir_move_head", False)
+            or use_move_mask
+        )
 
         # The preset alone lacks the rule bits the agent's heads assume (fine aim, CQB, EVADE): add them.
         env_spec = preset_mutator(preset_id=int(preset_id))
@@ -2099,6 +2196,8 @@ def train_voice_film_adapter(
                 if use_stance_mask
                 else None
             )
+            nav_c = buf_nav[sl][:, env_ids] if buf_nav is not None else None
+            mm_c = compute_move_mask(nav_c, rc_c) if (use_move_mask and nav_c is not None) else None
             alive_c = buf_alive[sl][:, env_ids].to(torch.float32)  # (T, M, A)
             pi_m_c = buf_pi_m[sl][:, env_ids]
             pi_a_c = buf_pi_a[sl][:, env_ids]
@@ -2107,6 +2206,7 @@ def train_voice_film_adapter(
 
             # Neutral slice: first mb_envs_per_dir slots -> exact KL(pi_base || pi_neutral)
             sm_neu = sm_c[:, :mb_envs_per_dir] if sm_c is not None else None
+            mm_neu = mm_c[:, :mb_envs_per_dir] if mm_c is not None else None
             kl_neu_all = _forward_kl_per_agent(
                 pi_m_c[:, :mb_envs_per_dir],
                 pi_a_c[:, :mb_envs_per_dir],
@@ -2116,6 +2216,7 @@ def train_voice_film_adapter(
                 s_logits[:, :mb_envs_per_dir],
                 stance_mask=sm_neu,
                 aim_weight=float(aim_weight),
+                move_mask=mm_neu,
             )
             alive_neu = alive_c[:, :mb_envs_per_dir]
             loss_neutral = (kl_neu_all * alive_neu).sum() / alive_neu.sum().clamp_min(1.0)
@@ -2131,6 +2232,7 @@ def train_voice_film_adapter(
             a_act = a_logits[:, mb_envs_per_dir:]
             s_act = s_logits[:, mb_envs_per_dir:]
             sm_act = sm_c[:, mb_envs_per_dir:] if sm_c is not None else None
+            mm_act = mm_c[:, mb_envs_per_dir:] if mm_c is not None else None
             alive_act = alive_c[:, mb_envs_per_dir:]
             enemy_vis_act = enemy_vis_c[:, mb_envs_per_dir:]
             w_aim_act = float(aim_weight) + 2.0 * enemy_vis_act.to(torch.float32)
@@ -2151,6 +2253,8 @@ def train_voice_film_adapter(
                 beta_tilt=float(beta_tilt),
                 eps=0.02,
                 stance_mask=sm_act,
+                move_mask=mm_act,
+                ego_move_frame=ego_move_frame,
             )
             kl_act_all = _forward_kl_per_agent(
                 q_m,
@@ -2161,6 +2265,7 @@ def train_voice_film_adapter(
                 s_act,
                 stance_mask=sm_act,
                 aim_weight=w_aim_act,
+                move_mask=mm_act,
             )
             loss_active = (kl_act_all * alive_act).sum() / alive_act.sum().clamp_min(1.0)
 
@@ -2190,6 +2295,7 @@ def train_voice_film_adapter(
                 a_act,
                 s_act,
                 stance_mask=sm_act,
+                move_mask=mm_act,
             )
             a_ag_t = axes_tma[..., 0]
             a_fb_t = axes_tma[..., 1]
@@ -2318,13 +2424,19 @@ def train_voice_film_adapter(
                 else None
             )
 
+            eval_mm = (
+                compute_move_mask(buf_nav[:eval_t, eval_env_ids], eval_rc)
+                if (use_move_mask and buf_nav is not None)
+                else None
+            )
+
             bm_ev, ba_ev, bs_ev = _forward_chunk(0, eval_t, eval_env_ids, vf=None)
 
             z_empty, _ = hypernet.encode_text("", encoder=encoder, device=dev)
             vf_empty = agent.precompute_voice_film(z_empty)
             em_ev, ea_ev, es_ev = _forward_chunk(0, eval_t, eval_env_ids, vf=vf_empty)
             kl_empty = _kl_from_logits_per_agent(
-                bm_ev, ba_ev, bs_ev, em_ev, ea_ev, es_ev, stance_mask=eval_sm
+                bm_ev, ba_ev, bs_ev, em_ev, ea_ev, es_ev, stance_mask=eval_sm, move_mask=eval_mm
             )
             neutral_empty_kl = float(
                 ((kl_empty * eval_alive).sum() / eval_alive.sum().clamp_min(1.0)).item()
@@ -2337,7 +2449,7 @@ def train_voice_film_adapter(
                 vf_nt = agent.precompute_voice_film(z_nt)
                 nm_ev, na_ev, ns_ev = _forward_chunk(0, eval_t, eval_env_ids, vf=vf_nt)
                 kl_nt = _kl_from_logits_per_agent(
-                    bm_ev, ba_ev, bs_ev, nm_ev, na_ev, ns_ev, stance_mask=eval_sm
+                    bm_ev, ba_ev, bs_ev, nm_ev, na_ev, ns_ev, stance_mask=eval_sm, move_mask=eval_mm
                 )
                 neutral_text_kl = float(
                     ((kl_nt * eval_alive).sum() / eval_alive.sum().clamp_min(1.0)).item()

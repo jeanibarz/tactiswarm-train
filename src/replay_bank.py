@@ -589,6 +589,12 @@ def harvest_tactiswarm_replay_bank(
     from sim.env import TactiSwarmVecEnv, preset_mutator
 
     dev = torch.device(device)
+    for flag_name in ("use_slam_obs", "use_vq_radio", "use_static_map_obs", "use_match_brief"):
+        if bool(getattr(agent, flag_name, False)):
+            raise NotImplementedError(
+                f"harvest_tactiswarm_replay_bank does not support TactiSwarmAgent({flag_name}=True) "
+                "because those conditioning inputs are not yet stored or replayed by WorldReplayBank"
+            )
     was_training = agent.training
     agent.eval()
     bank = WorldReplayBank(max_chunks=num_chunks, chunk_len=chunk_len, burn_in=burn_in)
@@ -636,6 +642,11 @@ def harvest_tactiswarm_replay_bank(
                     sp.max_ticks = int(max_ticks_override)
                 specs.append(sp)
             obs = env.reset(seeds=seed + r_idx * 997, specs=specs)
+            if int(env.team_size) != int(team_size):
+                raise ValueError(
+                    f"harvest_tactiswarm_replay_bank team_size={int(team_size)} does not match "
+                    f"preset_id={int(preset_id)} env.team_size={int(env.team_size)}"
+                )
             st = agent.init_state(bsz, device=dev)
 
             # Host buffers (T, B, ...) for observations that already arrive as NumPy.
@@ -733,10 +744,12 @@ def harvest_tactiswarm_replay_bank(
                         out["z_team"],
                         out["z_opp"],
                         self_obs=so_t,
+                        rule_card=rc_t,
                         z_macro=out.get("z_macro"),
                         nav_obs=nav_t,
                         prev_act=st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1),
                         raw_stance_logits=True,
+                        raw_move_logits=True,
                         raw_callout_logits=True,
                         return_callout=True,
                     )
@@ -747,10 +760,12 @@ def harvest_tactiswarm_replay_bank(
                         out["z_team"],
                         out["z_opp"],
                         self_obs=so_t,
+                        rule_card=rc_t,
                         z_macro=out.get("z_macro"),
                         nav_obs=nav_t,
                         prev_act=st.prev_act * st.has_prev.to(st.prev_act.dtype).unsqueeze(-1),
                         raw_stance_logits=True,
+                        raw_move_logits=True,
                     )
                     c_raw = None
                 sm_t = compute_stance_mask(

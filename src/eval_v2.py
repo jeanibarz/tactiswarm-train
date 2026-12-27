@@ -3866,6 +3866,7 @@ def _update_realism_step_vectorized(
             p_mask = (
                 (post_tm[e_int, a_int] > 0)
                 & (post_tok[e_int, a_int, :, 5] > 0.5)
+                & (post_tok[e_int, a_int, :, 11] > 0.75)
                 & (post_tok[e_int, a_int, :, 15] >= 0.995)
             )
             p_idxs = np.flatnonzero(p_mask)
@@ -9645,7 +9646,6 @@ def eval_memory_probe(
                     b_en = b_tm & (
                         (obs.tokens[:, :ts, :, 1] > 0.5)
                         | (obs.tokens[:, :ts, :, 2] > 0.5)
-                        | (obs.tokens[:, :ts, :, 5] > 0.5)
                     )
                     red_snd_cnt = 0
                     for e in range(n_ep):

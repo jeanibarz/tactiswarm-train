@@ -23,6 +23,7 @@ import json
 import math
 import os
 from pathlib import Path
+import tempfile
 from typing import Any
 import urllib.error
 import urllib.request
@@ -32,7 +33,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sim.contract import RULE_COMMS_BLACKOUT, RULE_PROXIMITY_RADIO
+from sim.contract import (
+    RULE_COMMS_BLACKOUT,
+    RULE_PROXIMITY_RADIO,
+    SO_BLIND,
+    SO_HEALING,
+    SO_NEARBY_DROP,
+    SO_SHIELD_UP,
+    SO_UTIL_KIND,
+)
 
 _C_LINEAR = torch._C._nn.linear
 _C_LAYER_NORM = torch.layer_norm
@@ -295,6 +304,8 @@ def _fetch_ollama_embeddings(
     arr = np.asarray(embs, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] != len(texts):
         raise RuntimeError(f"Unexpected Ollama embedding shape: {arr.shape}")
+    if not np.isfinite(arr).all():
+        raise RuntimeError("Non-finite Ollama embedding")
     if arr.shape[1] != VQ_TEXT_DIM:
         # Deterministically adapt dimension if a custom Ollama model has non-1024 width.
         gen = torch.Generator(device="cpu").manual_seed(1337)
@@ -302,7 +313,10 @@ def _fetch_ollama_embeddings(
         t = torch.from_numpy(arr) @ proj
     else:
         t = torch.from_numpy(arr)
-    return F.normalize(t, dim=-1, eps=1e-8)
+    out = F.normalize(t, dim=-1, eps=1e-8)
+    if not torch.isfinite(out).all():
+        raise RuntimeError("Non-finite normalized Ollama embedding")
+    return out
 
 
 RADIO_ANCHOR_CACHE_ENV = "TACTISWARM_RADIO_CACHE_DIR"
@@ -351,19 +365,37 @@ def build_radio_anchor_embeddings(
     cache_path = cdir / f"vq_radio_anchors_{safe_model}_{sig}.npy"
     if cache_path.is_file():
         try:
-            cached = np.load(cache_path)
-            if cached.shape == (VQ_NUM_GROUNDED, VQ_TEXT_DIM):
-                t = torch.from_numpy(np.asarray(cached, dtype=np.float32))
-                return F.normalize(t, dim=-1, eps=1e-8)
+            cached = np.load(cache_path, allow_pickle=False)
+            if cached.shape == (VQ_NUM_GROUNDED, VQ_TEXT_DIM) and bool(np.isfinite(cached).all()):
+                t_np = np.asarray(cached, dtype=np.float32)
+                if bool(np.isfinite(t_np).all()):
+                    out = F.normalize(torch.from_numpy(t_np), dim=-1, eps=1e-8)
+                    if bool(torch.isfinite(out).all()):
+                        return out
         except Exception:
             pass
 
     try:
         embs = _fetch_ollama_embeddings(descriptions, model=model)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.tmp.npy")
-        np.save(tmp_path, embs.cpu().numpy())
-        os.replace(tmp_path, cache_path)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=cache_path.parent,
+                prefix=f"{cache_path.stem}.",
+                suffix=".tmp.npy",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                np.save(tmp_file, embs.cpu().numpy())
+            os.replace(tmp_path, cache_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return embs
     except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError) as exc:
         if backend_l == "auto":
@@ -384,7 +416,7 @@ def infer_grounding_targets(
         [20..21] site_b rel (dx,dy)/map_w | [22] site_b_prog | [23] armed_A | [24] armed_B
         [25] defuse_prog | [30] in_site (+1=A,-1=B,0=none) | [31] last_act*0.25
         [32] ammo/max_ammo | [33] reload_cd/max_reload | [35] suppression | [36] crouched
-        [37] vaulting | [40] blind_norm | [42] healing_target>=0 | [46] is_breacher
+        [37] vaulting | [40] blind_norm | [42] healing_target>=0 | [46] util_kind (+1=flash,0=smoke,-1=HE)
         [47] nearby_drop | [49] shield_up
         tokens[..., 1] > 0.5: TS_TOK_ENEMY_VIS | tokens[..., 2] > 0.5: TS_TOK_ENEMY_MEM
 
@@ -418,11 +450,11 @@ def infer_grounding_targets(
     suppressed = self_obs[..., 35] >= 0.40
     crouched = self_obs[..., 36] > 0.5
     vaulting = self_obs[..., 37] > 0.5
-    blinded = self_obs[..., 40] > 0.05
-    healing = self_obs[..., 42] > 0.5
-    is_breacher = self_obs[..., 46] > 0.5
-    nearby_drop = self_obs[..., 47] > 0.5
-    shield_up = self_obs[..., 49] > 0.5
+    blinded = self_obs[..., SO_BLIND] > 0.05
+    healing = self_obs[..., SO_HEALING] > 0.5
+    util_kind = self_obs[..., SO_UTIL_KIND]
+    nearby_drop = self_obs[..., SO_NEARBY_DROP] > 0.5
+    shield_up = self_obs[..., SO_SHIELD_UP] > 0.5
 
     # Lower-priority honest-view rules from self_obs alone
     speed = speed_sq.clamp_min(1e-12).sqrt()
@@ -449,8 +481,8 @@ def infer_grounding_targets(
     )
     need_heal = (hp_norm > 0.0) & (hp_norm <= 0.35)
     scavenge = nearby_drop & (ammo_norm <= 0.25)
-    flash_out = is_breacher & used_util
-    smoke_out = (~is_breacher) & used_util
+    flash_out = (util_kind > 0.5) & used_util
+    smoke_out = (util_kind.abs() <= 0.5) & used_util
     holding = crouched & (speed_sq < 0.01)
 
     target_ids = torch.zeros(lead_shape, device=device, dtype=torch.long)
@@ -1244,6 +1276,7 @@ class SemanticallyAnchoredVQRadio(nn.Module):
             not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and h_t.device.type == "cpu"
             and h_t.dtype == torch.float32
             and z_team.dtype == torch.float32
@@ -1286,6 +1319,7 @@ class SemanticallyAnchoredVQRadio(nn.Module):
             not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled("cpu")
             and h_t.device.type == "cpu"
             and h_t.dtype == torch.float32
             and prev_emb.dtype == torch.float32

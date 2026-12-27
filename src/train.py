@@ -288,6 +288,73 @@ def _compute_retake_harvest_trigger_gpu(
     return has_plant_t
 
 
+# First EMAgnet update with fewer updates left than this runs the EMA teacher forward eager (#1056). Measured on an
+# RTX 3090 at 256 envs: compiling it costs ~130 s cold (~25 s from a warm cache, per #1056) and saves ~1 s per update.
+EMA_COMPILE_MIN_UPDATES = 50
+
+
+def ema_forward_pays_for_compile(updates_left: int, min_updates: int) -> bool:
+    """Whether compiling the EMA teacher forward is worth it with ``updates_left`` updates still to run."""
+    return updates_left >= min_updates
+
+
+# Minibatch inputs read only by the JEPA / spatial-WM losses. They are None on ``--jepa-every`` skip updates,
+# so the shared PPO graph must never see them (a Tensor -> None flip is a Dynamo recompile).
+JEPA_ONLY_PPO_INPUTS = frozenset(
+    {
+        "mb_ghost_tgt",
+        "mb_ghost_val",
+        "mb_swm_occ_idx",
+        "mb_swm_occ_mask",
+        "mb_swm_solid",
+        "mb_swm_clear_fov",
+        "mb_swm_afford",
+        "mb_swm_los",
+        "mb_swm_see_k",
+        "mb_swm_see_val",
+        "mb_swm_cell_sf",
+    }
+)
+
+
+def make_split_jepa_ppo_fn(
+    core_fn: Callable[..., tuple],
+    jepa_fn: Callable[..., tuple] | None,
+    ppo_param_names: Sequence[str],
+    jepa_param_names: Sequence[str],
+) -> Callable[..., tuple]:
+    """Run one PPO loss as a shared no-JEPA graph plus a small JEPA / spatial-WM graph (#1056).
+
+    ``--jepa-every N`` used to build two nearly identical PPO graphs (with and without the JEPA losses), so
+    update 2 paid a second multi-minute cold ``torch.compile``. Here both kinds of update call ``core_fn``,
+    which returns the usual ``(loss, metrics_vec, ...)`` tuple followed by ``h_seq``, ``z_phys_seq``,
+    ``z_opp_seq`` and ``spatial_mem_seq``. JEPA updates feed those, still attached to autograd, to
+    ``jepa_fn``; skip updates pass ``jepa_fn=None`` and leave JEPA-only parameters with ``grad is None``.
+    """
+    core_outputs = ("h_seq", "z_phys_seq", "z_opp_seq", "spatial_mem_seq")
+
+    def ppo_fwd(*args: Any, **kwargs: Any) -> tuple:
+        out = core_fn(
+            *(None if n in JEPA_ONLY_PPO_INPUTS else a for n, a in zip(ppo_param_names, args)),
+            **{n: (None if n in JEPA_ONLY_PPO_INPUTS else a) for n, a in kwargs.items()},
+        )
+        head = list(out[: -len(core_outputs)])
+        if jepa_fn is None:
+            return tuple(head)
+        bound = dict(zip(ppo_param_names, args))
+        bound.update(kwargs)
+        bound.update(zip(core_outputs, out[-len(core_outputs) :]))
+        total, sigreg, belief, occ, ego, vis = jepa_fn(*(bound.get(n) for n in jepa_param_names))
+        head[0] = head[0] + bound["cur_jepa_coef"] * total
+        metrics_vec = head[1].clone()
+        metrics_vec[10:13] = torch.stack([total.float(), sigreg.float(), belief.float()]).detach()
+        metrics_vec[28:31] = torch.stack([occ.float(), ego.float(), vis.float()]).detach()
+        head[1] = metrics_vec
+        return tuple(head)
+
+    return ppo_fwd
+
+
 # ---------------------------------------------------------------------------
 # Phase 2A schedules (all expressed as a fraction of the run's total updates)
 # ---------------------------------------------------------------------------
@@ -6946,6 +7013,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Amortization period for Mini-JEPA + spatial-WM aux updates (>=1; e.g., 4 runs JEPA on 1/4 updates for +10-15%% SPS)",
     )
     p.add_argument(
+        "--ema-compile-min-updates",
+        type=int,
+        default=EMA_COMPILE_MIN_UPDATES,
+        help=(
+            "Compile the EMAgnet teacher forward only when at least this many updates remain at its first use; "
+            f"shorter remainders run it eager (default: {EMA_COMPILE_MIN_UPDATES}; 0 always compiles)"
+        ),
+    )
+    p.add_argument(
+        "--split-jepa-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "With --jepa-every > 1, share one PPO loss graph between JEPA and skip updates and run the JEPA / "
+            "spatial-WM losses as a second small graph, instead of cold-compiling two full PPO graphs (default: on)"
+        ),
+    )
+    p.add_argument(
         "--jepa-every-scale",
         type=str,
         choices=("none", "sqrt", "linear"),
@@ -13322,8 +13407,26 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             and pyramid_aux_coef > 0.0
         )
         uniform_mb = (n_streams % n_mb == 0) and (not use_squad_grouped_mb or (n_squads % n_mb == 0))
+        # --jepa-every > 1 used to compile two full PPO graphs; share one instead (#1056).
+        split_jepa_graph = bool(
+            getattr(args, "split_jepa_graph", True)
+            and args.use_jepa
+            and getattr(agent, "use_jepa", True)
+            and jepa_every > 1
+        )
+        save_config["split_jepa_graph_active"] = split_jepa_graph
         ppo_compile_mode = (
-            ("default" if (use_spatial_mem_active or use_revisit_mem_active or use_gp_clr_active or use_pyr_outside_static) else compile_mode)
+            (
+                "default"
+                if (
+                    use_spatial_mem_active
+                    or use_revisit_mem_active
+                    or use_gp_clr_active
+                    or use_pyr_outside_static
+                    or split_jepa_graph  # sequence outputs carry grad into a second graph
+                )
+                else compile_mode
+            )
             if uniform_mb
             else "default"
         )
@@ -13784,7 +13887,163 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             use_unit_bearing_enc_active or agent_num_aim_deltas == int(NUM_AIM_DELTAS_FINE)
         )
 
-        def _make_ppo_fwd_loss(run_jepa_flag: bool) -> Any:
+        def _jepa_losses(
+            h_seq: torch.Tensor | None,
+            z_phys_seq: torch.Tensor | None,
+            z_opp_seq: torch.Tensor | None,
+            spatial_mem_seq: torch.Tensor | None,
+            mb_slam_f: torch.Tensor | None,
+            mb_self: torch.Tensor | None,
+            mb_move: torch.Tensor | None,
+            mb_aim: torch.Tensor | None,
+            mb_stance: torch.Tensor | None,
+            mb_done: torch.Tensor | None,
+            mb_alive: torch.Tensor | None,
+            mb_ghost_tgt: torch.Tensor | None,
+            mb_ghost_val: torch.Tensor | None,
+            mb_swm_occ_idx: torch.Tensor | None,
+            mb_swm_occ_mask: torch.Tensor | None,
+            mb_swm_solid: torch.Tensor | None,
+            mb_swm_clear_fov: torch.Tensor | None,
+            mb_swm_afford: torch.Tensor | None,
+            mb_swm_los: torch.Tensor | None,
+            mb_swm_see_k: torch.Tensor | None,
+            mb_swm_see_val: torch.Tensor | None,
+            mb_swm_cell_sf: torch.Tensor | None,
+            mb_swm_env_dims: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, ...]:
+            """Mini-JEPA + TC-SIGReg + Belief Ghost + spatial-WM: ``(total, sigreg, belief, occ, ego, vis)``."""
+            zero_f = h_seq.new_zeros((), dtype=torch.float32)
+            j_out = agent.compute_jepa_losses(
+                z_seq=h_seq,
+                move_seq=mb_move,
+                aim_seq=mb_aim,
+                stance_seq=mb_stance,
+                done_seq=mb_done,
+                z_phys_seq=z_phys_seq,
+                z_opp_seq=z_opp_seq,
+                alive_seq=mb_alive,
+                ghost_targets=mb_ghost_tgt,
+                ghost_valid=mb_ghost_val,
+                horizon=jepa_horizon_i,
+                tc_sigreg=True,
+                sigreg_weight=sigreg_w_f,
+                belief_weight=belief_w_f,
+                armed_flip_seq=(
+                    compute_armed_flip_seq(mb_self) if jepa_mask_armed_flips_static else None
+                ),
+            )
+            jepa_total = j_out["total"].float()
+            j_sigreg = j_out["sigreg"].float()
+            j_belief = j_out["belief"].float()
+            if (
+                use_swm_static
+                and mb_swm_occ_idx is not None
+                and mb_swm_occ_mask is not None
+                and mb_swm_solid is not None
+                and mb_swm_clear_fov is not None
+                and mb_swm_afford is not None
+                and mb_swm_los is not None
+                and mb_swm_see_k is not None
+                and mb_swm_see_val is not None
+            ):
+                swm_out = agent.compute_spatial_wm_losses(
+                    h_seq=h_seq,
+                    z_phys_seq=z_phys_seq,
+                    z_opp_seq=z_opp_seq,
+                    self_obs_seq=mb_self,
+                    move_seq=mb_move,
+                    aim_seq=mb_aim,
+                    stance_seq=mb_stance,
+                    done_seq=mb_done,
+                    alive_seq=mb_alive,
+                    occ_cell_idx=mb_swm_occ_idx,
+                    occ_enemy_mask=mb_swm_occ_mask,
+                    solid_mask=mb_swm_solid,
+                    clear_fov_mask=mb_swm_clear_fov,
+                    afford_blocked_8dir=mb_swm_afford,
+                    in_enemy_los=mb_swm_los,
+                    see_enemy_k=mb_swm_see_k,
+                    see_valid_k=mb_swm_see_val,
+                    cell_static_feats=mb_swm_cell_sf,
+                    occ_weight=swm_occ_w_f,
+                    ego_weight=swm_ego_w_f,
+                    vis_weight=swm_vis_w_f,
+                    h_grad_scale=swm_h_grad_scale_f,
+                    slam_obs_seq=mb_slam_f,
+                    spatial_mem_seq=spatial_mem_seq,
+                    mem_grad_scale=swm_mem_grad_scale_f,
+                    env_dims=mb_swm_env_dims,
+                    mem_dims=mb_swm_env_dims,
+                )
+                jepa_total = jepa_total + swm_out["total"].float()
+                swm_occ_l = swm_out["occ"].float()
+                swm_ego_l = swm_out["ego"].float()
+                swm_vis_l = swm_out["vis"].float()
+            else:
+                swm_occ_l = zero_f
+                swm_ego_l = zero_f
+                swm_vis_l = zero_f
+            return jepa_total, j_sigreg, j_belief, swm_occ_l, swm_ego_l, swm_vis_l
+
+        def _jepa_fwd_loss_impl(
+            h_seq: torch.Tensor | None,
+            z_phys_seq: torch.Tensor | None,
+            z_opp_seq: torch.Tensor | None,
+            spatial_mem_seq: torch.Tensor | None,
+            mb_slam_u8: torch.Tensor | None,
+            mb_self: torch.Tensor | None,
+            mb_move: torch.Tensor | None,
+            mb_aim: torch.Tensor | None,
+            mb_stance: torch.Tensor | None,
+            mb_done: torch.Tensor | None,
+            mb_alive: torch.Tensor | None,
+            mb_ghost_tgt: torch.Tensor | None,
+            mb_ghost_val: torch.Tensor | None,
+            mb_swm_occ_idx: torch.Tensor | None,
+            mb_swm_occ_mask: torch.Tensor | None,
+            mb_swm_solid: torch.Tensor | None,
+            mb_swm_clear_fov: torch.Tensor | None,
+            mb_swm_afford: torch.Tensor | None,
+            mb_swm_los: torch.Tensor | None,
+            mb_swm_see_k: torch.Tensor | None,
+            mb_swm_see_val: torch.Tensor | None,
+            mb_swm_cell_sf: torch.Tensor | None,
+            mb_swm_env_dims: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, ...]:
+            mb_slam_f = (
+                mb_slam_u8.to(torch.float32) * (1.0 / 255.0)
+                if (use_slam_obs_active and mb_slam_u8 is not None)
+                else None
+            )
+            with amp_ctx:
+                return _jepa_losses(
+                    h_seq,
+                    z_phys_seq,
+                    z_opp_seq,
+                    spatial_mem_seq,
+                    mb_slam_f,
+                    mb_self,
+                    mb_move,
+                    mb_aim,
+                    mb_stance,
+                    mb_done,
+                    mb_alive,
+                    mb_ghost_tgt,
+                    mb_ghost_val,
+                    mb_swm_occ_idx,
+                    mb_swm_occ_mask,
+                    mb_swm_solid,
+                    mb_swm_clear_fov,
+                    mb_swm_afford,
+                    mb_swm_los,
+                    mb_swm_see_k,
+                    mb_swm_see_val,
+                    mb_swm_cell_sf,
+                    mb_swm_env_dims,
+                )
+
+        def _make_ppo_fwd_loss(run_jepa_flag: bool, *, emit_jepa_inputs: bool = False) -> Any:
             run_jepa_static = bool(use_jepa_static and run_jepa_flag)
 
             def _ppo_fwd_loss_impl(
@@ -14492,76 +14751,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
                     # Mini-JEPA dynamics + TC-SIGReg + Belief Ghost + Phase R2 Spatial WM supervision.
                     if run_jepa_static:
-                        j_out = agent.compute_jepa_losses(
-                            z_seq=h_seq,
-                            move_seq=mb_move,
-                            aim_seq=mb_aim,
-                            stance_seq=mb_stance,
-                            done_seq=mb_done,
-                            z_phys_seq=z_phys_seq,
-                            z_opp_seq=z_opp_seq,
-                            alive_seq=mb_alive,
-                            ghost_targets=mb_ghost_tgt,
-                            ghost_valid=mb_ghost_val,
-                            horizon=jepa_horizon_i,
-                            tc_sigreg=True,
-                            sigreg_weight=sigreg_w_f,
-                            belief_weight=belief_w_f,
-                            armed_flip_seq=(
-                                compute_armed_flip_seq(mb_self) if jepa_mask_armed_flips_static else None
-                            ),
+                        jepa_total, j_sigreg, j_belief, swm_occ_l, swm_ego_l, swm_vis_l = _jepa_losses(
+                            h_seq,
+                            z_phys_seq,
+                            z_opp_seq,
+                            spatial_mem_seq,
+                            mb_slam_f,
+                            mb_self,
+                            mb_move,
+                            mb_aim,
+                            mb_stance,
+                            mb_done,
+                            mb_alive,
+                            mb_ghost_tgt,
+                            mb_ghost_val,
+                            mb_swm_occ_idx,
+                            mb_swm_occ_mask,
+                            mb_swm_solid,
+                            mb_swm_clear_fov,
+                            mb_swm_afford,
+                            mb_swm_los,
+                            mb_swm_see_k,
+                            mb_swm_see_val,
+                            mb_swm_cell_sf,
+                            mb_swm_env_dims,
                         )
-                        jepa_total = j_out["total"].float()
-                        j_sigreg = j_out["sigreg"].float()
-                        j_belief = j_out["belief"].float()
-                        if (
-                            use_swm_static
-                            and mb_swm_occ_idx is not None
-                            and mb_swm_occ_mask is not None
-                            and mb_swm_solid is not None
-                            and mb_swm_clear_fov is not None
-                            and mb_swm_afford is not None
-                            and mb_swm_los is not None
-                            and mb_swm_see_k is not None
-                            and mb_swm_see_val is not None
-                        ):
-                            swm_out = agent.compute_spatial_wm_losses(
-                                h_seq=h_seq,
-                                z_phys_seq=z_phys_seq,
-                                z_opp_seq=z_opp_seq,
-                                self_obs_seq=mb_self,
-                                move_seq=mb_move,
-                                aim_seq=mb_aim,
-                                stance_seq=mb_stance,
-                                done_seq=mb_done,
-                                alive_seq=mb_alive,
-                                occ_cell_idx=mb_swm_occ_idx,
-                                occ_enemy_mask=mb_swm_occ_mask,
-                                solid_mask=mb_swm_solid,
-                                clear_fov_mask=mb_swm_clear_fov,
-                                afford_blocked_8dir=mb_swm_afford,
-                                in_enemy_los=mb_swm_los,
-                                see_enemy_k=mb_swm_see_k,
-                                see_valid_k=mb_swm_see_val,
-                                cell_static_feats=mb_swm_cell_sf,
-                                occ_weight=swm_occ_w_f,
-                                ego_weight=swm_ego_w_f,
-                                vis_weight=swm_vis_w_f,
-                                h_grad_scale=swm_h_grad_scale_f,
-                                slam_obs_seq=mb_slam_f,
-                                spatial_mem_seq=spatial_mem_seq,
-                                mem_grad_scale=swm_mem_grad_scale_f,
-                                env_dims=mb_swm_env_dims,
-                                mem_dims=mb_swm_env_dims,
-                            )
-                            jepa_total = jepa_total + swm_out["total"].float()
-                            swm_occ_l = swm_out["occ"].float()
-                            swm_ego_l = swm_out["ego"].float()
-                            swm_vis_l = swm_out["vis"].float()
-                        else:
-                            swm_occ_l = zero_f
-                            swm_ego_l = zero_f
-                            swm_vis_l = zero_f
                     else:
                         jepa_total = zero_f
                         j_sigreg = zero_f
@@ -14814,13 +15028,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             sm_logits["terminal_win"],
                         ]
                     )
+                if emit_jepa_inputs:
+                    ret_items.extend([h_seq, z_phys_seq, z_opp_seq, spatial_mem_seq])
                 return tuple(ret_items)
 
-            return (
-                torch.compile(_ppo_fwd_loss_impl, mode=ppo_compile_mode)
-                if (use_compile and not use_compile_blocked)
-                else _ppo_fwd_loss_impl
-            )
+            return _maybe_compile_ppo(_ppo_fwd_loss_impl), tuple(inspect.signature(_ppo_fwd_loss_impl).parameters)
+
+        def _maybe_compile_ppo(fn: Callable[..., Any]) -> Any:
+            return torch.compile(fn, mode=ppo_compile_mode) if (use_compile and not use_compile_blocked) else fn
 
         def _critic_warmup_fwd_loss_impl(
             mb_gs: torch.Tensor,
@@ -14853,10 +15068,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 ).float()
             return vf_coef_f * v_loss, v_loss.detach()
 
-        ppo_fwd_loss_fn = _make_ppo_fwd_loss(True)
-        ppo_fwd_loss_nojepa_fn = (
-            _make_ppo_fwd_loss(False) if (use_jepa_static and jepa_every > 1) else ppo_fwd_loss_fn
-        )
+        if split_jepa_graph:
+            core_fn, ppo_param_names = _make_ppo_fwd_loss(False, emit_jepa_inputs=True)
+            jepa_param_names = tuple(inspect.signature(_jepa_fwd_loss_impl).parameters)
+            ppo_fwd_loss_fn = make_split_jepa_ppo_fn(
+                core_fn, _maybe_compile_ppo(_jepa_fwd_loss_impl), ppo_param_names, jepa_param_names
+            )
+            ppo_fwd_loss_nojepa_fn = make_split_jepa_ppo_fn(core_fn, None, ppo_param_names, jepa_param_names)
+        else:
+            ppo_fwd_loss_fn = _make_ppo_fwd_loss(True)[0]
+            ppo_fwd_loss_nojepa_fn = (
+                _make_ppo_fwd_loss(False)[0] if (use_jepa_static and jepa_every > 1) else ppo_fwd_loss_fn
+            )
 
         # Static-shape compiled EMA chunk forward for fast EMAgnet KL precomputation.
         ema_chunk_fn: Any = None
@@ -15153,11 +15376,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 return em_l.float(), ea_l.float(), es_l.float()
 
-            ema_chunk_fn = (
-                torch.compile(_ema_chunk_fwd_impl, mode="default")
-                if (use_compile and not use_compile_blocked)
-                else _ema_chunk_fwd_impl
-            )
+            # Compiled or eager is chosen at the first call, when the number of updates left is known.
+            ema_chunk_fn = _ema_chunk_fwd_impl
+        ema_compile_pending = bool(ema_chunk_fn is not None and use_compile and not use_compile_blocked)
 
         eval_max_ticks_raw = int(getattr(args, "eval_max_ticks", 0) or 0)
         eval_max_ticks_opt: int | None = eval_max_ticks_raw if eval_max_ticks_raw > 0 else None
@@ -19706,6 +19927,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 # Precompute epoch-invariant targets ONCE before ppo_epochs loop (chunked over squads to bound VRAM):
                 if ema_agent is not None and ema_chunk_fn is not None and kl_anchor_w > 0.0 and pg_scale > 0.0:
                     assert buf_ema_m is not None and buf_ema_a is not None and buf_ema_s is not None
+                    if ema_compile_pending:
+                        ema_compile_pending = False
+                        ema_updates_left = total_updates - update + 1
+                        ema_min_updates = int(getattr(args, "ema_compile_min_updates", EMA_COMPILE_MIN_UPDATES))
+                        if ema_forward_pays_for_compile(ema_updates_left, ema_min_updates):
+                            ema_chunk_fn = torch.compile(ema_chunk_fn, mode="default")
+                        else:
+                            print(
+                                f"[EMA] teacher forward runs eager: {ema_updates_left} update(s) left is under "
+                                f"--ema-compile-min-updates {ema_min_updates}"
+                            )
                     for c_i in range(ema_n_chunks):
                         q_lo = (c_i * n_squads) // ema_n_chunks
                         q_hi = ((c_i + 1) * n_squads) // ema_n_chunks

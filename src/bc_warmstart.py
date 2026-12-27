@@ -30,16 +30,20 @@ if __name__ == "__main__":
 
 import argparse
 from contextlib import nullcontext
+import dataclasses
 import functools
 import hashlib
 import inspect
 import json
 import math
 from pathlib import Path
+import pickle
 import sys
 import time
 from typing import Any, Sequence
 import uuid
+import zipfile
+import zlib
 
 import numpy as np
 import torch
@@ -64,6 +68,7 @@ from sim.contract import (
     OBS_POS_SCALE,
     RAY_FEAT_DIM,
     RULE_AMMO_CQB,
+    RULE_COMMS_VOICE_ONLY,
     RULE_DYNAMIC_MOVEMENT,
     RULE_BALANCED_SPAWNS,
     RULE_CARD_DIM,
@@ -319,13 +324,62 @@ _REQUIRED_BC_SUMMARY_KEYS: tuple[str, ...] = (
 )
 
 
+_BC_REPO_ROOT = Path(__file__).resolve().parent.parent
 _BC_FINGERPRINT_FILES: tuple[str, ...] = (
     "src/bc_warmstart.py",
     "src/bots.py",
+    "src/model.py",
     "sim/contract.py",
+    "sim/env.py",
     "sim/tactiswarm_core.h",
+    "sim/tactiswarm_comms.h",
     "sim/tactiswarm_core.c",
+    *sorted(
+        p.relative_to(_BC_REPO_ROOT).as_posix()
+        for p in (_BC_REPO_ROOT / "sim").glob("core_*.inc")
+    ),
 )
+
+
+def _estimate_bc_dataset_bytes(
+    *,
+    max_trajs: int,
+    chunk_len: int,
+    amp_enabled: bool,
+    use_nav: bool,
+    use_smap: bool,
+    use_mb: bool,
+    use_stance_mask: bool,
+    num_stance_acts: int,
+    move_mask_active: bool,
+    clone_callouts: bool,
+    num_callout_acts: int,
+    use_jepa: bool,
+    num_ghosts: int,
+    st_pool_reserve_bytes: int = 0,
+) -> int:
+    """Compute exact byte size of BC dataset buffers (plus optional static-tiles pool allowance)."""
+    obs_b = 2 if amp_enabled else 4
+    steps = int(max_trajs) * int(chunk_len)
+    per_step = (
+        SELF_OBS_DIM * 4
+        + NUM_RAYS * RAY_FEAT_DIM * obs_b
+        + (NAV_OBS_DIM * obs_b if use_nav else 0)
+        + (4 if use_smap else 0)
+        + (MATCH_BRIEF_DIM * 4 if use_mb else 0)
+        + MAX_TOKENS * TOKEN_DIM * obs_b
+        + MAX_TOKENS
+        + RULE_CARD_DIM * 4
+        + (int(num_stance_acts) if use_stance_mask else 0)
+        + (NUM_MOVE_DIRS if move_mask_active else 0)
+        + 4
+        + ACTION_OH_DIM * obs_b
+        + 6
+        + ((1 + int(num_callout_acts)) if clone_callouts else 0)
+        + 3
+        + (int(num_ghosts) * 5 if use_jepa else 0)
+    )
+    return steps * per_step + int(max_trajs) + (int(st_pool_reserve_bytes) if use_smap else 0)
 
 
 @functools.lru_cache(maxsize=1)
@@ -629,6 +683,33 @@ def save_bc_cache(
                 pass
 
 
+class _CorruptCacheError(ValueError):
+    """Raised when a BC cache payload is structurally corrupt and safe to unlink."""
+
+
+def _is_corrupt_archive_error(exc: BaseException) -> bool:
+    """Return True only for file/archive corruption errors (never OOM, device, or config errors)."""
+    if isinstance(exc, (EOFError, pickle.UnpicklingError, zipfile.BadZipFile, zlib.error)):
+        return True
+    cuda_oom = getattr(torch.cuda, "OutOfMemoryError", ())
+    if isinstance(exc, RuntimeError) and not isinstance(exc, cuda_oom):
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("cuda", "out of memory", "device")):
+            return False
+        return any(
+            tok in msg
+            for tok in (
+                "pytorchstreamreader",
+                "zip archive",
+                "central directory",
+                "invalid load key",
+                "unexpected end",
+                "corrupt",
+            )
+        )
+    return False
+
+
 def load_bc_cache(
     cache_path: str | Path,
     agent: TactiSwarmAgent,
@@ -645,8 +726,23 @@ def load_bc_cache(
     t0 = time.perf_counter()
     try:
         payload = torch.load(p, map_location=device, weights_only=False)
+    except Exception as exc:
+        if _is_corrupt_archive_error(exc):
+            print(f"[bc_cache] WARNING: removing corrupt BC cache archive {p}: {exc}", file=sys.stderr)
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        else:
+            print(
+                f"[bc_cache] WARNING: could not load BC cache {p} (leaving file intact): {exc}",
+                file=sys.stderr,
+            )
+        return None
+
+    try:
         if not isinstance(payload, dict):
-            raise ValueError(f"Expected dict payload, got {type(payload).__name__}")
+            raise _CorruptCacheError(f"Expected dict payload, got {type(payload).__name__}")
 
         sv = payload.get("schema_version")
         if isinstance(sv, bool) or sv != BC_CACHE_SCHEMA_VERSION:
@@ -667,7 +763,7 @@ def load_bc_cache(
 
         sd = payload.get("agent_state_dict")
         if not isinstance(sd, dict):
-            raise ValueError(f"Expected dict agent_state_dict, got {type(sd).__name__}")
+            raise _CorruptCacheError(f"Expected dict agent_state_dict, got {type(sd).__name__}")
 
         expected_sd = agent.state_dict()
         if set(sd.keys()) != set(expected_sd.keys()):
@@ -678,29 +774,35 @@ def load_bc_cache(
         for k, exp_t in expected_sd.items():
             v = sd[k]
             if not isinstance(v, torch.Tensor):
-                raise ValueError(f"State entry {k!r} is not a Tensor")
+                raise _CorruptCacheError(f"State entry {k!r} is not a Tensor")
             if tuple(v.shape) != tuple(exp_t.shape):
                 raise ValueError(f"Shape mismatch for {k!r}: got {tuple(v.shape)}, expected {tuple(exp_t.shape)}")
             if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
-                raise ValueError(f"Non-finite values in cached tensor {k!r}")
+                raise _CorruptCacheError(f"Non-finite values in cached tensor {k!r}")
 
         orig_summary = payload.get("bc_summary")
         if not isinstance(orig_summary, dict):
-            raise ValueError(f"Expected dict bc_summary, got {type(orig_summary).__name__}")
+            raise _CorruptCacheError(f"Expected dict bc_summary, got {type(orig_summary).__name__}")
         missing_summary = [k for k in _REQUIRED_BC_SUMMARY_KEYS if k not in orig_summary]
         if missing_summary:
-            raise ValueError(f"Missing required bc_summary keys: {missing_summary}")
+            raise _CorruptCacheError(f"Missing required bc_summary keys: {missing_summary}")
         if not isinstance(orig_summary.get("bc_rounds"), list):
-            raise ValueError("bc_summary['bc_rounds'] must be a list")
+            raise _CorruptCacheError("bc_summary['bc_rounds'] must be a list")
 
         # All validations passed — only now mutate agent weights.
         agent.load_state_dict(sd, strict=True)
-    except Exception as exc:
-        print(f"[bc_cache] WARNING: ignoring corrupt/incompatible BC cache {p}: {exc}", file=sys.stderr)
+    except _CorruptCacheError as exc:
+        print(f"[bc_cache] WARNING: removing malformed BC cache {p}: {exc}", file=sys.stderr)
         try:
             p.unlink()
         except OSError:
             pass
+        return None
+    except Exception as exc:
+        print(
+            f"[bc_cache] WARNING: ignoring incompatible/unloadable BC cache {p} (leaving file intact): {exc}",
+            file=sys.stderr,
+        )
         return None
 
     load_sec = time.perf_counter() - t0
@@ -888,6 +990,11 @@ def run_bc_warmstart(
     )
     if use_dmp and not use_smap:
         raise ValueError("use_dynamic_map_planner=True requires use_static_map_obs=True")
+    if use_dmp and (int(resolved_rule_flags) & int(RULE_COMMS_VOICE_ONLY)):
+        raise ValueError(
+            "use_dynamic_map_planner=True cannot run with TS_RULE_COMMS_VOICE_ONLY (bit 28 is not "
+            "represented in rule_card[0..15])"
+        )
     use_acm = bool(
         getattr(agent, "use_aim_comp_move", False)
         and getattr(agent, "aim_comp_move_proj", None) is not None
@@ -1000,8 +1107,22 @@ def run_bc_warmstart(
         # to eliminate ~30k CPU index_select + pageable H2D transfers (~3-4x faster BC training).
         ds_dev = torch.device("cpu")
         if dev.type == "cuda":
-            bytes_per_step = (1600 if amp_enabled else 2800) + (48 if use_mb else 0) + (4 if use_smap else 0)
-            est_bytes = int(max_trajs) * int(chunk_len) * bytes_per_step
+            est_bytes = _estimate_bc_dataset_bytes(
+                max_trajs=max_trajs,
+                chunk_len=chunk_len,
+                amp_enabled=amp_enabled,
+                use_nav=use_nav,
+                use_smap=use_smap,
+                use_mb=use_mb,
+                use_stance_mask=bool(agent.use_stance_mask),
+                num_stance_acts=agent_num_stance,
+                move_mask_active=move_mask_active,
+                clone_callouts=clone_callouts,
+                num_callout_acts=agent_num_callout,
+                use_jepa=use_jepa_eff,
+                num_ghosts=int(agent.num_ghosts),
+                st_pool_reserve_bytes=2 * int(n_envs) * 16_384,
+            )
             headroom_bytes = 3_300_000_000 if use_dmp else 1_800_000_000
             try:
                 free_vram, _ = torch.cuda.mem_get_info(dev)
@@ -1028,6 +1149,7 @@ def run_bc_warmstart(
             else None
         )
         st_pool_list: list[np.ndarray] = []
+        st_pool_hash_to_slot: dict[tuple[bytes, float], int] = {}
         ed_pool_list: list[float] = []
         last_st_gen = np.full((n_envs,), -1, dtype=np.int64)
         last_st_slot = np.full((n_envs,), -1, dtype=np.int32)
@@ -1201,9 +1323,15 @@ def run_bc_warmstart(
                     fallback_g = int(getattr(env, "static_tiles_version", 0))
                     dirty = np.flatnonzero((last_st_slot < 0) | (last_st_gen != fallback_g))
                 for e_i in dirty.tolist():
-                    slot = len(st_pool_list)
-                    st_pool_list.append(np.ascontiguousarray(st_all[e_i], dtype=np.uint8).copy())
-                    ed_pool_list.append(float(ed_all[e_i]) if ed_all is not None else float(OBS_POS_SCALE))
+                    arr_e = np.ascontiguousarray(st_all[e_i], dtype=np.uint8)
+                    ed_val = float(ed_all[e_i]) if ed_all is not None else float(OBS_POS_SCALE)
+                    dedup_key = (hashlib.blake2b(arr_e.tobytes(), digest_size=16).digest(), ed_val)
+                    slot = st_pool_hash_to_slot.get(dedup_key)
+                    if slot is None:
+                        slot = len(st_pool_list)
+                        st_pool_hash_to_slot[dedup_key] = slot
+                        st_pool_list.append(arr_e.copy())
+                        ed_pool_list.append(ed_val)
                     last_st_gen[e_i] = (
                         int(gens_np[e_i]) if gens is not None else int(getattr(env, "static_tiles_version", 0))
                     )
@@ -1533,17 +1661,13 @@ def run_bc_warmstart(
                                     **act_km_kw,
                                 )
                             ns = out["state"]
-                            student_state = AgentState(
+                            student_state = dataclasses.replace(
+                                ns,
                                 h_phys=ns.h_phys.float(),
                                 h_social=ns.h_social.float(),
                                 prev_h=ns.prev_h.float(),
                                 prev_act=ns.prev_act.float(),
-                                has_prev=ns.has_prev,
                                 h_macro=ns.h_macro.float() if ns.h_macro is not None else None,
-                                macro_option=ns.macro_option if ns.macro_option is not None else None,
-                                macro_timer=ns.macro_timer if ns.macro_timer is not None else None,
-                                macro_prev_armed=ns.macro_prev_armed if ns.macro_prev_armed is not None else None,
-                                macro_prev_alive=ns.macro_prev_alive if ns.macro_prev_alive is not None else None,
                             )
                             acts_np = (
                                 torch.stack(
@@ -1775,6 +1899,7 @@ def run_bc_warmstart(
             total_collect_sec += r_collect_sec
 
             if use_smap and len(st_pool_list) > ds_st_pool_len:
+                ds_st_pool = None
                 ds_st_pool = torch.from_numpy(np.stack(st_pool_list, axis=0)).to(ds_dev)
                 ds_ed_pool = torch.tensor(ed_pool_list, dtype=torch.float32, device=dev)
                 ds_st_pool_len = len(st_pool_list)
