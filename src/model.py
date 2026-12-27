@@ -1506,6 +1506,507 @@ class KnownMapBlueprintEncoder(nn.Module):
         return out.reshape(*lead, self.d_model)
 
 
+DYNAMIC_MAP_OVERLAY_CHANNELS: int = 5
+
+
+def team_map_planner_param_count(
+    d_model: int = 128,
+    *,
+    bp_channels: int = STATIC_BP_CHANNELS,
+    dyn_channels: int = DYNAMIC_MAP_OVERLAY_CHANNELS,
+) -> int:
+    """Exact closed-form parameter count of ``TeamMapPlanner``."""
+    bc = int(bp_channels)
+    dc = int(dyn_channels)
+    dm = int(d_model)
+    fuse = (bc + dc) * bc + 2 * bc
+    dw1 = bc * 9 + bc * bc + 2 * bc
+    dw2 = bc * 9 + bc * bc + 2 * bc
+    read = 28 * bc * 32 + 64 + 32 * dm
+    return fuse + dw1 + dw2 + read
+
+
+def _sample_grid_world_xy_cpu(
+    grid_np: np.ndarray,
+    wx_np: np.ndarray,
+    wy_np: np.ndarray,
+    inv_span: np.ndarray,
+) -> np.ndarray:
+    """Bilinear align_corners=False sample of ``grid_np (B, C, G, G)`` at ``(wx, wy) (B, K)``."""
+    bsz, _ch, g, _ = grid_np.shape
+    gx = wx_np * inv_span[:, None] * np.float32(g) - np.float32(0.5)
+    gy = wy_np * inv_span[:, None] * np.float32(g) - np.float32(0.5)
+    x0 = np.floor(gx).astype(np.int64)
+    y0 = np.floor(gy).astype(np.int64)
+    fx = (gx - x0).astype(np.float32)
+    fy = (gy - y0).astype(np.float32)
+    x1 = x0 + 1
+    y1 = y0 + 1
+    v00 = (x0 >= 0) & (x0 < g) & (y0 >= 0) & (y0 < g)
+    v10 = (x1 >= 0) & (x1 < g) & (y0 >= 0) & (y0 < g)
+    v01 = (x0 >= 0) & (x0 < g) & (y1 >= 0) & (y1 < g)
+    v11 = (x1 >= 0) & (x1 < g) & (y1 >= 0) & (y1 < g)
+    x0c = np.clip(x0, 0, g - 1)
+    x1c = np.clip(x1, 0, g - 1)
+    y0c = np.clip(y0, 0, g - 1)
+    y1c = np.clip(y1, 0, g - 1)
+    bi = np.arange(bsz, dtype=np.int64)[:, None]
+    w00 = ((1.0 - fx) * (1.0 - fy) * v00)[:, None, :]
+    w10 = (fx * (1.0 - fy) * v10)[:, None, :]
+    w01 = ((1.0 - fx) * fy * v01)[:, None, :]
+    w11 = (fx * fy * v11)[:, None, :]
+    p00 = grid_np[bi, :, y0c, x0c].transpose(0, 2, 1)
+    p10 = grid_np[bi, :, y0c, x1c].transpose(0, 2, 1)
+    p01 = grid_np[bi, :, y1c, x0c].transpose(0, 2, 1)
+    p11 = grid_np[bi, :, y1c, x1c].transpose(0, 2, 1)
+    return p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11
+
+
+def _compute_in_bounds_grid_mask(
+    lead: Sequence[int],
+    grid_size: int,
+    *,
+    env_dims: torch.Tensor | np.ndarray | float | int | None,
+    pool_mode: str,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return ``(flat_n, 1, G, G)`` float32 mask matching ``KnownMapBlueprintEncoder`` padding rules."""
+    flat_n = math.prod(lead) if lead else 1
+    g = int(grid_size)
+    if pool_mode != "fixed4m":
+        return torch.ones((flat_n, 1, g, g), device=device, dtype=torch.float32)
+    dims_t = _normalize_env_dims_torch(env_dims, lead, device=device)
+    if dims_t is None:
+        dim_m = torch.full((flat_n,), float(OBS_POS_SCALE), device=device, dtype=torch.float32)
+    else:
+        dim_m = dims_t.reshape(flat_n).to(dtype=torch.float32)
+    dim_m = dim_m.clamp(1.0, float(MAP_W)).view(flat_n, 1, 1)
+    cell_m = float(MAP_W) / float(g)
+    xs = torch.arange(g, device=device, dtype=torch.float32).view(1, 1, g) * cell_m
+    ys = torch.arange(g, device=device, dtype=torch.float32).view(1, g, 1) * cell_m
+    return ((xs < dim_m) & (ys < dim_m)).to(dtype=torch.float32).unsqueeze(1)
+
+
+def build_team_dynamic_overlay_grid(
+    self_obs: torch.Tensor,
+    tokens: torch.Tensor,
+    token_mask: torch.Tensor,
+    *,
+    rule_card: torch.Tensor | None = None,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    grid_size: int = STATIC_BP_GRID,
+    pool_mode: str = "adaptive",
+) -> torch.Tensor:
+    """Build strictly honest team-shared 5-ch dynamic overlay ``(*lead, 5, G, G)`` from team tokens.
+
+    Channels (max-splatted across ``team_size * MAX_TOKENS`` valid tokens, zero ``self_pos`` in the
+    shared conv, zero unobserved enemy leakage, zeroed under ``PROXIMITY_RADIO`` / ``COMMS_BLACKOUT``):
+      0: ``known_allies`` (``TS_TOK_ALLY`` HP fraction)
+      1: ``seen_enemy_vis`` (``TS_TOK_ENEMY_VIS`` HP fraction)
+      2: ``seen_enemy_mem`` (``TS_TOK_ENEMY_MEM`` freshness ``1 - age``)
+      3: ``active_smoke`` (``TS_TOK_SMOKE`` ttl fraction)
+      4: ``heard_sound`` (``TS_TOK_SOUND`` ttl fraction)
+    """
+    if pool_mode not in VALID_STATIC_MAP_POOL_MODES:
+        raise ValueError(f"pool_mode must be one of {VALID_STATIC_MAP_POOL_MODES}, got {pool_mode!r}")
+    if tokens.ndim < 3:
+        raise ValueError(f"tokens must have shape (*lead, A, K, D) or (B, K, D), got {tuple(tokens.shape)}")
+    has_team_axis = self_obs.ndim >= 2 and tokens.ndim == self_obs.ndim + 1
+    if has_team_axis:
+        lead = self_obs.shape[:-2]
+        a_sz = int(self_obs.shape[-2])
+        so_in = self_obs
+        tk_in = tokens
+        tm_in = token_mask
+    else:
+        lead = self_obs.shape[:-1]
+        a_sz = 1
+        so_in = self_obs.unsqueeze(-2)
+        tk_in = tokens.unsqueeze(-3)
+        tm_in = token_mask.unsqueeze(-2)
+    flat_n = math.prod(lead) if lead else 1
+    g = int(grid_size)
+    k_tok = int(tk_in.shape[-2])
+    d_tok = int(tk_in.shape[-1])
+    so_d = int(so_in.shape[-1])
+    if flat_n == 0 or a_sz == 0 or k_tok == 0 or d_tok < 16 or so_d < 9:
+        return self_obs.new_zeros((*lead, DYNAMIC_MAP_OVERLAY_CHANNELS, g, g), dtype=torch.float32)
+
+    if (
+        self_obs.device.type == "cpu"
+        and tokens.device.type == "cpu"
+        and token_mask.device.type == "cpu"
+        and (rule_card is None or rule_card.device.type == "cpu")
+        and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        so_np = so_in.reshape(flat_n, a_sz, so_d).detach().float().numpy()
+        tk_np = tk_in.reshape(flat_n, a_sz, k_tok, d_tok).detach().float().numpy()
+        tm_np = tm_in.reshape(flat_n, a_sz, k_tok).detach().float().numpy()
+        out_np = np.zeros((flat_n, DYNAMIC_MAP_OVERLAY_CHANNELS, g * g), dtype=np.float32)
+        dims_np = _normalize_env_dims_np(env_dims, lead)
+        if dims_np is None:
+            dim_m = np.full((flat_n,), np.float32(OBS_POS_SCALE), dtype=np.float32)
+        else:
+            dim_m = np.clip(dims_np.reshape(flat_n), np.float32(1.0), np.float32(MAP_W))
+        span = np.full((flat_n,), np.float32(MAP_W), dtype=np.float32) if pool_mode == "fixed4m" else dim_m
+        scale = np.float32(g) / span[:, None, None]
+        share_ok = np.zeros((flat_n,), dtype=bool)
+        if rule_card is not None and rule_card.shape[-1] > 10:
+            rc_np = rule_card.detach().float().numpy()
+            rc_d = int(rule_card.shape[-1])
+            if rc_np.size == flat_n * a_sz * rc_d:
+                rc_team = rc_np.reshape(flat_n, a_sz, rc_d)[:, 0, :]
+            elif rc_np.size == rc_d:
+                rc_team = np.broadcast_to(rc_np.reshape(1, rc_d), (flat_n, rc_d))
+            else:
+                rc_team = rc_np.reshape(flat_n, rc_d)
+            card_visible = rc_team[:, 0] > 0.0
+            share_ok = card_visible & (rc_team[:, 9] <= 0.5) & (rc_team[:, 10] <= 0.5)
+        ax = so_np[:, :, 0:1] * np.float32(OBS_POS_SCALE)
+        ay = so_np[:, :, 1:2] * np.float32(OBS_POS_SCALE)
+        alive = so_np[:, :, 8:9] > np.float32(0.5)
+        tx = ax + tk_np[:, :, :, 6] * np.float32(32.0)
+        ty = ay + tk_np[:, :, :, 7] * np.float32(32.0)
+        gx = np.floor(tx * scale).astype(np.int64)
+        gy = np.floor(ty * scale).astype(np.int64)
+        lim = dim_m[:, None, None]
+        valid = (
+            (tm_np > np.float32(0.5))
+            & alive
+            & share_ok[:, None, None]
+            & (tx >= np.float32(0.0))
+            & (tx < lim)
+            & (ty >= np.float32(0.0))
+            & (ty < lim)
+            & (gx >= 0)
+            & (gx < g)
+            & (gy >= 0)
+            & (gy < g)
+        )
+        if bool(valid.any()):
+            fidx = (gy.clip(0, g - 1) * g + gx.clip(0, g - 1)).reshape(flat_n, a_sz * k_tok)
+            vf = valid.reshape(flat_n, a_sz * k_tok).astype(np.float32)
+            tkf = tk_np.reshape(flat_n, a_sz * k_tok, d_tok)
+            c0 = (tkf[:, :, 0] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 11], 0.0, 1.0) * vf
+            c1 = (tkf[:, :, 1] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 11], 0.0, 1.0) * vf
+            c2 = (tkf[:, :, 2] > 0.5).astype(np.float32) * np.clip(1.0 - tkf[:, :, 15], 0.0, 1.0) * vf
+            c3 = (tkf[:, :, 3] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 14], 0.0, 1.0) * vf
+            c4 = (tkf[:, :, 4] > 0.5).astype(np.float32) * np.clip(tkf[:, :, 15], 0.0, 1.0) * vf
+            bi = np.broadcast_to(np.arange(flat_n, dtype=np.int64)[:, None], fidx.shape)
+            v_flat = valid.reshape(flat_n, a_sz * k_tok)
+            b_sel = bi[v_flat]
+            i_sel = fidx[v_flat]
+            for ch_i, arr in enumerate((c0, c1, c2, c3, c4)):
+                np.maximum.at(out_np[:, ch_i, :], (b_sel, i_sel), arr[v_flat])
+        return torch.from_numpy(out_np.reshape(*lead, DYNAMIC_MAP_OVERLAY_CHANNELS, g, g))
+
+    dev = tokens.device
+    so_f = so_in.reshape(flat_n, a_sz, so_d).to(device=dev, dtype=torch.float32)
+    tk_f = tk_in.reshape(flat_n, a_sz, k_tok, d_tok).to(dtype=torch.float32)
+    tm_f = tm_in.reshape(flat_n, a_sz, k_tok).to(device=dev, dtype=torch.float32)
+    dims_t = _normalize_env_dims_torch(env_dims, lead, device=dev)
+    if dims_t is None:
+        dim_m = torch.full((flat_n,), float(OBS_POS_SCALE), device=dev, dtype=torch.float32)
+    else:
+        dim_m = dims_t.reshape(flat_n).to(dtype=torch.float32).clamp(1.0, float(MAP_W))
+    span = torch.full((flat_n,), float(MAP_W), device=dev, dtype=torch.float32) if pool_mode == "fixed4m" else dim_m
+    scale = (float(g) / span).view(flat_n, 1, 1)
+    if rule_card is not None and rule_card.shape[-1] > 10:
+        rc_f = rule_card.to(device=dev, dtype=torch.float32)
+        rc_d = int(rule_card.shape[-1])
+        if rc_f.numel() == flat_n * a_sz * rc_d:
+            rc_team = rc_f.reshape(flat_n, a_sz, rc_d)[:, 0, :]
+        elif rc_f.numel() == rc_d:
+            rc_team = rc_f.reshape(1, rc_d).expand(flat_n, rc_d)
+        else:
+            rc_team = rc_f.reshape(flat_n, rc_d)
+        card_visible = rc_team[:, 0] > 0.0
+        share_ok = (card_visible & (rc_team[:, 9] <= 0.5) & (rc_team[:, 10] <= 0.5)).view(flat_n, 1, 1)
+    else:
+        share_ok = torch.zeros((flat_n, 1, 1), device=dev, dtype=torch.bool)
+    ax = so_f[:, :, 0:1] * float(OBS_POS_SCALE)
+    ay = so_f[:, :, 1:2] * float(OBS_POS_SCALE)
+    alive = so_f[:, :, 8:9] > 0.5
+    tx = ax + tk_f[:, :, :, 6] * 32.0
+    ty = ay + tk_f[:, :, :, 7] * 32.0
+    gx = torch.floor(tx * scale)
+    gy = torch.floor(ty * scale)
+    lim = dim_m.view(flat_n, 1, 1)
+    valid = (
+        (tm_f > 0.5)
+        & alive
+        & share_ok
+        & (tx >= 0.0)
+        & (tx < lim)
+        & (ty >= 0.0)
+        & (ty < lim)
+        & (gx >= 0.0)
+        & (gx < float(g))
+        & (gy >= 0.0)
+        & (gy < float(g))
+    )
+    fidx = (gy.clamp(0.0, float(g - 1)).long() * g + gx.clamp(0.0, float(g - 1)).long()).reshape(flat_n, a_sz * k_tok)
+    vb = valid.reshape(flat_n, a_sz * k_tok)
+    tkf = tk_f.reshape(flat_n, a_sz * k_tok, d_tok)
+    z = torch.zeros_like(tkf[:, :, 0])
+    vals = torch.stack(
+        [
+            torch.where(vb & (tkf[:, :, 0] > 0.5), tkf[:, :, 11].clamp(0.0, 1.0), z),
+            torch.where(vb & (tkf[:, :, 1] > 0.5), tkf[:, :, 11].clamp(0.0, 1.0), z),
+            torch.where(vb & (tkf[:, :, 2] > 0.5), (1.0 - tkf[:, :, 15]).clamp(0.0, 1.0), z),
+            torch.where(vb & (tkf[:, :, 3] > 0.5), tkf[:, :, 14].clamp(0.0, 1.0), z),
+            torch.where(vb & (tkf[:, :, 4] > 0.5), tkf[:, :, 15].clamp(0.0, 1.0), z),
+        ],
+        dim=1,
+    )
+    idx5 = fidx.unsqueeze(1).expand(flat_n, DYNAMIC_MAP_OVERLAY_CHANNELS, a_sz * k_tok)
+    out = torch.zeros((flat_n, DYNAMIC_MAP_OVERLAY_CHANNELS, g * g), device=dev, dtype=torch.float32)
+    out = out.scatter_reduce(2, idx5, vals, reduce="amax", include_self=True)
+    return out.reshape(*lead, DYNAMIC_MAP_OVERLAY_CHANNELS, g, g)
+
+
+class TeamMapPlanner(nn.Module):
+    """Once-per-team ``G=16, C=16`` DW-sep dynamic overlay planner + heading-aligned read (KM-2).
+
+    Fuses the cached static blueprint ``(B_team, 16, 16, 16)`` with the strictly honest 5-ch
+    team-shared dynamic overlay ``(B_team, 5, 16, 16)`` through a ``1x1`` fuse conv (``86.0k MACs``)
+    plus two residual depthwise-separable ``3x3`` conv blocks (``204.8k MACs``; ``290.8k MACs``/team
+    total). Final ``read_net`` linear is zero-initialized (Single-Zero Boundary -> exact ``0.0``
+    step-0 logit diff on upgrade from base or KM-1).
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        *,
+        bp_channels: int = STATIC_BP_CHANNELS,
+        bp_grid: int = STATIC_BP_GRID,
+        dyn_channels: int = DYNAMIC_MAP_OVERLAY_CHANNELS,
+        pool_mode: str = "adaptive",
+    ) -> None:
+        super().__init__()
+        if pool_mode not in VALID_STATIC_MAP_POOL_MODES:
+            raise ValueError(
+                f"pool_mode must be one of {VALID_STATIC_MAP_POOL_MODES}, got {pool_mode!r}"
+            )
+        self.d_model = int(d_model)
+        self.bp_channels = int(bp_channels)
+        self.bp_grid = int(bp_grid)
+        self.dyn_channels = int(dyn_channels)
+        self.pool_mode = str(pool_mode)
+
+        offs = torch.tensor([-16.0, -8.0, 0.0, 8.0, 16.0], dtype=torch.float32)
+        fwd, lat = torch.meshgrid(offs, offs, indexing="ij")
+        self.register_buffer("stencil_offsets", torch.stack([fwd, lat], dim=-1), persistent=False)
+        self._fwd_flat_np = fwd.reshape(-1).numpy().copy()
+        self._lat_flat_np = lat.reshape(-1).numpy().copy()
+
+        self.fuse = nn.Conv2d(self.bp_channels + self.dyn_channels, self.bp_channels, kernel_size=1, bias=False)
+        self.gn_fuse = nn.GroupNorm(4, self.bp_channels)
+        self.dw1 = nn.Conv2d(self.bp_channels, self.bp_channels, kernel_size=3, padding=1, groups=self.bp_channels, bias=False)
+        self.pw1 = nn.Conv2d(self.bp_channels, self.bp_channels, kernel_size=1, bias=False)
+        self.gn1 = nn.GroupNorm(4, self.bp_channels)
+        self.dw2 = nn.Conv2d(self.bp_channels, self.bp_channels, kernel_size=3, padding=1, groups=self.bp_channels, bias=False)
+        self.pw2 = nn.Conv2d(self.bp_channels, self.bp_channels, kernel_size=1, bias=False)
+        self.gn2 = nn.GroupNorm(4, self.bp_channels)
+
+        read_in_dim = 28 * self.bp_channels
+        self.read_net = nn.Sequential(
+            _layer_init(nn.Linear(read_in_dim, 32, bias=False)),
+            nn.LayerNorm(32),
+            nn.SiLU(),
+            nn.Linear(32, self.d_model, bias=False),
+        )
+        nn.init.zeros_(self.read_net[-1].weight)
+
+    def plan_team(
+        self,
+        blueprint: torch.Tensor,
+        dyn_overlay: torch.Tensor,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> torch.Tensor:
+        """Run 2-step DW-sep planner once per team: ``(*lead, 16, 16, 16) + (*lead, 5, 16, 16)``."""
+        lead = blueprint.shape[:-3]
+        flat_n = math.prod(lead) if lead else 1
+        bp = blueprint.reshape(flat_n, self.bp_channels, self.bp_grid, self.bp_grid)
+        dyn = dyn_overlay.reshape(flat_n, self.dyn_channels, self.bp_grid, self.bp_grid)
+        w = self.fuse.weight
+        if bp.dtype != w.dtype:
+            bp = bp.to(dtype=w.dtype)
+        if dyn.dtype != w.dtype:
+            dyn = dyn.to(dtype=w.dtype)
+        ib = _compute_in_bounds_grid_mask(
+            lead, self.bp_grid, env_dims=env_dims, pool_mode=self.pool_mode, device=bp.device
+        ).to(dtype=w.dtype)
+        x = torch.cat([bp * ib, dyn * ib], dim=1)
+        h = F.silu(self.gn_fuse(self.fuse(x))) * ib
+        h = (h + F.silu(self.gn1(self.pw1(self.dw1(h))))) * ib
+        h = (h + F.silu(self.gn2(self.pw2(self.dw2(h))))) * ib
+        return h.reshape(*lead, self.bp_channels, self.bp_grid, self.bp_grid)
+
+    def read_actor(
+        self,
+        plan_grid: torch.Tensor,
+        self_obs: torch.Tensor,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    ) -> torch.Tensor:
+        """Sample heading-aligned ``5x5`` stencil + Site A/B + global mean from ``plan_grid``."""
+        lead = self_obs.shape[:-1]
+        bsz = math.prod(lead) if lead else 1
+        pg_flat = plan_grid.reshape(bsz, self.bp_channels, self.bp_grid, self.bp_grid)
+        so_flat = self_obs.reshape(bsz, self_obs.shape[-1])
+        w = self.read_net[0].weight
+        out_dtype = w.dtype if isinstance(w, torch.Tensor) else torch.float32
+
+        if (
+            pg_flat.device.type == "cpu"
+            and so_flat.device.type == "cpu"
+            and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            pg_np = pg_flat.detach().numpy() if pg_flat.dtype == torch.float32 else pg_flat.detach().float().numpy()
+            so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()
+            ego_x = so_np[:, 0] * np.float32(OBS_POS_SCALE)
+            ego_y = so_np[:, 1] * np.float32(OBS_POS_SCALE)
+            ca = so_np[:, 4]
+            sa = so_np[:, 5]
+            if self.pool_mode == "fixed4m":
+                inv_span = np.full((bsz,), np.float32(1.0 / float(MAP_W)), dtype=np.float32)
+            else:
+                dims_np = _normalize_env_dims_np(env_dims, lead)
+                if dims_np is None:
+                    dims_np = np.full((bsz,), np.float32(OBS_POS_SCALE), dtype=np.float32)
+                inv_span = np.float32(1.0) / np.maximum(dims_np.reshape(bsz), np.float32(1.0))
+            wx_st = ego_x[:, None] + ca[:, None] * self._fwd_flat_np[None, :] - sa[:, None] * self._lat_flat_np[None, :]
+            wy_st = ego_y[:, None] + sa[:, None] * self._fwd_flat_np[None, :] + ca[:, None] * self._lat_flat_np[None, :]
+            if so_np.shape[1] > 21:
+                sax = ego_x + so_np[:, 17] * np.float32(OBS_POS_SCALE)
+                say = ego_y + so_np[:, 18] * np.float32(OBS_POS_SCALE)
+                sbx = ego_x + so_np[:, 20] * np.float32(OBS_POS_SCALE)
+                sby = ego_y + so_np[:, 21] * np.float32(OBS_POS_SCALE)
+            else:
+                sax, say, sbx, sby = ego_x, ego_y, ego_x, ego_y
+            wx_all = np.concatenate([wx_st, sax[:, None], sbx[:, None]], axis=1)
+            wy_all = np.concatenate([wy_st, say[:, None], sby[:, None]], axis=1)
+            samp = _sample_grid_world_xy_cpu(pg_np, wx_all, wy_all, inv_span).reshape(
+                bsz, 27 * self.bp_channels
+            )
+            gmean = pg_np.mean(axis=(2, 3))
+            feats = torch.from_numpy(np.concatenate([samp, gmean], axis=1))
+            if out_dtype != torch.float32:
+                feats = feats.to(dtype=out_dtype)
+            out = self.read_net(feats)
+            if so_np.shape[1] > 8:
+                alive_np = so_np[:, 8] > np.float32(0.5)
+                if not bool(alive_np.all()):
+                    out = out * torch.from_numpy(alive_np.astype(np.float32)).to(dtype=out.dtype).unsqueeze(-1)
+            return out.reshape(*lead, self.d_model)
+
+        pg_f = pg_flat.float() if pg_flat.dtype != torch.float32 else pg_flat
+        so_f = so_flat.float() if so_flat.dtype != torch.float32 else so_flat
+        ego_x = so_f[:, 0:1] * float(OBS_POS_SCALE)
+        ego_y = so_f[:, 1:2] * float(OBS_POS_SCALE)
+        ca = so_f[:, 4:5]
+        sa = so_f[:, 5:6]
+        fwd_o = self.stencil_offsets[..., 0].reshape(1, 25).to(device=so_f.device)
+        lat_o = self.stencil_offsets[..., 1].reshape(1, 25).to(device=so_f.device)
+        wx_st = ego_x + ca * fwd_o - sa * lat_o
+        wy_st = ego_y + sa * fwd_o + ca * lat_o
+        if so_f.shape[1] > 21:
+            sax = ego_x + so_f[:, 17:18] * float(OBS_POS_SCALE)
+            say = ego_y + so_f[:, 18:19] * float(OBS_POS_SCALE)
+            sbx = ego_x + so_f[:, 20:21] * float(OBS_POS_SCALE)
+            sby = ego_y + so_f[:, 21:22] * float(OBS_POS_SCALE)
+        else:
+            sax, say, sbx, sby = ego_x, ego_y, ego_x, ego_y
+        wx_all = torch.cat([wx_st, sax, sbx], dim=1)
+        wy_all = torch.cat([wy_st, say, sby], dim=1)
+        if self.pool_mode == "fixed4m":
+            inv_span_t = torch.full((bsz, 1), 1.0 / float(MAP_W), device=so_f.device, dtype=torch.float32)
+        else:
+            dims_t = _normalize_env_dims_torch(env_dims, lead, device=so_f.device)
+            if dims_t is None:
+                dims_t = torch.full((bsz,), float(OBS_POS_SCALE), device=so_f.device, dtype=torch.float32)
+            inv_span_t = 1.0 / dims_t.reshape(bsz, 1).clamp_min(1.0)
+        gx = wx_all * inv_span_t * 2.0 - 1.0
+        gy = wy_all * inv_span_t * 2.0 - 1.0
+        grid = torch.stack([gx, gy], dim=-1).unsqueeze(1)
+        samp = F.grid_sample(
+            pg_f, grid, mode="bilinear", padding_mode="zeros", align_corners=False
+        ).squeeze(2).reshape(bsz, 27 * self.bp_channels)
+        gmean = pg_f.mean(dim=(-2, -1))
+        feats = torch.cat([samp, gmean], dim=-1)
+        if feats.dtype != out_dtype:
+            feats = feats.to(dtype=out_dtype)
+        out = self.read_net(feats)
+        if so_f.shape[1] > 8:
+            alive = (so_f[:, 8] > 0.5).to(dtype=out.dtype).unsqueeze(-1)
+            out = out * alive
+        return out.reshape(*lead, self.d_model)
+
+
+def encode_static_blueprint_segments(
+    agent: Any,
+    static_tiles_sq: torch.Tensor,
+    is_defend_sq: torch.Tensor,
+    *,
+    env_dims_sq: torch.Tensor | None = None,
+    done_prev_sq: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Encode static blueprints once per unique episode segment across ``T`` (W3 PPO pooling).
+
+    Checks ``done_prev_sq``, ``is_defend_sq``, ``env_dims_sq``, AND exact tile equality between
+    consecutive ticks so even mid-round mutations trigger a fresh segment. Exact forward and
+    exact autograd gradient accumulation via ``index_select``.
+    """
+    t_len = int(static_tiles_sq.shape[0])
+    q_sq = int(static_tiles_sq.shape[1])
+    h_sz = int(static_tiles_sq.shape[2])
+    w_sz = int(static_tiles_sq.shape[3])
+    enc = getattr(agent, "static_map_encoder", None)
+    if enc is None:
+        raise RuntimeError("encode_static_blueprint_segments requires agent.static_map_encoder")
+    if t_len == 0 or q_sq == 0:
+        w_dt = enc.conv1.weight.dtype
+        return static_tiles_sq.new_zeros(
+            (t_len, q_sq, enc.bp_channels, enc.bp_grid, enc.bp_grid), dtype=w_dt
+        )
+    dev = static_tiles_sq.device
+    starts = torch.zeros((t_len, q_sq), device=dev, dtype=torch.bool)
+    starts[0] = True
+    if t_len > 1:
+        diff = (is_defend_sq[1:] != is_defend_sq[:-1]) | (
+            (static_tiles_sq[1:] != static_tiles_sq[:-1]).any(dim=(-2, -1))
+        )
+        if done_prev_sq is not None:
+            diff = diff | (done_prev_sq[1:] > 0.5)
+        if env_dims_sq is not None:
+            diff = diff | (env_dims_sq[1:] != env_dims_sq[:-1])
+        starts[1:] = diff
+    starts_f = starts.transpose(0, 1).contiguous().reshape(-1)
+    seg_ids_f = torch.cumsum(starts_f.to(torch.long), dim=0) - 1
+    first_idx = torch.nonzero(starts_f, as_tuple=False).squeeze(-1)
+    st_f = static_tiles_sq.transpose(0, 1).contiguous().reshape(q_sq * t_len, h_sz, w_sz)
+    def_f = is_defend_sq.transpose(0, 1).contiguous().reshape(q_sq * t_len)
+    ed_f = (
+        env_dims_sq.transpose(0, 1).contiguous().reshape(q_sq * t_len)
+        if env_dims_sq is not None
+        else None
+    )
+    bp_u = agent.encode_static_blueprint(
+        st_f.index_select(0, first_idx),
+        def_f.index_select(0, first_idx),
+        env_dims=(ed_f.index_select(0, first_idx) if ed_f is not None else None),
+    )
+    bp_f = bp_u.index_select(0, seg_ids_f)
+    return bp_f.reshape(q_sq, t_len, enc.bp_channels, enc.bp_grid, enc.bp_grid).transpose(0, 1).contiguous()
+
+
 class MatchBriefMLP(nn.Module):
     """Single-Zero Boundary MLP encoding ego-relative ``match_brief[12]`` (~4.5k params @ d=128)."""
 
@@ -3698,6 +4199,7 @@ class TactiSwarmAgent(nn.Module):
         use_static_map_obs: bool = False,
         static_map_pool_mode: str = "adaptive",
         use_match_brief: bool = False,
+        use_dynamic_map_planner: bool = False,
     ) -> None:
         super().__init__()
         if str(static_map_pool_mode) not in VALID_STATIC_MAP_POOL_MODES:
@@ -3705,6 +4207,8 @@ class TactiSwarmAgent(nn.Module):
                 f"static_map_pool_mode must be one of {VALID_STATIC_MAP_POOL_MODES}, "
                 f"got {static_map_pool_mode!r}"
             )
+        if bool(use_dynamic_map_planner) and not bool(use_static_map_obs):
+            raise ValueError("use_dynamic_map_planner=True requires use_static_map_obs=True")
         if bool(revisit_local_ring) and not bool(use_revisit_mem):
             raise ValueError("revisit_local_ring=True requires use_revisit_mem=True")
         if bool(spatial_mem_local_ring) and not bool(use_spatial_mem):
@@ -3818,6 +4322,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_static_map_obs = bool(use_static_map_obs)
         self.static_map_pool_mode = str(static_map_pool_mode)
         self.use_match_brief = bool(use_match_brief)
+        self.use_dynamic_map_planner = bool(use_dynamic_map_planner)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_armed_site_canon = bool(use_armed_site_canon)
         self.use_armed_site_mask = bool(use_armed_site_mask)
@@ -4349,6 +4854,82 @@ class TactiSwarmAgent(nn.Module):
                 )
         else:
             self.match_brief_mlp = None
+
+        if self.use_dynamic_map_planner:
+            with torch.random.fork_rng(devices=[]):
+                self.dynamic_map_planner: TeamMapPlanner | None = TeamMapPlanner(
+                    d_model=d_model, pool_mode=self.static_map_pool_mode
+                )
+        else:
+            self.dynamic_map_planner = None
+
+    def compute_dynamic_map_plan(
+        self,
+        static_blueprint: torch.Tensor,
+        self_obs: torch.Tensor,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        *,
+        rule_card: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        team_size: int | None = None,
+    ) -> torch.Tensor:
+        """Compute once-per-team ``G=16, C=16`` planned map and expand back to ``self_obs`` batch."""
+        if self.dynamic_map_planner is None:
+            raise RuntimeError("compute_dynamic_map_plan requires use_dynamic_map_planner=True")
+        bsz = int(self_obs.shape[0])
+        ts_i = int(team_size) if (team_size is not None and int(team_size) >= 1) else 0
+        if self_obs.ndim == 2 and ts_i > 0 and bsz % ts_i == 0:
+            n_t = bsz // ts_i
+            bp_t = static_blueprint.reshape(n_t, ts_i, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)[:, 0]
+            so_t = self_obs.reshape(n_t, ts_i, self_obs.shape[-1])
+            tk_t = tokens.reshape(n_t, ts_i, tokens.shape[-2], tokens.shape[-1])
+            tm_t = token_mask.reshape(n_t, ts_i, token_mask.shape[-1])
+            rc_t = (
+                rule_card.reshape(n_t, ts_i, rule_card.shape[-1])
+                if (rule_card is not None and rule_card.shape[0] == bsz)
+                else rule_card
+            )
+            ed_t: torch.Tensor | np.ndarray | float | int | None
+            if isinstance(env_dims, torch.Tensor) and env_dims.ndim >= 1 and env_dims.shape[0] == bsz:
+                ed_t = env_dims.reshape(n_t, ts_i)[:, 0]
+            elif isinstance(env_dims, np.ndarray) and env_dims.ndim >= 1 and env_dims.shape[0] == bsz:
+                ed_t = env_dims.reshape(n_t, ts_i)[:, 0]
+            else:
+                ed_t = env_dims
+            dyn_t = build_team_dynamic_overlay_grid(
+                so_t,
+                tk_t,
+                tm_t,
+                rule_card=rc_t,
+                env_dims=ed_t,
+                grid_size=self.dynamic_map_planner.bp_grid,
+                pool_mode=self.static_map_pool_mode,
+            )
+            plan_t = self.dynamic_map_planner.plan_team(bp_t, dyn_t, env_dims=ed_t)
+            return (
+                plan_t.unsqueeze(1)
+                .expand(n_t, ts_i, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+                .reshape(bsz, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+            )
+        so_u = self_obs.unsqueeze(1) if self_obs.ndim == 2 else self_obs
+        tk_u = tokens.unsqueeze(1) if tokens.ndim == 3 else tokens
+        tm_u = token_mask.unsqueeze(1) if token_mask.ndim == 2 else token_mask
+        rc_u = (
+            rule_card.unsqueeze(1)
+            if (rule_card is not None and rule_card.ndim == 2 and rule_card.shape[0] == bsz and so_u.ndim == 3)
+            else rule_card
+        )
+        dyn_b = build_team_dynamic_overlay_grid(
+            so_u,
+            tk_u,
+            tm_u,
+            rule_card=rc_u,
+            env_dims=env_dims,
+            grid_size=self.dynamic_map_planner.bp_grid,
+            pool_mode=self.static_map_pool_mode,
+        )
+        return self.dynamic_map_planner.plan_team(static_blueprint, dyn_b, env_dims=env_dims)
 
     def encode_static_blueprint(
         self,
@@ -5932,6 +6513,7 @@ class TactiSwarmAgent(nn.Module):
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
+        dynamic_map_plan: torch.Tensor | None = None,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         if (
@@ -5969,6 +6551,7 @@ class TactiSwarmAgent(nn.Module):
                 use_gp = d.get("use_grid_prop", False)
                 use_smap = d.get("use_static_map_obs", False)
                 use_mb = d.get("use_match_brief", False)
+                use_dmp = d.get("use_dynamic_map_planner", False)
                 use_vf = d.get("use_voice_film", False)
                 use_dmh = d.get("use_dir_move_head", False)
                 use_mmask = d.get("use_move_mask", False)
@@ -6175,6 +6758,11 @@ class TactiSwarmAgent(nn.Module):
                             elif match_brief_base is not None:
                                 mb_r = mb_m(match_brief_base, self_obs=self_obs, is_ego_relative=False)
                                 feat = feat + (mb_r if mb_r.dtype == torch.float32 else mb_r.to(torch.float32))
+                    if use_dmp and dynamic_map_plan is not None and self_obs is not None:
+                        dmp_m = self._modules.get("dynamic_map_planner")
+                        if dmp_m is not None:
+                            dmp_r = dmp_m.read_actor(dynamic_map_plan, self_obs, env_dims=env_dims)
+                            feat = feat + (dmp_r if dmp_r.dtype == torch.float32 else dmp_r.to(torch.float32))
                     if voice_film is not None and use_vf:
                         feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
                     move_logits = c_lin(feat, mh_wb[0], mh_wb[1])
@@ -6366,6 +6954,11 @@ class TactiSwarmAgent(nn.Module):
                 if mb_res.dtype != feat.dtype:
                     mb_res = mb_res.to(dtype=feat.dtype)
                 feat = feat + mb_res
+        if self.use_dynamic_map_planner and self.dynamic_map_planner is not None and dynamic_map_plan is not None and self_obs is not None:
+            dmp_res = self.dynamic_map_planner.read_actor(dynamic_map_plan, self_obs, env_dims=env_dims)
+            if dmp_res.dtype != feat.dtype:
+                dmp_res = dmp_res.to(dtype=feat.dtype)
+            feat = feat + dmp_res
         if voice_film is not None and self.use_voice_film:
             feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
         move_logits = self.move_head(feat)
@@ -6647,6 +7240,7 @@ class TactiSwarmAgent(nn.Module):
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
+        dynamic_map_plan: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Single-tick forward pass for a batch of ``B`` agents (e.g., B=3, 5, 8, 12 or N*A).
 
@@ -7158,6 +7752,33 @@ class TactiSwarmAgent(nn.Module):
                     next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
                     next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
 
+        dyn_plan_eff = dynamic_map_plan
+        if (
+            self.use_dynamic_map_planner
+            and self.dynamic_map_planner is not None
+            and dyn_plan_eff is None
+        ):
+            bp_for_plan = static_blueprint
+            if (
+                bp_for_plan is None
+                and self.static_map_encoder is not None
+                and static_tiles is not None
+                and self_obs.shape[-1] > 9
+            ):
+                bp_for_plan = self.static_map_encoder.encode_tiles(
+                    static_tiles, self_obs[..., 9], env_dims=env_dims
+                )
+            if bp_for_plan is not None:
+                dyn_plan_eff = self.compute_dynamic_map_plan(
+                    bp_for_plan,
+                    self_obs,
+                    tokens,
+                    token_mask,
+                    rule_card=rule_card,
+                    env_dims=env_dims,
+                    team_size=team_size,
+                )
+
         callout_logits: torch.Tensor | None = None
         if self.use_callout_head and self.callout_head is not None:
             move_logits, aim_logits, stance_logits, callout_logits = self.actor_logits(
@@ -7197,6 +7818,7 @@ class TactiSwarmAgent(nn.Module):
                 static_tiles=static_tiles,
                 match_brief_base=match_brief_base,
                 match_brief=match_brief,
+                dynamic_map_plan=dyn_plan_eff,
             )
         else:
             move_logits, aim_logits, stance_logits = self.actor_logits(
@@ -7233,6 +7855,7 @@ class TactiSwarmAgent(nn.Module):
                 static_tiles=static_tiles,
                 match_brief_base=match_brief_base,
                 match_brief=match_brief,
+                dynamic_map_plan=dyn_plan_eff,
             )
 
         out: dict[str, Any] = {
@@ -7338,6 +7961,7 @@ class TactiSwarmAgent(nn.Module):
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
+        dynamic_map_plan: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Fast inference step returning sampled/greedy factored actions, log_prob, and updated state."""
         if self.use_stance_mask:
@@ -7402,6 +8026,7 @@ class TactiSwarmAgent(nn.Module):
             static_tiles=static_tiles,
             match_brief_base=match_brief_base,
             match_brief=match_brief,
+            dynamic_map_plan=dynamic_map_plan,
         )
         m_raw = out["move_logits"]
         a_raw = out["aim_logits"]
@@ -8173,6 +8798,7 @@ class TactiSwarmAgent(nn.Module):
             "use_static_map_obs": self.use_static_map_obs,
             "static_map_pool_mode": self.static_map_pool_mode,
             "use_match_brief": self.use_match_brief,
+            "use_dynamic_map_planner": self.use_dynamic_map_planner,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -9126,6 +9752,7 @@ def upgrade_agent_checkpoint(
         "nav_split_tile_flags",
         "use_static_map_obs",
         "use_match_brief",
+        "use_dynamic_map_planner",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -9210,6 +9837,8 @@ def upgrade_agent_checkpoint(
             "Cannot change static_map_pool_mode on an agent with existing static_map_encoder weights "
             f"(src={src_cfg.get('static_map_pool_mode')}, target={dst_cfg.get('static_map_pool_mode')})"
         )
+    if dst_cfg.get("use_dynamic_map_planner") and not dst_cfg.get("use_static_map_obs"):
+        raise ValueError("use_dynamic_map_planner=True requires use_static_map_obs=True")
     if dst_cfg["use_unit_bearing_enc"] and dst_cfg["token_dim"] < 10:
         raise ValueError(f"use_unit_bearing_enc requires token_dim >= 10, got {dst_cfg['token_dim']}")
     if src_cfg["use_macro_mingru"] and dst_cfg["macro_dim"] != src_cfg["macro_dim"]:
@@ -9336,6 +9965,7 @@ def upgrade_agent_checkpoint(
         "nav_split_tile_flags",
         "use_static_map_obs",
         "use_match_brief",
+        "use_dynamic_map_planner",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -9978,6 +10608,7 @@ def build_agent_from_payload(
         "use_static_map_obs",
         "static_map_pool_mode",
         "use_match_brief",
+        "use_dynamic_map_planner",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
@@ -11489,6 +12120,7 @@ class SquadPolicyWrapper:
         env_indices: np.ndarray | None = None,
         ammo_cqb: bool | None = None,
         return_callout: bool = False,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         static_blueprint: torch.Tensor | None = None,
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
@@ -11500,6 +12132,7 @@ class SquadPolicyWrapper:
             team_size=team_size,
             env_indices=env_indices,
             ammo_cqb=ammo_cqb,
+            env_dims=env_dims,
             static_blueprint=static_blueprint,
             static_tiles=static_tiles,
             match_brief_base=match_brief_base,

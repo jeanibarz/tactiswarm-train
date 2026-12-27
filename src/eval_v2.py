@@ -206,6 +206,7 @@ from src.model import (
     STATIC_MAP_CHANNELS,
     agent_env_rule_flags,
     SquadPolicyWrapper,
+    StaticBlueprintCache,
     TactiSwarmAgent,
     UNIT_BEARING_DIM,
     apply_stance_mask,
@@ -221,6 +222,7 @@ from src.model import (
     load_checkpoint,
     masked_categorical_kl,
     spatial_wm_param_count,
+    team_map_planner_param_count,
 )
 from src.voice_to_weights import (
     VOICE_EVAL_UNSEEN_DIRECTIVES,
@@ -3220,6 +3222,101 @@ def _slice_batch_obs(obs: BatchObs, sl: slice) -> BatchObs:
     return slice_batch_obs(obs, sl)
 
 
+def _km_call_kwargs(
+    pol: Any,
+    env: Any,
+    caches: dict[int, StaticBlueprintCache],
+    *,
+    team: int | np.ndarray,
+    team_size: int,
+    env_indices: np.ndarray | slice | None = None,
+    known_map: bool = True,
+    fallback_env_dims: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Build KM-1/KM-2 kwargs for ``SquadPolicyWrapper.act_batch[_async]`` (empty for bots/non-KM)."""
+    if not isinstance(pol, SquadPolicyWrapper):
+        return {}
+    ag = pol.agent
+    use_smap = bool(getattr(ag, "use_static_map_obs", False))
+    use_mb = bool(getattr(ag, "use_match_brief", False))
+    if not (use_smap or use_mb):
+        if fallback_env_dims is not None and env_indices is None:
+            return {"env_dims": fallback_env_dims}
+        return {}
+    n_envs = int(env.n_envs)
+    if env_indices is None:
+        e_idx = np.arange(n_envs, dtype=np.int64)
+    elif isinstance(env_indices, slice):
+        e_idx = np.arange(n_envs, dtype=np.int64)[env_indices]
+    else:
+        e_idx = np.asarray(env_indices, dtype=np.int64).reshape(-1)
+    k_envs = int(e_idx.size)
+    if k_envs == 0:
+        empty_kw: dict[str, Any] = {}
+        if use_smap:
+            empty_kw["static_blueprint"] = torch.empty(
+                (0, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID),
+                dtype=torch.float32,
+                device=pol.device,
+            )
+        if use_mb:
+            empty_kw["match_brief_base"] = torch.empty(
+                (0, MATCH_BRIEF_DIM),
+                dtype=torch.float32,
+                device=pol.device,
+            )
+        return empty_kw
+    if isinstance(team, (int, np.integer)):
+        t_arr = np.full((k_envs,), int(team), dtype=np.int64)
+    else:
+        t_raw = np.asarray(team, dtype=np.int64).reshape(-1)
+        if t_raw.size == k_envs:
+            t_arr = t_raw
+        elif t_raw.size == n_envs:
+            t_arr = t_raw[e_idx]
+        else:
+            raise ValueError(
+                f"team length {t_raw.size} does not match env_indices ({k_envs}) or n_envs ({n_envs})"
+            )
+    kw: dict[str, Any] = {}
+    if use_smap:
+        c_key = id(ag)
+        cache_obj = caches.get(c_key)
+        if cache_obj is None:
+            cache_obj = StaticBlueprintCache()
+            caches[c_key] = cache_obj
+        if known_map:
+            bp_e = cache_obj.get_batch(ag, env, e_idx, t_arr, device=pol.device)
+        else:
+            bp_e = torch.zeros(
+                (k_envs, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID),
+                dtype=torch.float32,
+                device=pol.device,
+            )
+        kw["static_blueprint"] = (
+            bp_e.unsqueeze(1)
+            .expand(k_envs, int(team_size), STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+            .reshape(k_envs * int(team_size), STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
+            .contiguous()
+        )
+        ed_all = getattr(env, "_env_dims", None)
+        if ed_all is not None:
+            if isinstance(ed_all, torch.Tensor):
+                kw["env_dims"] = ed_all[e_idx].detach().cpu().numpy().astype(np.float32)
+            else:
+                kw["env_dims"] = np.asarray(ed_all[e_idx], dtype=np.float32)
+        elif fallback_env_dims is not None:
+            kw["env_dims"] = np.asarray(fallback_env_dims[e_idx], dtype=np.float32)
+    elif fallback_env_dims is not None and env_indices is None:
+        kw["env_dims"] = fallback_env_dims
+    if use_mb:
+        mb_all = env.get_match_brief_base(known_map=known_map)
+        mb_e = np.ascontiguousarray(mb_all[e_idx, t_arr], dtype=np.float32)
+        mb_ag = np.repeat(mb_e, int(team_size), axis=0)
+        kw["match_brief_base"] = torch.from_numpy(mb_ag).to(device=pol.device)
+    return kw
+
+
 def ablate_nav_bfs_obs(obs: Any) -> Any:
     """Return a shallow copy of ``obs`` with oracle BFS channels ``nav_obs[..., 16:26]`` masked.
 
@@ -3927,6 +4024,7 @@ def play_matchup(
         free_defuse_opp_e = np.zeros((n_episodes,), dtype=bool)
         red_free_defuse_opps = 0
         red_free_defuse_convs = 0
+        km_caches_h2h: dict[int, StaticBlueprintCache] = {}
         loop_ticks = round_loop_ticks(specs)
         for t in range(loop_ticks):
             if t % spread_stride == 0:
@@ -3945,8 +4043,12 @@ def play_matchup(
                 obs_b = ablate_nav_bfs_obs(obs_b)
             elif ablate_nav_bfs_team == 1:
                 obs_r = ablate_nav_bfs_obs(obs_r)
-            bm, ba, bs_ = blue.act_batch(obs_b, team=0, team_size=ts)
-            rm, ra, rs_ = red.act_batch(obs_r, team=1, team_size=ts)
+            bm, ba, bs_ = blue.act_batch(
+                obs_b, team=0, team_size=ts, **_km_call_kwargs(blue, env, km_caches_h2h, team=0, team_size=ts)
+            )
+            rm, ra, rs_ = red.act_batch(
+                obs_r, team=1, team_size=ts, **_km_call_kwargs(red, env, km_caches_h2h, team=1, team_size=ts)
+            )
 
             live_e = ~done
             alive_b = (obs.self_obs[:, :ts, 8] > 0.5) & live_e[:, None]
@@ -4289,6 +4391,7 @@ def play_batched_matchups(
         for bot_obj, _, _ in bots_inst:
             if hasattr(bot_obj, "reset"):
                 bot_obj.reset(n_envs=n_ep, team_size=ts)
+        km_caches_bots: dict[int, StaticBlueprintCache] = {}
         neural_opps: list[tuple[SquadPolicyWrapper, np.ndarray, np.ndarray, int]] = []
         for opp_agent, t0_envs, t1_envs in opp_groups.values():
             opp_pol = make_policy(
@@ -4455,6 +4558,9 @@ def play_batched_matchups(
                 team=learner_team_arr,
                 team_size=ts,
                 env_indices=active_idx,
+                **_km_call_kwargs(
+                    learner_pol, env, km_caches_bots, team=learner_team_arr, team_size=ts, env_indices=active_idx
+                ),
             )
 
             if call_all is not None:
@@ -4516,6 +4622,9 @@ def play_batched_matchups(
                     team=opp_team_arr,
                     team_size=ts,
                     env_indices=opp_env_idx,
+                    **_km_call_kwargs(
+                        opp_pol, env, km_caches_bots, team=opp_team_arr, team_size=ts, env_indices=opp_env_idx
+                    ),
                 )
                 om, oa, os_ = opp_pol.finish_batch_async(pending_opp)
                 oc = getattr(opp_pol, "last_callouts", None) if call_all is not None else None
@@ -7345,14 +7454,23 @@ def _play_voice_round_ex(
             np.zeros((n_episodes, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
         )
 
+        km_caches_chk: dict[int, StaticBlueprintCache] = {}
         for tick in range(max_ticks):
             if learner_team == 0:
-                bm, ba, bs_ = learner.act_batch(obs, team=0, team_size=ts)
-                rm, ra, rs_ = opp.act_batch(obs, team=1, team_size=ts)
+                bm, ba, bs_ = learner.act_batch(
+                    obs, team=0, team_size=ts, **_km_call_kwargs(learner, env, km_caches_chk, team=0, team_size=ts)
+                )
+                rm, ra, rs_ = opp.act_batch(
+                    obs, team=1, team_size=ts, **_km_call_kwargs(opp, env, km_caches_chk, team=1, team_size=ts)
+                )
                 lm, la, ls_ = bm, ba, bs_
             else:
-                bm, ba, bs_ = opp.act_batch(obs, team=0, team_size=ts)
-                rm, ra, rs_ = learner.act_batch(obs, team=1, team_size=ts)
+                bm, ba, bs_ = opp.act_batch(
+                    obs, team=0, team_size=ts, **_km_call_kwargs(opp, env, km_caches_chk, team=0, team_size=ts)
+                )
+                rm, ra, rs_ = learner.act_batch(
+                    obs, team=1, team_size=ts, **_km_call_kwargs(learner, env, km_caches_chk, team=1, team_size=ts)
+                )
                 lm, la, ls_ = rm, ra, rs_
 
             alive_l = (obs.self_obs[:, sl_learner, 8] > 0.5) & (~done)[:, None]
@@ -8918,6 +9036,7 @@ def _run_strategy_rollout(
         aim = np.full((n_ep, MAX_AGENTS), 3, dtype=np.uint8)
         act = np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8)
 
+        km_caches_mem: dict[int, StaticBlueprintCache] = {}
         for t in range(round_loop_ticks(specs)):
             if (
                 reset_every_ticks is not None
@@ -8992,11 +9111,19 @@ def _run_strategy_rollout(
                     red_entered_armed |= entered
 
             if learner_team == 0:
-                bm, ba, bs_ = l_pol.act_batch(obs, team=0, team_size=ts)
-                rm, ra, rs_ = o_pol.act_batch(obs, team=1, team_size=ts)
+                bm, ba, bs_ = l_pol.act_batch(
+                    obs, team=0, team_size=ts, **_km_call_kwargs(l_pol, env, km_caches_mem, team=0, team_size=ts)
+                )
+                rm, ra, rs_ = o_pol.act_batch(
+                    obs, team=1, team_size=ts, **_km_call_kwargs(o_pol, env, km_caches_mem, team=1, team_size=ts)
+                )
             else:
-                bm, ba, bs_ = o_pol.act_batch(obs, team=0, team_size=ts)
-                rm, ra, rs_ = l_pol.act_batch(obs, team=1, team_size=ts)
+                bm, ba, bs_ = o_pol.act_batch(
+                    obs, team=0, team_size=ts, **_km_call_kwargs(o_pol, env, km_caches_mem, team=0, team_size=ts)
+                )
+                rm, ra, rs_ = l_pol.act_batch(
+                    obs, team=1, team_size=ts, **_km_call_kwargs(l_pol, env, km_caches_mem, team=1, team_size=ts)
+                )
 
             move[:, :ts], aim[:, :ts], act[:, :ts] = bm, ba, bs_
             move[:, ts:n_act], aim[:, ts:n_act], act[:, ts:n_act] = rm, ra, rs_
@@ -9303,6 +9430,7 @@ def eval_memory_probe(
             even_idx = np.flatnonzero(~stack_is_b)
             odd_idx = np.flatnonzero(stack_is_b)
 
+            km_caches_mp: dict[int, StaticBlueprintCache] = {}
             for t in range(round_loop_ticks(specs)):
                 if t == reveal_start:
                     _configure_memory_probe_arena(env, stack_is_b, "reveal")
@@ -9351,15 +9479,21 @@ def eval_memory_probe(
                             raw.agents[i].smoke_cd = 10
                             raw.agents[i].ping_cd = 20
 
-                bm, ba, bs_ = b_pol.act_batch(obs, team=0, team_size=ts)
+                bm, ba, bs_ = b_pol.act_batch(
+                    obs, team=0, team_size=ts, **_km_call_kwargs(b_pol, env, km_caches_mp, team=0, team_size=ts)
+                )
                 move[:, :ts], aim[:, :ts], act[:, :ts] = bm, ba, bs_
                 if t < commit_tick:
                     move[:, ts:n_act] = 0
                     aim[:, ts:n_act] = 3
                     act[:, ts:n_act] = 0
                 else:
-                    rm_a, ra_a, rs_a = red_a.act_batch(obs, team=1, team_size=ts)
-                    rm_b, ra_b, rs_b = red_b.act_batch(obs, team=1, team_size=ts)
+                    rm_a, ra_a, rs_a = red_a.act_batch(
+                        obs, team=1, team_size=ts, **_km_call_kwargs(red_a, env, km_caches_mp, team=1, team_size=ts)
+                    )
+                    rm_b, ra_b, rs_b = red_b.act_batch(
+                        obs, team=1, team_size=ts, **_km_call_kwargs(red_b, env, km_caches_mp, team=1, team_size=ts)
+                    )
                     move[even_idx, ts:n_act] = rm_a[even_idx]
                     aim[even_idx, ts:n_act] = ra_a[even_idx]
                     act[even_idx, ts:n_act] = rs_a[even_idx]
@@ -10663,6 +10797,7 @@ def _run_spatial_rollout(
                 return arr[:, :n_act]
             return np.concatenate((arr[blue_sl, :ts], arr[red_sl, ts:n_act]), axis=0)
 
+        km_caches_sp: dict[int, StaticBlueprintCache] = {}
         loop_ticks = round_loop_ticks(specs)
         for t in range(loop_ticks):
             live_e = ~done
@@ -10682,13 +10817,30 @@ def _run_spatial_rollout(
                     obs_learner,
                     team=learner_team_arr,
                     team_size=ts,
-                    **({"env_dims": env_dims_env_np} if env_dims_env_np is not None else {}),
+                    **_km_call_kwargs(
+                        learner_pol,
+                        env,
+                        km_caches_sp,
+                        team=learner_team_arr,
+                        team_size=ts,
+                        fallback_env_dims=env_dims_env_np,
+                    ),
                 )
                 if not bool(done[blue_sl].all()):
-                    rm, ra, rs_ = opp_red.act_batch(_slice_batch_obs(obs, blue_sl), team=1, team_size=ts)
+                    rm, ra, rs_ = opp_red.act_batch(
+                        _slice_batch_obs(obs, blue_sl),
+                        team=1,
+                        team_size=ts,
+                        **_km_call_kwargs(opp_red, env, km_caches_sp, team=1, team_size=ts, env_indices=blue_sl),
+                    )
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
                 if not bool(done[red_sl].all()):
-                    bm, ba, bs_ = opp_blue.act_batch(_slice_batch_obs(obs, red_sl), team=0, team_size=ts)
+                    bm, ba, bs_ = opp_blue.act_batch(
+                        _slice_batch_obs(obs, red_sl),
+                        team=0,
+                        team_size=ts,
+                        **_km_call_kwargs(opp_blue, env, km_caches_sp, team=0, team_size=ts, env_indices=red_sl),
+                    )
                     move[red_sl, :ts], aim[red_sl, :ts], act[red_sl, :ts] = bm, ba, bs_
                 lm, la, ls_ = learner_pol.finish_batch_async(pending)
                 move[blue_sl, :ts], aim[blue_sl, :ts], act[blue_sl, :ts] = lm[blue_sl], la[blue_sl], ls_[blue_sl]
@@ -10698,12 +10850,22 @@ def _run_spatial_rollout(
                 if not bool(done[blue_sl].all()):
                     obs_b = _slice_batch_obs(obs, blue_sl)
                     bm, ba, bs_ = l_bot_b.act_batch(obs_b, team=0, team_size=ts)
-                    rm, ra, rs_ = opp_red.act_batch(obs_b, team=1, team_size=ts)
+                    rm, ra, rs_ = opp_red.act_batch(
+                        obs_b,
+                        team=1,
+                        team_size=ts,
+                        **_km_call_kwargs(opp_red, env, km_caches_sp, team=1, team_size=ts, env_indices=blue_sl),
+                    )
                     move[blue_sl, :ts], aim[blue_sl, :ts], act[blue_sl, :ts] = bm, ba, bs_
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
                 if not bool(done[red_sl].all()):
                     obs_r = _slice_batch_obs(obs, red_sl)
-                    bm, ba, bs_ = opp_blue.act_batch(obs_r, team=0, team_size=ts)
+                    bm, ba, bs_ = opp_blue.act_batch(
+                        obs_r,
+                        team=0,
+                        team_size=ts,
+                        **_km_call_kwargs(opp_blue, env, km_caches_sp, team=0, team_size=ts, env_indices=red_sl),
+                    )
                     rm, ra, rs_ = l_bot_r.act_batch(obs_r, team=1, team_size=ts)
                     move[red_sl, :ts], aim[red_sl, :ts], act[red_sl, :ts] = bm, ba, bs_
                     move[red_sl, ts:n_act], aim[red_sl, ts:n_act], act[red_sl, ts:n_act] = rm, ra, rs_
@@ -12384,6 +12546,7 @@ def eval_memory_wipe(
             inst_vis_zero: list[float] = []
             inst_vis_lbl: list[float] = []
 
+            km_caches_mw: dict[int, StaticBlueprintCache] = {}
             for t in range(round_loop_ticks(specs)):
                 live_e = ~done
                 if not bool(live_e.any()):
@@ -12428,13 +12591,30 @@ def eval_memory_wipe(
                     obs,
                     team=learner_team_arr,
                     team_size=ts,
-                    **({"env_dims": env_dims_env_np} if env_dims_env_np is not None else {}),
+                    **_km_call_kwargs(
+                        learner_pol,
+                        env,
+                        km_caches_mw,
+                        team=learner_team_arr,
+                        team_size=ts,
+                        fallback_env_dims=env_dims_env_np,
+                    ),
                 )
                 if not bool(done[blue_sl].all()):
-                    rm, ra, rs_ = opp_red.act_batch(_slice_batch_obs(obs, blue_sl), team=1, team_size=ts)
+                    rm, ra, rs_ = opp_red.act_batch(
+                        _slice_batch_obs(obs, blue_sl),
+                        team=1,
+                        team_size=ts,
+                        **_km_call_kwargs(opp_red, env, km_caches_mw, team=1, team_size=ts, env_indices=blue_sl),
+                    )
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
                 if not bool(done[red_sl].all()):
-                    bm, ba, bs_ = opp_blue.act_batch(_slice_batch_obs(obs, red_sl), team=0, team_size=ts)
+                    bm, ba, bs_ = opp_blue.act_batch(
+                        _slice_batch_obs(obs, red_sl),
+                        team=0,
+                        team_size=ts,
+                        **_km_call_kwargs(opp_blue, env, km_caches_mw, team=0, team_size=ts, env_indices=red_sl),
+                    )
                     move[red_sl, :ts], aim[red_sl, :ts], act[red_sl, :ts] = bm, ba, bs_
                 lm, la, ls_ = learner_pol.finish_batch_async(pending)
                 move[blue_sl, :ts], aim[blue_sl, :ts], act[blue_sl, :ts] = lm[blue_sl], la[blue_sl], ls_[blue_sl]
@@ -13036,6 +13216,8 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         )
     if bool(getattr(cpu_agent, "use_match_brief", False)):
         expected_params_ref += MATCH_BRIEF_DIM * 32 + 64 + 32 * int(cpu_agent.d_model)
+    if bool(getattr(cpu_agent, "use_dynamic_map_planner", False)):
+        expected_params_ref += team_map_planner_param_count(d_model=int(cpu_agent.d_model))
     if bool(getattr(cpu_agent, "nav_split_tile_flags", False)):
         expected_params_ref += NAV_SPLIT_TILE_FLAGS_DIM * 32
     if bool(getattr(cpu_agent, "use_structured_rays", False)):
@@ -13290,6 +13472,7 @@ def nano_audit(
             "use_static_map_obs": bool(getattr(cpu_agent, "use_static_map_obs", False)),
             "static_map_pool_mode": str(getattr(cpu_agent, "static_map_pool_mode", "adaptive")),
             "use_match_brief": bool(getattr(cpu_agent, "use_match_brief", False)),
+            "use_dynamic_map_planner": bool(getattr(cpu_agent, "use_dynamic_map_planner", False)),
             "use_unit_bearing_enc": bool(getattr(cpu_agent, "use_unit_bearing_enc", False)),
             "armed_relative_nav": bool(getattr(cpu_agent, "armed_relative_nav", False)),
             "use_structured_rays": bool(getattr(cpu_agent, "use_structured_rays", False)),
@@ -13900,6 +14083,7 @@ def eval_team_comms_study(
                     else None
                 )
                 can_compact = (float(temperature) <= 0.0) or use_paired_gumbel
+                km_caches_tc: dict[int, StaticBlueprintCache] = {}
 
                 for step_i in range(loop_ticks):
                     n_live = int(alive_env.sum())
@@ -13959,6 +14143,9 @@ def eval_team_comms_study(
                         team=learner_team_arr,
                         team_size=ts,
                         env_indices=active_idx,
+                        **_km_call_kwargs(
+                            pol, env, km_caches_tc, team=learner_team_arr, team_size=ts, env_indices=active_idx
+                        ),
                     )
                     call_all.fill(0)
                     for opp_bot, sl, opp_team in bots_inst:

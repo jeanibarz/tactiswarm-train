@@ -386,8 +386,8 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 
 #define TS_DEFAULT_VISION_RANGE    200.0f /* Strictly > 128x128 diagonal (181.02 m): map-wide LOS */
 
-/* 64-byte L1-cache-line-aligned zero-recompile MutatorSpec */
-typedef struct __attribute__((aligned(64))) {
+/* 64-byte zero-recompile MutatorSpec (natural 4-byte alignment so external FFI/ctypes callers avoid alignment UB) */
+typedef struct {
     /* Physics & Core Scalars (28 B) */
     float speed_mult;           /* Default 1.0f */
     float hp_mult;              /* Default 1.0f */
@@ -807,7 +807,8 @@ typedef struct {
     uint8_t _pad_tail[8];                                          /*    8 B -> exact 7680 B (64-byte aligned) */
 } TSCommsState;
 
-typedef struct {
+/* 64-byte L1-cache-line-aligned environment state (spec stays at offset 0; tiles stay 16-byte aligned) */
+typedef struct __attribute__((aligned(64))) {
     TSMutatorSpec spec;
     uint64_t rng_state[2];         /* xoshiro128+ deterministic PRNG */
     uint8_t tiles[TS_MAP_CELLS];   /* 128x128 padded tile map (logical dim 64..128) */

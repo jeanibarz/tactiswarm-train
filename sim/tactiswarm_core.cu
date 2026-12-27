@@ -20,6 +20,7 @@
 #include <stdio.h>
 
 static_assert(sizeof(TSMutatorSpec) == 64, "CUDA TSMutatorSpec must be exactly 64 bytes");
+static_assert(alignof(TSMutatorSpec) == 4, "CUDA TSMutatorSpec must keep natural 4-byte alignment");
 static_assert(sizeof(TSAgent) == 352, "CUDA TSAgent must be exactly 352 bytes");
 static_assert(sizeof(TSDroppedWeapon) == 12, "CUDA TSDroppedWeapon must be exactly 12 bytes");
 static_assert(TS_SELF_OBS_DIM == 69, "CUDA TS_SELF_OBS_DIM must be 69");
@@ -36,6 +37,7 @@ static_assert(
 );
 static_assert(sizeof(TSEnv) == 55424, "CUDA TSEnv must be exactly 55424 bytes");
 static_assert(sizeof(TSEnv) % 64 == 0, "CUDA TSEnv must be 64-byte aligned");
+static_assert(alignof(TSEnv) == 64, "CUDA TSEnv must be 64-byte aligned");
 static_assert(offsetof(TSEnv, spec) == 0, "TSEnv::spec must be at offset 0 for zero-D2H spec sync");
 static_assert(offsetof(TSEnv, tiles) % 16 == 0, "TSEnv::tiles must be 16-byte aligned for uint4 shared loads");
 static_assert(sizeof(TSEvent) == 16, "CUDA TSEvent must be exactly 16 bytes");

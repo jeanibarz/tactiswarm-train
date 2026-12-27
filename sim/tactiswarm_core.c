@@ -44,6 +44,7 @@
 #define TS_STATIC_CONST              __device__ __constant__ static const
 #define TS_LOCAL_CONST               static constexpr
 #define TS_STATIC_ASSERT(cond, msg)  static_assert(cond, msg)
+#define TS_ALIGNOF(T)                alignof(T)
 #else
 #define TS_HD
 #define TS_HD_BOTH
@@ -51,6 +52,7 @@
 #define TS_STATIC_CONST              static const
 #define TS_LOCAL_CONST               static const
 #define TS_STATIC_ASSERT(cond, msg)  _Static_assert(cond, msg)
+#define TS_ALIGNOF(T)                _Alignof(T)
 #endif
 
 /* Correctly rounded FP32 sin/cos via FP64 so C99 (glibc libm) and CUDA (libdevice)
@@ -80,6 +82,7 @@ static inline float ts_expf(float x) {
 #endif
 
 TS_STATIC_ASSERT(sizeof(TSMutatorSpec) == 64, "TSMutatorSpec must be exactly 64 bytes");
+TS_STATIC_ASSERT(TS_ALIGNOF(TSMutatorSpec) == 4, "TSMutatorSpec must keep natural 4-byte alignment");
 TS_STATIC_ASSERT(sizeof(TSAction) == 4, "TSAction must be exactly 4 bytes");
 TS_STATIC_ASSERT(sizeof(TSAgent) == 352, "TSAgent must be exactly 352 bytes (ABI v5)");
 TS_STATIC_ASSERT(offsetof(TSAgent, exhaust_slew_pack) == 115, "exhaust_slew_pack must be at offset 115");
@@ -98,6 +101,8 @@ TS_STATIC_ASSERT(sizeof(TSCommsStats) == 128, "TSCommsStats must be exactly 128 
 TS_STATIC_ASSERT(sizeof(TSCommsState) == 7680, "TSCommsState must be exactly 7680 bytes (ABI v5)");
 TS_STATIC_ASSERT(sizeof(TSEnv) == 55424, "TSEnv must be exactly 55424 bytes (ABI v5)");
 TS_STATIC_ASSERT(sizeof(TSEnv) % 64 == 0, "TSEnv size must be 64-byte aligned");
+TS_STATIC_ASSERT(TS_ALIGNOF(TSEnv) == 64, "TSEnv must be 64-byte aligned");
+TS_STATIC_ASSERT(offsetof(TSEnv, spec) == 0, "TSEnv::spec must remain at offset 0");
 TS_STATIC_ASSERT(sizeof(TSEvent) == 16, "TSEvent must be exactly 16 bytes");
 TS_STATIC_ASSERT(sizeof(TSEpisodeStats) == 180, "TSEpisodeStats must be exactly 180 bytes");
 TS_STATIC_ASSERT(TS_NUM_EVENT_KINDS == 17, "TS_NUM_EVENT_KINDS must remain 17");
