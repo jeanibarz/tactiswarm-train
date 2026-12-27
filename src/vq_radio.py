@@ -339,7 +339,8 @@ def build_radio_anchor_embeddings(
     backend: str = "hash",
     cache_dir: Path | str | None = None,
     model: str = "qwen3-embedding:0.6b-q8_0",
-) -> torch.Tensor:
+    return_backend: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, str]:
     """Build ``(24, 1024)`` L2-normalized float32 anchor embeddings for grounded radio codes.
 
     Args:
@@ -350,10 +351,13 @@ def build_radio_anchor_embeddings(
             ``$TACTISWARM_RADIO_CACHE_DIR`` or ``~/.cache/tactiswarm`` so repeated runs
             across worktrees never re-hit Ollama.
         model: Ollama embedding model identifier.
+        return_backend: When True, return ``(embeddings, used_backend)`` where
+            ``used_backend`` is ``"ollama"`` or ``"hash"``.
     """
     backend_l = backend.lower().strip()
     if backend_l == "hash":
-        return _hash_radio_anchor_embeddings()
+        embs = _hash_radio_anchor_embeddings()
+        return (embs, "hash") if return_backend else embs
 
     if backend_l not in ("ollama", "auto"):
         raise ValueError(f"Unknown anchor embedding backend: {backend!r} (expected 'hash', 'ollama', or 'auto')")
@@ -371,7 +375,7 @@ def build_radio_anchor_embeddings(
                 if bool(np.isfinite(t_np).all()):
                     out = F.normalize(torch.from_numpy(t_np), dim=-1, eps=1e-8)
                     if bool(torch.isfinite(out).all()):
-                        return out
+                        return (out, "ollama") if return_backend else out
         except Exception:
             pass
 
@@ -396,10 +400,11 @@ def build_radio_anchor_embeddings(
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-        return embs
+        return (embs, "ollama") if return_backend else embs
     except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError) as exc:
         if backend_l == "auto":
-            return _hash_radio_anchor_embeddings()
+            embs = _hash_radio_anchor_embeddings()
+            return (embs, "hash") if return_backend else embs
         raise RuntimeError(f"Failed to fetch Ollama radio anchor embeddings for model {model!r}: {exc}") from exc
 
 

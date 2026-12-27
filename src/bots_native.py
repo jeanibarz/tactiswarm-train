@@ -118,7 +118,7 @@ def enabled() -> bool:
     return LIB is not None
 
 
-set_enabled(os.environ.get("TACTISWARM_BOT_NATIVE", "1").strip() not in ("0", "false", "False", "off"))
+set_enabled(os.environ.get("TACTISWARM_BOT_NATIVE", "1").strip().lower() not in ("0", "false", "no", "off"))
 
 
 def tok_index(tokens: np.ndarray, token_mask: np.ndarray):
@@ -130,6 +130,9 @@ def tok_index(tokens: np.ndarray, token_mask: np.ndarray):
     dx_m, dy_m, dist_m, attr15, attr14, attr11. ``found`` and ``out`` are read-only views of one buffer that
     every query of this index shares, so a caller that wants to modify a result must copy it first.
     """
+    lib = LIB
+    if lib is None:
+        return None
     if (
         tokens.dtype != np.float32
         or token_mask.dtype.itemsize != 1
@@ -153,7 +156,7 @@ def tok_index(tokens: np.ndarray, token_mask: np.ndarray):
     arena = np.empty(o_off + 4 * OUT_CH * Q_COUNT * rows, dtype=np.uint8)
     dims = np.array((n, t, s[0] // 4, s[1] // 4, ms[0], ms[1], k, tok_dim), dtype=np.int64)
     a0 = arena.ctypes.data
-    rc = LIB.ts_bot_tok_index(
+    rc = lib.ts_bot_tok_index(
         tokens.ctypes.data, token_mask.ctypes.data, dims.ctypes.data, _TOK_PARAMS_ADDR, a0, a0 + f_off, a0 + o_off
     )
     if rc != 0:

@@ -347,8 +347,12 @@ class ScriptedBotPool:
         for lo, hi, cols in self._team_cols:
             w[lo:hi, cols] = act[lo:hi, None]
         msg = ("act", self._pending_resets)
-        for c in self._conns:
-            c.send(msg)
+        try:
+            for c in self._conns:
+                c.send(msg)
+        except OSError as exc:
+            self._pending_resets = []
+            raise self._fail(f"scripted-bot worker send failed: {exc}") from exc
         self._pending_resets = []
         self._in_flight = True
 
