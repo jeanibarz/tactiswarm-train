@@ -17,7 +17,7 @@ Provides:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 import hashlib
 import json
 import math
@@ -712,6 +712,44 @@ class RadioBusState:
             prev_team=self.prev_team.detach(),
             has_prev=self.has_prev.detach(),
         )
+
+    def clone_cpu(self) -> "RadioBusState":
+        """Return a detached CPU clone of every tensor field (preserving ``None``)."""
+        cloned: dict[str, torch.Tensor | None] = {}
+        for f in dataclass_fields(self):
+            val = getattr(self, f.name)
+            if val is None:
+                cloned[f.name] = None
+            elif isinstance(val, torch.Tensor):
+                cloned[f.name] = val.detach().to(device="cpu").clone()
+            else:
+                raise TypeError(
+                    f"{type(self).__name__}.{f.name} must be torch.Tensor or None, got {type(val).__name__}"
+                )
+        return type(self)(**cloned)  # type: ignore[arg-type]
+
+    def tile(self, k: int, device: torch.device | str) -> "RadioBusState":
+        """Tile every tensor field along dim 0 by ``k`` on ``device`` (preserving ``None``)."""
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ValueError(f"tile factor k must be an int >= 1, got {k!r}")
+        tiled: dict[str, torch.Tensor | None] = {}
+        for f in dataclass_fields(self):
+            val = getattr(self, f.name)
+            if val is None:
+                tiled[f.name] = None
+            elif isinstance(val, torch.Tensor):
+                if val.ndim < 1:
+                    raise ValueError(
+                        f"{type(self).__name__}.{f.name} must have ndim >= 1 to tile, got {val.ndim}"
+                    )
+                tiled[f.name] = (
+                    val.detach().to(device=device).repeat(k, *(1,) * (val.ndim - 1)).contiguous()
+                )
+            else:
+                raise TypeError(
+                    f"{type(self).__name__}.{f.name} must be torch.Tensor or None, got {type(val).__name__}"
+                )
+        return type(self)(**tiled)  # type: ignore[arg-type]
 
 
 class RadioChannel:
