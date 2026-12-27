@@ -3454,6 +3454,10 @@ _EGO_DIR_COS_NP = np.asarray(EGO_DIR_COS, dtype=np.float32)
 _EGO_DIR_SIN_NP = np.asarray(EGO_DIR_SIN, dtype=np.float32)
 _PROPRIO_EGO_MAT_NP = np.stack([_EGO_DIR_COS_NP, _EGO_DIR_SIN_NP], axis=1)  # (8, 2)
 _PROPRIO_WORLD_MAT_NP = np.stack([_WORLD_MOVE_DX_NP, _WORLD_MOVE_DY_NP], axis=1)  # (8, 2)
+# Prebuilt CPU fp32 tensors for standalone callers (avoids Dynamo new_tensor(np_array)
+# lowering to torch.tensor(sourceTensor) lifted-copy warnings in compiled graphs).
+_PROPRIO_EGO_MAT_T = torch.from_numpy(_PROPRIO_EGO_MAT_NP.copy())  # (8, 2)
+_PROPRIO_WORLD_MAT_T = torch.from_numpy(_PROPRIO_WORLD_MAT_NP.copy())  # (8, 2)
 
 
 def proprio_slip_param_count(
@@ -3548,6 +3552,7 @@ def compute_proprio_slip_features(
     ego_move_frame: bool = True,
     rule_card: torch.Tensor | None = None,
     prev_xy: torch.Tensor | None = None,
+    move_mat: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute 10-D proprioceptive slip & block residual comparing ``prev_act`` vs realized ``Δpos * 20 Hz``.
 
@@ -3604,8 +3609,13 @@ def compute_proprio_slip_features(
     vy = (so[..., 1] * pos_scale - pxy[..., 1]) * _PROPRIO_SLIP_TICK_HZ
     ca = so[..., 4]
     sa = so[..., 5]
+    src_mat = (
+        move_mat
+        if (move_mat is not None and move_mat.dtype == torch.float32)
+        else (_PROPRIO_EGO_MAT_T if ego_move_frame else _PROPRIO_WORLD_MAT_T)
+    )
+    mat = src_mat if src_mat.device == so.device else src_mat.to(device=so.device)
     if ego_move_frame:
-        mat = so.new_tensor(_PROPRIO_EGO_MAT_NP)
         cmd_xy = torch.matmul(pa_dirs, mat)
         cmd_fwd = cmd_xy[..., 0]
         cmd_lat = cmd_xy[..., 1]
@@ -3614,7 +3624,6 @@ def compute_proprio_slip_features(
         v_along = cmd_fwd * v_fwd + cmd_lat * v_lat
         v_perp = cmd_fwd * v_lat - cmd_lat * v_fwd
     else:
-        mat = so.new_tensor(_PROPRIO_WORLD_MAT_NP)
         cmd_xy = torch.matmul(pa_dirs, mat)
         mx = cmd_xy[..., 0]
         my = cmd_xy[..., 1]
@@ -4716,6 +4725,12 @@ class TactiSwarmAgent(nn.Module):
                 nn.Linear(PROPRIO_SLIP_HIDDEN_DIM, d_model, bias=False),
             )
             nn.init.zeros_(self.proprio_slip_skip[2].weight)
+            self.register_buffer(
+                "_proprio_ego_mat", torch.from_numpy(_PROPRIO_EGO_MAT_NP.copy()), persistent=False
+            )
+            self.register_buffer(
+                "_proprio_world_mat", torch.from_numpy(_PROPRIO_WORLD_MAT_NP.copy()), persistent=False
+            )
         else:
             self.proprio_slip_skip = None
 
@@ -6640,8 +6655,16 @@ class TactiSwarmAgent(nn.Module):
                                 )
                                 ps_in = torch.from_numpy(ps_np)
                             else:
+                                pm_buf = self._buffers.get(
+                                    "_proprio_ego_mat" if ego_mf else "_proprio_world_mat"
+                                )
                                 ps_in = compute_proprio_slip_features(
-                                    self_obs, prev_act, ego_move_frame=ego_mf, rule_card=rule_card, prev_xy=prev_xy
+                                    self_obs,
+                                    prev_act,
+                                    ego_move_frame=ego_mf,
+                                    rule_card=rule_card,
+                                    prev_xy=prev_xy,
+                                    move_mat=pm_buf,
                                 )
                             feat = feat + self._run_cpu_seq(ps_ops, ps_in)
                     if use_slam and slam_obs is not None and self_obs is not None:
@@ -6832,8 +6855,14 @@ class TactiSwarmAgent(nn.Module):
             and prev_act is not None
             and prev_xy is not None
         ):
+            pm_buf = self._proprio_ego_mat if self.ego_move_frame else self._proprio_world_mat
             ps_in = compute_proprio_slip_features(
-                self_obs, prev_act, ego_move_frame=self.ego_move_frame, rule_card=rule_card, prev_xy=prev_xy
+                self_obs,
+                prev_act,
+                ego_move_frame=self.ego_move_frame,
+                rule_card=rule_card,
+                prev_xy=prev_xy,
+                move_mat=pm_buf,
             )
             if ps_in.dtype != feat.dtype:
                 ps_in = ps_in.to(dtype=feat.dtype)

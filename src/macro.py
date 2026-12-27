@@ -3111,6 +3111,10 @@ _REVISIT_WORLD_MAT_NP = np.stack(
     [np.asarray(_REVISIT_WORLD_DX, dtype=np.float32), np.asarray(_REVISIT_WORLD_DY, dtype=np.float32)],
     axis=1,
 )  # (8, 2)
+# Prebuilt CPU fp32 tensors for standalone callers (avoids Dynamo new_tensor(np_array)
+# lowering to torch.tensor(sourceTensor) lifted-copy warnings in compiled graphs).
+_REVISIT_EGO_MAT_T = torch.from_numpy(_REVISIT_EGO_MAT_NP.copy())  # (8, 2)
+_REVISIT_WORLD_MAT_T = torch.from_numpy(_REVISIT_WORLD_MAT_NP.copy())  # (8, 2)
 
 
 REVISIT_MEM_OFFSETS_5X5: tuple[float, ...] = (-16.0, -6.0, 0.0, 6.0, 16.0)
@@ -3255,6 +3259,7 @@ def compute_revisit_slip_write(
     *,
     ego_move_frame: bool = True,
     rule_card: torch.Tensor | None = None,
+    move_mat: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute post-collision realized-slip write signal ``(slip_mag, cmd_wx, cmd_wy)``.
 
@@ -3294,21 +3299,25 @@ def compute_revisit_slip_write(
     spd = torch.hypot(vx, vy)
     slip_mag = (1.0 - spd * (1.0 / _REVISIT_V_REF)).clamp(0.0, 1.0) * valid
 
+    src_mat = (
+        move_mat
+        if (move_mat is not None and move_mat.dtype == torch.float32)
+        else (_REVISIT_EGO_MAT_T if ego_move_frame else _REVISIT_WORLD_MAT_T)
+    )
+    mat = src_mat if src_mat.device == so.device else src_mat.to(device=so.device)
     if ego_move_frame:
         ca_raw = so[..., 4]
         sa_raw = so[..., 5]
         hn = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
         ca = ca_raw / hn
         sa = sa_raw / hn
-        mat = so.new_tensor(_REVISIT_EGO_MAT_NP)
         with torch.autocast(device_type=so.device.type, enabled=False):
-            cmd_el = torch.matmul(pa_dirs.float(), mat.float())
+            cmd_el = torch.matmul(pa_dirs.float(), mat)
         cmd_wx = (cmd_el[..., 0] * ca - cmd_el[..., 1] * sa) * valid
         cmd_wy = (cmd_el[..., 0] * sa + cmd_el[..., 1] * ca) * valid
     else:
-        mat = so.new_tensor(_REVISIT_WORLD_MAT_NP)
         with torch.autocast(device_type=so.device.type, enabled=False):
-            cmd_w = torch.matmul(pa_dirs.float(), mat.float())
+            cmd_w = torch.matmul(pa_dirs.float(), mat)
         cmd_wx = cmd_w[..., 0] * valid
         cmd_wy = cmd_w[..., 1] * valid
     return slip_mag, cmd_wx, cmd_wy
@@ -3358,6 +3367,12 @@ class RevisitGridMemory(nn.Module):
         self._base_alpha_np = np.asarray(REVISIT_MEM_ALPHAS, dtype=np.float32)
         self.register_buffer("base_gamma", torch.tensor(gammas, dtype=torch.float32), persistent=False)
         self.register_buffer("base_alpha", torch.tensor(REVISIT_MEM_ALPHAS, dtype=torch.float32), persistent=False)
+        self.register_buffer(
+            "_revisit_ego_mat", torch.from_numpy(_REVISIT_EGO_MAT_NP.copy()), persistent=False
+        )
+        self.register_buffer(
+            "_revisit_world_mat", torch.from_numpy(_REVISIT_WORLD_MAT_NP.copy()), persistent=False
+        )
 
         if not self.local_ring:
             offs = torch.tensor([-16.0, -6.0, 0.0, 6.0, 16.0], dtype=torch.float32)
@@ -3587,7 +3602,12 @@ class RevisitGridMemory(nn.Module):
         if pa_eff is not None and has_prev is not None:
             pa_eff = pa_eff * has_prev.to(device=pa_eff.device, dtype=pa_eff.dtype).unsqueeze(-1)
         slip_mag, cmd_wx, cmd_wy = compute_revisit_slip_write(
-            self_obs, pa_eff, prev_xy, ego_move_frame=ego_move_frame, rule_card=rule_card
+            self_obs,
+            pa_eff,
+            prev_xy,
+            ego_move_frame=ego_move_frame,
+            rule_card=rule_card,
+            move_mat=self._revisit_ego_mat if ego_move_frame else self._revisit_world_mat,
         )
         lead_ones = torch.ones_like(slip_mag)
         a_v0 = alpha[0] * lead_ones
