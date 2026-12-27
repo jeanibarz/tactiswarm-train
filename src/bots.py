@@ -19,7 +19,7 @@ Included tactical archetypes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Type
 
 import numpy as np
@@ -70,6 +70,7 @@ from sim.contract import (
     TOK_SMOKE,
     TOK_SOUND,
     BatchObs,
+    slice_batch_obs,
 )
 
 # ---------------------------------------------------------------------------
@@ -5028,28 +5029,40 @@ class ScriptedSquadBot:
                     if obs.nav_obs is None
                     else np.asarray(obs.nav_obs)[None, ...]
                 ),
+                audio_obs=(
+                    None
+                    if obs.audio_obs is None
+                    else np.asarray(obs.audio_obs)[None, ...]
+                ),
+                vis_obs=(
+                    None
+                    if obs.vis_obs is None
+                    else np.asarray(obs.vis_obs)[None, ...]
+                ),
+                slam_obs=(
+                    None
+                    if obs.slam_obs is None
+                    else np.asarray(obs.slam_obs)[None, ...]
+                ),
                 callout_mask=(
                     None
                     if obs.callout_mask is None
                     else np.asarray(obs.callout_mask)[None, ...]
                 ),
+                env_dims=(
+                    None
+                    if obs.env_dims is None
+                    else np.asarray(obs.env_dims)[None, ...]
+                ),
             )
         else:
             sl = slice(env_idx, env_idx + 1)
-            single_obs = BatchObs(
-                self_obs=self_arr[sl],
-                ray_obs=np.asarray(obs.ray_obs)[sl],
-                tokens=np.asarray(obs.tokens)[sl],
-                token_mask=np.asarray(obs.token_mask)[sl],
-                rule_card=None if obs.rule_card is None else np.asarray(obs.rule_card)[sl],
-                global_state=(
-                    None if obs.global_state is None else np.asarray(obs.global_state)[sl]
-                ),
-                nav_obs=None if obs.nav_obs is None else np.asarray(obs.nav_obs)[sl],
-                callout_mask=(
-                    None if obs.callout_mask is None else np.asarray(obs.callout_mask)[sl]
-                ),
-            )
+            if obs.rule_card is None:
+                # Preserve the scripted-bot rule_card=None contract; slice_batch_obs subscripts rule_card directly.
+                dummy_rc = np.empty((self_arr.shape[0], 0), dtype=np.float32)
+                single_obs = replace(slice_batch_obs(replace(obs, rule_card=dummy_rc), sl), rule_card=None)
+            else:
+                single_obs = slice_batch_obs(obs, sl)
         m, a, s = self.act_batch(single_obs, team=team, team_size=team_size)
         return m[0], a[0], s[0]
 

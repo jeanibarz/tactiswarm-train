@@ -590,9 +590,17 @@ def validate_replay_bank_agent_flags(agent: TactiSwarmAgent) -> None:
     for flag_name in UNSUPPORTED_REPLAY_BANK_FLAGS:
         if bool(getattr(agent, flag_name, False)):
             raise NotImplementedError(
-                f"harvest_tactiswarm_replay_bank does not support TactiSwarmAgent({flag_name}=True) "
+                f"WorldReplayBank does not support TactiSwarmAgent({flag_name}=True) "
                 "because those conditioning inputs are not yet stored or replayed by WorldReplayBank"
             )
+    if bool(getattr(agent, "use_visual_cross_attn", False)) and not (
+        bool(getattr(agent, "use_pixel_stem", False)) and getattr(agent, "pixel_stem", None) is not None
+    ):
+        raise NotImplementedError(
+            "WorldReplayBank does not support standalone "
+            "TactiSwarmAgent(use_visual_cross_attn=True) without use_pixel_stem=True and a pixel_stem "
+            "because visual tokens are not harvested or replayed without pixel_stem"
+        )
 
 
 @torch.no_grad()
@@ -1229,6 +1237,7 @@ def _compute_single_game_consolidation_loss(
     denom = valid_f.sum().clamp_min(1.0)
 
     if isinstance(model, TactiSwarmAgent):
+        validate_replay_bank_agent_flags(model)
         so = obs_g["self_obs"].reshape(tb, -1)
         if so.shape[-1] < model.self_obs_dim:
             so = F.pad(so, (0, model.self_obs_dim - so.shape[-1]))

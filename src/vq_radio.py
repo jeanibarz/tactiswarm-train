@@ -1322,6 +1322,7 @@ class SemanticallyAnchoredVQRadio(nn.Module):
             and not torch.is_autocast_enabled("cpu")
             and h_t.device.type == "cpu"
             and h_t.dtype == torch.float32
+            and prev_emb.device.type == "cpu"
             and prev_emb.dtype == torch.float32
             and radio_mask.device.type == "cpu"
         ):
@@ -1330,6 +1331,12 @@ class SemanticallyAnchoredVQRadio(nn.Module):
                 sc, rqw, rqb, rkw, rkb, rvw, rvb, row, rob, rnsh, rnw, rnb, rne = fast
                 mask_bool = radio_mask if radio_mask.dtype == torch.bool else radio_mask.to(torch.bool)
                 mask_f = mask_bool.to(torch.float32)
+                sender_valid = mask_bool.any(dim=1).unsqueeze(-1)  # (N, S, 1)
+                prev_emb = torch.where(
+                    sender_valid,
+                    prev_emb,
+                    torch.zeros((), dtype=prev_emb.dtype, device=prev_emb.device),
+                )
                 q = _C_LINEAR(h_t, rqw, rqb)
                 k = _C_LINEAR(prev_emb, rkw, rkb)
                 v = _C_LINEAR(prev_emb, rvw, rvb)
@@ -1345,6 +1352,12 @@ class SemanticallyAnchoredVQRadio(nn.Module):
 
         mask_bool = radio_mask.to(device=h_t.device, dtype=torch.bool)  # (N, A, S)
         mask_f = mask_bool.to(h_t.dtype)                                # (N, A, S)
+        sender_valid = mask_bool.any(dim=1).unsqueeze(-1)               # (N, S, 1)
+        prev_emb = torch.where(
+            sender_valid,
+            prev_emb,
+            torch.zeros((), dtype=prev_emb.dtype, device=prev_emb.device),
+        )
 
         q = self.rx_q(h_t)                        # (N, A, 16)
         k = self.rx_k(prev_emb)                   # (N, S, 16)
@@ -1373,7 +1386,7 @@ class SemanticallyAnchoredVQRadio(nn.Module):
         prev_emb: torch.Tensor,
         radio_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Strictly permutation-invariant, NaN-safe radio receiver over incoming teammate codes.
+        """Strictly permutation-invariant, masked-row NaN-safe radio receiver over incoming teammate codes.
 
         Supports:
           - 2D single squad: ``h_t (A, D), prev_emb (S, 16), radio_mask (A, S) -> (A, 24)``

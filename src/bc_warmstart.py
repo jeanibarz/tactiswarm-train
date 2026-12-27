@@ -1344,7 +1344,9 @@ def run_bc_warmstart(
                     else env.get_static_tiles()
                 )
                 gens = getattr(env, "_static_tiles_gen", None)
-                ed_all = getattr(env, "_env_dims", None)
+                ed_all = getattr(env, "env_dims", None)
+                if ed_all is None:
+                    ed_all = getattr(obs_in, "env_dims", None)
                 if gens is not None:
                     gens_np = np.asarray(gens, dtype=np.int64)
                     dirty = np.flatnonzero((last_st_slot < 0) | (gens_np != last_st_gen))
@@ -1674,7 +1676,9 @@ def run_bc_warmstart(
                                     .reshape(n_streams, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
                                     .contiguous()
                                 )
-                                ed_all_d = getattr(env, "_env_dims", None)
+                                ed_all_d = getattr(env, "env_dims", None)
+                                if ed_all_d is None:
+                                    ed_all_d = getattr(obs, "env_dims", None)
                                 if ed_all_d is not None:
                                     if isinstance(ed_all_d, torch.Tensor):
                                         act_km_kw["env_dims"] = (

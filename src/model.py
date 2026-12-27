@@ -2245,7 +2245,7 @@ class StaticBlueprintCache:
                 st_np = env.ensure_static_nav_cache()[0]
             else:
                 st_np = env.get_static_tiles()
-            ed_all = getattr(env, "_env_dims", None)
+            ed_all = getattr(env, "env_dims", None)
             de_idx = [k[0] for k in dirty_keys]
             dt_def = [float(k[1]) for k in dirty_keys]
             st_sub = torch.from_numpy(np.ascontiguousarray(st_np[de_idx])).to(device=enc_dev)
@@ -6968,8 +6968,8 @@ class TactiSwarmAgent(nn.Module):
         ):
             raise ValueError(
                 "actor_logits requires dynamic_map_plan (or _km_residual) when "
-                "use_dynamic_map_planner=True; call forward()/act() with tokens/token_mask "
-                "or pass a precomputed dynamic_map_plan"
+                "use_dynamic_map_planner=True; call forward()/act() with static_blueprint "
+                "(or static_tiles) and tokens/token_mask, or pass a precomputed dynamic_map_plan"
             )
         if (
             not self.__dict__.get("training", True)
@@ -12537,10 +12537,10 @@ class SquadPolicyWrapper:
                 else:
                     ed_flat_np = ed_arr.reshape(-1)
                     if is_subset and env_idx is not None:
-                        if ed_flat_np.size == k_envs:
-                            ed_sub = ed_flat_np
-                        elif ed_flat_np.size == n_envs:
+                        if ed_flat_np.size == n_envs:
                             ed_sub = ed_flat_np[env_idx]
+                        elif ed_flat_np.size == k_envs:
+                            ed_sub = ed_flat_np
                         else:
                             raise ValueError(
                                 f"env_dims length {ed_flat_np.size} does not match env_indices ({k_envs}) or n_envs ({n_envs})"
@@ -12561,6 +12561,7 @@ class SquadPolicyWrapper:
             if t.ndim < 1:
                 raise ValueError(f"{name} must have at least 1 dimension, got shape {tuple(t.shape)}")
             lead = int(t.shape[0])
+            target_bsz = k_envs * team_size
             if km_per_env:
                 if is_subset and env_idx is not None:
                     is_id_full = k_envs == n_envs and bool(
@@ -12581,7 +12582,7 @@ class SquadPolicyWrapper:
                             idx_e = torch.from_numpy(env_idx).to(device=t.device)
                         sel = t.index_select(0, idx_e)
                     elif lead == 1:
-                        return t.to(self.device, non_blocking=use_cuda_staging)
+                        return t.to(self.device, non_blocking=use_cuda_staging).expand(target_bsz, *t.shape[1:])
                     else:
                         raise ValueError(
                             f"{name} leading dim {lead} does not match per-env env_indices ({k_envs}), "
@@ -12601,7 +12602,7 @@ class SquadPolicyWrapper:
                             else t
                         )
                     elif lead == 1:
-                        sel = t
+                        return t.to(self.device, non_blocking=use_cuda_staging).expand(target_bsz, *t.shape[1:])
                     else:
                         raise ValueError(
                             f"{name} leading dim {lead} does not match per-env n_envs ({n_envs}) or 1 "
@@ -12610,8 +12611,10 @@ class SquadPolicyWrapper:
             elif is_subset and env_idx is not None:
                 # Per-agent (k_envs * team_size, ...) tensors are treated as already ordered by env_indices
                 # (required by eval_v2.py, which passes full-length permuted opp_env_idx and k_envs*ts == n_envs).
-                if lead == k_envs * team_size or lead == 1:
+                if lead == k_envs * team_size:
                     sel = t
+                elif lead == 1:
+                    return t.to(self.device, non_blocking=use_cuda_staging).expand(target_bsz, *t.shape[1:])
                 elif lead == n_envs * team_size:
                     if stream_idx_t is not None and t.device == stream_idx_t.device:
                         idx_s = stream_idx_t
@@ -12625,8 +12628,10 @@ class SquadPolicyWrapper:
                         f"n_envs ({n_envs * team_size}), or 1 (pass km_per_env=True for per-env tensors)"
                     )
             else:
-                if lead == n_envs * team_size or lead == 1:
+                if lead == n_envs * team_size:
                     sel = t
+                elif lead == 1:
+                    return t.to(self.device, non_blocking=use_cuda_staging).expand(target_bsz, *t.shape[1:])
                 else:
                     raise ValueError(
                         f"{name} leading dim {lead} does not match n_envs ({n_envs * team_size}) or 1 "

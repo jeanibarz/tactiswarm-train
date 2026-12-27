@@ -3318,7 +3318,7 @@ def _build_km_kwargs(
             .contiguous()
         )
         if include_env_dims:
-            ed_all = getattr(env, "_env_dims", None)
+            ed_all = getattr(env, "env_dims", None)
             if ed_all is not None:
                 if isinstance(ed_all, torch.Tensor):
                     kw["env_dims"] = ed_all[e_idx].detach().cpu().numpy().astype(np.float32)
@@ -4841,14 +4841,20 @@ def play_batched_matchups(
             for opp_pol, opp_env_idx, opp_team_arr, n_t0 in neural_opps:
                 if bool(done[opp_env_idx].all()):
                     continue
+                opp_km_kw = _km_call_kwargs(
+                    opp_pol, env, km_caches_bots, team=opp_team_arr, team_size=ts, env_indices=opp_env_idx
+                )
+                if "env_dims" in opp_km_kw:
+                    # Pass unsliced env_dims so act_batch_async indexes by opp_env_idx exactly once.
+                    ed_full = getattr(env, "env_dims", None)
+                    if ed_full is not None:
+                        opp_km_kw["env_dims"] = ed_full
                 pending_opp = opp_pol.act_batch_async(
                     obs,
                     team=opp_team_arr,
                     team_size=ts,
                     env_indices=opp_env_idx,
-                    **_km_call_kwargs(
-                        opp_pol, env, km_caches_bots, team=opp_team_arr, team_size=ts, env_indices=opp_env_idx
-                    ),
+                    **opp_km_kw,
                 )
                 om, oa, os_ = opp_pol.finish_batch_async(pending_opp)
                 oc = getattr(opp_pol, "last_callouts", None) if call_all is not None else None

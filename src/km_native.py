@@ -642,6 +642,10 @@ def forward_batched(
     has_d = has_d_pre or has_d_run
     if not (has_s or has_m_in or has_d):
         return None
+    # Never return a partial KM residual (e.g. match-brief-only) when DMP is enabled
+    # so actor_logits' fail-closed DMP guard cannot be bypassed in C99 eval mode.
+    if dmp is not None and not has_d:
+        return None
 
     if has_s and (static_blueprint.device.type != "cpu" or static_blueprint.dtype != torch.float32):
         return None

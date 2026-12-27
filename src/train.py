@@ -127,6 +127,7 @@ from sim.contract import (
     BatchObs,
     TSMutatorSpec,
     map_dims,
+    slice_batch_obs,
 )
 from sim.env import (
     BFS_UNREACHABLE,
@@ -2544,6 +2545,8 @@ _UNSUPPORTED_TEACHER_FLAGS: tuple[str, ...] = (
     "use_callout_head",
     "use_voice_film",
     "use_visual_cross_attn",
+    "use_aim_comp_move",
+    "use_macro_counterfactual",
 )
 
 
@@ -3685,17 +3688,7 @@ def run_stage_a_stem_alignment(
             return rc_e.unsqueeze(1).expand(n_e, ts, RULE_CARD_DIM).reshape(n_streams, RULE_CARD_DIM)
 
         def _obs_for_cpu_bot(cur_obs: BatchObs) -> BatchObs:
-            if not isinstance(cur_obs.self_obs, torch.Tensor):
-                return cur_obs
-            return BatchObs(
-                self_obs=cur_obs.self_obs.detach().cpu().numpy(),
-                ray_obs=cur_obs.ray_obs.detach().cpu().numpy(),
-                tokens=cur_obs.tokens.detach().cpu().numpy(),
-                token_mask=cur_obs.token_mask.detach().cpu().numpy(),
-                rule_card=cur_obs.rule_card.detach().cpu().numpy(),
-                global_state=cur_obs.global_state.detach().cpu().numpy(),
-                nav_obs=cur_obs.nav_obs.detach().cpu().numpy() if cur_obs.nav_obs is not None else None,
-            )
+            return _batch_obs_to_numpy(cur_obs, fields=_BOT_CPU_OBS_FIELDS)
 
         total_steps_collected = 0
         total_opt_steps = 0
@@ -3974,6 +3967,17 @@ def run_stage_a_stem_alignment(
             p.requires_grad_(orig_req_grad.get(id(p), True))
 
 
+_UNSUPPORTED_FINE_AIM_ALIGN_FLAGS: tuple[str, ...] = (
+    "use_static_map_obs",
+    "use_match_brief",
+    "use_revisit_mem",
+    "use_grid_prop",
+    "use_proprio_slip",
+    "use_dynamic_map_planner",
+    "use_voice_film",
+)
+
+
 def run_fine_aim_alignment(
     agent: TactiSwarmAgent,
     env: Any,
@@ -4018,6 +4022,15 @@ def run_fine_aim_alignment(
             f"--fine-aim-align-steps > 0 requires 11-bin --fine-aim (num_aim_deltas={NUM_AIM_DELTAS_FINE}), "
             f"got num_aim_deltas={cur_num_aim}"
         )
+    bad_flags = [
+        flag for flag in _UNSUPPORTED_FINE_AIM_ALIGN_FLAGS if bool(getattr(agent, flag, False))
+    ]
+    if bad_flags:
+        raise ValueError(
+            "run_fine_aim_alignment does not support "
+            + ", ".join(f"{flag}=True" for flag in bad_flags)
+            + " because those conditioning/memory inputs are not threaded through fine-aim alignment"
+        )
 
     trainable_params: list[nn.Parameter] = []
     seen_ids: set[int] = set()
@@ -4061,6 +4074,10 @@ def run_fine_aim_alignment(
     use_macro_mg = bool(getattr(agent, "use_macro_mingru", False))
     use_macro_mgr = bool(getattr(agent, "use_macro_manager", False))
     use_macro_rad = bool(getattr(agent, "use_macro_radio", False))
+    # --team-comms defaults to ON (enabling use_callout_head), so thread callouts/masks instead of rejecting.
+    use_callout = bool(
+        getattr(agent, "use_callout_head", False) and getattr(agent, "callout_head", None) is not None
+    )
 
     n_e = int(env.n_envs)
     ts = int(env.team_size)
@@ -4106,17 +4123,7 @@ def run_fine_aim_alignment(
         return torch.from_numpy(np.ascontiguousarray(arr)).to(device=device, dtype=dtype)
 
     def _obs_for_cpu_bot(cur_obs: BatchObs) -> BatchObs:
-        if not isinstance(cur_obs.self_obs, torch.Tensor):
-            return cur_obs
-        return BatchObs(
-            self_obs=cur_obs.self_obs.detach().cpu().numpy(),
-            ray_obs=cur_obs.ray_obs.detach().cpu().numpy(),
-            tokens=cur_obs.tokens.detach().cpu().numpy(),
-            token_mask=cur_obs.token_mask.detach().cpu().numpy(),
-            rule_card=cur_obs.rule_card.detach().cpu().numpy(),
-            global_state=cur_obs.global_state.detach().cpu().numpy(),
-            nav_obs=cur_obs.nav_obs.detach().cpu().numpy() if cur_obs.nav_obs is not None else None,
-        )
+        return _batch_obs_to_numpy(cur_obs, fields=_BOT_CPU_OBS_FIELDS)
 
     try:
         eff_align_rf = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
@@ -4134,6 +4141,7 @@ def run_fine_aim_alignment(
         move_all = np.zeros((n_e, 2 * ts), dtype=np.uint8)
         aim_all = np.full((n_e, 2 * ts), AIM_IDX_ZERO, dtype=np.uint8)
         act_all = np.zeros((n_e, 2 * ts), dtype=np.uint8)
+        co_all = np.zeros((n_e, 2 * ts), dtype=np.uint8) if use_callout else None
 
         total_steps_collected = 0
         total_opt_steps = 0
@@ -4233,6 +4241,7 @@ def run_fine_aim_alignment(
             c_s_ref = torch.empty((cur_t, n_streams_align, cur_num_stance), device=device, dtype=torch.float32)
             use_acm_align = bool(getattr(agent, "use_aim_comp_move", False))
             c_a_idx = torch.empty((cur_t, n_streams_align), device=device, dtype=torch.long) if use_acm_align else None
+            c_cm: torch.Tensor | None = None
 
             ref_agent.eval()
             with torch.no_grad():
@@ -4284,6 +4293,20 @@ def run_fine_aim_alignment(
                             * rollout_state.has_prev.to(rollout_state.prev_act.dtype).unsqueeze(-1)
                         ).float()
 
+                    cm_raw = getattr(obs, "callout_mask", None) if use_callout else None
+                    cm_t = (
+                        _to_dev_learner(cm_raw, (int(cm_raw.shape[-1]),), torch.bool)
+                        if (use_callout and cm_raw is not None)
+                        else None
+                    )
+                    if use_callout and cm_t is not None and c_cm is None:
+                        c_cm = torch.zeros(
+                            (cur_t, n_streams_align, int(cm_t.shape[-1])),
+                            device=device,
+                            dtype=torch.bool,
+                        )
+                        c_cm[..., 0] = True
+
                     out = ref_agent.act(
                         so_t,
                         ro_t,
@@ -4296,11 +4319,14 @@ def run_fine_aim_alignment(
                         audio_obs=aud_t,
                         vis_obs=vis_t,
                         slam_obs=slam_t,
+                        callout_mask=cm_t,
                         team_size=ts,
                         return_log_prob=False,
                         env_dims=ed_t,
                     )
                     rollout_state = out["state"]
+                    if c_cm is not None and cm_t is not None:
+                        c_cm[t] = cm_t
 
                     c_self[t] = so_t
                     c_ray[t] = ro_t
@@ -4361,7 +4387,14 @@ def run_fine_aim_alignment(
                     aim_all[:, ts : 2 * ts] = a_red
                     act_all[:, ts : 2 * ts] = s_red
 
-                    obs, _rews, dones_env = env.step(move_all, aim_all, act_all, auto_reset=True)
+                    if co_all is not None and "callout_act" in out:
+                        co_all[:, :ts] = out["callout_act"].view(n_e, ts).cpu().numpy().astype(np.uint8)
+                        co_all[:, ts : 2 * ts] = 0
+                        obs, _rews, dones_env = env.step(
+                            move_all, aim_all, act_all, callouts=co_all, auto_reset=True
+                        )
+                    else:
+                        obs, _rews, dones_env = env.step(move_all, aim_all, act_all, auto_reset=True)
                     dones_np = (
                         dones_env.detach().cpu().numpy()
                         if isinstance(dones_env, torch.Tensor)
@@ -4404,6 +4437,7 @@ def run_fine_aim_alignment(
             f_a_ref = c_a_ref.reshape(tb, cur_num_aim)
             f_s_ref = c_s_ref.reshape(tb, cur_num_stance)
             f_a_idx = c_a_idx.reshape(tb) if c_a_idx is not None else None
+            f_cm = c_cm.reshape(tb, int(c_cm.shape[-1])) if c_cm is not None else None
 
             agent.train()
             for ep in range(n_epochs):
@@ -4435,6 +4469,7 @@ def run_fine_aim_alignment(
                     aref_mb = f_a_ref.index_select(0, idx)
                     sref_mb = f_s_ref.index_select(0, idx)
                     aidx_mb = f_a_idx.index_select(0, idx) if f_a_idx is not None else None
+                    cm_mb = f_cm.index_select(0, idx) if f_cm is not None else None
 
                     opt.zero_grad(set_to_none=True)
                     h_s = agent.encode_obs(
@@ -4448,7 +4483,7 @@ def run_fine_aim_alignment(
                         visual_tokens=vtok_mb,
                         visual_mask=vmask_mb,
                     )
-                    m_logits_s, a_logits_s, s_logits_s = agent.actor_logits(
+                    al_out = agent.actor_logits(
                         h_s,
                         zp_mb,
                         zt_mb,
@@ -4466,7 +4501,10 @@ def run_fine_aim_alignment(
                         prev_act=pa_mb,
                         env_dims=env_dims_mb,
                         aim_action=aidx_mb,
+                        callout_mask=cm_mb,
+                        return_callout=use_callout,
                     )
+                    m_logits_s, a_logits_s, s_logits_s = al_out[0], al_out[1], al_out[2]
 
                     vis_mask = (tm_mb > 0) & (tk_mb[..., 1] > 0.5)
                     has_vis = vis_mask.any(dim=-1)
@@ -5172,6 +5210,35 @@ def update_ema_weights(ema_model: nn.Module, online_model: nn.Module, decay: flo
         p_ema.mul_(decay).add_(p_on, alpha=1.0 - decay)
 
 
+_BOT_CPU_OBS_FIELDS = (
+    "self_obs",
+    "ray_obs",
+    "tokens",
+    "token_mask",
+    "rule_card",
+    "global_state",
+    "nav_obs",
+    "callout_mask",
+)
+
+
+def _batch_obs_to_numpy(cur_obs: BatchObs, *, fields: Sequence[str] | None = None) -> BatchObs:
+    """Convert ``torch.Tensor`` fields on ``BatchObs`` to NumPy (optionally restricting to ``fields``)."""
+    keep = None if fields is None else set(fields)
+    if keep is None and not any(
+        isinstance(getattr(cur_obs, f.name), torch.Tensor) for f in dataclass_fields(cur_obs)
+    ):
+        return cur_obs
+    kwargs: dict[str, Any] = {}
+    for f in dataclass_fields(cur_obs):
+        if keep is not None and f.name not in keep:
+            kwargs[f.name] = None
+            continue
+        val = getattr(cur_obs, f.name)
+        kwargs[f.name] = val.detach().cpu().numpy() if isinstance(val, torch.Tensor) else val
+    return BatchObs(**kwargs)
+
+
 def _act_scripted_mix_split(
     bots: list[Any],
     obs: BatchObs,
@@ -5201,14 +5268,7 @@ def _act_scripted_mix_split(
         if hi <= lo:
             continue
         sl: Any = slice(base_idx + lo, base_idx + hi) if base_idx is not None else env_indices[lo:hi]
-        sub_obs = BatchObs(
-            self_obs=obs.self_obs[sl],
-            ray_obs=obs.ray_obs[sl],
-            tokens=obs.tokens[sl],
-            token_mask=obs.token_mask[sl],
-            rule_card=obs.rule_card[sl],
-            global_state=obs.global_state[sl],
-        )
+        sub_obs = slice_batch_obs(obs, sl)
         bm, ba, bs = bot.act_batch(sub_obs, team=team, team_size=team_size)
         move[lo:hi] = bm
         aim[lo:hi] = ba
@@ -6225,14 +6285,7 @@ def run_eval_suite(
                     continue
                 o_lo, o_hi = (team_size, n_active) if opp_team == 1 else (0, team_size)
                 if active.all():
-                    sub_obs = BatchObs(
-                        self_obs=obs.self_obs[sl],
-                        ray_obs=obs.ray_obs[sl],
-                        tokens=obs.tokens[sl],
-                        token_mask=obs.token_mask[sl],
-                        rule_card=obs.rule_card[sl],
-                        global_state=obs.global_state[sl],
-                    )
+                    sub_obs = slice_batch_obs(obs, sl)
                     bm, ba, bs = bot.act_batch(sub_obs, team=opp_team, team_size=team_size)
                     move_full[sl, o_lo:o_hi] = bm
                     aim_full[sl, o_lo:o_hi] = ba
@@ -6240,14 +6293,7 @@ def run_eval_suite(
                 else:
                     active_local = np.flatnonzero(active)
                     active_global = sl.start + active_local
-                    sub_obs_active = BatchObs(
-                        self_obs=obs.self_obs[active_global],
-                        ray_obs=obs.ray_obs[active_global],
-                        tokens=obs.tokens[active_global],
-                        token_mask=obs.token_mask[active_global],
-                        rule_card=obs.rule_card[active_global],
-                        global_state=obs.global_state[active_global],
-                    )
+                    sub_obs_active = slice_batch_obs(obs, active_global)
                     bm, ba, bs = bot.act_batch(
                         sub_obs_active, team=opp_team, team_size=team_size, env_indices=active_local
                     )
@@ -10844,7 +10890,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         # Continual Transfer Slice CT-5: WorldReplayBank Consolidation & Plasticity Maintenance
         replay_bank_arg = getattr(args, "replay_bank", None)
         save_replay_bank_arg = getattr(args, "save_replay_bank", None)
-        if save_replay_bank_arg:
+        if replay_bank_arg or save_replay_bank_arg:
             validate_replay_bank_agent_flags(agent)
         raw_replay_bank_chunks = getattr(args, "replay_bank_chunks", DEFAULT_REPLAY_CHUNKS)
         replay_bank_chunks = (
@@ -16249,14 +16295,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if not active.any():
                     continue
                 if active.all():
-                    sub_obs = BatchObs(
-                        self_obs=cur_obs.self_obs[sl],
-                        ray_obs=cur_obs.ray_obs[sl],
-                        tokens=cur_obs.tokens[sl],
-                        token_mask=cur_obs.token_mask[sl],
-                        rule_card=cur_obs.rule_card[sl],
-                        global_state=cur_obs.global_state[sl],
-                    )
+                    sub_obs = slice_batch_obs(cur_obs, sl)
                     bm, ba, bs = bot.act_batch(sub_obs, team=1, team_size=team_size)
                     move_full[sl, team_size:n_active] = bm
                     aim_full[sl, team_size:n_active] = ba
@@ -16267,14 +16306,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 else:
                     active_local = np.flatnonzero(active)
                     active_global = sl.start + active_local
-                    sub_obs_active = BatchObs(
-                        self_obs=cur_obs.self_obs[active_global],
-                        ray_obs=cur_obs.ray_obs[active_global],
-                        tokens=cur_obs.tokens[active_global],
-                        token_mask=cur_obs.token_mask[active_global],
-                        rule_card=cur_obs.rule_card[active_global],
-                        global_state=cur_obs.global_state[active_global],
-                    )
+                    sub_obs_active = slice_batch_obs(cur_obs, active_global)
                     bm, ba, bs = bot.act_batch(
                         sub_obs_active, team=1, team_size=team_size, env_indices=active_local
                     )
@@ -16290,14 +16322,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if not active.any():
                     continue
                 if active.all():
-                    sub_obs = BatchObs(
-                        self_obs=cur_obs.self_obs[sl],
-                        ray_obs=cur_obs.ray_obs[sl],
-                        tokens=cur_obs.tokens[sl],
-                        token_mask=cur_obs.token_mask[sl],
-                        rule_card=cur_obs.rule_card[sl],
-                        global_state=cur_obs.global_state[sl],
-                    )
+                    sub_obs = slice_batch_obs(cur_obs, sl)
                     bm, ba, bs = bot.act_batch(sub_obs, team=0, team_size=team_size)
                     move_full[sl, :team_size] = bm
                     aim_full[sl, :team_size] = ba
@@ -16308,14 +16333,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 else:
                     active_local = np.flatnonzero(active)
                     active_global = sl.start + active_local
-                    sub_obs_active = BatchObs(
-                        self_obs=cur_obs.self_obs[active_global],
-                        ray_obs=cur_obs.ray_obs[active_global],
-                        tokens=cur_obs.tokens[active_global],
-                        token_mask=cur_obs.token_mask[active_global],
-                        rule_card=cur_obs.rule_card[active_global],
-                        global_state=cur_obs.global_state[active_global],
-                    )
+                    sub_obs_active = slice_batch_obs(cur_obs, active_global)
                     bm, ba, bs = bot.act_batch(
                         sub_obs_active, team=0, team_size=team_size, env_indices=active_local
                     )
@@ -16751,6 +16769,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 and dummy_scr_gs is not None
             )
             bot, sl, team, active_local = job
+            # NOTE: GPU scripted D2H staging (gpu_scr_*/pin_scr_*) does not yet stage nav_obs/callout_mask
+            # (or real rule_card); deferred from #1369 pending idle GPU for live CUDA verification.
             if active_local is None:
                 sub_obs = BatchObs(
                     self_obs=pin_scr_self_np[sl],
@@ -17385,10 +17405,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         assert buf_geo is not None and geo_scratch_gpu is not None
                         _slice_learner_geo_gpu(geo_scratch_gpu, buf_geo[t])
                 else:
+                    if need_rollout_extras:
+                        env.compute_rollout_extras(
+                            need_nav=collect_nav_obs,
+                            out_cmap=pin_cmap_env_np if use_critic_map_active else None,
+                            out_geo=geo_scratch if use_bfs_retake_active else None,
+                        )
                     if use_bot_pool:
-                        # Start the scripted bots now; they run in their workers during obs prep and the
-                        # learner/opponent launches, and Phase C collects them. Nothing in between writes the
-                        # obs fields they read, and env_opp_slot only changes after env.step.
+                        # Start scripted bots after compute_rollout_extras so obs.nav_obs is fresh
+                        # (matching CUDA's order above). Workers then run during obs prep and the
+                        # learner/opponent launches, and Phase C collects them. Nothing in between
+                        # writes the obs fields they read, and env_opp_slot only changes after env.step.
                         if bot_pool is None:
                             bot_pool = ScriptedBotPool(
                                 [(b, sl, 1) for b, sl in scripted_red_slices]
@@ -17404,12 +17431,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 f"instances in {bot_pool.n_workers} worker processes"
                             )
                         bot_pool.launch(obs, env_opp_slot == SLOT_SCRIPTED)
-                    if need_rollout_extras:
-                        env.compute_rollout_extras(
-                            need_nav=collect_nav_obs,
-                            out_cmap=pin_cmap_env_np if use_critic_map_active else None,
-                            out_geo=geo_scratch if use_bfs_retake_active else None,
-                        )
                     if use_geo_approach_active:
                         assert buf_geo_ab is not None and pin_geo_ab is not None
                         da_u8_np, db_u8_np, _ = env.query_site_bfs()
@@ -18951,18 +18972,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     assert ldcb is not None
                     if use_cuda_sim:
                         assert move_full_gpu is not None and aim_full_gpu is not None and act_full_gpu is not None
-                        ldcb_obs = BatchObs(
-                            self_obs=obs.self_obs.detach().cpu().numpy(),
-                            ray_obs=obs.ray_obs.detach().cpu().numpy(),
-                            tokens=obs.tokens.detach().cpu().numpy(),
-                            token_mask=obs.token_mask.detach().cpu().numpy(),
-                            rule_card=obs.rule_card.detach().cpu().numpy(),
-                            global_state=obs.global_state.detach().cpu().numpy(),
-                            nav_obs=obs.nav_obs.detach().cpu().numpy() if obs.nav_obs is not None else None,
-                            callout_mask=(
-                                obs.callout_mask.detach().cpu().numpy() if obs.callout_mask is not None else None
-                            ),
-                        )
+                        ldcb_obs = _batch_obs_to_numpy(obs)
                         np.copyto(move_full, move_full_gpu.detach().cpu().numpy())
                         np.copyto(aim_full, aim_full_gpu.detach().cpu().numpy())
                         np.copyto(act_full, act_full_gpu.detach().cpu().numpy())
@@ -18985,18 +18995,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if mixed_ctrl is not None:
                     if use_cuda_sim:
                         assert move_full_gpu is not None and aim_full_gpu is not None and act_full_gpu is not None
-                        mx_obs_cpu = BatchObs(
-                            self_obs=obs.self_obs.detach().cpu().numpy(),
-                            ray_obs=obs.ray_obs.detach().cpu().numpy(),
-                            tokens=obs.tokens.detach().cpu().numpy(),
-                            token_mask=obs.token_mask.detach().cpu().numpy(),
-                            rule_card=obs.rule_card.detach().cpu().numpy(),
-                            global_state=obs.global_state.detach().cpu().numpy(),
-                            nav_obs=obs.nav_obs.detach().cpu().numpy() if obs.nav_obs is not None else None,
-                            callout_mask=(
-                                obs.callout_mask.detach().cpu().numpy() if obs.callout_mask is not None else None
-                            ),
-                        )
+                        # Avoid D2H-copying vis_obs/slam_obs/audio_obs that scripted bots never read.
+                        mx_obs_cpu = _batch_obs_to_numpy(obs, fields=_BOT_CPU_OBS_FIELDS)
                         np.copyto(move_full, move_full_gpu.detach().cpu().numpy())
                         np.copyto(aim_full, aim_full_gpu.detach().cpu().numpy())
                         np.copyto(act_full, act_full_gpu.detach().cpu().numpy())

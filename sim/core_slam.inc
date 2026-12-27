@@ -608,10 +608,16 @@ static inline void ts_bilinear_stencil_sample_one(
     const float ego_y_m = so[1] * 64.0f;
     const float ca_raw = so[4];
     const float sa_raw = so[5];
-    float h_norm = hypotf(ca_raw, sa_raw);
-    if (h_norm < 1e-6f) h_norm = 1e-6f;
-    const float ca = ca_raw / h_norm;
-    const float sa = sa_raw / h_norm;
+    int head_ok = isfinite(ca_raw) && isfinite(sa_raw);
+    float h_norm = head_ok ? hypotf(ca_raw, sa_raw) : 0.0f;
+    head_ok = head_ok && isfinite(h_norm);
+    if (!head_ok) {
+        h_norm = 1.0f;
+    } else if (h_norm < 1e-6f) {
+        h_norm = 1e-6f;
+    }
+    const float ca = head_ok ? (ca_raw / h_norm) : 0.0f;
+    const float sa = head_ok ? (sa_raw / h_norm) : 0.0f;
 
     for (int p = 0; p < n_pts; ++p) {
         const float fp = fwd_flat[p];
@@ -620,9 +626,10 @@ static inline void ts_bilinear_stencil_sample_one(
         const float wy_n = (ego_y_m + (sa * fp + ca * lp)) / dim_b;
         const float ix_raw = wx_n * (float)w_sz - 0.5f;
         const float iy_raw = wy_n * (float)h_sz - 0.5f;
-        /* Clamp out-of-bounds/non-finite coords before float->int to avoid UB and x0+1 overflow. */
-        const float ix = isfinite(ix_raw) ? clampf(ix_raw, -2.0f, (float)w_sz + 1.0f) : -2.0f;
-        const float iy = isfinite(iy_raw) ? clampf(iy_raw, -2.0f, (float)h_sz + 1.0f) : -2.0f;
+        /* Clamp out-of-bounds/non-finite coords (and all points under non-finite heading)
+         * before float->int to avoid UB and x0+1 overflow. */
+        const float ix = (head_ok && isfinite(ix_raw)) ? clampf(ix_raw, -2.0f, (float)w_sz + 1.0f) : -2.0f;
+        const float iy = (head_ok && isfinite(iy_raw)) ? clampf(iy_raw, -2.0f, (float)h_sz + 1.0f) : -2.0f;
         const int x0 = (int)floorf(ix);
         const int y0 = (int)floorf(iy);
         const int x1 = x0 + 1;
@@ -1469,10 +1476,16 @@ int ts_revisit_mem_read_actor_cpu(
 
         const float ca_raw = so[4];
         const float sa_raw = so[5];
-        float h_norm = hypotf(ca_raw, sa_raw);
-        if (h_norm < 1e-6f) h_norm = 1e-6f;
-        const float ca = ca_raw / h_norm;
-        const float sa = sa_raw / h_norm;
+        int head_ok = isfinite(ca_raw) && isfinite(sa_raw);
+        float h_norm = head_ok ? hypotf(ca_raw, sa_raw) : 0.0f;
+        head_ok = head_ok && isfinite(h_norm);
+        if (!head_ok) {
+            h_norm = 1.0f;
+        } else if (h_norm < 1e-6f) {
+            h_norm = 1e-6f;
+        }
+        const float ca = head_ok ? (ca_raw / h_norm) : 0.0f;
+        const float sa = head_ok ? (sa_raw / h_norm) : 0.0f;
 
         /* Rotate world-frame slip stencil (ch2, ch3) into heading frame (fwd, lat). */
         float *sx = &raw_buf[2 * n_pts];

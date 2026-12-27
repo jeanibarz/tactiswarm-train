@@ -41,6 +41,10 @@ import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _OBS_FIELDS = ("self_obs", "ray_obs", "tokens", "token_mask", "rule_card", "global_state")
+# Only forward optional fields that scripted bots actually read (src/bots.py).
+# Skipping vis_obs/slam_obs/audio_obs keeps shm/IPC overhead at ~+4% instead of ~+1,460%.
+_OPT_OBS_FIELDS = ("nav_obs", "callout_mask")
+_ALL_OBS_FIELDS = _OBS_FIELDS + _OPT_OBS_FIELDS
 _DEFAULT_TIMEOUT_S = 600.0  # a tick whose replies take longer than this has a stuck worker, not a slow bot
 _STARTUP_TIMEOUT_S = 120.0  # floor for the start-up wait: workers import NumPy and src.bots concurrently
 _CLOSE_GRACE_S = 5.0  # total time close() gives the workers to exit before killing them
@@ -68,9 +72,9 @@ def _act_job(bot: Any, sl: slice, team: int, team_size: int, n_active: int, obs:
              out: dict[str, np.ndarray], row0: int) -> None:
     """One bot's turn: same slicing and calls as train.py's in-process ``_run_scripted_bots``.
 
-    MUST STAY IN SYNC with ``_run_scripted_bots`` in src/train.py. tests/test_bot_pool.py runs that function's
-    source, extracted from train.py, as the reference the pool must match, so a change on either side that
-    the other lacks fails the test.
+    MUST STAY IN SYNC with ``_run_scripted_bots`` in src/train.py (tests/test_bot_pool.py extracts that
+    function's source as the reference), and ``_OPT_OBS_FIELDS`` must cover every optional ``BatchObs``
+    field read by ``act_batch`` in src/bots.py.
     """
     from sim.contract import BatchObs
 
@@ -79,7 +83,7 @@ def _act_job(bot: Any, sl: slice, team: int, team_size: int, n_active: int, obs:
     cols = slice(team_size, n_active) if team == 1 else slice(0, team_size)
     lsl = slice(sl.start - row0, sl.stop - row0)
     if active.all():
-        sub = BatchObs(**{f: obs[f][lsl] for f in _OBS_FIELDS})
+        sub = BatchObs(**{f: None if obs[f] is None else obs[f][lsl] for f in _ALL_OBS_FIELDS})
         bm, ba, bs = bot.act_batch(sub, team=team, team_size=team_size)
         out["move"][lsl, cols] = bm
         out["aim"][lsl, cols] = ba
@@ -89,7 +93,7 @@ def _act_job(bot: Any, sl: slice, team: int, team_size: int, n_active: int, obs:
     else:
         active_local = np.flatnonzero(active)
         rows = lsl.start + active_local
-        sub = BatchObs(**{f: obs[f][rows] for f in _OBS_FIELDS})
+        sub = BatchObs(**{f: None if obs[f] is None else obs[f][rows] for f in _ALL_OBS_FIELDS})
         bm, ba, bs = bot.act_batch(sub, team=team, team_size=team_size, env_indices=active_local)
         out["move"][rows, cols] = bm
         out["aim"][rows, cols] = ba
@@ -134,7 +138,7 @@ def _worker_entry() -> None:
 
 
 def _serve(conn: Any, v: dict[str, np.ndarray], jobs: list, team_size: int, n_active: int, row0: int) -> None:
-    obs = {f: v[f] for f in _OBS_FIELDS}
+    obs = {f: v.get(f) for f in _ALL_OBS_FIELDS}
     out = {"move": v["move"], "aim": v["aim"], "act": v["act"], "posture": v["posture"]}
     env_active = v["env_active"]
     conn.send(("ready", os.getpid()))
@@ -182,7 +186,11 @@ class ScriptedBotPool:
         n_rows = self.row1 - self.row0
         n_agents = int(np.asarray(obs.self_obs).shape[1])
         self._shapes: dict[str, tuple[tuple[int, ...], str]] = {}
-        for f in _OBS_FIELDS:
+        self._opt_fields: tuple[str, ...] = tuple(
+            f for f in _OPT_OBS_FIELDS if getattr(obs, f, None) is not None
+        )
+        self._active_obs_fields: tuple[str, ...] = _OBS_FIELDS + self._opt_fields
+        for f in self._active_obs_fields:
             a = np.asarray(getattr(obs, f))
             self._shapes[f] = ((n_rows, *a.shape[1:]), a.dtype.str)
         for f in ("move", "aim", "act"):
@@ -316,7 +324,17 @@ class ScriptedBotPool:
         r0, r1 = self.row0, self.row1
         v = self._v
         na = self._n_active
-        for f in _OBS_FIELDS:
+        for f in _OPT_OBS_FIELDS:
+            src = getattr(obs, f, None)
+            if f in self._opt_fields and src is None:
+                raise ValueError(
+                    f"ScriptedBotPool expected optional field {f!r} (present at __init__), got None at launch"
+                )
+            if f not in self._opt_fields and src is not None:
+                raise ValueError(
+                    f"ScriptedBotPool saw optional field {f!r} at launch, but it was None at __init__"
+                )
+        for f in self._active_obs_fields:
             src = getattr(obs, f)
             if src.ndim >= 3:  # [env, agent, ...]: bots read only their own team's agents, all < n_active
                 np.copyto(v[f][:, :na], src[r0:r1, :na])

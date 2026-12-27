@@ -2301,16 +2301,25 @@ def _bilinear_stencil_feats_cpu(
         return out_np
     ca_raw = so_np[:, 4]
     sa_raw = so_np[:, 5]
-    h_norm = np.maximum(np.hypot(ca_raw, sa_raw), np.float32(1e-6))
+    head_ok = np.isfinite(ca_raw) & np.isfinite(sa_raw)
+    ca_s = np.where(head_ok, ca_raw, np.float32(0.0))
+    sa_s = np.where(head_ok, sa_raw, np.float32(0.0))
+    with np.errstate(over="ignore", invalid="ignore"):
+        h_raw = np.hypot(ca_s, sa_s)
+    head_ok = head_ok & np.isfinite(h_raw)
+    h_norm = np.maximum(np.where(head_ok, h_raw, np.float32(1.0)), np.float32(1e-6))
+    ca_u = np.where(head_ok, ca_s / h_norm, np.float32(0.0))
+    sa_u = np.where(head_ok, sa_s / h_norm, np.float32(0.0))
     sampled_np = _bilinear_stencil_sample_cpu_np(
         grid_bhwc,
         so_np[:, 0],
         so_np[:, 1],
-        ca_raw / h_norm,
-        sa_raw / h_norm,
+        ca_u,
+        sa_u,
         fwd_flat,
         lat_flat,
         env_dims=dims_np,
+        head_ok=head_ok,
     )
     if include_max:
         return np.concatenate([sampled_np, grid_bhwc.mean(axis=(1, 2)), grid_bhwc.max(axis=(1, 2))], axis=-1)
@@ -2326,6 +2335,7 @@ def _bilinear_stencil_sample_cpu_np(
     fwd_flat: np.ndarray,
     lat_flat: np.ndarray,
     env_dims: np.ndarray | torch.Tensor | float | int | None = None,
+    head_ok: np.ndarray | None = None,
 ) -> np.ndarray:
     """Bit-exact NumPy CPU fast-path for ``F.grid_sample(..., mode='bilinear', padding_mode='zeros', align_corners=False)``.
 
@@ -2334,6 +2344,7 @@ def _bilinear_stencil_sample_cpu_np(
         ego_x_n, ego_y_n, ca, sa: ``(B,)`` float32 pose (``OBS_POS_SCALE``-normalized) & unit heading.
         fwd_flat, lat_flat: ``(P,)`` float32 stencil offsets in meters.
         env_dims: optional per-env logical map dim in meters (defaults to ``OBS_POS_SCALE`` = 64 m).
+        head_ok: optional ``(B,)`` bool mask; False forces all stencil points out-of-bounds (matching C99).
     Returns:
         ``(B, C * P)`` float32 matching ``F.grid_sample(...).reshape(B, C * P)`` (CHW layout).
     """
@@ -2350,8 +2361,19 @@ def _bilinear_stencil_sample_cpu_np(
         d = dims_np[:, None]
         wx_n = (ego_x_n[:, None] * pos_scale + dx_m) / d
         wy_n = (ego_y_n[:, None] * pos_scale + dy_m) / d
-    ix = wx_n * np.float32(w_sz) - np.float32(0.5)
-    iy = wy_n * np.float32(h_sz) - np.float32(0.5)
+    with np.errstate(over="ignore", invalid="ignore"):
+        ix_raw = wx_n * np.float32(w_sz) - np.float32(0.5)
+        iy_raw = wy_n * np.float32(h_sz) - np.float32(0.5)
+    # Match C99 ts_bilinear_stencil_sample_one: non-finite coords (and all points under
+    # non-finite heading) clamp to -2.0 so floor->int64 stays safe and padding returns 0.0.
+    ix_ok = np.isfinite(ix_raw)
+    iy_ok = np.isfinite(iy_raw)
+    if head_ok is not None:
+        h_ok_2d = np.asarray(head_ok, dtype=bool)[:, None]
+        ix_ok = ix_ok & h_ok_2d
+        iy_ok = iy_ok & h_ok_2d
+    ix = np.where(ix_ok, np.clip(ix_raw, np.float32(-2.0), np.float32(w_sz + 1)), np.float32(-2.0))
+    iy = np.where(iy_ok, np.clip(iy_raw, np.float32(-2.0), np.float32(h_sz + 1)), np.float32(-2.0))
 
     x0 = np.floor(ix).astype(np.int64)
     y0 = np.floor(iy).astype(np.int64)
@@ -2373,10 +2395,10 @@ def _bilinear_stencil_sample_cpu_np(
     y1c = np.clip(y1, 0, h_sz - 1)
 
     b_idx = np.arange(bsz, dtype=np.int64)[:, None]
-    w00 = (omx * omy) * (x0_ok & y0_ok)[..., None]
-    w10 = (dx * omy) * (x1_ok & y0_ok)[..., None]
-    w01 = (omx * dy) * (x0_ok & y1_ok)[..., None]
-    w11 = (dx * dy) * (x1_ok & y1_ok)[..., None]
+    w00 = np.where((x0_ok & y0_ok)[..., None], omx * omy, np.float32(0.0))
+    w10 = np.where((x1_ok & y0_ok)[..., None], dx * omy, np.float32(0.0))
+    w01 = np.where((x0_ok & y1_ok)[..., None], omx * dy, np.float32(0.0))
+    w11 = np.where((x1_ok & y1_ok)[..., None], dx * dy, np.float32(0.0))
 
     # (B, P, C)
     val = (
@@ -2387,6 +2409,73 @@ def _bilinear_stencil_sample_cpu_np(
     )
     # Transpose to (B, C, P) to match F.grid_sample (B, C, Gh, Gw).reshape(B, C * P)
     return np.ascontiguousarray(val.transpose(0, 2, 1)).reshape(bsz, c_sz * fwd_flat.shape[0])
+
+
+def _heading_stencil_grid_torch(
+    so_flat: torch.Tensor,
+    fwd: torch.Tensor,
+    lat: torch.Tensor,
+    h_sz: int,
+    w_sz: int,
+    dims_t: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build a non-finite-safe ``F.grid_sample`` grid matching C99 ``ts_bilinear_stencil_sample_one``.
+
+    Returns ``(grid, ca, sa)`` where ``ca`` / ``sa`` are finite unit-heading components (``0.0``
+    for non-finite or zero headings) and backward gradients remain finite under ``NaN``, ``±Inf``,
+    overflow (e.g. ``1e38``), and ``(0, 0)`` headings.
+    """
+    bsz = so_flat.shape[0]
+    ego_x_n = so_flat[:, 0].float()
+    ego_y_n = so_flat[:, 1].float()
+    ca_raw = so_flat[:, 4].float()
+    sa_raw = so_flat[:, 5].float()
+
+    # Guard non-finite heading AND (0, 0) before hypot:
+    # d(hypot(0, 0))/da = 0/0 = NaN even behind clamp_min(1e-6).
+    head_ok = torch.isfinite(ca_raw) & torch.isfinite(sa_raw)
+    ca_s = torch.where(head_ok, ca_raw, torch.zeros_like(ca_raw))
+    sa_s = torch.where(head_ok, sa_raw, torch.zeros_like(sa_raw))
+    nz = (ca_s != 0.0) | (sa_s != 0.0)
+    ca_h = torch.where(nz, ca_s, torch.ones_like(ca_s))
+    sa_h = torch.where(nz, sa_s, torch.zeros_like(sa_s))
+    h_raw = torch.hypot(ca_h, sa_h)
+    head_ok = head_ok & torch.isfinite(h_raw)
+    h_norm = torch.where(head_ok, h_raw, torch.ones_like(h_raw)).clamp_min(1e-6)
+    ca = torch.where(head_ok & nz, ca_s, torch.zeros_like(ca_s)) / h_norm
+    sa = torch.where(head_ok & nz, sa_s, torch.zeros_like(sa_s)) / h_norm
+
+    dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
+    dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
+    if dims_t is None:
+        inv_ps = 1.0 / float(OBS_POS_SCALE)
+        wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv_ps
+        wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv_ps
+    else:
+        dims_v = dims_t.reshape(bsz, 1, 1)
+        wx_n = (ego_x_n.view(bsz, 1, 1) * float(OBS_POS_SCALE) + dx_m) / dims_v
+        wy_n = (ego_y_n.view(bsz, 1, 1) * float(OBS_POS_SCALE) + dy_m) / dims_v
+
+    # Match C99 ts_bilinear_stencil_sample_one: non-finite ix_raw/iy_raw (and all points
+    # under non-finite heading) -> -2.0; finite -> clamp [-2.0, size + 1.0].
+    coord_ok = head_ok.view(bsz, 1, 1)
+    ix_raw = wx_n * float(w_sz) - 0.5
+    iy_raw = wy_n * float(h_sz) - 0.5
+    ix = torch.where(
+        coord_ok & torch.isfinite(ix_raw),
+        ix_raw.clamp(-2.0, float(w_sz) + 1.0),
+        torch.full_like(ix_raw, -2.0),
+    )
+    iy = torch.where(
+        coord_ok & torch.isfinite(iy_raw),
+        iy_raw.clamp(-2.0, float(h_sz) + 1.0),
+        torch.full_like(iy_raw, -2.0),
+    )
+    grid = torch.stack(
+        (2.0 * (ix + 0.5) / float(w_sz) - 1.0, 2.0 * (iy + 0.5) / float(h_sz) - 1.0),
+        dim=-1,
+    )
+    return grid, ca, sa
 
 
 class SlamActorEncoder(nn.Module):
@@ -2460,29 +2549,10 @@ class SlamActorEncoder(nn.Module):
                     out = out * torch.from_numpy(alive_np.astype(np.float32)[:, None]).to(dtype=out.dtype)
             return out.reshape(*lead, self.d_model)
 
-        ego_x_n = so_flat[:, 0].float()
-        ego_y_n = so_flat[:, 1].float()
-        ca_raw = so_flat[:, 4].float()
-        sa_raw = so_flat[:, 5].float()
-        h_norm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
-        ca = ca_raw / h_norm
-        sa = sa_raw / h_norm
-
-        fwd = self.stencil_offsets[..., 0]  # (7, 7)
-        lat = self.stencil_offsets[..., 1]  # (7, 7)
-        dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
-        dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
         dims_t = _normalize_env_dims_torch(env_dims, lead, device=slam_flat.device)
-        if dims_t is None:
-            inv64 = 1.0 / float(OBS_POS_SCALE)
-            wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv64
-            wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv64
-        else:
-            pos_scale = float(OBS_POS_SCALE)
-            dims_v = dims_t.reshape(bsz, 1, 1)
-            wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
-            wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
-        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, 7, 7, 2)
+        grid, _, _ = _heading_stencil_grid_torch(
+            so_flat, self.stencil_offsets[..., 0], self.stencil_offsets[..., 1], SLAM_GRID, SLAM_GRID, dims_t
+        )  # (B, 7, 7, 2)
 
         slam_nchw = slam_flat.permute(0, 3, 1, 2).float()  # (B, 3, 16, 16)
         sampled = F.grid_sample(
@@ -3138,30 +3208,10 @@ class SpatialGridMemory(nn.Module):
             return out.reshape(*lead, self.d_model)
 
         mem_nchw = mem_grid.permute(0, 3, 1, 2).float()  # (B, mem_dim, 8, 8)
-
-        ego_x_n = so_flat[:, 0].float()
-        ego_y_n = so_flat[:, 1].float()
-        ca_raw = so_flat[:, 4].float()
-        sa_raw = so_flat[:, 5].float()
-        h_norm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
-        ca = ca_raw / h_norm
-        sa = sa_raw / h_norm
-
-        fwd = self.stencil_offsets[..., 0]  # (K, K)
-        lat = self.stencil_offsets[..., 1]  # (K, K)
-        dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
-        dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
         dims_t = _normalize_env_dims_torch(env_dims, lead, device=mem_grid.device)
-        if dims_t is None:
-            inv64 = 1.0 / float(OBS_POS_SCALE)
-            wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv64
-            wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv64
-        else:
-            pos_scale = float(OBS_POS_SCALE)
-            dims_v = dims_t.reshape(bsz, 1, 1)
-            wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
-            wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
-        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, K, K, 2)
+        grid, _, _ = _heading_stencil_grid_torch(
+            so_flat, self.stencil_offsets[..., 0], self.stencil_offsets[..., 1], self.grid_size, self.grid_size, dims_t
+        )  # (B, K, K, 2)
 
         sampled = F.grid_sample(
             mem_nchw, grid, mode="bilinear", padding_mode="zeros", align_corners=False
@@ -4084,19 +4134,25 @@ class RevisitGridMemory(nn.Module):
             n_st = n_pts * self.mem_dim
             ca_r = so_np[:, 4]
             sa_r = so_np[:, 5]
-            inv_hn = np.float32(1.0) / np.maximum(np.hypot(ca_r, sa_r), np.float32(1e-6))
-            ca = ca_r * inv_hn
-            sa = sa_r * inv_hn
+            head_ok = np.isfinite(ca_r) & np.isfinite(sa_r)
+            ca_s = np.where(head_ok, ca_r, np.float32(0.0))
+            sa_s = np.where(head_ok, sa_r, np.float32(0.0))
+            with np.errstate(over="ignore", invalid="ignore"):
+                h_raw = np.hypot(ca_s, sa_s)
+            head_ok = head_ok & np.isfinite(h_raw)
+            inv_hn = np.float32(1.0) / np.maximum(np.where(head_ok, h_raw, np.float32(1.0)), np.float32(1e-6))
+            ca_np = np.where(head_ok, ca_s * inv_hn, np.float32(0.0))
+            sa_np = np.where(head_ok, sa_s * inv_hn, np.float32(0.0))
             sx = raw_np[:, 2 * n_pts : 3 * n_pts]
             sy = raw_np[:, 3 * n_pts : 4 * n_pts]
-            nsf = sx * ca[:, None] + sy * sa[:, None]
-            nsl = -sx * sa[:, None] + sy * ca[:, None]
+            nsf = sx * ca_np[:, None] + sy * sa_np[:, None]
+            nsl = -sx * sa_np[:, None] + sy * ca_np[:, None]
             raw_np[:, 2 * n_pts : 3 * n_pts] = nsf
             raw_np[:, 3 * n_pts : 4 * n_pts] = nsl
             gm2 = raw_np[:, n_st + 2].copy()
             gm3 = raw_np[:, n_st + 3].copy()
-            raw_np[:, n_st + 2] = gm2 * ca + gm3 * sa
-            raw_np[:, n_st + 3] = -gm2 * sa + gm3 * ca
+            raw_np[:, n_st + 2] = gm2 * ca_np + gm3 * sa_np
+            raw_np[:, n_st + 3] = -gm2 * sa_np + gm3 * ca_np
             raw_np[:, n_st + 7] = raw_np[:, n_st + 9]
             feats = torch.from_numpy(raw_np[:, : n_st + 8])
             if out_dtype == torch.float32 and not self.training and not self._read_net_has_hooks():
@@ -4116,29 +4172,10 @@ class RevisitGridMemory(nn.Module):
             return out.reshape(*lead, self.d_model)
 
         mem_nchw = mem_grid.permute(0, 3, 1, 2).float()  # (B, 5, 16, 16)
-        ego_x_n = so_flat[:, 0].float()
-        ego_y_n = so_flat[:, 1].float()
-        ca_raw = so_flat[:, 4].float()
-        sa_raw = so_flat[:, 5].float()
-        h_norm = torch.hypot(ca_raw, sa_raw).clamp_min(1e-6)
-        ca = ca_raw / h_norm
-        sa = sa_raw / h_norm
-
-        fwd = self.stencil_offsets[..., 0]  # (K, K)
-        lat = self.stencil_offsets[..., 1]  # (K, K)
-        dx_m = fwd.unsqueeze(0) * ca.view(bsz, 1, 1) - lat.unsqueeze(0) * sa.view(bsz, 1, 1)
-        dy_m = fwd.unsqueeze(0) * sa.view(bsz, 1, 1) + lat.unsqueeze(0) * ca.view(bsz, 1, 1)
         dims_t = _normalize_env_dims_torch(env_dims, lead, device=mem_grid.device)
-        if dims_t is None:
-            inv64 = 1.0 / float(OBS_POS_SCALE)
-            wx_n = ego_x_n.view(bsz, 1, 1) + dx_m * inv64
-            wy_n = ego_y_n.view(bsz, 1, 1) + dy_m * inv64
-        else:
-            pos_scale = float(OBS_POS_SCALE)
-            dims_v = dims_t.reshape(bsz, 1, 1)
-            wx_n = (ego_x_n.view(bsz, 1, 1) * pos_scale + dx_m) / dims_v
-            wy_n = (ego_y_n.view(bsz, 1, 1) * pos_scale + dy_m) / dims_v
-        grid = torch.stack([2.0 * wx_n - 1.0, 2.0 * wy_n - 1.0], dim=-1)  # (B, K, K, 2)
+        grid, ca, sa = _heading_stencil_grid_torch(
+            so_flat, self.stencil_offsets[..., 0], self.stencil_offsets[..., 1], self.grid_size, self.grid_size, dims_t
+        )  # (B, K, K, 2)
 
         sampled_nchw = F.grid_sample(
             mem_nchw, grid, mode="bilinear", padding_mode="zeros", align_corners=False
