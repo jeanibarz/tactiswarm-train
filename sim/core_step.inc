@@ -450,7 +450,7 @@ TS_HD static inline void ts_k6_on_bomb_armed(TSEnv *env) {
 }
 
 /* K6: Per-tick honest bomb-site knowledge update (attackers always know; defenders need positive evidence). */
-TS_HD static void ts_update_k6_site_knowledge(TSEnv *env) {
+TS_HD TS_NOINLINE static void ts_update_k6_site_knowledge(TSEnv *env) {
     const int n_agents = (int)env->n_agents;
     const float eff_beep_r = TS_BOMB_BEEP_RADIUS * env->spec.sound_range_mult;
 
@@ -562,9 +562,15 @@ TS_HD static void ts_update_k6_site_knowledge(TSEnv *env) {
                 }
             }
 
+#if defined(__CUDACC__)
+            #pragma unroll 1
+#endif
             for (int s = 0; s < 2; ++s) {
                 if (a->site_know_state[s] == TS_SITE_KNOW_ARMED) continue;
                 int all_seen_recent = 1;
+#if defined(__CUDACC__)
+                #pragma unroll 1
+#endif
                 for (int p = 0; p < 9; ++p) {
                     float px, py;
                     ts_site_sample_point(env, s, p, &px, &py);
@@ -603,6 +609,9 @@ TS_HD static void ts_update_k6_site_knowledge(TSEnv *env) {
          * unoccluded path to every non-solid sample point in the site so a bomb planted behind
          * interior cover cannot stay inaudible and poison the site to CLEAR. */
         if (env->armed_site != 0u) {
+#if defined(__CUDACC__)
+            #pragma unroll 1
+#endif
             for (int s = 0; s < 2; ++s) {
                 if (a->site_know_state[s] == TS_SITE_KNOW_ARMED || heard_plant_site[s]) {
                     a->site_quiet_ticks[s] = 0u;
@@ -618,6 +627,9 @@ TS_HD static void ts_update_k6_site_knowledge(TSEnv *env) {
                 if (clear_r > 0.0f && d2 <= clear_r * clear_r && heard_beep_site != s) {
                     int site_acoustic_clear = 1;
                     if ((env->spec.rule_flags & TS_RULE_LEGACY_ACOUSTICS) == 0u) {
+#if defined(__CUDACC__)
+                        #pragma unroll 1
+#endif
                         for (int p = 0; p < 9; ++p) {
                             float px, py;
                             ts_site_sample_point(env, s, p, &px, &py);
@@ -654,6 +666,331 @@ TS_HD static void ts_update_k6_site_knowledge(TSEnv *env) {
 }
 
 #include "tactiswarm_comms.h"
+
+/* Outlined whole-phase helpers (issue #781): keep cold/opt-in stack frames
+ * (TSMeleeHit[24], TSRushHit[24], knock_*) and branchy CFGs out of step_env().
+ * Call sites are loop-free top-level phases to avoid nvcc 12.8 UR loop-counter
+ * hoisting bugs across divergent CALL.REL.NOINC branches. TS_NOINLINE is empty
+ * on C99 host builds, so CPU codegen is unchanged. */
+TS_HD TS_NOINLINE static uint32_t ts_step_melee_pass(
+    TSEnv *env, const uint8_t *exec_act, float *env_rew
+) {
+    const int n_agents = (int)env->n_agents;
+    const uint32_t flags = env->spec.rule_flags;
+    const int realism = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
+    const int dyn_move = (flags & TS_RULE_DYNAMIC_MOVEMENT) != 0u;
+    const int realism_core = realism || dyn_move;
+    uint32_t meleed_mask = 0u;
+    TSMeleeHit melee_hits[TS_MAX_AGENTS];
+    for (int i = 0; i < n_agents; ++i) {
+        melee_hits[i].active = 0u;
+    }
+
+    /* Phase 1: symmetric scan over all swinging agents before any damage is applied */
+    for (int i = 0; i < n_agents; ++i) {
+        TSAgent *a = &env->agents[i];
+        if (!a->alive || a->vault_ticks > 0u || a->fire_cd > 0u) continue;
+        if (dyn_move && ts_dyn_gun_locked(a)) continue;
+        int want_melee = (exec_act[i] == TS_ACT_MELEE) ||
+                         (exec_act[i] == 2u && a->weapon == TS_WEAPON_KNIFE && a->draw_cd == 0u);
+        if (!want_melee) continue;
+
+        meleed_mask |= (1u << (uint32_t)i);
+        a->reload_cd = 0u;
+        a->fire_cd = WEAPONS[TS_WEAPON_KNIFE].fire_cd;
+        a->melee_anim_ticks = (uint8_t)TS_MELEE_ANIM_TICKS;
+        a->steady_focus_q8 = 0u;
+        a->shield_fire_cd = TS_SHIELD_FIRE_CD;
+        a->shield_up = 0u;
+        a->idle_no_fire_ticks = 0u;
+        a->calm_ticks = 0u;
+        emit_sound(
+            env, a->x, a->y,
+            TS_MELEE_SOUND_RADIUS * env->spec.sound_range_mult,
+            TS_MELEE_SOUND_TTL, a->team, TS_SOUND_MELEE, (uint8_t)i
+        );
+
+        const float max_r = (a->blind_ticks > 0u) ? TS_MELEE_BLIND_RANGE : TS_MELEE_RANGE;
+        const float max_r2 = max_r * max_r;
+        const float ca = ts_cosf(a->aim_rad);
+        const float sa = ts_sinf(a->aim_rad);
+
+        int best_j = -1;
+        float best_d2 = max_r2 + 1.0f;
+        float best_dot = -2.0f;
+
+        for (int j = 0; j < n_agents; ++j) {
+            if (j == i) continue;
+            const TSAgent *v = &env->agents[j];
+            if (!v->alive) continue;
+            if (v->team == a->team && !(flags & TS_RULE_FRIENDLY_FIRE)) continue;
+
+            float dx = v->x - a->x;
+            float dy = v->y - a->y;
+            float d2 = dx * dx + dy * dy;
+            if (d2 > max_r2) continue;
+
+            float dot_att = 1.0f;
+            if (d2 > 1e-8f) {
+                float dist = sqrtf(d2);
+                float inv_d = 1.0f / dist;
+                dot_att = ca * (dx * inv_d) + sa * (dy * inv_d);
+                if (dot_att < TS_MELEE_COS_LIM) continue;
+                int allow_tx = -1, allow_ty = -1;
+                if (v->vault_ticks > 0u) {
+                    int vtx = (int)floorf(v->x);
+                    int vty = (int)floorf(v->y);
+                    if (tile_at(env->tiles, vtx, vty) == TS_TILE_LOW_COVER) {
+                        int atx = (int)floorf(a->x);
+                        int aty = (int)floorf(a->y);
+                        if (atx != vtx || aty != vty) {
+                            allow_tx = vtx;
+                            allow_ty = vty;
+                        }
+                    }
+                }
+                if (!segment_clear_of_move_tiles_ex(env->tiles, a->x, a->y, v->x, v->y, allow_tx, allow_ty)) continue;
+            }
+
+            if (best_j < 0 || d2 < best_d2 - 1e-6f ||
+                (fabsf(d2 - best_d2) <= 1e-6f && dot_att > best_dot)) {
+                best_j = j;
+                best_d2 = d2;
+                best_dot = dot_att;
+            }
+        }
+
+        TSMeleeHit *mh = &melee_hits[i];
+        mh->active = 1u;
+        if (best_j >= 0) {
+            const TSAgent *v = &env->agents[best_j];
+            mh->hit = 1u;
+            mh->target = (uint8_t)best_j;
+            mh->is_backstab = 0u;
+            mh->hit_shield = 0u;
+            mh->end_x = v->x;
+            mh->end_y = v->y;
+
+            float vdx = a->x - v->x;
+            float vdy = a->y - v->y;
+            float vd2 = vdx * vdx + vdy * vdy;
+            float dot_victim = 1.0f;
+            if (vd2 > 1e-8f) {
+                float inv_vd = 1.0f / sqrtf(vd2);
+                dot_victim = ts_cosf(v->aim_rad) * (vdx * inv_vd) + ts_sinf(v->aim_rad) * (vdy * inv_vd);
+            }
+
+            if (v->team != a->team && a->blind_ticks == 0u &&
+                vd2 > 1e-8f && dot_victim <= TS_MELEE_BACKSTAB_COS) {
+                mh->is_backstab = 1u;
+                mh->raw_dmg = fmaxf(TS_MELEE_BACKSTAB_DMG * env->spec.hp_mult, v->max_hp);
+            } else {
+                mh->raw_dmg = (a->blind_ticks > 0u) ? TS_MELEE_BLIND_DMG : TS_MELEE_FRONT_DMG;
+                if (v->team != a->team && v->shield_up && v->shield_hp > 0.0f &&
+                    (vd2 <= 1e-8f || dot_victim >= TS_SHIELD_COS_LIM)) {
+                    mh->hit_shield = 1u;
+                }
+            }
+        } else {
+            mh->hit = 0u;
+            mh->target = TS_EV_NONE_AGENT;
+            mh->is_backstab = 0u;
+            mh->hit_shield = 0u;
+            mh->raw_dmg = 0.0f;
+            uint8_t ht = TS_TILE_EMPTY;
+            float tw = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 1.60f, &ht, NULL, NULL);
+            mh->end_x = a->x + ca * tw;
+            mh->end_y = a->y + sa * tw;
+        }
+    }
+
+    /* Phase 2: simultaneous application of melee hits & kills */
+    for (int i = 0; i < n_agents; ++i) {
+        const TSMeleeHit *mh = &melee_hits[i];
+        if (!mh->active) continue;
+        const TSAgent *a = &env->agents[i];
+        if (!mh->hit) {
+            push_tracer(
+                env, a->x, a->y, mh->end_x, mh->end_y,
+                TS_TRACER_MELEE_MISS, TS_WEAPON_KNIFE, a->team, (uint8_t)i
+            );
+            continue;
+        }
+        int j = (int)mh->target;
+        TSAgent *v = &env->agents[j];
+
+        float absorb = 0.0f;
+        int shield_absorbed = 0;
+        if (mh->hit_shield && v->shield_hp > 0.0f) {
+            absorb = fminf(mh->raw_dmg, fminf(TS_MELEE_SHIELD_ABSORB, v->shield_hp));
+            if (absorb > 0.0f) {
+                shield_absorbed = 1;
+                v->shield_hp = fmaxf(0.0f, v->shield_hp - absorb);
+                if (v->shield_hp <= 0.0f) {
+                    v->shield_up = 0u;
+                }
+                env->stats.shield_blocks++;
+                if (v->team == 0u) env->stats.shield_blocks_blue++;
+                else env->stats.shield_blocks_red++;
+                emit_event(env, TS_EV_SHIELD_BLOCK, j, i, 0u);
+            }
+        }
+
+        float dmg = fmaxf(0.0f, mh->raw_dmg - absorb);
+        uint8_t hit_kind = shield_absorbed
+            ? (uint8_t)TS_TRACER_SHIELD_CLANG
+            : (mh->is_backstab ? (uint8_t)TS_TRACER_MELEE_BACKSTAB : (uint8_t)TS_TRACER_MELEE_SLASH);
+        push_tracer(
+            env, a->x, a->y, mh->end_x, mh->end_y,
+            hit_kind, TS_WEAPON_KNIFE, a->team, (uint8_t)i
+        );
+
+        if (v->team == a->team) {
+            env->stats.friendly_fire_hits++;
+            emit_event(env, TS_EV_FRIENDLY_FIRE, i, j, TS_EVF_MELEE);
+            env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.15f;
+        } else {
+            if (mh->is_backstab) {
+                env->stats.flank_hits++;
+            }
+            float dmg_frac = dmg / fmaxf(1.0f, v->max_hp);
+            env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.25f * dmg_frac;
+            env_rew[j * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.20f * dmg_frac;
+        }
+
+        if (dmg > 0.0f) {
+            v->calm_ticks = 0u;
+            if (realism_core && v->team != a->team && !shield_absorbed) {
+                ts_set_tag_ticks(v, dyn_move ? TS_DYN_TAG_TICKS : TS_TAG_TICKS);
+            }
+        }
+        if (v->alive) {
+            v->hp -= dmg;
+            if (v->hp <= 0.0f) {
+                if (v->team != a->team) {
+                    uint8_t kf = TS_EVF_MELEE;
+                    if (mh->is_backstab) kf |= (uint8_t)(TS_EVF_BACKSTAB | TS_EVF_FLANK);
+                    if (v->reload_cd > 0u) kf |= TS_EVF_VICTIM_RELOADING;
+                    if (v->blind_ticks > 0u) kf |= TS_EVF_VICTIM_BLINDED;
+                    if (v->suppression >= TS_SUPPRESS_ASSIST_MIN) kf |= TS_EVF_VICTIM_SUPPRESSED;
+                    emit_event(env, TS_EV_KILL, i, j, kf);
+                    if (a->team == 0u) env->stats.kills_blue++;
+                    else env->stats.kills_red++;
+                    env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
+                }
+                ts_record_observed_death(env, j);
+                v->hp = 0.0f;
+                v->alive = 0u;
+                v->vault_ticks = 0u;
+                v->crouched = 0u;
+                v->shield_up = 0u;
+                v->healing_target = -1;
+                v->draw_cd = 0u;
+                v->melee_anim_ticks = 0u;
+                v->rustle_cd = 0u;
+                ts_clear_dyn_state(v);
+                ts_set_tag_ticks(v, 0u);
+                ts_set_muzzle_reveal(v, 0u);
+                ts_drop_weapon_on_death(env, v);
+            }
+        }
+    }
+    return meleed_mask;
+}
+
+TS_HD TS_NOINLINE static void ts_step_dyn_maneuvers(
+    TSEnv *env, const float *evade_x0, const float *evade_y0, float *env_rew
+) {
+    const int n_agents = (int)env->n_agents;
+    const float rush_r = 2.0f * TS_AGENT_RADIUS + 0.10f;
+    TSRushHit rush_hits[TS_MAX_AGENTS];
+    for (int i = 0; i < TS_MAX_AGENTS; ++i) {
+        rush_hits[i].active = 0u;
+    }
+    /* Phase 1: snapshot all Bull-Rush contacts against pre-hit state (order-independent). */
+    for (int i = 0; i < n_agents; ++i) {
+        TSAgent *a = &env->agents[i];
+        if (!a->alive || a->evade_ticks == 0u) continue;
+        if (a->evade_kind == TS_EVADE_VAULT) {
+            a->evade_ticks--;
+            if (a->evade_ticks == 0u) ts_dyn_end_evade(a);
+            continue;
+        }
+        float sp = sqrtf(a->evade_dx * a->evade_dx + a->evade_dy * a->evade_dy);
+        float ux = (sp > 1e-6f) ? a->evade_dx / sp : 0.0f;
+        float uy = (sp > 1e-6f) ? a->evade_dy / sp : 0.0f;
+        if (a->evade_kind == TS_EVADE_SHIELD_RUSH) {
+            if (!a->shield_up || a->shield_hp <= 0.0f) {
+                ts_dyn_end_evade(a);
+                continue;
+            }
+            int hit = -1;
+            float best = rush_r * rush_r;
+            for (int j = 0; j < n_agents; ++j) {
+                const TSAgent *v = &env->agents[j];
+                if (j == i || !v->alive || v->team == a->team) continue;
+                float dx = v->x - a->x;
+                float dy = v->y - a->y;
+                float d2 = dx * dx + dy * dy;
+                if (d2 >= best) continue;
+                if (d2 > 1e-8f && (dx * ux + dy * uy) < 0.5f * sqrtf(d2)) continue;
+                best = d2;
+                hit = j;
+            }
+            if (hit >= 0) {
+                TSRushHit *rh = &rush_hits[i];
+                rh->active = 1u;
+                rh->target = (uint8_t)hit;
+                rh->ux = (sp > 1e-6f) ? ux : ts_cosf(a->aim_rad);
+                rh->uy = (sp > 1e-6f) ? uy : ts_sinf(a->aim_rad);
+                rh->start_x = a->x;
+                rh->start_y = a->y;
+                rh->end_x = env->agents[hit].x;
+                rh->end_y = env->agents[hit].y;
+                continue;
+            }
+        }
+        float progress = (a->x - evade_x0[i]) * ux + (a->y - evade_y0[i]) * uy;
+        a->evade_ticks--;
+        if (a->evade_ticks == 0u || progress < TS_DYN_EVADE_MIN_PROGRESS * sp * TS_DYN_TICK_DT) {
+            ts_dyn_end_evade(a);
+        }
+    }
+    /* Phase 2a: accumulate and apply knockback symmetrically (order-independent). */
+    float knock_vx[TS_MAX_AGENTS];
+    float knock_vy[TS_MAX_AGENTS];
+    uint8_t knock_cnt[TS_MAX_AGENTS];
+    for (int j = 0; j < TS_MAX_AGENTS; ++j) {
+        knock_vx[j] = 0.0f;
+        knock_vy[j] = 0.0f;
+        knock_cnt[j] = 0u;
+    }
+    for (int i = 0; i < n_agents; ++i) {
+        const TSRushHit *rh = &rush_hits[i];
+        if (!rh->active) continue;
+        int j = (int)rh->target;
+        knock_vx[j] += rh->ux * TS_DYN_RUSH_KNOCK_SPEED;
+        knock_vy[j] += rh->uy * TS_DYN_RUSH_KNOCK_SPEED;
+        knock_cnt[j] = 1u;
+    }
+    for (int j = 0; j < n_agents; ++j) {
+        if (!knock_cnt[j]) continue;
+        TSAgent *v = &env->agents[j];
+        for (int s = 0; s < TS_SUBSTEPS; ++s) {
+            float kvx = knock_vx[j];
+            float kvy = knock_vy[j];
+            v->x += kvx * TS_DT_SUB;
+            v->y += kvy * TS_DT_SUB;
+            resolve_tile_collision(env->tiles, &v->x, &v->y, &kvx, &kvy);
+        }
+    }
+    /* Phase 2b: resolve shield, Kevlar armor, stagger, damage, kills & end rush. */
+    for (int i = 0; i < n_agents; ++i) {
+        const TSRushHit *rh = &rush_hits[i];
+        if (!rh->active) continue;
+        ts_dyn_rush_hit(env, i, rh, env_rew);
+    }
+}
 
 TS_HD static void step_env(
     TSEnv *env,
@@ -1442,220 +1779,7 @@ TS_HD static void step_env(
     /* 2b. Discrete actions — Pass 2: Two-Phase Symmetric Melee Pass (Quick-Knife & Knife FIRE) */
     uint32_t meleed_mask = 0u;
     if (ammo_cqb) {
-        TSMeleeHit melee_hits[TS_MAX_AGENTS];
-        for (int i = 0; i < n_agents; ++i) {
-            melee_hits[i].active = 0u;
-        }
-
-        /* Phase 1: symmetric scan over all swinging agents before any damage is applied */
-        for (int i = 0; i < n_agents; ++i) {
-            TSAgent *a = &env->agents[i];
-            if (!a->alive || a->vault_ticks > 0u || a->fire_cd > 0u) continue;
-            if (dyn_move && ts_dyn_gun_locked(a)) continue;
-            int want_melee = (exec_act[i] == TS_ACT_MELEE) ||
-                             (exec_act[i] == 2u && a->weapon == TS_WEAPON_KNIFE && a->draw_cd == 0u);
-            if (!want_melee) continue;
-
-            meleed_mask |= (1u << (uint32_t)i);
-            a->reload_cd = 0u;
-            a->fire_cd = WEAPONS[TS_WEAPON_KNIFE].fire_cd;
-            a->melee_anim_ticks = (uint8_t)TS_MELEE_ANIM_TICKS;
-            a->steady_focus_q8 = 0u;
-            a->shield_fire_cd = TS_SHIELD_FIRE_CD;
-            a->shield_up = 0u;
-            a->idle_no_fire_ticks = 0u;
-            a->calm_ticks = 0u;
-            emit_sound(
-                env, a->x, a->y,
-                TS_MELEE_SOUND_RADIUS * env->spec.sound_range_mult,
-                TS_MELEE_SOUND_TTL, a->team, TS_SOUND_MELEE, (uint8_t)i
-            );
-
-            const float max_r = (a->blind_ticks > 0u) ? TS_MELEE_BLIND_RANGE : TS_MELEE_RANGE;
-            const float max_r2 = max_r * max_r;
-            const float ca = ts_cosf(a->aim_rad);
-            const float sa = ts_sinf(a->aim_rad);
-
-            int best_j = -1;
-            float best_d2 = max_r2 + 1.0f;
-            float best_dot = -2.0f;
-
-            for (int j = 0; j < n_agents; ++j) {
-                if (j == i) continue;
-                const TSAgent *v = &env->agents[j];
-                if (!v->alive) continue;
-                if (v->team == a->team && !(flags & TS_RULE_FRIENDLY_FIRE)) continue;
-
-                float dx = v->x - a->x;
-                float dy = v->y - a->y;
-                float d2 = dx * dx + dy * dy;
-                if (d2 > max_r2) continue;
-
-                float dot_att = 1.0f;
-                if (d2 > 1e-8f) {
-                    float dist = sqrtf(d2);
-                    float inv_d = 1.0f / dist;
-                    dot_att = ca * (dx * inv_d) + sa * (dy * inv_d);
-                    if (dot_att < TS_MELEE_COS_LIM) continue;
-                    int allow_tx = -1, allow_ty = -1;
-                    if (v->vault_ticks > 0u) {
-                        int vtx = (int)floorf(v->x);
-                        int vty = (int)floorf(v->y);
-                        if (tile_at(env->tiles, vtx, vty) == TS_TILE_LOW_COVER) {
-                            int atx = (int)floorf(a->x);
-                            int aty = (int)floorf(a->y);
-                            if (atx != vtx || aty != vty) {
-                                allow_tx = vtx;
-                                allow_ty = vty;
-                            }
-                        }
-                    }
-                    if (!segment_clear_of_move_tiles_ex(env->tiles, a->x, a->y, v->x, v->y, allow_tx, allow_ty)) continue;
-                }
-
-                if (best_j < 0 || d2 < best_d2 - 1e-6f ||
-                    (fabsf(d2 - best_d2) <= 1e-6f && dot_att > best_dot)) {
-                    best_j = j;
-                    best_d2 = d2;
-                    best_dot = dot_att;
-                }
-            }
-
-            TSMeleeHit *mh = &melee_hits[i];
-            mh->active = 1u;
-            if (best_j >= 0) {
-                const TSAgent *v = &env->agents[best_j];
-                mh->hit = 1u;
-                mh->target = (uint8_t)best_j;
-                mh->is_backstab = 0u;
-                mh->hit_shield = 0u;
-                mh->end_x = v->x;
-                mh->end_y = v->y;
-
-                float vdx = a->x - v->x;
-                float vdy = a->y - v->y;
-                float vd2 = vdx * vdx + vdy * vdy;
-                float dot_victim = 1.0f;
-                if (vd2 > 1e-8f) {
-                    float inv_vd = 1.0f / sqrtf(vd2);
-                    dot_victim = ts_cosf(v->aim_rad) * (vdx * inv_vd) + ts_sinf(v->aim_rad) * (vdy * inv_vd);
-                }
-
-                if (v->team != a->team && a->blind_ticks == 0u &&
-                    vd2 > 1e-8f && dot_victim <= TS_MELEE_BACKSTAB_COS) {
-                    mh->is_backstab = 1u;
-                    mh->raw_dmg = fmaxf(TS_MELEE_BACKSTAB_DMG * env->spec.hp_mult, v->max_hp);
-                } else {
-                    mh->raw_dmg = (a->blind_ticks > 0u) ? TS_MELEE_BLIND_DMG : TS_MELEE_FRONT_DMG;
-                    if (v->team != a->team && v->shield_up && v->shield_hp > 0.0f &&
-                        (vd2 <= 1e-8f || dot_victim >= TS_SHIELD_COS_LIM)) {
-                        mh->hit_shield = 1u;
-                    }
-                }
-            } else {
-                mh->hit = 0u;
-                mh->target = TS_EV_NONE_AGENT;
-                mh->is_backstab = 0u;
-                mh->hit_shield = 0u;
-                mh->raw_dmg = 0.0f;
-                uint8_t ht = TS_TILE_EMPTY;
-                float tw = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 1.60f, &ht, NULL, NULL);
-                mh->end_x = a->x + ca * tw;
-                mh->end_y = a->y + sa * tw;
-            }
-        }
-
-        /* Phase 2: simultaneous application of melee hits & kills */
-        for (int i = 0; i < n_agents; ++i) {
-            const TSMeleeHit *mh = &melee_hits[i];
-            if (!mh->active) continue;
-            const TSAgent *a = &env->agents[i];
-            if (!mh->hit) {
-                push_tracer(
-                    env, a->x, a->y, mh->end_x, mh->end_y,
-                    TS_TRACER_MELEE_MISS, TS_WEAPON_KNIFE, a->team, (uint8_t)i
-                );
-                continue;
-            }
-            int j = (int)mh->target;
-            TSAgent *v = &env->agents[j];
-
-            float absorb = 0.0f;
-            int shield_absorbed = 0;
-            if (mh->hit_shield && v->shield_hp > 0.0f) {
-                absorb = fminf(mh->raw_dmg, fminf(TS_MELEE_SHIELD_ABSORB, v->shield_hp));
-                if (absorb > 0.0f) {
-                    shield_absorbed = 1;
-                    v->shield_hp = fmaxf(0.0f, v->shield_hp - absorb);
-                    if (v->shield_hp <= 0.0f) {
-                        v->shield_up = 0u;
-                    }
-                    env->stats.shield_blocks++;
-                    if (v->team == 0u) env->stats.shield_blocks_blue++;
-                    else env->stats.shield_blocks_red++;
-                    emit_event(env, TS_EV_SHIELD_BLOCK, j, i, 0u);
-                }
-            }
-
-            float dmg = fmaxf(0.0f, mh->raw_dmg - absorb);
-            uint8_t hit_kind = shield_absorbed
-                ? (uint8_t)TS_TRACER_SHIELD_CLANG
-                : (mh->is_backstab ? (uint8_t)TS_TRACER_MELEE_BACKSTAB : (uint8_t)TS_TRACER_MELEE_SLASH);
-            push_tracer(
-                env, a->x, a->y, mh->end_x, mh->end_y,
-                hit_kind, TS_WEAPON_KNIFE, a->team, (uint8_t)i
-            );
-
-            if (v->team == a->team) {
-                env->stats.friendly_fire_hits++;
-                emit_event(env, TS_EV_FRIENDLY_FIRE, i, j, TS_EVF_MELEE);
-                env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.15f;
-            } else {
-                if (mh->is_backstab) {
-                    env->stats.flank_hits++;
-                }
-                float dmg_frac = dmg / fmaxf(1.0f, v->max_hp);
-                env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.25f * dmg_frac;
-                env_rew[j * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.20f * dmg_frac;
-            }
-
-            if (dmg > 0.0f) {
-                v->calm_ticks = 0u;
-                if (realism_core && v->team != a->team && !shield_absorbed) {
-                    ts_set_tag_ticks(v, dyn_move ? TS_DYN_TAG_TICKS : TS_TAG_TICKS);
-                }
-            }
-            if (v->alive) {
-                v->hp -= dmg;
-                if (v->hp <= 0.0f) {
-                    if (v->team != a->team) {
-                        uint8_t kf = TS_EVF_MELEE;
-                        if (mh->is_backstab) kf |= (uint8_t)(TS_EVF_BACKSTAB | TS_EVF_FLANK);
-                        if (v->reload_cd > 0u) kf |= TS_EVF_VICTIM_RELOADING;
-                        if (v->blind_ticks > 0u) kf |= TS_EVF_VICTIM_BLINDED;
-                        if (v->suppression >= TS_SUPPRESS_ASSIST_MIN) kf |= TS_EVF_VICTIM_SUPPRESSED;
-                        emit_event(env, TS_EV_KILL, i, j, kf);
-                        if (a->team == 0u) env->stats.kills_blue++;
-                        else env->stats.kills_red++;
-                        env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
-                    }
-                    ts_record_observed_death(env, j);
-                    v->hp = 0.0f;
-                    v->alive = 0u;
-                    v->vault_ticks = 0u;
-                    v->crouched = 0u;
-                    v->shield_up = 0u;
-                    v->healing_target = -1;
-                    v->draw_cd = 0u;
-                    v->melee_anim_ticks = 0u;
-                    v->rustle_cd = 0u;
-                    ts_clear_dyn_state(v);
-                    ts_set_tag_ticks(v, 0u);
-                    ts_set_muzzle_reveal(v, 0u);
-                    ts_drop_weapon_on_death(env, v);
-                }
-            }
-        }
+        meleed_mask = ts_step_melee_pass(env, exec_act, env_rew);
     }
 
     /* 3. Movement & flashbang flight physics at 60 Hz (3 substeps per 20 Hz tick) */
@@ -1885,94 +2009,7 @@ TS_HD static void step_env(
 
     /* RFC #188 M2: advance maneuvers (2-pass simultaneous Bull-Rush contact, wall stop, end posture) */
     if (dyn_move) {
-        const float rush_r = 2.0f * TS_AGENT_RADIUS + 0.10f;
-        TSRushHit rush_hits[TS_MAX_AGENTS];
-        for (int i = 0; i < TS_MAX_AGENTS; ++i) {
-            rush_hits[i].active = 0u;
-        }
-        /* Phase 1: snapshot all Bull-Rush contacts against pre-hit state (order-independent). */
-        for (int i = 0; i < n_agents; ++i) {
-            TSAgent *a = &env->agents[i];
-            if (!a->alive || a->evade_ticks == 0u) continue;
-            if (a->evade_kind == TS_EVADE_VAULT) {
-                a->evade_ticks--;
-                if (a->evade_ticks == 0u) ts_dyn_end_evade(a);
-                continue;
-            }
-            float sp = sqrtf(a->evade_dx * a->evade_dx + a->evade_dy * a->evade_dy);
-            float ux = (sp > 1e-6f) ? a->evade_dx / sp : 0.0f;
-            float uy = (sp > 1e-6f) ? a->evade_dy / sp : 0.0f;
-            if (a->evade_kind == TS_EVADE_SHIELD_RUSH) {
-                if (!a->shield_up || a->shield_hp <= 0.0f) {
-                    ts_dyn_end_evade(a);
-                    continue;
-                }
-                int hit = -1;
-                float best = rush_r * rush_r;
-                for (int j = 0; j < n_agents; ++j) {
-                    const TSAgent *v = &env->agents[j];
-                    if (j == i || !v->alive || v->team == a->team) continue;
-                    float dx = v->x - a->x;
-                    float dy = v->y - a->y;
-                    float d2 = dx * dx + dy * dy;
-                    if (d2 >= best) continue;
-                    if (d2 > 1e-8f && (dx * ux + dy * uy) < 0.5f * sqrtf(d2)) continue;
-                    best = d2;
-                    hit = j;
-                }
-                if (hit >= 0) {
-                    TSRushHit *rh = &rush_hits[i];
-                    rh->active = 1u;
-                    rh->target = (uint8_t)hit;
-                    rh->ux = (sp > 1e-6f) ? ux : ts_cosf(a->aim_rad);
-                    rh->uy = (sp > 1e-6f) ? uy : ts_sinf(a->aim_rad);
-                    rh->start_x = a->x;
-                    rh->start_y = a->y;
-                    rh->end_x = env->agents[hit].x;
-                    rh->end_y = env->agents[hit].y;
-                    continue;
-                }
-            }
-            float progress = (a->x - evade_x0[i]) * ux + (a->y - evade_y0[i]) * uy;
-            a->evade_ticks--;
-            if (a->evade_ticks == 0u || progress < TS_DYN_EVADE_MIN_PROGRESS * sp * TS_DYN_TICK_DT) {
-                ts_dyn_end_evade(a);
-            }
-        }
-        /* Phase 2a: accumulate and apply knockback symmetrically (order-independent). */
-        float knock_vx[TS_MAX_AGENTS];
-        float knock_vy[TS_MAX_AGENTS];
-        uint8_t knock_cnt[TS_MAX_AGENTS];
-        for (int j = 0; j < TS_MAX_AGENTS; ++j) {
-            knock_vx[j] = 0.0f;
-            knock_vy[j] = 0.0f;
-            knock_cnt[j] = 0u;
-        }
-        for (int i = 0; i < n_agents; ++i) {
-            const TSRushHit *rh = &rush_hits[i];
-            if (!rh->active) continue;
-            int j = (int)rh->target;
-            knock_vx[j] += rh->ux * TS_DYN_RUSH_KNOCK_SPEED;
-            knock_vy[j] += rh->uy * TS_DYN_RUSH_KNOCK_SPEED;
-            knock_cnt[j] = 1u;
-        }
-        for (int j = 0; j < n_agents; ++j) {
-            if (!knock_cnt[j]) continue;
-            TSAgent *v = &env->agents[j];
-            for (int s = 0; s < TS_SUBSTEPS; ++s) {
-                float kvx = knock_vx[j];
-                float kvy = knock_vy[j];
-                v->x += kvx * TS_DT_SUB;
-                v->y += kvy * TS_DT_SUB;
-                resolve_tile_collision(env->tiles, &v->x, &v->y, &kvx, &kvy);
-            }
-        }
-        /* Phase 2b: resolve shield, Kevlar armor, stagger, damage, kills & end rush. */
-        for (int i = 0; i < n_agents; ++i) {
-            const TSRushHit *rh = &rush_hits[i];
-            if (!rh->active) continue;
-            ts_dyn_rush_hit(env, i, rh, env_rew);
-        }
+        ts_step_dyn_maneuvers(env, evade_x0, evade_y0, env_rew);
     }
 
     /* Finalize vault completion, refresh cover/crouch/spread, run scavenge & auto-reload */

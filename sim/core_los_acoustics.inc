@@ -352,6 +352,11 @@ TS_HD static inline float ts_ray_smoke_cutoff_list(
     int sm_id[TS_MAX_SMOKES];
     int m = 0;
 
+    /* Prevent CUDA cicc from unrolling O(TS_MAX_SMOKES^2) .local insertion sort
+     * into every caller of has_los_z / can_see_agent_fast (issue #781). */
+#if defined(__CUDACC__)
+    #pragma unroll 1
+#endif
     for (int i = 0; i < n_sm; ++i) {
         int s = sm_idxs ? sm_idxs[i] : i;
         const TSSmoke *sm = &env->smokes[s];
@@ -384,11 +389,17 @@ TS_HD static inline float ts_ray_smoke_cutoff_list(
         return -1.0f;
     }
 
+#if defined(__CUDACC__)
+    #pragma unroll 1
+#endif
     for (int k = 1; k < m; ++k) {
         float ke = t_enter[k];
         float kx = t_exit[k];
         int ks = sm_id[k];
         int j = k - 1;
+#if defined(__CUDACC__)
+        #pragma unroll 1
+#endif
         while (j >= 0 && (t_enter[j] > ke || (t_enter[j] == ke && sm_id[j] > ks))) {
             t_enter[j + 1] = t_enter[j];
             t_exit[j + 1] = t_exit[j];
@@ -402,6 +413,9 @@ TS_HD static inline float ts_ray_smoke_cutoff_list(
 
     float cur_end = 0.0f;
     float accum = 0.0f;
+#if defined(__CUDACC__)
+    #pragma unroll 1
+#endif
     for (int k = 0; k < m; ++k) {
         float eff_t0 = fmaxf(t_enter[k], cur_end);
         if (t_exit[k] <= eff_t0) continue;
