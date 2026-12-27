@@ -98,7 +98,9 @@ static inline cudaStream_t to_stream(void *cuda_stream) {
  * Device Kernels
  * ============================================================================ */
 
-/* Per-env reset kernel: 1 block of 1 thread per env (skips unmasked slots immediately). */
+/* Per-env reset kernel: 1 block of 1 thread per env (skips unmasked slots immediately).
+ * Reused for step auto-reset (preserve_events=1) so nvcc emits one less clone of
+ * reset_env / generate_map and k_batch_step_physics carries zero reset stack frame. */
 __global__ void k_batch_reset(
     TSEnv *envs,
     int n_envs,
@@ -106,16 +108,56 @@ __global__ void k_batch_reset(
     const uint64_t *seeds,
     const uint8_t *reset_mask,
     uint8_t *bfs_dirty,
-    uint8_t *static_dirty
+    uint8_t *static_dirty,
+    uint8_t preserve_events
 ) {
     int e = blockIdx.x;
     if (e >= n_envs) return;
     if (reset_mask != nullptr && reset_mask[e] == 0u) return;
-    if (threadIdx.x == 0) {
-        reset_env(&envs[e], &specs[e], seeds[e]);
+    if (threadIdx.x != 0) return;
+
+    TSEnv *env = &envs[e];
+    if (preserve_events == 0u) {
+        reset_env(env, &specs[e], seeds[e]);
         if (bfs_dirty != nullptr) bfs_dirty[e] = 1u;
         if (static_dirty != nullptr) static_dirty[e] = 1u;
+        return;
     }
+
+    if (!env->done) return;
+    TSMutatorSpec keep_spec = env->spec;
+    uint64_t next_seed = rng_next(env->rng_state);
+    TSEvent saved_events[TS_MAX_EVENTS];
+    uint8_t saved_count = (env->event_count <= TS_MAX_EVENTS) ? env->event_count : (uint8_t)TS_MAX_EVENTS;
+    uint8_t saved_overflow = env->event_overflow;
+    if (saved_count > 0u) {
+        memcpy(saved_events, env->events, (size_t)saved_count * sizeof(TSEvent));
+    }
+    TSCommsEvent saved_ce[TS_MAX_COMMS_EVENTS];
+    uint8_t saved_ce_cnt = (env->comms.event_count <= TS_MAX_COMMS_EVENTS)
+        ? env->comms.event_count : (uint8_t)TS_MAX_COMMS_EVENTS;
+    uint8_t saved_ce_ov = env->comms.event_overflow;
+    uint32_t keep_hmask = env->comms.human_seat_mask;
+    uint32_t keep_omask = env->comms.human_caller_optin_mask;
+    if (saved_ce_cnt > 0u) {
+        memcpy(saved_ce, env->comms.events, (size_t)saved_ce_cnt * sizeof(TSCommsEvent));
+    }
+    reset_env(env, &keep_spec, next_seed);
+    env->event_count = saved_count;
+    env->event_overflow = saved_overflow;
+    if (saved_count > 0u) {
+        memcpy(env->events, saved_events, (size_t)saved_count * sizeof(TSEvent));
+    }
+    env->comms.human_seat_mask = keep_hmask;
+    env->comms.human_caller_optin_mask = keep_omask;
+    ts_comms_update_callers(env);
+    env->comms.event_count = saved_ce_cnt;
+    env->comms.event_overflow = saved_ce_ov;
+    if (saved_ce_cnt > 0u) {
+        memcpy(env->comms.events, saved_ce, (size_t)saved_ce_cnt * sizeof(TSCommsEvent));
+    }
+    if (bfs_dirty != nullptr) bfs_dirty[e] = 1u;
+    if (static_dirty != nullptr) static_dirty[e] = 1u;
 }
 
 __global__ void k_batch_step_physics(
@@ -127,10 +169,7 @@ __global__ void k_batch_step_physics(
     const uint8_t *callouts,
     const uint8_t *postures,
     float *out_rewards,
-    uint8_t *out_dones,
-    uint8_t auto_reset,
-    uint8_t *bfs_dirty,
-    uint8_t *static_dirty
+    uint8_t *out_dones
 ) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n_envs) return;
@@ -149,42 +188,6 @@ __global__ void k_batch_step_physics(
     );
 
     out_dones[e] = env->done;
-
-    if (auto_reset && env->done) {
-        TSMutatorSpec keep_spec = env->spec;
-        uint64_t next_seed = rng_next(env->rng_state);
-        TSEvent saved_events[TS_MAX_EVENTS];
-        uint8_t saved_count = (env->event_count <= TS_MAX_EVENTS) ? env->event_count : (uint8_t)TS_MAX_EVENTS;
-        uint8_t saved_overflow = env->event_overflow;
-        if (saved_count > 0u) {
-            memcpy(saved_events, env->events, (size_t)saved_count * sizeof(TSEvent));
-        }
-        TSCommsEvent saved_ce[TS_MAX_COMMS_EVENTS];
-        uint8_t saved_ce_cnt = (env->comms.event_count <= TS_MAX_COMMS_EVENTS)
-            ? env->comms.event_count : (uint8_t)TS_MAX_COMMS_EVENTS;
-        uint8_t saved_ce_ov = env->comms.event_overflow;
-        uint32_t keep_hmask = env->comms.human_seat_mask;
-        uint32_t keep_omask = env->comms.human_caller_optin_mask;
-        if (saved_ce_cnt > 0u) {
-            memcpy(saved_ce, env->comms.events, (size_t)saved_ce_cnt * sizeof(TSCommsEvent));
-        }
-        reset_env(env, &keep_spec, next_seed);
-        env->event_count = saved_count;
-        env->event_overflow = saved_overflow;
-        if (saved_count > 0u) {
-            memcpy(env->events, saved_events, (size_t)saved_count * sizeof(TSEvent));
-        }
-        env->comms.human_seat_mask = keep_hmask;
-        env->comms.human_caller_optin_mask = keep_omask;
-        ts_comms_update_callers(env);
-        env->comms.event_count = saved_ce_cnt;
-        env->comms.event_overflow = saved_ce_ov;
-        if (saved_ce_cnt > 0u) {
-            memcpy(env->comms.events, saved_ce, (size_t)saved_ce_cnt * sizeof(TSCommsEvent));
-        }
-        if (bfs_dirty != nullptr) bfs_dirty[e] = 1u;
-        if (static_dirty != nullptr) static_dirty[e] = 1u;
-    }
 }
 
 /* 1 thread per (env, agent) slot: eliminates the outer agent loop so nvcc 12.8 cannot
@@ -1934,7 +1937,7 @@ int ts_cuda_batch_reset(
 
     k_batch_reset<<<b->n_envs, 1, 0, stream>>>(
         b->d_envs, b->n_envs, b->d_specs, b->d_seeds, mask_dev,
-        b->d_bfs_dirty, b->d_static_dirty
+        b->d_bfs_dirty, b->d_static_dirty, 0u
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
@@ -2052,10 +2055,20 @@ int ts_cuda_batch_step_ex(
     k_batch_step_physics<<<blocks, threads, 0, stream>>>(
         b->d_envs, b->n_envs,
         d_move_dirs, d_aim_deltas, d_stance_acts, d_callouts, d_postures,
-        d_rewards, d_dones, auto_reset,
-        b->d_bfs_dirty, b->d_static_dirty
+        d_rewards, d_dones
     );
     if (cudaGetLastError() != cudaSuccess) return -3;
+
+    if (auto_reset) {
+        /* 1 block of 1 thread per env matches k_batch_reset (avoids warp divergence
+         * across TS_NOINLINE reset_env / generate_map and nvcc 12.8 UR loop bugs).
+         * Reads 1-byte d_dones[e] before touching TSEnv; never mutates d_dones. */
+        k_batch_reset<<<b->n_envs, 1, 0, stream>>>(
+            b->d_envs, b->n_envs, nullptr, nullptr, d_dones,
+            b->d_bfs_dirty, b->d_static_dirty, 1u
+        );
+        if (cudaGetLastError() != cudaSuccess) return -3;
+    }
 
     k_batch_observe<<<b->n_envs, 256, 0, stream>>>(
         b->d_envs, b->n_envs, nullptr,
