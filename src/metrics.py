@@ -17,17 +17,10 @@ import numpy as np
 from sim.contract import (
     MAX_AGENTS,
     OBS_POS_SCALE,
+    TOK_ALLY,
     BatchObs,
     TSEpisodeStats,
 )
-
-# Entity token type IDs (one-hot in token[..., 0:6], matching tactiswarm_core.h)
-TOK_ALLY = 0
-TOK_ENEMY_VIS = 1
-TOK_ENEMY_MEM = 2
-TOK_SMOKE = 3
-TOK_SOUND = 4
-TOK_PING = 5
 
 # Win reason codes from tactiswarm_core.h
 WIN_REASON_ONGOING = 0

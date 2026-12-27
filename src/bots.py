@@ -61,6 +61,12 @@ from sim.contract import (
     ROLE_BREACHER,
     ROLE_SCOUT,
     ROLE_SMOKER,
+    TOK_ALLY,
+    TOK_ENEMY_MEM,
+    TOK_ENEMY_VIS,
+    TOK_PING,
+    TOK_SMOKE,
+    TOK_SOUND,
     BatchObs,
 )
 
@@ -185,12 +191,6 @@ HE_MIN_WALL_CLEAR_M = np.float32(5.0)          # min clear wall distance along a
 HE_DODGE_TRIGGER_DIST = np.float32(6.5)        # sprint radially away when live HE <= 6.5m
 
 # tokens[..., idx] (16 floats; one-hot type in 0..5, relative coords scaled by 1/32)
-TOK_ALLY = 0
-TOK_ENEMY_VIS = 1
-TOK_ENEMY_MEM = 2
-TOK_SMOKE = 3
-TOK_SOUND = 4
-TOK_PING = 5
 TOK_DX = 6              # (tx - ax) / 32.0
 TOK_DY = 7              # (ty - ay) / 32.0
 TOK_EGO_FWD = 8         # (dx*ca + dy*sa) / 32.0

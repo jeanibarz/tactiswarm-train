@@ -26,6 +26,8 @@ import torch.nn.functional as F
 from sim.contract import (
     AUDIO_DIM,
     AUDIO_EARS,
+    TOK_ENEMY_VIS,
+    TOK_SOUND,
     VIS_C,
     VIS_H,
     VIS_NUM_PATCHES,
@@ -37,12 +39,10 @@ from sim.contract import (
 from src.world_core import _layer_init
 
 
-# Token type channels (``tokens[..., k]`` one-hot) mirroring ``TS_TOK_*`` in ``sim/env.py``.
+# Token type channels (``tokens[..., k]`` one-hot) mirroring ``TS_TOK_*`` in ``sim/contract.py``.
 # The RFC's "radar/sound-token jamming" is read as its §3.4 "mask visible enemy/sound tokens":
 # ``TOK_ENEMY_VIS`` (an enemy currently seen) and ``TOK_SOUND`` (a heard noise ring), the structured
 # enemy evidence a jammed sensor suite loses. Ally tokens ("teammate radar") are left alone.
-TOK_ENEMY_VIS: int = 1
-TOK_SOUND: int = 4
 
 
 def sample_structured_sensor_jam(
