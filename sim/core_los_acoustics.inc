@@ -1034,6 +1034,74 @@ TS_HD static inline uint8_t agent_adjacent_to_solid_cover(const uint8_t *tiles, 
  * Returns out_lean_side = -1 (lean left), +1 (lean right), or 0 (not leaning).
  * Both outgoing vision/muzzle and incoming enemy LOS/hitscan use (lx, ly) so one-way
  * wall-glitches are mathematically impossible. */
+typedef struct TSLeanPose {
+    float lx;
+    float ly;
+    int lean_side;
+} TSLeanPose;
+
+/* Outlined slow path (issue #781): returning by value avoids pointer out-param
+ * .local spills in callers (e.g. ag_hx[24]/ag_hy[24]/ag_lean[24] in hitscan)
+ * while stopping cicc from cloning 8 raycast_tiles DDA loops per call site.
+ * TS_NOINLINE is empty on C99 host builds, so CPU codegen is unchanged. */
+TS_HD TS_NOINLINE static TSLeanPose ts_compute_lean_pose_impl(
+    const uint8_t *tiles,
+    float ax,
+    float ay,
+    float aim_rad
+) {
+    TSLeanPose res;
+    res.lx = ax;
+    res.ly = ay;
+    res.lean_side = 0;
+
+    float fx = ts_cosf(aim_rad);
+    float fy = ts_sinf(aim_rad);
+    float px = -fy;
+    float py = fx;
+
+#if defined(__CUDACC__)
+    #pragma unroll 1
+#endif
+    for (int tuck_side = -1; tuck_side <= 1; tuck_side += 2) {
+        float ts_f = (float)tuck_side;
+        uint8_t ht_side = TS_TILE_EMPTY;
+        float d_side = raycast_tiles(tiles, ax, ay, ts_f * px, ts_f * py, 1.05f, &ht_side, NULL, NULL);
+        int side_sheltered = tile_is_solid_cover(ht_side);
+
+        /* Forward ray from tucked shoulder must hit WALL/THIN_COVER within 1.5 m (1.05 m if freestanding pillar/jamb) */
+        float sh_off = side_sheltered ? fminf(0.30f, fmaxf(0.0f, d_side - 0.05f)) : 0.30f;
+        float sh_x = ax + ts_f * px * sh_off;
+        float sh_y = ay + ts_f * py * sh_off;
+        uint8_t ht_tuck_fwd = TS_TILE_EMPTY;
+        float d_tuck_fwd = raycast_tiles(tiles, sh_x, sh_y, fx, fy, 1.5f, &ht_tuck_fwd, NULL, NULL);
+        if (!tile_is_solid_cover(ht_tuck_fwd)) continue;
+        if (!side_sheltered && d_tuck_fwd > 1.05f) continue;
+
+        /* Opposite open shoulder must NOT be walled within 1.05 m */
+        int opp_side = -tuck_side;
+        float os_f = (float)opp_side;
+        uint8_t ht_opp = TS_TILE_EMPTY;
+        (void)raycast_tiles(tiles, ax, ay, os_f * px, os_f * py, 1.05f, &ht_opp, NULL, NULL);
+        if (tile_is_solid_cover(ht_opp)) continue;
+
+        float lx = ax + os_f * px * TS_LEAN_OFFSET;
+        float ly = ay + os_f * py * TS_LEAN_OFFSET;
+        if (!lean_point_clear(tiles, lx, ly)) continue;
+
+        /* Require clear forward LOS >= 3.0 m from the exposed lean point */
+        uint8_t ht_fwd = TS_TILE_EMPTY;
+        float d_fwd = raycast_tiles(tiles, lx, ly, fx, fy, 3.0f, &ht_fwd, NULL, NULL);
+        if (ht_fwd != TS_TILE_EMPTY && d_fwd < 3.0f - 1e-3f) continue;
+
+        res.lx = lx;
+        res.ly = ly;
+        res.lean_side = opp_side;
+        return res;
+    }
+    return res;
+}
+
 TS_HD static inline void compute_lean_pose_agent(
     const TSEnv *env,
     const uint8_t *tiles,
@@ -1052,47 +1120,10 @@ TS_HD static inline void compute_lean_pose_agent(
     if (a->crouched >= TS_POSTURE_PRONE || ts_posture_shift_ticks(a) != 0u) return; /* no corner-lean while prone */
     if (a->vx * a->vx + a->vy * a->vy > TS_LEAN_MAX_SPEED * TS_LEAN_MAX_SPEED) return;
 
-    float fx = ts_cosf(a->aim_rad);
-    float fy = ts_sinf(a->aim_rad);
-    float px = -fy;
-    float py = fx;
-
-    for (int tuck_side = -1; tuck_side <= 1; tuck_side += 2) {
-        float ts_f = (float)tuck_side;
-        uint8_t ht_side = TS_TILE_EMPTY;
-        float d_side = raycast_tiles(tiles, a->x, a->y, ts_f * px, ts_f * py, 1.05f, &ht_side, NULL, NULL);
-        int side_sheltered = tile_is_solid_cover(ht_side);
-
-        /* Forward ray from tucked shoulder must hit WALL/THIN_COVER within 1.5 m (1.05 m if freestanding pillar/jamb) */
-        float sh_off = side_sheltered ? fminf(0.30f, fmaxf(0.0f, d_side - 0.05f)) : 0.30f;
-        float sh_x = a->x + ts_f * px * sh_off;
-        float sh_y = a->y + ts_f * py * sh_off;
-        uint8_t ht_tuck_fwd = TS_TILE_EMPTY;
-        float d_tuck_fwd = raycast_tiles(tiles, sh_x, sh_y, fx, fy, 1.5f, &ht_tuck_fwd, NULL, NULL);
-        if (!tile_is_solid_cover(ht_tuck_fwd)) continue;
-        if (!side_sheltered && d_tuck_fwd > 1.05f) continue;
-
-        /* Opposite open shoulder must NOT be walled within 1.05 m */
-        int opp_side = -tuck_side;
-        float os_f = (float)opp_side;
-        uint8_t ht_opp = TS_TILE_EMPTY;
-        (void)raycast_tiles(tiles, a->x, a->y, os_f * px, os_f * py, 1.05f, &ht_opp, NULL, NULL);
-        if (tile_is_solid_cover(ht_opp)) continue;
-
-        float lx = a->x + os_f * px * TS_LEAN_OFFSET;
-        float ly = a->y + os_f * py * TS_LEAN_OFFSET;
-        if (!lean_point_clear(tiles, lx, ly)) continue;
-
-        /* Require clear forward LOS >= 3.0 m from the exposed lean point */
-        uint8_t ht_fwd = TS_TILE_EMPTY;
-        float d_fwd = raycast_tiles(tiles, lx, ly, fx, fy, 3.0f, &ht_fwd, NULL, NULL);
-        if (ht_fwd != TS_TILE_EMPTY && d_fwd < 3.0f - 1e-3f) continue;
-
-        *out_lx = lx;
-        *out_ly = ly;
-        *out_lean_side = opp_side;
-        return;
-    }
+    TSLeanPose res = ts_compute_lean_pose_impl(tiles, a->x, a->y, a->aim_rad);
+    *out_lx = res.lx;
+    *out_ly = res.ly;
+    *out_lean_side = res.lean_side;
 }
 
 /* Phase R0: Lightweight per-agent posture flags matching TSRenderSnapshot.acrouched
