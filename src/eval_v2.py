@@ -223,6 +223,7 @@ from src.model import (
     directional_move_head_param_count,
     proprio_slip_param_count,
     encode_factored_action,
+    gate_vq_radio_by_team_comms,
     load_checkpoint,
     masked_categorical_kl,
     spatial_wm_param_count,
@@ -3240,8 +3241,9 @@ def _slice_batch_obs(obs: BatchObs, sl: slice) -> BatchObs:
     return slice_batch_obs(obs, sl)
 
 
-def _km_call_kwargs(
-    pol: Any,
+def _build_km_kwargs(
+    ag: Any,
+    device: torch.device | str,
     env: Any,
     caches: dict[int, StaticBlueprintCache],
     *,
@@ -3250,15 +3252,13 @@ def _km_call_kwargs(
     env_indices: np.ndarray | slice | None = None,
     known_map: bool = True,
     fallback_env_dims: np.ndarray | None = None,
+    include_env_dims: bool = True,
 ) -> dict[str, Any]:
-    """Build KM-1/KM-2 kwargs for ``SquadPolicyWrapper.act_batch[_async]`` (empty for bots/non-KM)."""
-    if not isinstance(pol, SquadPolicyWrapper):
-        return {}
-    ag = pol.agent
+    """Build KM-1/KM-2 kwargs for ``ag`` (shared by ``_km_call_kwargs`` and ``_km_agent_kwargs``)."""
     use_smap = bool(getattr(ag, "use_static_map_obs", False))
     use_mb = bool(getattr(ag, "use_match_brief", False))
     if not (use_smap or use_mb):
-        if fallback_env_dims is not None and env_indices is None:
+        if include_env_dims and fallback_env_dims is not None and env_indices is None:
             return {"env_dims": fallback_env_dims}
         return {}
     n_envs = int(env.n_envs)
@@ -3275,13 +3275,13 @@ def _km_call_kwargs(
             empty_kw["static_blueprint"] = torch.empty(
                 (0, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID),
                 dtype=torch.float32,
-                device=pol.device,
+                device=device,
             )
         if use_mb:
             empty_kw["match_brief_base"] = torch.empty(
                 (0, MATCH_BRIEF_DIM),
                 dtype=torch.float32,
-                device=pol.device,
+                device=device,
             )
         return empty_kw
     if isinstance(team, (int, np.integer)):
@@ -3304,12 +3304,12 @@ def _km_call_kwargs(
             cache_obj = StaticBlueprintCache()
             caches[c_key] = cache_obj
         if known_map:
-            bp_e = cache_obj.get_batch(ag, env, e_idx, t_arr, device=pol.device)
+            bp_e = cache_obj.get_batch(ag, env, e_idx, t_arr, device=device)
         else:
             bp_e = torch.zeros(
                 (k_envs, STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID),
                 dtype=torch.float32,
-                device=pol.device,
+                device=device,
             )
         kw["static_blueprint"] = (
             bp_e.unsqueeze(1)
@@ -3317,22 +3317,76 @@ def _km_call_kwargs(
             .reshape(k_envs * int(team_size), STATIC_BP_CHANNELS, STATIC_BP_GRID, STATIC_BP_GRID)
             .contiguous()
         )
-        ed_all = getattr(env, "_env_dims", None)
-        if ed_all is not None:
-            if isinstance(ed_all, torch.Tensor):
-                kw["env_dims"] = ed_all[e_idx].detach().cpu().numpy().astype(np.float32)
-            else:
-                kw["env_dims"] = np.asarray(ed_all[e_idx], dtype=np.float32)
-        elif fallback_env_dims is not None:
-            kw["env_dims"] = np.asarray(fallback_env_dims[e_idx], dtype=np.float32)
-    elif fallback_env_dims is not None and env_indices is None:
+        if include_env_dims:
+            ed_all = getattr(env, "_env_dims", None)
+            if ed_all is not None:
+                if isinstance(ed_all, torch.Tensor):
+                    kw["env_dims"] = ed_all[e_idx].detach().cpu().numpy().astype(np.float32)
+                else:
+                    kw["env_dims"] = np.asarray(ed_all[e_idx], dtype=np.float32)
+            elif fallback_env_dims is not None:
+                kw["env_dims"] = np.asarray(fallback_env_dims[e_idx], dtype=np.float32)
+    elif include_env_dims and fallback_env_dims is not None and env_indices is None:
         kw["env_dims"] = fallback_env_dims
     if use_mb:
         mb_all = env.get_match_brief_base(known_map=known_map)
         mb_e = np.ascontiguousarray(mb_all[e_idx, t_arr], dtype=np.float32)
         mb_ag = np.repeat(mb_e, int(team_size), axis=0)
-        kw["match_brief_base"] = torch.from_numpy(mb_ag).to(device=pol.device)
+        kw["match_brief_base"] = torch.from_numpy(mb_ag).to(device=device)
     return kw
+
+
+def _km_call_kwargs(
+    pol: Any,
+    env: Any,
+    caches: dict[int, StaticBlueprintCache],
+    *,
+    team: int | np.ndarray,
+    team_size: int,
+    env_indices: np.ndarray | slice | None = None,
+    known_map: bool = True,
+    fallback_env_dims: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Build KM-1/KM-2 kwargs for ``SquadPolicyWrapper.act_batch[_async]`` (empty for bots/non-KM)."""
+    if not isinstance(pol, SquadPolicyWrapper):
+        return {}
+    return _build_km_kwargs(
+        pol.agent,
+        pol.device,
+        env,
+        caches,
+        team=team,
+        team_size=team_size,
+        env_indices=env_indices,
+        known_map=known_map,
+        fallback_env_dims=fallback_env_dims,
+        include_env_dims=True,
+    )
+
+
+def _km_agent_kwargs(
+    agent: Any,
+    device: torch.device | str,
+    env: Any,
+    caches: dict[int, StaticBlueprintCache],
+    *,
+    team: int | np.ndarray,
+    team_size: int,
+    env_indices: np.ndarray | slice | None = None,
+    known_map: bool = True,
+) -> dict[str, Any]:
+    """Build KM-1/KM-2 kwargs for direct ``agent.act`` / ``agent.actor_logits`` calls (omits ``env_dims``)."""
+    return _build_km_kwargs(
+        agent,
+        device,
+        env,
+        caches,
+        team=team,
+        team_size=team_size,
+        env_indices=env_indices,
+        known_map=known_map,
+        include_env_dims=False,
+    )
 
 
 def ablate_nav_bfs_obs(obs: Any) -> Any:
@@ -5555,10 +5609,6 @@ def eval_vs_checkpoints(
             ckpt_opp = load_checkpoint(opp_path, device=device, load_critic=False)
             opp_agent = ckpt_opp["agent"]
             _assert_no_km2_voice_only(opp_agent, resolved_rf_h2h, context=f"eval_vs_checkpoints opponent {lbl}")
-            opp_agent.env_dynamic_movement = bool(
-                int(rule_flags_or) & int(RULE_DYNAMIC_MOVEMENT) & ~int(rule_flags_clear)
-            )
-            opp_agent.env_realism_rules = bool(resolved_rf_h2h & int(RULE_TACTICAL_REALISM))
             opp_step = int(ckpt_opp.get("step", 0))
             loaded_cache[opp_res] = (opp_agent, opp_step)
         opp_records.append(
@@ -5580,7 +5630,20 @@ def eval_vs_checkpoints(
         buckets.append((1, rec["agent"], preset_id, s_red))
 
     prev_learner_realism = getattr(learner, "env_realism_rules", None)
-    learner.env_realism_rules = bool(resolved_rf_h2h & int(RULE_TACTICAL_REALISM))
+    saved_opp_flags: list[tuple[TactiSwarmAgent, Any, Any]] = [
+        (
+            opp_ag,
+            getattr(opp_ag, "env_dynamic_movement", None),
+            getattr(opp_ag, "env_realism_rules", None),
+        )
+        for opp_ag, _ in loaded_cache.values()
+    ]
+    eff_opp_dyn_move = bool(resolved_rf_h2h & int(RULE_DYNAMIC_MOVEMENT))
+    eff_realism = bool(resolved_rf_h2h & int(RULE_TACTICAL_REALISM))
+    learner.env_realism_rules = eff_realism
+    for opp_ag, _, _ in saved_opp_flags:
+        opp_ag.env_dynamic_movement = eff_opp_dyn_move
+        opp_ag.env_realism_rules = eff_realism
     try:
         res_all = play_batched_matchups(
             learner,
@@ -5602,6 +5665,9 @@ def eval_vs_checkpoints(
         )
     finally:
         learner.env_realism_rules = prev_learner_realism
+        for opp_ag, prev_dyn, prev_real in saved_opp_flags:
+            opp_ag.env_dynamic_movement = prev_dyn
+            opp_ag.env_realism_rules = prev_real
 
     n_opp = len(opp_records)
     he_active = bool(
@@ -6430,6 +6496,77 @@ def _extract_agent_callout_mask(
     )
 
 
+def _normalize_social_hidden(agent: Any, h_social: torch.Tensor) -> torch.Tensor:
+    """Normalize ``h_social`` using ``world_core.social_mingru`` or legacy ``social_mingru``."""
+    wc = getattr(agent, "world_core", None)
+    if bool(getattr(agent, "use_world_core", False)) and wc is not None:
+        norm = wc.social_mingru.norm
+    else:
+        norm = agent.social_mingru.norm
+    return norm(h_social.to(norm.weight.dtype))
+
+
+def _compute_forecast_actor_kwargs(
+    agent: Any,
+    h_t: torch.Tensor,
+    z_opp: torch.Tensor,
+    z_team: torch.Tensor,
+    z_macro: torch.Tensor | None,
+) -> dict[str, torch.Tensor]:
+    """Compute horizon-pyramid ``forecast_summary`` / ``forecast_residual`` kwargs matching ``forward()``."""
+    hp_mod = getattr(agent, "horizon_pyramid_bottleneck", None)
+    if not bool(getattr(agent, "use_horizon_pyramid", False)) or hp_mod is None:
+        return {}
+    if bool(getattr(agent, "use_macro_mingru", False)):
+        fc_zm: torch.Tensor | None = (
+            z_macro
+            if z_macro is not None
+            else h_t.new_zeros((int(h_t.shape[0]), int(agent.macro_dim)))
+        )
+    else:
+        fc_zm = None
+    fc_out = hp_mod.forward_fast_cpu(
+        h_t, z_opp, z_team, fc_zm, need_summary=False, need_actor_res=True
+    )
+    if fc_out is None:
+        fc_out = hp_mod(h_t, z_opp, z_team, fc_zm)
+    kw: dict[str, torch.Tensor] = {}
+    if fc_out.get("summary") is not None:
+        kw["forecast_summary"] = fc_out["summary"]
+    if fc_out.get("actor_residual") is not None:
+        kw["forecast_residual"] = fc_out["actor_residual"]
+    return kw
+
+
+def _compute_dyn_map_plan_if_enabled(
+    agent: Any,
+    static_blueprint: torch.Tensor | None,
+    self_obs: torch.Tensor,
+    tokens: torch.Tensor,
+    token_mask: torch.Tensor,
+    *,
+    rule_card: torch.Tensor | None,
+    env_dims: torch.Tensor | None,
+    team_size: int,
+) -> torch.Tensor | None:
+    """Compute KM-2 dynamic map plan when enabled and a static blueprint is available."""
+    if (
+        bool(getattr(agent, "use_dynamic_map_planner", False))
+        and getattr(agent, "dynamic_map_planner", None) is not None
+        and static_blueprint is not None
+    ):
+        return agent.compute_dynamic_map_plan(
+            static_blueprint,
+            self_obs,
+            tokens,
+            token_mask,
+            rule_card=rule_card,
+            env_dims=env_dims,
+            team_size=team_size,
+        )
+    return None
+
+
 @torch.inference_mode()
 def jepa_quality(
     agent: TactiSwarmAgent,
@@ -6539,6 +6676,7 @@ def jepa_quality(
         team_ids = torch.zeros(n_envs * ts, dtype=torch.long, device=device)
         act_packer = _ActionPackD2H(device)
         pos_scale = float(OBS_POS_SCALE)
+        km_caches_j: dict[int, StaticBlueprintCache] = {}
 
         for _ in range(n_ticks):
             so = torch.from_numpy(obs.self_obs[:, :ts].reshape(-1, obs.self_obs.shape[-1]).copy()).to(device)
@@ -6601,6 +6739,7 @@ def jepa_quality(
                 slam_obs=slam_t,
                 team_size=ts,
                 env_dims=ed_ag,
+                **_km_agent_kwargs(agent, device, env, km_caches_j, team=0, team_size=ts),
                 **_learner_modal_obs(obs, agent, slice(0, ts), device),
                 **act_extra_j,
             )
@@ -6972,6 +7111,7 @@ def vq_radio_eval(
         rmask_hist = torch.zeros((n_ticks, n_envs, ts, ts), dtype=torch.bool)
         r_true_hist = torch.zeros((n_ticks, n_envs, ts, VQ_OUT_DIM), dtype=torch.float32)
         r_shuf_hist = torch.zeros((n_ticks, n_envs, ts, VQ_OUT_DIM), dtype=torch.float32)
+        km_caches_vr: dict[int, StaticBlueprintCache] = {}
 
         for t in range(n_ticks):
             so_hist[t].copy_(torch.from_numpy(obs.self_obs[:, :ts]))
@@ -7004,11 +7144,13 @@ def vq_radio_eval(
             rmask_hist[t].copy_(radio_mask.detach().cpu())
             prev_emb = radio_bus.prev_emb
             prev_act_in = state.prev_act * state.has_prev.to(state.prev_act.dtype).unsqueeze(-1)
+            prev_xy_in = state.prev_xy if bool(getattr(agent, "use_proprio_slip", False)) else None
             slam_t = _extract_agent_slam_obs(obs, agent, slice(0, ts), device)
             cm_act_t = _extract_agent_callout_mask(obs, agent, any_comms_main, slice(0, ts), device)
             act_extra_r: dict[str, Any] = {}
             if cm_act_t is not None:
                 act_extra_r["callout_mask"] = cm_act_t
+            km_kw_r = _km_agent_kwargs(agent, device, env, km_caches_vr, team=0, team_size=ts)
 
             out = agent.act(
                 so, ro, tk, tm, rc,
@@ -7018,6 +7160,7 @@ def vq_radio_eval(
                 slam_obs=slam_t,
                 team_size=ts,
                 env_dims=ed_ag,
+                **km_kw_r,
                 **_learner_modal_obs(obs, agent, slice(0, ts), device),
                 **act_extra_r,
             )
@@ -7063,6 +7206,15 @@ def vq_radio_eval(
                     else None
                 )
                 mm = _resolve_move_mask(agent, so, nav_t, rc)
+                bp_r = km_kw_r.get("static_blueprint")
+                dyn_plan_r = _compute_dyn_map_plan_if_enabled(
+                    agent, bp_r, so, tk, tm, rule_card=rc, env_dims=ed_ag, team_size=ts
+                )
+                revisit_mem_r = state.h_revisit_mem
+                gp_ever_clr_r = state.h_gp_clr if slam_t is not None else None
+                fc_bo_kw = _compute_forecast_actor_kwargs(
+                    agent, h_t, z_opp, z_team_base, out.get("z_macro")
+                )
 
                 # Blackout counterfactual: r = 0
                 m_bo, a_bo, s_bo = agent.actor_logits(
@@ -7081,8 +7233,14 @@ def vq_radio_eval(
                     macro_radio_vec=out.get("macro_radio_vec"),
                     slam_obs=slam_t,
                     spatial_mem=out.get("spatial_mem"),
+                    revisit_mem=revisit_mem_r,
+                    gp_ever_clr=gp_ever_clr_r,
+                    prev_xy=prev_xy_in,
                     env_dims=ed_ag,
+                    dynamic_map_plan=dyn_plan_r,
                     aim_action=out["aim_delta"],
+                    **km_kw_r,
+                    **fc_bo_kw,
                 )
                 kl_bo = _factored_policy_kl(
                     out["move_logits"], out["aim_logits"], out["stance_logits"], m_bo, a_bo, s_bo,
@@ -7095,7 +7253,12 @@ def vq_radio_eval(
                 shuf_prev = shuffle_alive_radio_embeddings(
                     prev_emb, radio_bus.prev_alive, generator=perm_gen
                 )
-                r_shuf = agent.vq_radio.receive(h_t, shuf_prev, radio_mask)
+                r_shuf = gate_vq_radio_by_team_comms(
+                    agent.vq_radio.receive(h_t, shuf_prev, radio_mask), so
+                )
+                fc_sh_kw = _compute_forecast_actor_kwargs(
+                    agent, h_t, z_opp, z_team_base + r_shuf, out.get("z_macro")
+                )
                 m_sh, a_sh, s_sh = agent.actor_logits(
                     h_t,
                     z_phys,
@@ -7112,8 +7275,14 @@ def vq_radio_eval(
                     macro_radio_vec=out.get("macro_radio_vec"),
                     slam_obs=slam_t,
                     spatial_mem=out.get("spatial_mem"),
+                    revisit_mem=revisit_mem_r,
+                    gp_ever_clr=gp_ever_clr_r,
+                    prev_xy=prev_xy_in,
                     env_dims=ed_ag,
+                    dynamic_map_plan=dyn_plan_r,
                     aim_action=out["aim_delta"],
+                    **km_kw_r,
+                    **fc_sh_kw,
                 )
                 kl_sh = _factored_policy_kl(
                     out["move_logits"], out["aim_logits"], out["stance_logits"], m_sh, a_sh, s_sh,
@@ -7238,6 +7407,7 @@ def vq_radio_eval(
         b_call_all: np.ndarray | None = (
             np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_bo else None
         )
+        km_caches_bo: dict[int, StaticBlueprintCache] = {}
         for _ in range(n_chk_ticks):
             so = torch.from_numpy(b_obs.self_obs[:, :ts_b].reshape(-1, b_obs.self_obs.shape[-1]).copy()).to(device)
             ro = torch.from_numpy(b_obs.ray_obs[:, :ts_b].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
@@ -7273,6 +7443,7 @@ def vq_radio_eval(
                 slam_obs=b_slam_t,
                 team_size=ts_b,
                 env_dims=b_ed_ag,
+                **_km_agent_kwargs(agent, device, bo_env, km_caches_bo, team=0, team_size=ts_b),
                 **_learner_modal_obs(b_obs, agent, slice(0, ts_b), device),
                 **b_extra,
             )
@@ -7361,6 +7532,7 @@ def vq_radio_eval(
         p_call_all: np.ndarray | None = (
             np.zeros((n_chk_envs, MAX_AGENTS), dtype=np.uint8) if any_comms_prox else None
         )
+        km_caches_prox: dict[int, StaticBlueprintCache] = {}
         for _ in range(min(32, n_ticks)):
             so = torch.from_numpy(p_obs.self_obs[:, :ts_p].reshape(-1, p_obs.self_obs.shape[-1]).copy()).to(device)
             ro = torch.from_numpy(p_obs.ray_obs[:, :ts_p].reshape(-1, NUM_RAYS, RAY_FEAT_DIM).copy()).to(device)
@@ -7398,6 +7570,7 @@ def vq_radio_eval(
                 slam_obs=p_slam_t,
                 team_size=ts_p,
                 env_dims=p_ed_ag,
+                **_km_agent_kwargs(agent, device, prox_env, km_caches_prox, team=0, team_size=ts_p),
                 **_learner_modal_obs(p_obs, agent, slice(0, ts_p), device),
                 **p_extra,
             )
@@ -7900,6 +8073,17 @@ def voice_film_eval(
             aud_list: list[torch.Tensor] = []
             vtok_list: list[torch.Tensor] = []
             vmask_list: list[torch.Tensor] = []
+            smem_list: list[torch.Tensor] = []
+            rmem_list: list[torch.Tensor] = []
+            gp_list: list[torch.Tensor] = []
+            prev_xy_list: list[torch.Tensor] = []
+            mopt_list: list[torch.Tensor] = []
+            mrvec_list: list[torch.Tensor] = []
+            aim_list: list[torch.Tensor] = []
+            bp_list: list[torch.Tensor] = []
+            mb_list: list[torch.Tensor] = []
+            km_caches_vf: dict[int, StaticBlueprintCache] = {}
+            use_prop_slip_vf = bool(getattr(agent, "use_proprio_slip", False))
 
             prev_done = torch.zeros((bsz,), dtype=torch.bool, device=device)
             move = np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
@@ -7963,6 +8147,8 @@ def voice_film_eval(
                 act_extra_v: dict[str, Any] = {}
                 if cm_act_t is not None:
                     act_extra_v["callout_mask"] = cm_act_t
+                km_kw_v = _km_agent_kwargs(agent, device, env, km_caches_vf, team=0, team_size=ts)
+                prev_xy_in = state.prev_xy if use_prop_slip_vf else None
                 out = agent.act(
                     so, ro, tk, tm, rc,
                     state=state, deterministic=False, return_beliefs=False,
@@ -7972,10 +8158,29 @@ def voice_film_eval(
                     slam_obs=slam_t,
                     team_size=ts,
                     env_dims=ed_ag,
+                    **km_kw_v,
                     **mm,
                     **act_extra_v,
                 )
                 state = out["state"]
+                if "static_blueprint" in km_kw_v:
+                    bp_list.append(km_kw_v["static_blueprint"])
+                if "match_brief_base" in km_kw_v:
+                    mb_list.append(km_kw_v["match_brief_base"])
+                if out.get("spatial_mem") is not None:
+                    smem_list.append(out["spatial_mem"])
+                if state.h_revisit_mem is not None:
+                    rmem_list.append(state.h_revisit_mem)
+                if slam_t is not None and state.h_gp_clr is not None:
+                    gp_list.append(state.h_gp_clr)
+                if prev_xy_in is not None:
+                    prev_xy_list.append(prev_xy_in)
+                if out.get("macro_option") is not None:
+                    mopt_list.append(out["macro_option"])
+                if out.get("macro_radio_vec") is not None:
+                    mrvec_list.append(out["macro_radio_vec"])
+                if out.get("aim_delta") is not None:
+                    aim_list.append(out["aim_delta"])
                 if mm["audio_obs"] is not None:
                     aud_list.append(mm["audio_obs"])
                 vis_tok, vis_mask = _effective_visual_inputs(agent, state)
@@ -8053,6 +8258,53 @@ def voice_film_eval(
         aud_flat = torch.cat(aud_list, dim=0) if aud_list else None
         vtok_flat = torch.cat(vtok_list, dim=0) if vtok_list else None
         vmask_flat = torch.cat(vmask_list, dim=0) if vmask_list else None
+        smem_flat = (
+            torch.stack(smem_list, dim=0).reshape(-1, *smem_list[0].shape[1:])
+            if len(smem_list) == t_len
+            else None
+        )
+        rmem_flat = (
+            torch.stack(rmem_list, dim=0).reshape(-1, *rmem_list[0].shape[1:])
+            if len(rmem_list) == t_len
+            else None
+        )
+        gp_flat = (
+            torch.stack(gp_list, dim=0).reshape(-1, *gp_list[0].shape[1:])
+            if len(gp_list) == t_len
+            else None
+        )
+        prev_xy_flat = (
+            torch.stack(prev_xy_list, dim=0).reshape(-1, *prev_xy_list[0].shape[1:])
+            if len(prev_xy_list) == t_len
+            else None
+        )
+        mopt_flat = torch.stack(mopt_list, dim=0).reshape(-1) if len(mopt_list) == t_len else None
+        mrvec_flat = (
+            torch.stack(mrvec_list, dim=0).reshape(-1, *mrvec_list[0].shape[1:])
+            if len(mrvec_list) == t_len
+            else None
+        )
+        aim_flat = torch.stack(aim_list, dim=0).reshape(-1) if len(aim_list) == t_len else None
+        bp_flat = (
+            torch.stack(bp_list, dim=0).reshape(-1, *bp_list[0].shape[1:])
+            if len(bp_list) == t_len
+            else None
+        )
+        mb_flat = (
+            torch.stack(mb_list, dim=0).reshape(-1, *mb_list[0].shape[1:])
+            if len(mb_list) == t_len
+            else None
+        )
+        dyn_plan_flat = _compute_dyn_map_plan_if_enabled(
+            agent,
+            bp_flat,
+            so_flat,
+            tk_flat,
+            tm_flat,
+            rule_card=rc_flat,
+            env_dims=ed_flat,
+            team_size=ts,
+        )
 
         so_alive = so_flat[alive_flat]
         v_a = so_alive[:, 17:19]
@@ -8115,6 +8367,7 @@ def voice_film_eval(
                 r_seq = agent.vq_radio.receive(
                     h_seq.view(t_len, n_envs, ts, -1), r_prev_seq, r_mask_seq
                 ).reshape(t_len, bsz, -1)
+                r_seq = gate_vq_radio_by_team_comms(r_seq, so_seq)
             z_phys_s, z_team_s, z_opp_s = agent.unroll_context(
                 h_seq,
                 prev_act_seq,
@@ -8126,20 +8379,36 @@ def voice_film_eval(
             z_macro_s = None
             if getattr(agent, "use_macro_mingru", False):
                 z_macro_s, _ = agent.unroll_macro_context(h_seq, done_prev_seq, init_st)
+            h_rep = h_seq.reshape(-1, h_seq.shape[-1])
+            z_team_rep = z_team_s.reshape(-1, z_team_s.shape[-1])
+            z_opp_rep = z_opp_s.reshape(-1, z_opp_s.shape[-1])
+            z_macro_rep = z_macro_s.reshape(-1, z_macro_s.shape[-1]) if z_macro_s is not None else None
+            fc_kw = _compute_forecast_actor_kwargs(agent, h_rep, z_opp_rep, z_team_rep, z_macro_rep)
             m_l, a_l, s_l = agent.actor_logits(
-                h_seq.reshape(-1, h_seq.shape[-1]),
+                h_rep,
                 z_phys_s.reshape(-1, z_phys_s.shape[-1]),
-                z_team_s.reshape(-1, z_team_s.shape[-1]),
-                z_opp_s.reshape(-1, z_opp_s.shape[-1]),
+                z_team_rep,
+                z_opp_rep,
                 voice_film=vf,
                 self_obs=so_flat,
                 rule_card=rc_flat,
                 stance_mask=sm_all,
-                z_macro=z_macro_s.reshape(-1, z_macro_s.shape[-1]) if z_macro_s is not None else None,
+                z_macro=z_macro_rep,
+                macro_option=mopt_flat,
+                macro_radio_vec=mrvec_flat,
                 nav_obs=nav_flat,
                 slam_obs=slam_flat,
+                spatial_mem=smem_flat,
+                revisit_mem=rmem_flat,
+                gp_ever_clr=gp_flat,
+                prev_xy=prev_xy_flat,
                 prev_act=prev_act_seq.reshape(-1, ACTION_OH_DIM),
                 env_dims=ed_flat,
+                static_blueprint=bp_flat,
+                match_brief_base=mb_flat,
+                dynamic_map_plan=dyn_plan_flat,
+                aim_action=aim_flat,
+                **fc_kw,
             )
             return m_l[alive_flat], a_l[alive_flat], s_l[alive_flat]
 
@@ -8744,6 +9013,8 @@ def critic_eval(
         zsoc_buf: torch.Tensor | None = None
         mc_buf: torch.Tensor | None = None
         anav_buf: torch.Tensor | None = None
+        km_caches_c: dict[int, StaticBlueprintCache] = {}
+        learner_teams_arr = np.asarray(learner_teams, dtype=np.int64)
 
         n_ticks_run = 0
         for t_idx in range(max_T):
@@ -8836,6 +9107,9 @@ def critic_eval(
                 slam_obs=slam_t,
                 team_size=ts,
                 env_dims=ed_ag_c,
+                **_km_agent_kwargs(
+                    agent, device, env, km_caches_c, team=learner_teams_arr, team_size=ts
+                ),
                 **_gather_split_modal_obs(obs, agent, n_blue, n_red, ts, device),
                 **act_extra_c,
             )
@@ -9164,6 +9438,7 @@ def _run_strategy_rollout(
     )
     use_slam = bool(getattr(learner_or_name, "use_slam_obs", False))
     use_aud, use_vis = _multimodal_obs_flags([learner_or_name])
+    any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
     env = TactiSwarmVecEnv(
         n_envs=n_ep,
         preset_id=preset_id,
@@ -9174,6 +9449,7 @@ def _run_strategy_rollout(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
+        include_callout_mask=any_comms_active,
     )
     try:
         ts = env.team_size
@@ -9220,6 +9496,9 @@ def _run_strategy_rollout(
         move = np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8)
         aim = np.full((n_ep, MAX_AGENTS), 3, dtype=np.uint8)
         act = np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8)
+        call_all: np.ndarray | None = (
+            np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+        )
 
         km_caches_mem: dict[int, StaticBlueprintCache] = {}
         for t in range(round_loop_ticks(specs)):
@@ -9312,7 +9591,18 @@ def _run_strategy_rollout(
 
             move[:, :ts], aim[:, :ts], act[:, :ts] = bm, ba, bs_
             move[:, ts:n_act], aim[:, ts:n_act], act[:, ts:n_act] = rm, ra, rs_
-            obs, _, d = env.step(move, aim, act, auto_reset=False)
+            if call_all is not None:
+                if learner_team == 0:
+                    bc = getattr(l_pol, "last_callouts", None)
+                    rc = getattr(o_pol, "last_callouts", None)
+                else:
+                    bc = getattr(o_pol, "last_callouts", None)
+                    rc = getattr(l_pol, "last_callouts", None)
+                call_all[:, :ts] = bc if bc is not None else 0
+                call_all[:, ts:n_act] = rc if rc is not None else 0
+                obs, _, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+            else:
+                obs, _, d = env.step(move, aim, act, auto_reset=False)
             newly = d.astype(bool) & (~done)
             for e in np.flatnonzero(newly):
                 st = env.get_stats(int(e))
@@ -9573,6 +9863,7 @@ def eval_memory_probe(
         )
         red_a = make_bot("eval_stack_a", seed=seed + 401, vision_range=arm_vr)
         red_b = make_bot("eval_stack_b", seed=seed + 402, vision_range=arm_vr)
+        any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
         env = TactiSwarmVecEnv(
             n_envs=n_ep,
             preset_id=0,
@@ -9588,6 +9879,7 @@ def eval_memory_probe(
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
             include_slam_obs=use_slam,
+            include_callout_mask=any_comms_active,
         )
         try:
             ts = env.team_size
@@ -9612,6 +9904,9 @@ def eval_memory_probe(
             move = np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8)
             aim = np.full((n_ep, MAX_AGENTS), 3, dtype=np.uint8)
             act = np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8)
+            call_all: np.ndarray | None = (
+                np.zeros((n_ep, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+            )
             even_idx = np.flatnonzero(~stack_is_b)
             odd_idx = np.flatnonzero(stack_is_b)
 
@@ -9685,7 +9980,21 @@ def eval_memory_probe(
                     aim[odd_idx, ts:n_act] = ra_b[odd_idx]
                     act[odd_idx, ts:n_act] = rs_b[odd_idx]
 
-                obs, _, d = env.step(move, aim, act, auto_reset=False)
+                if call_all is not None:
+                    call_all.fill(0)
+                    bc = getattr(b_pol, "last_callouts", None)
+                    if bc is not None:
+                        call_all[:, :ts] = bc
+                    if t >= commit_tick:
+                        rc_a = getattr(red_a, "last_callouts", None)
+                        if rc_a is not None:
+                            call_all[even_idx, ts:n_act] = rc_a[even_idx]
+                        rc_b = getattr(red_b, "last_callouts", None)
+                        if rc_b is not None:
+                            call_all[odd_idx, ts:n_act] = rc_b[odd_idx]
+                    obs, _, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+                else:
+                    obs, _, d = env.step(move, aim, act, auto_reset=False)
 
                 if t >= commit_tick:
                     live = ~done
@@ -10940,6 +11249,7 @@ def _run_spatial_rollout(
         env_bots = (l_bot_b, l_bot_r, opp_red, opp_blue)
 
     use_aud, use_vis = _multimodal_obs_flags([learner_or_name])
+    any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
     env = TactiSwarmVecEnv(
         n_envs=n_total,
         preset_id=preset_id,
@@ -10950,6 +11260,7 @@ def _run_spatial_rollout(
         include_audio_obs=use_aud,
         include_vis_obs=use_vis,
         include_slam_obs=use_slam,
+        include_callout_mask=any_comms_active,
     )
     try:
         ts = env.team_size
@@ -11195,6 +11506,9 @@ def _run_spatial_rollout(
         move = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
         aim = np.full((n_total, MAX_AGENTS), 3, dtype=np.uint8)
         act = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
+        call_all: np.ndarray | None = (
+            np.zeros((n_total, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+        )
 
         blue_sl = slice(0, n_ep)
         red_sl = slice(n_ep, 2 * n_ep)
@@ -11216,12 +11530,21 @@ def _run_spatial_rollout(
             if not bool(live_e.any()):
                 break
 
+            if call_all is not None:
+                call_all.fill(0)
             if both_sides:
                 assert blue_bot is not None and red_bot is not None
                 bm, ba, bs_ = blue_bot.act_batch(obs, team=0, team_size=ts)
                 rm, ra, rs_ = red_bot.act_batch(obs, team=1, team_size=ts)
                 move[:, :ts], aim[:, :ts], act[:, :ts] = bm, ba, bs_
                 move[:, ts:n_act], aim[:, ts:n_act], act[:, ts:n_act] = rm, ra, rs_
+                if call_all is not None:
+                    bc = getattr(blue_bot, "last_callouts", None)
+                    rc = getattr(red_bot, "last_callouts", None)
+                    if bc is not None:
+                        call_all[:, :ts] = bc
+                    if rc is not None:
+                        call_all[:, ts:n_act] = rc
             elif is_neural:
                 assert learner_pol is not None and opp_red is not None and opp_blue is not None
                 if unknown_map:
@@ -11254,6 +11577,10 @@ def _run_spatial_rollout(
                         **_km_call_kwargs(opp_red, env, km_caches_sp, team=1, team_size=ts, env_indices=blue_sl),
                     )
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
+                    if call_all is not None:
+                        rc = getattr(opp_red, "last_callouts", None)
+                        if rc is not None:
+                            call_all[blue_sl, ts:n_act] = rc
                 if not bool(done[red_sl].all()):
                     bm, ba, bs_ = opp_blue.act_batch(
                         _slice_batch_obs(obs, red_sl),
@@ -11262,9 +11589,18 @@ def _run_spatial_rollout(
                         **_km_call_kwargs(opp_blue, env, km_caches_sp, team=0, team_size=ts, env_indices=red_sl),
                     )
                     move[red_sl, :ts], aim[red_sl, :ts], act[red_sl, :ts] = bm, ba, bs_
+                    if call_all is not None:
+                        bc = getattr(opp_blue, "last_callouts", None)
+                        if bc is not None:
+                            call_all[red_sl, :ts] = bc
                 lm, la, ls_ = learner_pol.finish_batch_async(pending)
                 move[blue_sl, :ts], aim[blue_sl, :ts], act[blue_sl, :ts] = lm[blue_sl], la[blue_sl], ls_[blue_sl]
                 move[red_sl, ts:n_act], aim[red_sl, ts:n_act], act[red_sl, ts:n_act] = lm[red_sl], la[red_sl], ls_[red_sl]
+                if call_all is not None:
+                    lc = getattr(learner_pol, "last_callouts", None)
+                    if lc is not None:
+                        call_all[blue_sl, :ts] = lc[blue_sl]
+                        call_all[red_sl, ts:n_act] = lc[red_sl]
             else:
                 assert l_bot_b is not None and l_bot_r is not None and opp_red is not None and opp_blue is not None
                 if not bool(done[blue_sl].all()):
@@ -11278,6 +11614,13 @@ def _run_spatial_rollout(
                     )
                     move[blue_sl, :ts], aim[blue_sl, :ts], act[blue_sl, :ts] = bm, ba, bs_
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
+                    if call_all is not None:
+                        bc = getattr(l_bot_b, "last_callouts", None)
+                        rc = getattr(opp_red, "last_callouts", None)
+                        if bc is not None:
+                            call_all[blue_sl, :ts] = bc
+                        if rc is not None:
+                            call_all[blue_sl, ts:n_act] = rc
                 if not bool(done[red_sl].all()):
                     obs_r = _slice_batch_obs(obs, red_sl)
                     bm, ba, bs_ = opp_blue.act_batch(
@@ -11289,6 +11632,13 @@ def _run_spatial_rollout(
                     rm, ra, rs_ = l_bot_r.act_batch(obs_r, team=1, team_size=ts)
                     move[red_sl, :ts], aim[red_sl, :ts], act[red_sl, :ts] = bm, ba, bs_
                     move[red_sl, ts:n_act], aim[red_sl, ts:n_act], act[red_sl, ts:n_act] = rm, ra, rs_
+                    if call_all is not None:
+                        bc = getattr(opp_blue, "last_callouts", None)
+                        rc = getattr(l_bot_r, "last_callouts", None)
+                        if bc is not None:
+                            call_all[red_sl, :ts] = bc
+                        if rc is not None:
+                            call_all[red_sl, ts:n_act] = rc
 
             pre_so_all = obs.self_obs[:, :n_act].copy()
             pre_ray_all = obs.ray_obs[:, :n_act].copy() if obs.ray_obs is not None else None
@@ -11438,8 +11788,7 @@ def _run_spatial_rollout(
                 with torch.inference_mode():
                     st_h = learner_pol.state.prev_h
                     st_hsoc = learner_pol.state.h_social
-                    norm_w = learner_or_name.social_mingru.norm.weight
-                    z_soc = learner_or_name.social_mingru.norm(st_hsoc.to(norm_w.dtype))
+                    z_soc = _normalize_social_hidden(learner_or_name, st_hsoc)
                     z_opp = z_soc[..., learner_or_name.team_dim :]
                     ghosts_np = (
                         learner_or_name.jepa.predict_belief_ghosts(z_opp.to(st_h.dtype), st_h)
@@ -12043,7 +12392,10 @@ def _run_spatial_rollout(
                             set_match_cnt += sm_cnt
 
             # Advance simulation by 1 tick
-            obs, _, d = env.step(move, aim, act, auto_reset=False)
+            if call_all is not None:
+                obs, _, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+            else:
+                obs, _, d = env.step(move, aim, act, auto_reset=False)
             events, ev_counts = env.get_events()
             for e_i in np.flatnonzero((ev_counts > 0) & live_e):
                 e_int = int(e_i)
@@ -12910,6 +13262,7 @@ def eval_memory_wipe(
         vr_r = _spec_vision_range(specs[n_ep]) if len(specs) > n_ep else vr_b
         opp_red = make_bot(str(opponent), seed=int(seed) * 100 + 91, vision_range=vr_b)
         opp_blue = make_bot(str(opponent), seed=int(seed) * 100 + 92, vision_range=vr_r)
+        any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
         env = TactiSwarmVecEnv(
             n_envs=n_total,
             preset_id=preset_id,
@@ -12922,6 +13275,7 @@ def eval_memory_wipe(
             include_audio_obs=use_aud,
             include_vis_obs=use_vis,
             include_slam_obs=use_slam,
+            include_callout_mask=any_comms_active,
         )
         try:
             ts = env.team_size
@@ -12985,7 +13339,9 @@ def eval_memory_wipe(
             move = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
             aim = np.full((n_total, MAX_AGENTS), 3, dtype=np.uint8)
             act = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
-
+            call_all: np.ndarray | None = (
+                np.zeros((n_total, MAX_AGENTS), dtype=np.uint8) if any_comms_active else None
+            )
             snap_at_wipe: np.ndarray | None = None
             pre_wipe_div = 0.0
             live_at_wipe = np.zeros(n_total, dtype=bool)
@@ -13027,15 +13383,22 @@ def eval_memory_wipe(
                             l_agent_mask[blue_sl, :ts] = True
                             l_agent_mask[red_sl, ts:n_act] = True
                             env.wipe_slam_ledger(agent_mask=l_agent_mask)
-                        if (
-                            use_smem
-                            and learner_pol.state is not None
-                            and learner_pol.state.h_spatial_mem is not None
-                        ):
-                            learner_pol.state = replace(
-                                learner_pol.state,
-                                h_spatial_mem=torch.zeros_like(learner_pol.state.h_spatial_mem),
-                            )
+                        if learner_pol.state is not None:
+                            wipe_fields: dict[str, torch.Tensor] = {}
+                            if use_smem and learner_pol.state.h_spatial_mem is not None:
+                                wipe_fields["h_spatial_mem"] = torch.zeros_like(
+                                    learner_pol.state.h_spatial_mem
+                                )
+                            if learner_pol.state.h_gp_clr is not None:
+                                wipe_fields["h_gp_clr"] = torch.zeros_like(
+                                    learner_pol.state.h_gp_clr
+                                )
+                            if learner_pol.state.h_revisit_mem is not None:
+                                wipe_fields["h_revisit_mem"] = torch.zeros_like(
+                                    learner_pol.state.h_revisit_mem
+                                )
+                            if wipe_fields:
+                                learner_pol.state = replace(learner_pol.state, **wipe_fields)
 
                 # Capture pre-action SLAM view so wiped tick t_wipe sees exact zeroed SLAM
                 pre_slam_tr = (
@@ -13057,6 +13420,8 @@ def eval_memory_wipe(
                         fallback_env_dims=env_dims_env_np,
                     ),
                 )
+                if call_all is not None:
+                    call_all.fill(0)
                 if not bool(done[blue_sl].all()):
                     rm, ra, rs_ = opp_red.act_batch(
                         _slice_batch_obs(obs, blue_sl),
@@ -13065,6 +13430,10 @@ def eval_memory_wipe(
                         **_km_call_kwargs(opp_red, env, km_caches_mw, team=1, team_size=ts, env_indices=blue_sl),
                     )
                     move[blue_sl, ts:n_act], aim[blue_sl, ts:n_act], act[blue_sl, ts:n_act] = rm, ra, rs_
+                    if call_all is not None:
+                        rc = getattr(opp_red, "last_callouts", None)
+                        if rc is not None:
+                            call_all[blue_sl, ts:n_act] = rc
                 if not bool(done[red_sl].all()):
                     bm, ba, bs_ = opp_blue.act_batch(
                         _slice_batch_obs(obs, red_sl),
@@ -13073,9 +13442,18 @@ def eval_memory_wipe(
                         **_km_call_kwargs(opp_blue, env, km_caches_mw, team=0, team_size=ts, env_indices=red_sl),
                     )
                     move[red_sl, :ts], aim[red_sl, :ts], act[red_sl, :ts] = bm, ba, bs_
+                    if call_all is not None:
+                        bc = getattr(opp_blue, "last_callouts", None)
+                        if bc is not None:
+                            call_all[red_sl, :ts] = bc
                 lm, la, ls_ = learner_pol.finish_batch_async(pending)
                 move[blue_sl, :ts], aim[blue_sl, :ts], act[blue_sl, :ts] = lm[blue_sl], la[blue_sl], ls_[blue_sl]
                 move[red_sl, ts:n_act], aim[red_sl, ts:n_act], act[red_sl, ts:n_act] = lm[red_sl], la[red_sl], ls_[red_sl]
+                if call_all is not None:
+                    lc = getattr(learner_pol, "last_callouts", None)
+                    if lc is not None:
+                        call_all[blue_sl, :ts] = lc[blue_sl]
+                        call_all[red_sl, ts:n_act] = lc[red_sl]
 
                 pre_so_tr = _extract_l(obs.self_obs[:, :n_act])
                 pre_alive_tr = (pre_so_tr[..., 8] > 0.5) & live_e[:, None]
@@ -13096,8 +13474,7 @@ def eval_memory_wipe(
                     with torch.inference_mode():
                         st_h = learner_pol.state.prev_h
                         st_hsoc = learner_pol.state.h_social
-                        norm_w = agent.social_mingru.norm.weight
-                        z_soc = agent.social_mingru.norm(st_hsoc.to(norm_w.dtype))
+                        z_soc = _normalize_social_hidden(agent, st_hsoc)
                         z_opp = z_soc[..., agent.team_dim :]
                         so_occ_t = torch.from_numpy(
                             np.ascontiguousarray(pre_so_tr.reshape(n_total * ts, -1))
@@ -13324,7 +13701,10 @@ def eval_memory_wipe(
                                     inst_ep_intact[e_i].append(nll_val)
                                     inst_ep_zero[e_i].append(nll_z)
 
-                obs, _, d = env.step(move, aim, act, auto_reset=False)
+                if call_all is not None:
+                    obs, _, d = env.step(move, aim, act, callouts=call_all, auto_reset=False)
+                else:
+                    obs, _, d = env.step(move, aim, act, auto_reset=False)
                 events, ev_counts = env.get_events()
                 for e_i in np.flatnonzero((ev_counts > 0) & live_e):
                     e_int = int(e_i)
