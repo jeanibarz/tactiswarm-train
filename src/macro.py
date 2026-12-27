@@ -32,7 +32,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sim.contract import EGO_DIR_COS, EGO_DIR_SIN, OBS_POS_SCALE, RULE_COMMS_BLACKOUT, RULE_PROXIMITY_RADIO
+from sim.contract import (
+    EGO_DIR_COS,
+    EGO_DIR_SIN,
+    OBS_POS_SCALE,
+    RULE_COMMS_BLACKOUT,
+    RULE_PROXIMITY_RADIO,
+    SLAM_CELLS,
+    SLAM_CHANNELS,
+    SLAM_GRID,
+)
 
 # ---------------------------------------------------------------------------
 # Slice 4.2 Constants — Bounded Multi-Timescale Macro-MinGRU
@@ -86,11 +95,8 @@ DEFAULT_MACRO_RADIO_RANGE = 14.0
 
 # ---------------------------------------------------------------------------
 # Phase R4 Constants — SLAM Actor Encoder & Spatial Grid Memory
-# (Defined locally to stay decoupled from sim.contract edits.)
+# (SLAM_GRID/SLAM_CELLS/SLAM_CHANNELS imported from sim.contract.)
 # ---------------------------------------------------------------------------
-SLAM_GRID = 16
-SLAM_CELLS = SLAM_GRID * SLAM_GRID  # 256
-SLAM_CHANNELS = 3
 
 SPATIAL_MEM_GRID = 8
 SPATIAL_MEM_CELLS = SPATIAL_MEM_GRID * SPATIAL_MEM_GRID  # 64

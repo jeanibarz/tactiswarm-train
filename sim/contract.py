@@ -161,6 +161,8 @@ POSTURE_ACT_NAMES = ("keep", "stand", "crouch", "prone")
 AUTO_POSTURE_FLAG_IN_COVER = 1
 AUTO_POSTURE_FLAG_TEMP_POSTURE = 2
 AUTO_POSTURE_FLAG_EVADE = 4
+# dyn_flags bit of a post-evade posture released automatically by the sim (mirrors TS_DYN_TEMP_POSTURE_BIT)
+DYN_TEMP_POSTURE_BIT = 0x02
 
 # Shared AutoPosture heuristic thresholds (viewer/auto_posture.py & sim/posture.py)
 AUTO_POSTURE_CROUCH_HOLD_TICKS = 4
@@ -214,6 +216,13 @@ WEAPON_PISTOL = 3
 WEAPON_KNIFE = 4
 NUM_WEAPONS = 5
 WEAPON_NAMES = ("Shotgun", "Carbine", "DMR", "Pistol", "Knife")
+WEAPON_SHORT_CODES: dict[int, str] = {
+    WEAPON_SHOTGUN: "SG",
+    WEAPON_CARBINE: "AR",
+    WEAPON_DMR: "DMR",
+    WEAPON_PISTOL: "PIS",
+    WEAPON_KNIFE: "KNIFE",
+}
 SLOT_PRIMARY = 0
 SLOT_PISTOL = 1
 SLOT_KNIFE = 2
@@ -1704,3 +1713,18 @@ def encode_sim_move_dir(move_dir: Any, ego_move_frame: bool) -> Any:
         return (d * valid_a) | (valid_a * dtype.type(MOVE_EGO_FLAG))
     d = int(move_dir) & 0x7F
     return (d | MOVE_EGO_FLAG) if (1 <= d < NUM_MOVE_DIRS) else 0
+
+
+def clamp_human_move_dir(raw_move_dir: int) -> int:
+    """Sanitize a human ``move_dir`` while preserving ``MOVE_EGO_FLAG`` (0x80) on nonzero directions.
+
+    Matches ``viewer/live_frame_builder.js:clampHumanMoveDir``: values outside ``0..0xFF`` or
+    non-integers collapse to ``0``; nonzero directions are clamped to ``1..8`` with ``0x80`` kept.
+    """
+    if not isinstance(raw_move_dir, int) or isinstance(raw_move_dir, bool):
+        return 0
+    if raw_move_dir < 0 or raw_move_dir > 0xFF:
+        return 0
+    ego_bit = MOVE_EGO_FLAG if (raw_move_dir & MOVE_EGO_FLAG) != 0 else 0
+    d = max(0, min(NUM_MOVE_DIRS - 1, raw_move_dir & 0x7F))
+    return (d | ego_bit) if d > 0 else 0
