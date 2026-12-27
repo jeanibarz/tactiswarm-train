@@ -663,35 +663,36 @@ def harvest_tactiswarm_replay_bank(
     was_training = agent.training
     prev_dyn = getattr(agent, "env_dynamic_movement", None)
     prev_real = getattr(agent, "env_realism_rules", None)
-    agent.eval()
-    bank = WorldReplayBank(max_chunks=num_chunks, chunk_len=chunk_len, burn_in=burn_in)
-
-    use_aud = bool(getattr(agent, "use_audio_stem", False))
-    use_vis = bool(getattr(agent, "use_pixel_stem", False)) and getattr(agent, "pixel_stem", None) is not None
-    use_callout_t = bool(getattr(agent, "use_callout_head", False))
-    # Pixel stagger (#355): the teacher acts on team 0 in env order with ``team_size`` and its state
-    # restarts with each round's ``env.reset`` and every auto-reset, so the env renders only the crops
-    # ``act`` re-encodes. The bank stores the latched tokens ``act`` attended to, never the frames.
-    env = TactiSwarmVecEnv(
-        n_envs=n_envs,
-        auto_reset=True,
-        include_audio_obs=use_aud,
-        include_vis_obs=use_vis,
-        include_callout_mask=use_callout_t,
-        vis_refresh_stride=int(agent.visual_refresh_stride) if use_vis else 1,
-    )
-    use_nav = bool(
-        getattr(agent, "use_nav_obs", False)
-        or getattr(agent, "use_dir_move_head", False)
-        or (getattr(agent, "use_move_mask", False) and getattr(agent, "ego_move_frame", False))
-    )
-    if use_nav:
-        env.enable_nav_obs(True)
-
-    bsz = n_envs * team_size
-    n_rounds = math.ceil(float(num_chunks) / float(bsz))
-    collected = 0
+    env: TactiSwarmVecEnv | None = None
     try:
+        agent.eval()
+        bank = WorldReplayBank(max_chunks=num_chunks, chunk_len=chunk_len, burn_in=burn_in)
+
+        use_aud = bool(getattr(agent, "use_audio_stem", False))
+        use_vis = bool(getattr(agent, "use_pixel_stem", False)) and getattr(agent, "pixel_stem", None) is not None
+        use_callout_t = bool(getattr(agent, "use_callout_head", False))
+        # Pixel stagger (#355): the teacher acts on team 0 in env order with ``team_size`` and its state
+        # restarts with each round's ``env.reset`` and every auto-reset, so the env renders only the crops
+        # ``act`` re-encodes. The bank stores the latched tokens ``act`` attended to, never the frames.
+        env = TactiSwarmVecEnv(
+            n_envs=n_envs,
+            auto_reset=True,
+            include_audio_obs=use_aud,
+            include_vis_obs=use_vis,
+            include_callout_mask=use_callout_t,
+            vis_refresh_stride=int(agent.visual_refresh_stride) if use_vis else 1,
+        )
+        use_nav = bool(
+            getattr(agent, "use_nav_obs", False)
+            or getattr(agent, "use_dir_move_head", False)
+            or (getattr(agent, "use_move_mask", False) and getattr(agent, "ego_move_frame", False))
+        )
+        if use_nav:
+            env.enable_nav_obs(True)
+
+        bsz = n_envs * team_size
+        n_rounds = math.ceil(float(num_chunks) / float(bsz))
+        collected = 0
         for r_idx in range(n_rounds):
             specs = []
             agent_wants_fine_aim = int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS
@@ -992,7 +993,8 @@ def harvest_tactiswarm_replay_bank(
             if collected >= num_chunks:
                 break
     finally:
-        env.close()
+        if env is not None:
+            env.close()
         agent.env_dynamic_movement = prev_dyn
         agent.env_realism_rules = prev_real
         agent.train(was_training)

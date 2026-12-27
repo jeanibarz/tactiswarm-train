@@ -55,6 +55,7 @@ import queue
 import sys
 import time
 from typing import Any, Callable, Sequence
+import uuid
 
 import numpy as np
 import torch
@@ -3569,7 +3570,7 @@ def run_stage_a_stem_alignment(
     ``NanoPatchPixelStem``, and ``ZeroGatedVisualCrossAttention``) to match ``sg(h_t^teacher)``
     and future JEPA latent targets under **post-encoder** ray dropout (``drop_base_stems`` on
     ``E_ray(x_ray)`` — never zeroing raw ``ray_obs``) and ``p_drop`` visible enemy/sound token
-    masking. Restores original ``requires_grad`` flags in ``finally`` for Stage-B joint RL.
+    masking. Restores original ``training`` mode and ``requires_grad`` flags in ``finally`` for Stage-B joint RL.
     """
     if int(align_steps) <= 0:
         return {"stage_a_steps": 0, "stage_a_updates": 0}
@@ -3597,6 +3598,7 @@ def run_stage_a_stem_alignment(
     n_epochs = max(2, int(align_epochs))
 
     stem_ids = {id(p) for p in stem_params}
+    orig_training = bool(agent.training)
     orig_req_grad: dict[int, bool] = {}
     for p in agent.parameters():
         orig_req_grad[id(p)] = bool(p.requires_grad)
@@ -3961,10 +3963,11 @@ def run_stage_a_stem_alignment(
             )
         return summary
     finally:
-        if align_env is not None:
-            align_env.close()
+        agent.train(orig_training)
         for p in agent.parameters():
             p.requires_grad_(orig_req_grad.get(id(p), True))
+        if align_env is not None:
+            align_env.close()
 
 
 _UNSUPPORTED_FINE_AIM_ALIGN_FLAGS: tuple[str, ...] = (
@@ -5469,9 +5472,15 @@ def _save_checkpoint_from_state_dicts(
     if belief_cfg is not None and belief_sd_cpu is not None:
         payload["belief_config"] = dict(belief_cfg)
         payload["belief_state_dict"] = belief_sd_cpu
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    torch.save(payload, tmp)
-    tmp.replace(p)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        torch.save(payload, tmp)
+        os.replace(tmp, p)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class _CompiledEvalRunner:
@@ -6130,6 +6139,7 @@ def run_eval_suite(
             int(agent.visual_refresh_stride) if bool(getattr(agent, "use_pixel_stem", False)) else 1
         ),
     )
+    orig_training = bool(agent.training)
     try:
         obs = env.reset()
         team_size = env.team_size
@@ -6359,6 +6369,7 @@ def run_eval_suite(
         m_blue = [accs[i].compute() for i in range(n_bots)]
         m_red = [accs[n_bots + i].compute() for i in range(n_bots)]
     finally:
+        agent.train(orig_training)
         env.close()
 
     blue_wr = float(np.mean([m.blue_win_rate for m in m_blue]))
@@ -14587,10 +14598,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 cur_util_bc_coef: torch.Tensor | None = None,
                 mb_callout_bc_tgt: torch.Tensor | None = None,
                 cur_callout_bc_coef: torch.Tensor | None = None,
-                mb_pyr_targets: HorizonPyramidTargets | None = None,
                 mb_pyr_grad_scale: float | torch.Tensor = 0.0,
-                mb_foveal_targets: tuple[torch.Tensor, torch.Tensor] | None = None,
-                mb_pyr_return_metrics: bool = False,
                 mb_prev_xy: torch.Tensor | None = None,
                 init_h_revisit_mem: torch.Tensor | None = None,
                 mb_rst_h_revisit_mem: torch.Tensor | None = None,
@@ -21008,10 +21016,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         util_bc_coef_t if use_util_bc_static else None,
                         buf_callout_bc_tgt[:, mb_idx_t] if (use_callout_bc_static and buf_callout_bc_tgt is not None) else None,
                         callout_bc_coef_t if use_callout_bc_static else None,
-                        None if use_pyr_outside_static else mb_pyr_targets,
                         pyr_grad_scale_t,
-                        None if use_pyr_outside_static else mb_foveal_targets,
-                        False if use_pyr_outside_static else (_epoch == args.ppo_epochs - 1 and mb_i == len(mb_iter) - 1),
                         mb_prev_xy,
                         init_h_revisit_mem,
                         mb_rst_h_revisit_mem,
