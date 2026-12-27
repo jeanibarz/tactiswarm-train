@@ -8050,7 +8050,20 @@ def voice_film_eval(
                 opp.reset(n_envs=n_envs, team_size=ts)
             state = agent.init_state(bsz, device=device)
             use_radio = bool(agent.use_vq_radio and agent.vq_radio is not None)
+            use_macro_radio = bool(
+                getattr(agent, "use_macro_radio", False)
+                and getattr(agent, "macro_radio", None) is not None
+            )
+            use_spatial_mem = bool(
+                getattr(agent, "use_spatial_mem", False)
+                and getattr(agent, "spatial_mem", None) is not None
+            )
             radio_bus = RadioChannel.init_state(n_envs, ts, device=device) if use_radio else None
+            macro_radio_bus = (
+                MacroRadioChannel.init_state(n_envs, ts, device=device) if use_macro_radio else None
+            )
+            mr_timers = np.zeros(n_envs, dtype=np.int32)
+            mr_has_prev = np.zeros(n_envs, dtype=bool)
             rx_team = torch.zeros((n_envs, ts), dtype=torch.long, device=device)
             env_radio_range_t = torch.tensor(
                 [float(s.radio_range) for s in env._specs], device=device, dtype=torch.float32
@@ -8073,7 +8086,6 @@ def voice_film_eval(
             aud_list: list[torch.Tensor] = []
             vtok_list: list[torch.Tensor] = []
             vmask_list: list[torch.Tensor] = []
-            smem_list: list[torch.Tensor] = []
             rmem_list: list[torch.Tensor] = []
             gp_list: list[torch.Tensor] = []
             prev_xy_list: list[torch.Tensor] = []
@@ -8115,18 +8127,31 @@ def voice_film_eval(
 
                 radio_prev_emb = None
                 radio_mask = None
+                mr_mask = None
+                mr_prev_emb = None
+                mr_prev_code = None
+                skip_mr_tx = True
                 rx_xy = None
                 rx_alive = None
-                if use_radio and radio_bus is not None:
+                rc_phys = None
+                if (use_radio and radio_bus is not None) or (use_macro_radio and macro_radio_bus is not None):
                     rc_phys = torch.from_numpy(np.ascontiguousarray(obs.global_state[:, 112:128])).to(device)
                     rx_xy = so.view(n_envs, ts, -1)[..., :2] * float(OBS_POS_SCALE)
                     rx_alive = so.view(n_envs, ts, -1)[..., 8] > 0.5
+                if use_radio and radio_bus is not None and rx_xy is not None and rx_alive is not None:
                     radio_mask = RadioChannel.compute_mask(
                         rx_xy, rx_alive, rx_team, radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
                     )
                     radio_prev_emb = radio_bus.prev_emb
                     r_prev_list.append(radio_prev_emb.clone())
                     r_mask_list.append(radio_mask.clone())
+                if use_macro_radio and macro_radio_bus is not None and rx_xy is not None and rx_alive is not None:
+                    mr_mask = MacroRadioChannel.compute_mask(
+                        rx_xy, rx_alive, rx_team, macro_radio_bus, rule_card=rc_phys, radio_range=env_radio_range_t
+                    )
+                    mr_prev_emb = macro_radio_bus.latched_emb
+                    mr_prev_code = macro_radio_bus.latched_code
+                    skip_mr_tx = bool(mr_has_prev.all()) and not bool((mr_timers >= MACRO_RADIO_INTERVAL).any())
 
                 so_list.append(so)
                 ro_list.append(ro)
@@ -8147,6 +8172,11 @@ def voice_film_eval(
                 act_extra_v: dict[str, Any] = {}
                 if cm_act_t is not None:
                     act_extra_v["callout_mask"] = cm_act_t
+                if use_macro_radio and macro_radio_bus is not None:
+                    act_extra_v["macro_radio_prev_emb"] = mr_prev_emb
+                    act_extra_v["macro_radio_prev_code"] = mr_prev_code
+                    act_extra_v["macro_radio_mask"] = mr_mask
+                    act_extra_v["skip_macro_radio_tx"] = skip_mr_tx
                 km_kw_v = _km_agent_kwargs(agent, device, env, km_caches_vf, team=0, team_size=ts)
                 prev_xy_in = state.prev_xy if use_prop_slip_vf else None
                 out = agent.act(
@@ -8167,8 +8197,6 @@ def voice_film_eval(
                     bp_list.append(km_kw_v["static_blueprint"])
                 if "match_brief_base" in km_kw_v:
                     mb_list.append(km_kw_v["match_brief_base"])
-                if out.get("spatial_mem") is not None:
-                    smem_list.append(out["spatial_mem"])
                 if state.h_revisit_mem is not None:
                     rmem_list.append(state.h_revisit_mem)
                 if slam_t is not None and state.h_gp_clr is not None:
@@ -8196,6 +8224,29 @@ def voice_film_eval(
                         rx_alive,
                         rx_team,
                     )
+                if use_macro_radio and macro_radio_bus is not None and rx_xy is not None and rx_alive is not None:
+                    mr_tx_emb = (
+                        out["macro_radio_z_q"].view(n_envs, ts, -1)
+                        if "macro_radio_z_q" in out
+                        else macro_radio_bus.latched_emb
+                    )
+                    mr_tx_code = (
+                        out["macro_radio_code_ids"].view(n_envs, ts)
+                        if "macro_radio_code_ids" in out
+                        else macro_radio_bus.latched_code
+                    )
+                    macro_radio_bus = MacroRadioChannel.advance_state(
+                        macro_radio_bus,
+                        mr_tx_emb,
+                        mr_tx_code,
+                        rx_xy,
+                        rx_alive,
+                        rx_team,
+                        interval=MACRO_RADIO_INTERVAL,
+                    )
+                    latched_m = (~mr_has_prev) | (mr_timers >= MACRO_RADIO_INTERVAL)
+                    mr_timers = np.where(latched_m, 1, mr_timers + 1)
+                    mr_has_prev[:] = True
 
                 bm, ba, bs_ = opp.act_batch(obs, team=1, team_size=ts)
                 move[:, :ts] = out["sim_move_dir"].view(n_envs, ts).cpu().numpy()
@@ -8220,6 +8271,10 @@ def voice_film_eval(
                     state = state.reset_where(prev_done)
                     if radio_bus is not None:
                         radio_bus = radio_bus.reset_where(torch.from_numpy(d_b).to(device))
+                    if macro_radio_bus is not None:
+                        macro_radio_bus = macro_radio_bus.reset_where(torch.from_numpy(d_b).to(device))
+                        mr_timers[d_b] = 0
+                        mr_has_prev[d_b] = False
                     if hasattr(opp, "reset_envs"):
                         opp.reset_envs(d)
         finally:
@@ -8252,17 +8307,13 @@ def voice_film_eval(
             if len(slam_list) == t_len
             else None
         )
-        ed_flat = torch.stack(ed_list, dim=0).reshape(-1) if len(ed_list) == t_len else None
+        ed_seq = torch.stack(ed_list, dim=0) if len(ed_list) == t_len else None
+        ed_flat = ed_seq.reshape(-1) if ed_seq is not None else None
         r_prev_seq = torch.stack(r_prev_list, dim=0) if r_prev_list else None
         r_mask_seq = torch.stack(r_mask_list, dim=0) if r_mask_list else None
         aud_flat = torch.cat(aud_list, dim=0) if aud_list else None
         vtok_flat = torch.cat(vtok_list, dim=0) if vtok_list else None
         vmask_flat = torch.cat(vmask_list, dim=0) if vmask_list else None
-        smem_flat = (
-            torch.stack(smem_list, dim=0).reshape(-1, *smem_list[0].shape[1:])
-            if len(smem_list) == t_len
-            else None
-        )
         rmem_flat = (
             torch.stack(rmem_list, dim=0).reshape(-1, *rmem_list[0].shape[1:])
             if len(rmem_list) == t_len
@@ -8379,6 +8430,21 @@ def voice_film_eval(
             z_macro_s = None
             if getattr(agent, "use_macro_mingru", False):
                 z_macro_s, _ = agent.unroll_macro_context(h_seq, done_prev_seq, init_st)
+            smem_vf_flat = None
+            if use_spatial_mem:
+                # Re-unroll SpatialGridMemory from the candidate vf-encoded h_seq; its write_net
+                # consumes h_t directly. By contrast, macro_option, aim_action, and macro_radio_vec
+                # stay frozen from the baseline trajectory (discrete/latched rollout decisions and
+                # teammate broadcasts held fixed for paired logit comparison across candidate vf).
+                smem_seq, _ = agent.unroll_spatial_mem(
+                    h_seq,
+                    so_seq,
+                    done_prev_seq,
+                    init_st,
+                    env_dims=ed_seq,
+                )
+                if smem_seq is not None:
+                    smem_vf_flat = smem_seq.reshape(-1, *smem_seq.shape[2:])
             h_rep = h_seq.reshape(-1, h_seq.shape[-1])
             z_team_rep = z_team_s.reshape(-1, z_team_s.shape[-1])
             z_opp_rep = z_opp_s.reshape(-1, z_opp_s.shape[-1])
@@ -8398,7 +8464,7 @@ def voice_film_eval(
                 macro_radio_vec=mrvec_flat,
                 nav_obs=nav_flat,
                 slam_obs=slam_flat,
-                spatial_mem=smem_flat,
+                spatial_mem=smem_vf_flat,
                 revisit_mem=rmem_flat,
                 gp_ever_clr=gp_flat,
                 prev_xy=prev_xy_flat,
@@ -13206,7 +13272,8 @@ def eval_memory_wipe(
     _assert_no_human_cont_aim(rule_flags_or)
     use_slam = bool(getattr(agent, "use_slam_obs", False))
     use_smem = bool(getattr(agent, "use_spatial_mem", False))
-    if not (use_slam or use_smem):
+    use_rmem = bool(getattr(agent, "use_revisit_mem", False))
+    if not (use_slam or use_smem or use_rmem):
         return {"skipped": True, "reason": "no_spatial_memory"}
 
     use_nav = _needs_nav_obs(agent)
@@ -13308,7 +13375,7 @@ def eval_memory_wipe(
             cell_sf_t: torch.Tensor | None = None
             env_dims_env_np: np.ndarray | None = None
             env_dims_swm_t: torch.Tensor | None = None
-            if has_swm or use_slam or use_smem or bool(getattr(agent, "use_revisit_mem", False)):
+            if has_swm or use_slam or use_smem or use_rmem:
                 env_dims_env_np = np.asarray(
                     [float(map_dims(resolve_map_id(sp))[0]) for sp in env._specs],
                     dtype=np.float32,
@@ -13797,8 +13864,14 @@ def eval_memory_wipe(
 
     result: dict[str, Any] = {
         "skipped": False,
-        "memory_kind": (
-            "slam+spatial_mem" if (use_slam and use_smem) else ("slam" if use_slam else "spatial_mem")
+        "memory_kind": "+".join(
+            name
+            for flag, name in (
+                (use_slam, "slam"),
+                (use_smem, "spatial_mem"),
+                (use_rmem, "revisit_mem"),
+            )
+            if flag
         ),
         "n_episodes_per_seat": int(n_ep),
         "n_paired_episodes": int(n_total),

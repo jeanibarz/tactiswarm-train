@@ -146,6 +146,7 @@ from src.replay_bank import (
     compute_replay_consolidation_loss,
     harvest_tactiswarm_replay_bank,
     measure_dormant_neuron_fraction,
+    validate_replay_bank_agent_flags,
 )
 from src.bot_pool import ScriptedBotPool
 from src.bots import make_bot
@@ -2541,6 +2542,8 @@ _UNSUPPORTED_TEACHER_FLAGS: tuple[str, ...] = (
     "use_match_brief",
     "use_dynamic_map_planner",
     "use_callout_head",
+    "use_voice_film",
+    "use_visual_cross_attn",
 )
 
 
@@ -10841,6 +10844,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         # Continual Transfer Slice CT-5: WorldReplayBank Consolidation & Plasticity Maintenance
         replay_bank_arg = getattr(args, "replay_bank", None)
         save_replay_bank_arg = getattr(args, "save_replay_bank", None)
+        if save_replay_bank_arg:
+            validate_replay_bank_agent_flags(agent)
         raw_replay_bank_chunks = getattr(args, "replay_bank_chunks", DEFAULT_REPLAY_CHUNKS)
         replay_bank_chunks = (
             DEFAULT_REPLAY_CHUNKS if raw_replay_bank_chunks is None else int(raw_replay_bank_chunks)
@@ -11406,9 +11411,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         device=device,
                     )
                 if bc_summary is not None:
-                    if use_vq_radio_active and radio_anchor_embs is not None:
-                        assert agent.vq_radio is not None
-                        agent.vq_radio.init_from_anchors(radio_anchor_embs)
                     bc_summary.setdefault("bc_cache_hit", True)
                     bc_summary.setdefault("bc_cache_enabled", True)
                     bc_summary.setdefault("bc_cache_key", cache_key)
@@ -13868,7 +13870,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         # 32: util_bc_loss, 33: util_bc_frac, 34: pyramid_loss
         acc_metrics = torch.zeros((35,), dtype=torch.float32, device=device)
         acc_gn = torch.zeros((max(1, n_clip_groups),), dtype=torch.float32, device=device)
-        acc_dpo = torch.zeros((2,), dtype=torch.float32, device=device)
+        acc_dpo = torch.zeros((3,), dtype=torch.float32, device=device)
         lp_consistency_t = torch.zeros((), dtype=torch.float32, device=device)
         acc_kl_last_epoch = torch.zeros((), dtype=torch.float32, device=device)
 
@@ -20607,7 +20609,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             acc_kl_last_epoch.zero_()
             mb_count = 0
             mb_last_epoch_count = 0
-            dpo_count = 0
             revive_cursor = 0
 
             for _epoch in range(args.ppo_epochs):
@@ -21116,9 +21117,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         ldcb_loss, dpo_info = ldcb.dpo_loss(agent, return_tensors=True)
                         loss = loss + pg_scale_t * float(args.ldcb_coef) * ldcb_loss
                         if dpo_info:
-                            acc_dpo[0].add_(dpo_info["dpo_margin"].detach().float())
-                            acc_dpo[1].add_(dpo_info["dpo_pref_acc"].detach().float())
-                            dpo_count += 1
+                            has_valid_t = dpo_info.get("dpo_has_valid")
+                            if has_valid_t is None:
+                                acc_dpo[0].add_(dpo_info["dpo_margin"].detach().float())
+                                acc_dpo[1].add_(dpo_info["dpo_pref_acc"].detach().float())
+                                acc_dpo[2].add_(1.0)
+                            else:
+                                valid_f = has_valid_t.detach().float()
+                                acc_dpo[0].add_(dpo_info["dpo_margin"].detach().float() * valid_f)
+                                acc_dpo[1].add_(dpo_info["dpo_pref_acc"].detach().float() * valid_f)
+                                acc_dpo[2].add_(valid_f)
 
                     if _epoch == 0 and mb_i == 0:
                         lp_consistency_t.copy_(metrics_vec[8])
@@ -21533,9 +21541,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             dpo_off = gn_off + gn_len
             m_dpo_margin_sum = synced[dpo_off]
             m_dpo_pref_sum = synced[dpo_off + 1]
-            lp_consistency = float(synced[dpo_off + 2])
-            m_kl_last_epoch = float(synced[dpo_off + 3]) / max(1, mb_last_epoch_count)
-            ev_off = dpo_off + 4
+            m_dpo_valid_count = synced[dpo_off + 2]
+            lp_consistency = float(synced[dpo_off + 3])
+            m_kl_last_epoch = float(synced[dpo_off + 4]) / max(1, mb_last_epoch_count)
+            ev_off = dpo_off + 5
 
             if (
                 kl_adaptive_lr
@@ -22062,9 +22071,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 record["defuse_credit_mean"] = round(float(defuse_credit_mean_u), 6)
             if ldcb is not None:
                 record.update(ldcb.flush_stats())
-                if dpo_count > 0:
-                    record["dpo_margin"] = round(float(m_dpo_margin_sum / dpo_count), 5)
-                    record["dpo_pref_acc"] = round(float(m_dpo_pref_sum / dpo_count), 4)
+                if m_dpo_valid_count > 0.0:
+                    record["dpo_margin"] = round(float(m_dpo_margin_sum / m_dpo_valid_count), 5)
+                    record["dpo_pref_acc"] = round(float(m_dpo_pref_sum / m_dpo_valid_count), 4)
             if smdp_active:
                 has_ms = smdp_stats is not None and smdp_stats["n_macro_steps"] > 0.0
                 record["macro_n_steps"] = (

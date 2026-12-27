@@ -1735,6 +1735,7 @@ def build_team_dynamic_overlay_grid(
         and (not isinstance(env_dims, torch.Tensor) or env_dims.device.type == "cpu")
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
+        and not torch.is_autocast_enabled("cpu")
     ):
         out_np = np.zeros((flat_n, DYNAMIC_MAP_OVERLAY_CHANNELS, g * g), dtype=np.float32)
         if rule_card is None or rule_card.shape[-1] <= 10:
@@ -11792,8 +11793,18 @@ class SquadPolicyWrapper:
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
+        km_per_env: bool = False,
     ) -> dict[str, Any]:
-        """Launch neural forward pass (async H2D + GPU compute + D2H on CUDA); pair with ``finish_batch_async``."""
+        """Launch neural forward pass (async H2D + GPU compute + D2H on CUDA); pair with ``finish_batch_async``.
+
+        KM kwargs (``static_blueprint``, ``static_tiles``, ``match_brief_base``, ``match_brief``) are
+        expected per-agent (``k_envs * team_size`` / ``n_envs * team_size`` or ``1``) by default.
+        Pass ``km_per_env=True`` to supply per-env (``k_envs`` / ``n_envs`` or ``1``) tensors instead.
+        With ``env_indices``, default per-agent ``(k_envs * team_size, ...)`` tensors are assumed
+        already ordered to match ``env_indices`` (including ``k_envs == n_envs`` full-length
+        permutations as in ``eval_v2.py`` and ``k_envs * team_size == n_envs``); full-batch slicing
+        from ``(n_envs * team_size, ...)`` runs only when ``lead != k_envs * team_size``.
+        """
         if bool(getattr(self.agent, "use_static_map_obs", False)) and (
             static_blueprint is None and static_tiles is None
         ):
@@ -12550,7 +12561,55 @@ class SquadPolicyWrapper:
             if t.ndim < 1:
                 raise ValueError(f"{name} must have at least 1 dimension, got shape {tuple(t.shape)}")
             lead = int(t.shape[0])
-            if is_subset and env_idx is not None:
+            if km_per_env:
+                if is_subset and env_idx is not None:
+                    is_id_full = k_envs == n_envs and bool(
+                        np.array_equal(env_idx, np.arange(n_envs, dtype=np.int64))
+                    )
+                    if k_envs == n_envs and not is_id_full and lead == k_envs:
+                        raise ValueError(
+                            f"{name} leading dim {lead} is ambiguous for full-length permuted/duplicated "
+                            f"env_indices (k_envs={k_envs}, n_envs={n_envs}) with km_per_env=True; "
+                            f"reorder/slice inputs and omit env_indices"
+                        )
+                    if lead == k_envs:
+                        sel = t
+                    elif lead == n_envs:
+                        if env_idx_t is not None and t.device == env_idx_t.device:
+                            idx_e = env_idx_t
+                        else:
+                            idx_e = torch.from_numpy(env_idx).to(device=t.device)
+                        sel = t.index_select(0, idx_e)
+                    elif lead == 1:
+                        return t.to(self.device, non_blocking=use_cuda_staging)
+                    else:
+                        raise ValueError(
+                            f"{name} leading dim {lead} does not match per-env env_indices ({k_envs}), "
+                            f"n_envs ({n_envs}), or 1 when km_per_env=True"
+                        )
+                    if team_size > 1:
+                        sel = sel.unsqueeze(1).expand(k_envs, team_size, *sel.shape[1:]).reshape(
+                            k_envs * team_size, *sel.shape[1:]
+                        )
+                else:
+                    if lead == n_envs:
+                        sel = (
+                            t.unsqueeze(1).expand(n_envs, team_size, *t.shape[1:]).reshape(
+                                n_envs * team_size, *t.shape[1:]
+                            )
+                            if team_size > 1
+                            else t
+                        )
+                    elif lead == 1:
+                        sel = t
+                    else:
+                        raise ValueError(
+                            f"{name} leading dim {lead} does not match per-env n_envs ({n_envs}) or 1 "
+                            f"when km_per_env=True"
+                        )
+            elif is_subset and env_idx is not None:
+                # Per-agent (k_envs * team_size, ...) tensors are treated as already ordered by env_indices
+                # (required by eval_v2.py, which passes full-length permuted opp_env_idx and k_envs*ts == n_envs).
                 if lead == k_envs * team_size or lead == 1:
                     sel = t
                 elif lead == n_envs * team_size:
@@ -12560,29 +12619,18 @@ class SquadPolicyWrapper:
                         s_np = (env_idx[:, None] * team_size + np.arange(team_size, dtype=np.int64)[None, :]).reshape(-1)
                         idx_s = torch.from_numpy(s_np).to(device=t.device)
                     sel = t.index_select(0, idx_s)
-                elif lead == k_envs and team_size > 1:
-                    sel = t.unsqueeze(1).expand(k_envs, team_size, *t.shape[1:]).reshape(k_envs * team_size, *t.shape[1:])
-                elif lead == n_envs:
-                    if env_idx_t is not None and t.device == env_idx_t.device:
-                        idx_e = env_idx_t
-                    else:
-                        idx_e = torch.from_numpy(env_idx).to(device=t.device)
-                    sel = t.index_select(0, idx_e)
-                    if team_size > 1:
-                        sel = sel.unsqueeze(1).expand(k_envs, team_size, *t.shape[1:]).reshape(k_envs * team_size, *t.shape[1:])
                 else:
                     raise ValueError(
-                        f"{name} leading dim {lead} does not match env_indices ({k_envs} / {k_envs * team_size}), "
-                        f"n_envs ({n_envs} / {n_envs * team_size}), or 1"
+                        f"{name} leading dim {lead} does not match env_indices ({k_envs * team_size}), "
+                        f"n_envs ({n_envs * team_size}), or 1 (pass km_per_env=True for per-env tensors)"
                     )
             else:
                 if lead == n_envs * team_size or lead == 1:
                     sel = t
-                elif lead == n_envs and team_size > 1:
-                    sel = t.unsqueeze(1).expand(n_envs, team_size, *t.shape[1:]).reshape(n_envs * team_size, *t.shape[1:])
                 else:
                     raise ValueError(
-                        f"{name} leading dim {lead} does not match n_envs ({n_envs} / {n_envs * team_size}) or 1"
+                        f"{name} leading dim {lead} does not match n_envs ({n_envs * team_size}) or 1 "
+                        f"(pass km_per_env=True for per-env tensors)"
                     )
             return sel.to(self.device, non_blocking=use_cuda_staging)
 
@@ -12894,6 +12942,7 @@ class SquadPolicyWrapper:
         static_tiles: torch.Tensor | None = None,
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
+        km_per_env: bool = False,
     ) -> Any:
         pending = self.act_batch_async(
             obs,
@@ -12907,6 +12956,7 @@ class SquadPolicyWrapper:
             static_tiles=static_tiles,
             match_brief_base=match_brief_base,
             match_brief=match_brief,
+            km_per_env=km_per_env,
         )
         m, a, s = self.finish_batch_async(pending)
         if not return_callout:

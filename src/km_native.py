@@ -611,6 +611,7 @@ def forward_batched(
         or agent.__dict__.get("training", True)
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cpu")
         or self_obs.ndim != 2
         or self_obs.device.type != "cpu"
         or self_obs.dtype != torch.float32

@@ -566,6 +566,35 @@ class WorldReplayBank:
 # ---------------------------------------------------------------------------
 
 
+UNSUPPORTED_REPLAY_BANK_FLAGS: tuple[str, ...] = (
+    "use_slam_obs",
+    "use_vq_radio",
+    "use_static_map_obs",
+    "use_match_brief",
+    "use_proprio_slip",
+    "use_spatial_mem",
+    "use_revisit_mem",
+    "use_grid_prop",
+    "use_dynamic_map_planner",
+    "use_horizon_pyramid",
+    "use_macro_manager",
+    "use_macro_radio",
+    "use_aim_comp_move",
+    "use_voice_film",
+    "use_macro_counterfactual",
+)
+
+
+def validate_replay_bank_agent_flags(agent: TactiSwarmAgent) -> None:
+    """Fail fast if ``agent`` enables conditioning flags not stored or replayed by ``WorldReplayBank``."""
+    for flag_name in UNSUPPORTED_REPLAY_BANK_FLAGS:
+        if bool(getattr(agent, flag_name, False)):
+            raise NotImplementedError(
+                f"harvest_tactiswarm_replay_bank does not support TactiSwarmAgent({flag_name}=True) "
+                "because those conditioning inputs are not yet stored or replayed by WorldReplayBank"
+            )
+
+
 @torch.no_grad()
 def harvest_tactiswarm_replay_bank(
     agent: TactiSwarmAgent,
@@ -615,25 +644,7 @@ def harvest_tactiswarm_replay_bank(
     from sim.env import TactiSwarmVecEnv, preset_mutator
 
     dev = torch.device(device)
-    for flag_name in (
-        "use_slam_obs",
-        "use_vq_radio",
-        "use_static_map_obs",
-        "use_match_brief",
-        "use_proprio_slip",
-        "use_spatial_mem",
-        "use_revisit_mem",
-        "use_grid_prop",
-        "use_dynamic_map_planner",
-        "use_horizon_pyramid",
-        "use_macro_manager",
-        "use_macro_radio",
-    ):
-        if bool(getattr(agent, flag_name, False)):
-            raise NotImplementedError(
-                f"harvest_tactiswarm_replay_bank does not support TactiSwarmAgent({flag_name}=True) "
-                "because those conditioning inputs are not yet stored or replayed by WorldReplayBank"
-            )
+    validate_replay_bank_agent_flags(agent)
     if map_id is not None:
         pool_maps: tuple[int, ...] = (int(map_id),)
     else:
