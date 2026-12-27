@@ -3444,6 +3444,11 @@ class DirectionalMoveHead(nn.Module):
         self._right_idx_np = right_idx_np
         self._fwd_cone_np = fwd_cone_np
 
+    def __getstate__(self) -> dict[str, Any]:
+        st = dict(self.__dict__)
+        st.pop("_dmh_cpu_plan", None)
+        return st
+
     def forward(
         self,
         feat: torch.Tensor,
@@ -3453,9 +3458,22 @@ class DirectionalMoveHead(nn.Module):
     ) -> torch.Tensor:
         """Compute residual logits ``delta_dirs`` of shape ``(*lead, 8)`` for ``move_dir=1..8``."""
         if (
+            _km_native.LIB is not None
+            and not self.__dict__.get("training", True)
+            and feat.device.type == "cpu"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and feat.ndim == 2
+            and feat.dtype == torch.float32
+        ):
+            out_c99 = _km_native.dmh_forward(self, feat, nav_obs, self_obs, prev_act)
+            if out_c99 is not None:
+                return out_c99
+        if (
             feat.device.type == "cpu"
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and not _km_native._has_hooks(self, self.ctx_proj, self.ctx_to_hidden, self.dir_proj, self.out_proj)
             and feat.ndim == 2
             and feat.dtype == torch.float32
             and nav_obs.device.type == "cpu"
@@ -5536,6 +5554,7 @@ class TactiSwarmAgent(nn.Module):
         st["_cpu_enc_plan"] = None
         st["_cpu_actor_plan"] = None
         st["_km_cpu_plan"] = None
+        st["_move_cpu_plan"] = None
         return st
 
     def _get_cpu_enc_plan(self) -> tuple[Any, ...] | None:
@@ -6730,6 +6749,39 @@ class TactiSwarmAgent(nn.Module):
                 else self._adapt_nav_obs(nav_obs)  # type: ignore[arg-type]
             )
         nav_dir = nav_dir_base
+        if (
+            (need_acm or need_dmh)
+            and _km_native.LIB is not None
+            and not self.__dict__.get("training", True)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and feat.ndim == 2
+            and feat.device.type == "cpu"
+            and feat.dtype == torch.float32
+        ):
+            tbl_fb = (
+                _AIM_DELTAS_FINE_RAD_T
+                if int(self.num_aim_deltas) >= NUM_AIM_DELTAS_FINE
+                else _AIM_DELTAS_RAD_T
+            )
+            out_mv = _km_native.move_logits_forward(
+                self,
+                feat,
+                need_acm=need_acm,
+                need_dmh=need_dmh,
+                nav_dir_base=nav_dir_base,
+                nav_obs=nav_obs,
+                self_obs=self_obs,
+                prev_act=prev_act,
+                move_mask=move_mask,
+                rule_card=rule_card,
+                raw_move_logits=raw_move_logits,
+                aim_action=aim_action,
+                aim_tbl_fallback=tbl_fb,
+                mask_fill=STANCE_MASK_FILL,
+            )
+            if out_mv is not None:
+                return out_mv
         used_cpu_fast = False
         if need_acm and nav_dir_base is not None:
             acm_proj = self.aim_comp_move_proj

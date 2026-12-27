@@ -19,6 +19,26 @@
 #define TS_KM_GN_GROUPS  4
 #define TS_KM_LAYOUT_LEN 8
 
+#define TS_DMH_DIRS             8
+#define TS_DMH_MOVE_DIRS        9
+#define TS_DMH_IN_DIM           11
+#define TS_DMH_MAX_CTX          64
+#define TS_DMH_MAX_HID          64
+#define TS_DMH_NAV_MIN          26
+#define TS_DMH_LAYOUT_LEN       11
+#define TS_DMH_INV_PI           0.3183098861837907f
+#define TS_DMH_INV_45_DEG       1.2732395447351628f
+#define TS_DMH_AIM_CAP_15       0.2617993877991494f
+#define TS_DMH_AIM_CAP_5        0.08726646259971647f
+#define TS_DMH_SUPPRESS_THRESH  0.50f
+#define TS_DMH_SO_SUPPRESSION   35
+#define TS_DMH_SO_EVADE_TICKS   56
+#define TS_DMH_SO_POSTURE       60
+#define TS_DMH_SO_EVADE_KIND    61
+#define TS_DMH_EVADE_SHIELD_RUSH 1
+#define TS_DMH_EVADE_VAULT      2
+#define TS_DMH_MOVE_CLR_MIN     0.015f
+
 static inline float ts_km_silu(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -367,6 +387,286 @@ int ts_km_forward_1team(
                 x[10] = (m[10] - sy) * kn;
             }
             ts_km_read_mlp_add(x, TS_KM_BRIEF_DIM, mw0, mlw, mlb, mw3, d_model, dst);
+        }
+    }
+    return 0;
+}
+
+static inline float ts_dmh_clamp(float x, float lo, float hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+static int ts_dmh_eval_row(
+    int d_model, int ctx_dim, int hidden_dim,
+    const float *feat, const float *nav, int nav_stride,
+    const float *so, int so_stride,
+    const float *pa, int pa_stride,
+    const float *w_ctx, const float *b_ctx,
+    const float *w_c2h,
+    const float *w_dir, const float *b_dir,
+    const float *w_out,
+    const float *geo_cos, const float *geo_sin,
+    float *out8
+) {
+    if (nav_stride < TS_DMH_NAV_MIN) return -2;
+    float ctx[TS_DMH_MAX_CTX];
+    for (int j = 0; j < ctx_dim; ++j) {
+        const float *wr = w_ctx + (size_t)j * (size_t)d_model;
+        float acc = b_ctx ? b_ctx[j] : 0.0f;
+        for (int i = 0; i < d_model; ++i) acc += feat[i] * wr[i];
+        ctx[j] = acc;
+    }
+    float h_ctx[TS_DMH_MAX_HID];
+    for (int h = 0; h < hidden_dim; ++h) {
+        const float *wr = w_c2h + (size_t)h * (size_t)ctx_dim;
+        float acc = 0.0f;
+        for (int j = 0; j < ctx_dim; ++j) acc += ctx[j] * wr[j];
+        h_ctx[h] = acc;
+    }
+
+    int vault_ok = (so && so_stride > 7 && so[7] >= 0.25f) ? 1 : 0;
+    int has_pa = (pa && pa_stride >= 9) ? 1 : 0;
+    int has_slip = (has_pa && so && so_stride >= 4) ? 1 : 0;
+    float inst_slip = 0.0f;
+    if (has_slip) {
+        float spd = hypotf(so[2], so[3]) * 10.0f;
+        float not_vault = (so_stride > 37) ? (1.0f - so[37]) : 1.0f;
+        inst_slip = ts_dmh_clamp(1.0f - spd / 2.2f, 0.0f, 1.0f) * not_vault;
+    }
+
+    float delta[TS_DMH_DIRS];
+    float sum_d = 0.0f;
+    for (int k = 0; k < TS_DMH_DIRS; ++k) {
+        float clr = nav[k];
+        float clr_l = nav[(k + 7) & 7];
+        float clr_r = nav[(k + 1) & 7];
+        float tile = nav[8 + k];
+        float is_lc = (tile > 0.75f) ? 1.0f : 0.0f;
+        float is_door = (tile > 0.25f && tile < 0.75f) ? 1.0f : 0.0f;
+        float vr = (vault_ok && (k == 0 || k == 1 || k == 7)) ? is_lc : 0.0f;
+        float ga = nav[19] * geo_cos[k] + nav[20] * geo_sin[k];
+        float gb = nav[24] * geo_cos[k] + nav[25] * geo_sin[k];
+        float wpd = has_pa ? pa[1 + k] : 0.0f;
+        float pds = has_slip ? (wpd * inst_slip) : 0.0f;
+        float u[TS_DMH_IN_DIM] = {clr, clr_l, clr_r, is_lc, is_door, vr, ga, gb, 0.0f, wpd, pds};
+        float acc_out = 0.0f;
+        for (int h = 0; h < hidden_dim; ++h) {
+            const float *wr = w_dir + (size_t)h * (size_t)TS_DMH_IN_DIM;
+            float z = (b_dir ? b_dir[h] : 0.0f) + h_ctx[h];
+            for (int m = 0; m < TS_DMH_IN_DIM; ++m) z += u[m] * wr[m];
+            float zc = ts_dmh_clamp(z, -80.0f, 80.0f);
+            float act = z / (1.0f + expf(-zc));
+            acc_out += act * w_out[h];
+        }
+        delta[k] = acc_out;
+        sum_d += acc_out;
+    }
+    float mean_d = sum_d * (1.0f / (float)TS_DMH_DIRS);
+    for (int k = 0; k < TS_DMH_DIRS; ++k) out8[k] = delta[k] - mean_d;
+    return 0;
+}
+
+int ts_dmh_layout(int32_t *out, int cap) {
+    const int32_t layout[TS_DMH_LAYOUT_LEN] = {
+        TS_DMH_DIRS, TS_DMH_IN_DIM, TS_DMH_MAX_CTX, TS_DMH_MAX_HID, TS_DMH_MOVE_DIRS,
+        TS_DMH_SO_SUPPRESSION, TS_DMH_SO_EVADE_TICKS, TS_DMH_SO_POSTURE, TS_DMH_SO_EVADE_KIND,
+        TS_DMH_EVADE_SHIELD_RUSH, TS_DMH_EVADE_VAULT,
+    };
+    for (int i = 0; out && i < cap && i < TS_DMH_LAYOUT_LEN; ++i) out[i] = layout[i];
+    return TS_DMH_LAYOUT_LEN;
+}
+
+int ts_dmh_forward(
+    int B, int d_model, int ctx_dim, int hidden_dim,
+    const float *feat,
+    const float *nav, int nav_stride,
+    const float *so, int so_stride,
+    const float *pa, int pa_stride,
+    const float *w_ctx, const float *b_ctx,
+    const float *w_c2h,
+    const float *w_dir, const float *b_dir,
+    const float *w_out,
+    const float *geo_cos, const float *geo_sin,
+    float *out
+) {
+    if (B <= 0 || d_model <= 0 || !feat || !nav || !out) return -1;
+    if (ctx_dim <= 0 || ctx_dim > TS_DMH_MAX_CTX || hidden_dim <= 0 || hidden_dim > TS_DMH_MAX_HID) return -2;
+    if (nav_stride < TS_DMH_NAV_MIN) return -3;
+    if (!w_ctx || !w_c2h || !w_dir || !w_out || !geo_cos || !geo_sin) return -4;
+    if (so && so_stride <= 0) return -5;
+    if (pa && pa_stride <= 0) return -5;
+    for (int b = 0; b < B; ++b) {
+        int rc = ts_dmh_eval_row(
+            d_model, ctx_dim, hidden_dim,
+            feat + (size_t)b * (size_t)d_model,
+            nav + (size_t)b * (size_t)nav_stride, nav_stride,
+            so ? (so + (size_t)b * (size_t)so_stride) : NULL, so_stride,
+            pa ? (pa + (size_t)b * (size_t)pa_stride) : NULL, pa_stride,
+            w_ctx, b_ctx, w_c2h, w_dir, b_dir, w_out, geo_cos, geo_sin,
+            out + (size_t)b * (size_t)TS_DMH_DIRS
+        );
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+/* out_nav_rot (if non-NULL) must not alias nav_dir. */
+int ts_acm_prep_cpu(
+    int B, int d_model,
+    const float *feat,
+    const int64_t *aim_idx, const float *aim_tbl, int num_aim,
+    int realism_on, int dyn_on,
+    const float *w_acm, const float *b_acm,
+    const float *nav_dir, int nav_dir_stride,
+    const float *so, int so_stride,
+    float *out_fm,
+    float *out_nav_rot
+) {
+    if (B <= 0 || d_model <= 0) return -1;
+    if (!feat || !aim_idx || !aim_tbl || num_aim <= 0 || !w_acm || !out_fm) return -2;
+    if (out_nav_rot && (!nav_dir || nav_dir_stride < TS_DMH_NAV_MIN)) return -3;
+    if (so && so_stride <= 0) return -5;
+
+    for (int b = 0; b < B; ++b) {
+        const float *f_in = feat + (size_t)b * (size_t)d_model;
+        float *fm_b = out_fm + (size_t)b * (size_t)d_model;
+        const float *so_b = so ? (so + (size_t)b * (size_t)so_stride) : NULL;
+        int64_t idx = aim_idx[b];
+        if (idx < 0) idx = 0;
+        else if (idx >= (int64_t)num_aim) idx = (int64_t)(num_aim - 1);
+        float d = aim_tbl[idx];
+        if (so_b) {
+            if ((realism_on || dyn_on) && so_stride > TS_DMH_SO_SUPPRESSION &&
+                so_b[TS_DMH_SO_SUPPRESSION] >= TS_DMH_SUPPRESS_THRESH) {
+                d = ts_dmh_clamp(d, -TS_DMH_AIM_CAP_15, TS_DMH_AIM_CAP_15);
+            }
+            if (dyn_on && so_stride > TS_DMH_SO_POSTURE && so_b[TS_DMH_SO_POSTURE] >= 0.75f) {
+                d = ts_dmh_clamp(d, -TS_DMH_AIM_CAP_15, TS_DMH_AIM_CAP_15);
+            }
+            if (dyn_on && so_stride > TS_DMH_SO_EVADE_KIND && so_b[TS_DMH_SO_EVADE_TICKS] > 0.0f) {
+                float ev_k = rintf(so_b[TS_DMH_SO_EVADE_KIND] * 6.0f);
+                float ev_cap = (ev_k == (float)TS_DMH_EVADE_SHIELD_RUSH || ev_k == (float)TS_DMH_EVADE_VAULT)
+                    ? TS_DMH_AIM_CAP_15
+                    : TS_DMH_AIM_CAP_5;
+                d = ts_dmh_clamp(d, -ev_cap, ev_cap);
+            }
+        }
+        if (!isfinite(d)) return -7;
+        float sd = sinf(d);
+        float cd = cosf(d);
+        float a0 = sd;
+        float a1 = cd - 1.0f;
+        float a2 = d * TS_DMH_INV_PI;
+        for (int i = 0; i < d_model; ++i) {
+            const float *wr = w_acm + (size_t)i * 3u;
+            float lin = (a0 * wr[0] + a1 * wr[1] + a2 * wr[2]) + (b_acm ? b_acm[i] : 0.0f);
+            fm_b[i] = f_in[i] + lin;
+        }
+        if (out_nav_rot) {
+            const float *nav_eff = nav_dir + (size_t)b * (size_t)nav_dir_stride;
+            float *nr = out_nav_rot + (size_t)b * (size_t)TS_DMH_NAV_MIN;
+            float d_bins = d * TS_DMH_INV_45_DEG;
+            for (int k = 0; k < TS_DMH_DIRS; ++k) {
+                float u = fmodf((float)k + d_bins, 8.0f);
+                if (u < 0.0f) u += 8.0f;
+                if (u >= 8.0f) u -= 8.0f;
+                if (!isfinite(u) || u < 0.0f || u >= 8.0f) return -7;
+                float uf = floorf(u);
+                int i0 = ((int)uf) & 7;
+                int i1 = (i0 + 1) & 7;
+                float w = u - uf;
+                int i_nn = ((int)floorf(u + 0.5f)) & 7;
+                nr[k] = (1.0f - w) * nav_eff[i0] + w * nav_eff[i1];
+                nr[8 + k] = nav_eff[8 + i_nn];
+            }
+            nr[16] = nav_eff[16];
+            nr[17] = nav_eff[17];
+            nr[18] = nav_eff[18];
+            float ga_x = nav_eff[19];
+            float ga_y = nav_eff[20];
+            nr[19] = ga_x * cd + ga_y * sd;
+            nr[20] = -ga_x * sd + ga_y * cd;
+            nr[21] = nav_eff[21];
+            nr[22] = nav_eff[22];
+            nr[23] = nav_eff[23];
+            float gb_x = nav_eff[24];
+            float gb_y = nav_eff[25];
+            nr[24] = gb_x * cd + gb_y * sd;
+            nr[25] = -gb_x * sd + gb_y * cd;
+        }
+    }
+    return 0;
+}
+
+int ts_dmh_add_and_mask_cpu(
+    int B, int d_model,
+    const float *feat,
+    int has_dmh, int ctx_dim, int hidden_dim,
+    const float *w_ctx, const float *b_ctx,
+    const float *w_c2h,
+    const float *w_dir, const float *b_dir,
+    const float *w_out,
+    const float *geo_cos, const float *geo_sin,
+    const float *nav_dir, int nav_dir_stride,
+    const float *so, int so_stride,
+    const float *pa, int pa_stride,
+    int apply_mask,
+    const uint8_t *explicit_mask,
+    const float *nav_orig, int nav_orig_stride,
+    const float *rc, int rc_stride, int rc_rows,
+    float mask_fill,
+    float *out
+) {
+    if (B <= 0 || d_model <= 0 || !feat || !out) return -1;
+    if (has_dmh) {
+        if (ctx_dim <= 0 || ctx_dim > TS_DMH_MAX_CTX || hidden_dim <= 0 || hidden_dim > TS_DMH_MAX_HID) return -2;
+        if (!nav_dir || nav_dir_stride < TS_DMH_NAV_MIN) return -3;
+        if (!w_ctx || !w_c2h || !w_dir || !w_out || !geo_cos || !geo_sin) return -4;
+    }
+    if (so && so_stride <= 0) return -5;
+    if (pa && pa_stride <= 0) return -5;
+    if (apply_mask && !explicit_mask && nav_orig) {
+        if (nav_orig_stride < TS_DMH_DIRS) return -6;
+        if (rc && (rc_stride < 8 || (rc_rows != 1 && rc_rows != B))) return -6;
+    }
+
+    float delta[TS_DMH_DIRS];
+    for (int b = 0; b < B; ++b) {
+        float *ob = out + (size_t)b * (size_t)TS_DMH_MOVE_DIRS;
+        if (has_dmh) {
+            int rcode = ts_dmh_eval_row(
+                d_model, ctx_dim, hidden_dim,
+                feat + (size_t)b * (size_t)d_model,
+                nav_dir + (size_t)b * (size_t)nav_dir_stride, nav_dir_stride,
+                so ? (so + (size_t)b * (size_t)so_stride) : NULL, so_stride,
+                pa ? (pa + (size_t)b * (size_t)pa_stride) : NULL, pa_stride,
+                w_ctx, b_ctx, w_c2h, w_dir, b_dir, w_out, geo_cos, geo_sin,
+                delta
+            );
+            if (rcode != 0) return rcode;
+            for (int k = 0; k < TS_DMH_DIRS; ++k) ob[1 + k] += delta[k];
+        }
+        if (apply_mask) {
+            if (explicit_mask) {
+                const uint8_t *mb = explicit_mask + (size_t)b * (size_t)TS_DMH_MOVE_DIRS;
+                for (int r = 0; r < TS_DMH_MOVE_DIRS; ++r) {
+                    if (!mb[r]) ob[r] = mask_fill;
+                }
+            } else if (nav_orig) {
+                float delay = 0.0f;
+                if (rc) {
+                    const float *rc_b = (rc_rows == 1) ? rc : (rc + (size_t)b * (size_t)rc_stride);
+                    delay = ts_dmh_clamp(rintf(rc_b[7] * 3.0f), 0.0f, 3.0f);
+                }
+                if (!(delay > 0.5f)) {
+                    const float *no_b = nav_orig + (size_t)b * (size_t)nav_orig_stride;
+                    for (int k = 0; k < TS_DMH_DIRS; ++k) {
+                        if (!(no_b[k] >= TS_DMH_MOVE_CLR_MIN)) ob[1 + k] = mask_fill;
+                    }
+                }
+            }
         }
     }
     return 0;

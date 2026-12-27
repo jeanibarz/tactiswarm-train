@@ -19,7 +19,16 @@ from typing import Any
 import numpy as np
 import torch
 
-from sim.contract import MAP_W, OBS_POS_SCALE
+from sim.contract import (
+    EVADE_SHIELD_RUSH,
+    EVADE_VAULT,
+    MAP_W,
+    OBS_POS_SCALE,
+    SO_EVADE_KIND,
+    SO_EVADE_TICKS,
+    SO_POSTURE,
+    SO_SUPPRESSION,
+)
 
 _LIB_PATH = Path(__file__).resolve().parent.parent / "sim" / "libtactiswarm.so"
 _BP_C = 16
@@ -33,6 +42,30 @@ _BRIEF_DIM = 12
 _GN_GROUPS = 4
 _LAYOUT = (_BP_C, _BP_G, _DYN_C, _STENCIL_N, _READ_PTS, _HIDDEN, _BRIEF_DIM, _GN_GROUPS)
 
+_DMH_DIRS = 8
+_DMH_IN_DIM = 11
+_DMH_MAX_CTX = 64
+_DMH_MAX_HID = 64
+_DMH_MOVE_DIRS = 9
+_DMH_NAV_MIN = 26
+_DMH_LAYOUT = (
+    _DMH_DIRS,
+    _DMH_IN_DIM,
+    _DMH_MAX_CTX,
+    _DMH_MAX_HID,
+    _DMH_MOVE_DIRS,
+    int(SO_SUPPRESSION),
+    int(SO_EVADE_TICKS),
+    int(SO_POSTURE),
+    int(SO_EVADE_KIND),
+    int(EVADE_SHIELD_RUSH),
+    int(EVADE_VAULT),
+)
+_DMH_LEFT_EXP = torch.tensor([7, 0, 1, 2, 3, 4, 5, 6], dtype=torch.int64)
+_DMH_RIGHT_EXP = torch.tensor([1, 2, 3, 4, 5, 6, 7, 0], dtype=torch.int64)
+_DMH_FWD_EXP = torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=torch.float32)
+_DMH_NAV_OFFS_EXP = torch.arange(_DMH_DIRS, dtype=torch.float32)
+
 _PF = ctypes.POINTER(ctypes.c_float)
 _PU = ctypes.POINTER(ctypes.c_uint8)
 _VP = ctypes.c_void_p
@@ -43,12 +76,13 @@ _NULL_F = ctypes.cast(None, _PF)
 _NULL_U = ctypes.cast(None, _PU)
 
 _bound: ctypes.CDLL | None = None
+_dmh_bound = False
 _load_failed = False
 LIB: ctypes.CDLL | None = None
 
 
 def _load() -> ctypes.CDLL | None:
-    global _bound, _load_failed
+    global _bound, _dmh_bound, _load_failed
     if _bound is not None or _load_failed:
         return _bound
     try:
@@ -85,6 +119,74 @@ def _load() -> ctypes.CDLL | None:
             stacklevel=2,
         )
         return None
+    _dmh_bound = False
+    try:
+        fn_dmh_layout = lib.ts_dmh_layout
+        fn_dmh_layout.argtypes = [ctypes.POINTER(ctypes.c_int32), _CI]
+        fn_dmh_layout.restype = _CI
+        dbuf = (ctypes.c_int32 * len(_DMH_LAYOUT))()
+        dn = int(fn_dmh_layout(dbuf, len(_DMH_LAYOUT)))
+        dgot = tuple(int(dbuf[i]) for i in range(max(0, min(dn, len(_DMH_LAYOUT)))))
+        if dn != len(_DMH_LAYOUT) or dgot != _DMH_LAYOUT:
+            raise ValueError(f"ts_dmh_layout {dgot} (n={dn}) != {_DMH_LAYOUT}")
+        fn_dmh = lib.ts_dmh_forward
+        fn_dmh.argtypes = [
+            _CI, _CI, _CI, _CI,
+            _VP,
+            _VP, _CI,
+            _VP, _CI,
+            _VP, _CI,
+            _VP, _VP,
+            _VP,
+            _VP, _VP,
+            _VP,
+            _VP, _VP,
+            _VP,
+        ]
+        fn_dmh.restype = _CI
+        fn_acm = lib.ts_acm_prep_cpu
+        fn_acm.argtypes = [
+            _CI, _CI,
+            _VP,
+            _VP, _VP, _CI,
+            _CI, _CI,
+            _VP, _VP,
+            _VP, _CI,
+            _VP, _CI,
+            _VP,
+            _VP,
+        ]
+        fn_acm.restype = _CI
+        fn_mv = lib.ts_dmh_add_and_mask_cpu
+        fn_mv.argtypes = [
+            _CI, _CI,
+            _VP,
+            _CI, _CI, _CI,
+            _VP, _VP,
+            _VP,
+            _VP, _VP,
+            _VP,
+            _VP, _VP,
+            _VP, _CI,
+            _VP, _CI,
+            _VP, _CI,
+            _CI,
+            _VP,
+            _VP, _CI,
+            _VP, _CI, _CI,
+            _CF,
+            _VP,
+        ]
+        fn_mv.restype = _CI
+        _dmh_bound = True
+    except (AttributeError, ValueError) as exc:
+        _dmh_bound = False
+        warnings.warn(
+            f"DMH/ACM native kernels unavailable ({exc}); using PyTorch/NumPy path. "
+            f"Rebuild with `make -C {_LIB_PATH.parent}`.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     _bound = lib
     return lib
 
@@ -741,3 +843,615 @@ def forward_batched(
             return None
     _ = (so_c, bp_c, pp_c, tk_c, tm_c, rc_c, mb_c)
     return out_t
+
+
+def _check_cached_plan(cached: tuple[Any, ...], key: Any) -> tuple[Any, ...] | None:
+    nn_mod = torch.nn.modules.module
+    if (
+        nn_mod._global_forward_hooks
+        or nn_mod._global_forward_pre_hooks
+        or nn_mod._global_backward_hooks
+        or nn_mod._global_backward_pre_hooks
+    ):
+        return None
+    if cached[0] != key:
+        return None
+    _, hook_mods, child_checks, p_checks, ptrs = cached
+    for m in hook_mods:
+        if m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks:
+            return None
+    for parent, slot, child in child_checks:
+        if parent._modules.get(slot) is not child:
+            return None
+    for owner, attr, is_buf, t, ver, ptr in p_checks:
+        cur = owner._buffers.get(attr) if is_buf else owner._parameters.get(attr)
+        if cur is not t or t._version != ver or t.data_ptr() != ptr:
+            return None
+    return ptrs
+
+
+def _linear_ok(
+    mod: Any,
+    in_features: int,
+    out_features: int,
+    *,
+    allow_bias: bool,
+    require_no_bias: bool = False,
+) -> bool:
+    if type(mod) is not torch.nn.Linear:
+        return False
+    w = mod._parameters.get("weight")
+    b = mod._parameters.get("bias")
+    if (
+        not isinstance(w, torch.Tensor)
+        or w.device.type != "cpu"
+        or w.dtype != torch.float32
+        or tuple(w.shape) != (out_features, in_features)
+        or not w.is_contiguous()
+    ):
+        return False
+    if b is not None:
+        if (
+            not allow_bias
+            or require_no_bias
+            or not isinstance(b, torch.Tensor)
+            or b.device.type != "cpu"
+            or b.dtype != torch.float32
+            or tuple(b.shape) != (out_features,)
+            or not b.is_contiguous()
+        ):
+            return False
+    return True
+
+
+def _get_dmh_plan(dmh: Any, d_model: int) -> tuple[Any, ...] | None:
+    nn_mod = torch.nn.modules.module
+    if (
+        nn_mod._global_forward_hooks
+        or nn_mod._global_forward_pre_hooks
+        or nn_mod._global_backward_hooks
+        or nn_mod._global_backward_pre_hooks
+    ):
+        return None
+    ctx_dim = int(getattr(dmh, "ctx_dim", -1))
+    hidden_dim = int(getattr(dmh, "hidden_dim", -1))
+    dd = dmh.__dict__
+    if type(dmh).__name__ != "DirectionalMoveHead" or "forward" in dd:
+        return None
+    key = (d_model, ctx_dim, hidden_dim)
+    cached = dd.get("_dmh_cpu_plan")
+    if cached is not None:
+        hit = _check_cached_plan(cached, key)
+        if hit is not None:
+            return hit
+
+    if (
+        int(getattr(dmh, "d_model", -1)) != d_model
+        or ctx_dim <= 0
+        or ctx_dim > _DMH_MAX_CTX
+        or hidden_dim <= 0
+        or hidden_dim > _DMH_MAX_HID
+    ):
+        return None
+    mods = dmh._modules
+    ctx_proj = mods.get("ctx_proj")
+    ctx_to_hidden = mods.get("ctx_to_hidden")
+    dir_proj = mods.get("dir_proj")
+    out_proj = mods.get("out_proj")
+    if (
+        not _linear_ok(ctx_proj, d_model, ctx_dim, allow_bias=True)
+        or not _linear_ok(ctx_to_hidden, ctx_dim, hidden_dim, allow_bias=False, require_no_bias=True)
+        or not _linear_ok(dir_proj, _DMH_IN_DIM, hidden_dim, allow_bias=True)
+        or not _linear_ok(out_proj, hidden_dim, 1, allow_bias=False, require_no_bias=True)
+    ):
+        return None
+    if _has_hooks(dmh, ctx_proj, ctx_to_hidden, dir_proj, out_proj):
+        return None
+    bufs = dmh._buffers
+    geo_mat = bufs.get("geo_mat")
+    left_idx = bufs.get("left_idx")
+    right_idx = bufs.get("right_idx")
+    fwd_cone = bufs.get("fwd_cone")
+    if (
+        not isinstance(geo_mat, torch.Tensor)
+        or geo_mat.device.type != "cpu"
+        or geo_mat.dtype != torch.float32
+        or tuple(geo_mat.shape) != (2, _DMH_DIRS)
+        or not geo_mat.is_contiguous()
+        or not isinstance(left_idx, torch.Tensor)
+        or left_idx.device.type != "cpu"
+        or not torch.equal(left_idx, _DMH_LEFT_EXP)
+        or not isinstance(right_idx, torch.Tensor)
+        or right_idx.device.type != "cpu"
+        or not torch.equal(right_idx, _DMH_RIGHT_EXP)
+        or not isinstance(fwd_cone, torch.Tensor)
+        or fwd_cone.device.type != "cpu"
+        or not torch.equal(fwd_cone, _DMH_FWD_EXP)
+    ):
+        return None
+
+    can_cache = True
+    p_checks: list[tuple[Any, str, bool, torch.Tensor, int, int]] = []
+    pinned_refs: list[torch.Tensor] = []
+
+    def _track(owner: Any, attr: str, is_buf: bool = False) -> int:
+        nonlocal can_cache
+        t = owner._buffers.get(attr) if is_buf else owner._parameters.get(attr)
+        if t is None:
+            return _NULL_V
+        pinned_refs.append(t)
+        ptr = int(t.data_ptr())
+        if t.is_inference():
+            can_cache = False
+        else:
+            p_checks.append((owner, attr, is_buf, t, int(t._version), ptr))
+        return ptr
+
+    w_ctx = _track(ctx_proj, "weight")
+    b_ctx = _track(ctx_proj, "bias")
+    w_c2h = _track(ctx_to_hidden, "weight")
+    w_dir = _track(dir_proj, "weight")
+    b_dir = _track(dir_proj, "bias")
+    w_out = _track(out_proj, "weight")
+    geo_ptr = _track(dmh, "geo_mat", True)
+    _track(dmh, "left_idx", True)
+    _track(dmh, "right_idx", True)
+    _track(dmh, "fwd_cone", True)
+    ptrs = (
+        ctx_dim, hidden_dim, w_ctx, b_ctx, w_c2h, w_dir, b_dir, w_out,
+        geo_ptr, geo_ptr + _DMH_DIRS * 4, tuple(pinned_refs),
+    )
+    if can_cache:
+        dd["_dmh_cpu_plan"] = (
+            key,
+            (dmh, ctx_proj, ctx_to_hidden, dir_proj, out_proj),
+            (
+                (dmh, "ctx_proj", ctx_proj),
+                (dmh, "ctx_to_hidden", ctx_to_hidden),
+                (dmh, "dir_proj", dir_proj),
+                (dmh, "out_proj", out_proj),
+            ),
+            tuple(p_checks),
+            ptrs,
+        )
+    else:
+        dd.pop("_dmh_cpu_plan", None)
+    return ptrs
+
+
+def dmh_forward(
+    dmh: Any,
+    feat: torch.Tensor,
+    nav_obs: torch.Tensor,
+    self_obs: torch.Tensor | None = None,
+    prev_act: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Return fused ``(B, 8)`` CPU float32 ``DirectionalMoveHead`` output, or ``None`` to use fallback."""
+    lib = LIB
+    if (
+        lib is None
+        or not _dmh_bound
+        or dmh.__dict__.get("training", True)
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or feat.ndim != 2
+        or feat.device.type != "cpu"
+        or feat.dtype != torch.float32
+        or nav_obs.ndim != 2
+        or nav_obs.device.type != "cpu"
+        or nav_obs.dtype != torch.float32
+        or int(nav_obs.shape[1]) < _DMH_NAV_MIN
+        or int(nav_obs.shape[0]) != int(feat.shape[0])
+    ):
+        return None
+    if self_obs is not None and (
+        self_obs.ndim != 2
+        or self_obs.device.type != "cpu"
+        or self_obs.dtype != torch.float32
+        or int(self_obs.shape[0]) != int(feat.shape[0])
+    ):
+        return None
+    if prev_act is not None and (
+        prev_act.ndim != 2
+        or prev_act.device.type != "cpu"
+        or prev_act.dtype != torch.float32
+        or int(prev_act.shape[0]) != int(feat.shape[0])
+    ):
+        return None
+    bsz = int(feat.shape[0])
+    d_model = int(feat.shape[1])
+    if bsz <= 0 or d_model <= 0:
+        return None
+    ptrs = _get_dmh_plan(dmh, d_model)
+    if ptrs is None:
+        return None
+    ctx_dim, hidden_dim, w_ctx, b_ctx, w_c2h, w_dir, b_dir, w_out, geo_cos, geo_sin, dmh_refs = ptrs
+
+    feat_c = feat if feat.is_contiguous() else feat.contiguous()
+    nav_c = nav_obs if nav_obs.is_contiguous() else nav_obs.contiguous()
+    so_c = None
+    so_ptr = _NULL_V
+    so_stride = 0
+    if self_obs is not None:
+        so_c = self_obs if self_obs.is_contiguous() else self_obs.contiguous()
+        so_ptr = int(so_c.data_ptr())
+        so_stride = int(so_c.shape[1])
+    pa_c = None
+    pa_ptr = _NULL_V
+    pa_stride = 0
+    if prev_act is not None:
+        pa_c = prev_act if prev_act.is_contiguous() else prev_act.contiguous()
+        pa_ptr = int(pa_c.data_ptr())
+        pa_stride = int(pa_c.shape[1])
+
+    out_t = torch.empty((bsz, _DMH_DIRS), dtype=torch.float32)
+    rc = lib.ts_dmh_forward(
+        bsz, d_model, ctx_dim, hidden_dim,
+        int(feat_c.data_ptr()),
+        int(nav_c.data_ptr()), int(nav_c.shape[1]),
+        so_ptr, so_stride,
+        pa_ptr, pa_stride,
+        w_ctx, b_ctx, w_c2h, w_dir, b_dir, w_out, geo_cos, geo_sin,
+        int(out_t.data_ptr()),
+    )
+    _ = (feat_c, nav_c, so_c, pa_c, dmh_refs)
+    return out_t if rc == 0 else None
+
+
+def _get_move_plan(
+    agent: Any,
+    d_model: int,
+    has_acm: bool,
+    has_dmh: bool,
+    aim_tbl_fallback: torch.Tensor | None,
+) -> tuple[Any, ...] | None:
+    nn_mod = torch.nn.modules.module
+    if (
+        nn_mod._global_forward_hooks
+        or nn_mod._global_forward_pre_hooks
+        or nn_mod._global_backward_hooks
+        or nn_mod._global_backward_pre_hooks
+    ):
+        return None
+    mods = agent._modules
+    mh = mods.get("move_head")
+    acm = mods.get("aim_comp_move_proj") if has_acm else None
+    dmh = mods.get("dir_move_head") if has_dmh else None
+    key = (mh, acm, dmh, d_model, has_acm, has_dmh, aim_tbl_fallback is not None)
+    ad = agent.__dict__
+    cached = ad.get("_move_cpu_plan")
+    if cached is not None:
+        hit = _check_cached_plan(cached, key)
+        if hit is not None:
+            return hit
+
+    if not _linear_ok(mh, d_model, _DMH_MOVE_DIRS, allow_bias=True):
+        return None
+    if _has_hooks(mh):
+        return None
+    if has_acm:
+        if not _linear_ok(acm, 3, d_model, allow_bias=False, require_no_bias=True) or _has_hooks(acm):
+            return None
+        nav_offs = agent._buffers.get("_acm_nav_offs")
+        if nav_offs is not None and (
+            not isinstance(nav_offs, torch.Tensor)
+            or nav_offs.device.type != "cpu"
+            or nav_offs.dtype != torch.float32
+            or not torch.equal(nav_offs, _DMH_NAV_OFFS_EXP)
+        ):
+            return None
+    dmh_ptrs: tuple[Any, ...] | None = None
+    if has_dmh:
+        if dmh is None:
+            return None
+        dmh_ptrs = _get_dmh_plan(dmh, d_model)
+        if dmh_ptrs is None:
+            return None
+
+    can_cache = True
+    p_checks: list[tuple[Any, str, bool, torch.Tensor, int, int]] = []
+    pinned_refs: list[torch.Tensor] = []
+    hook_mods: list[Any] = [mh]
+    child_checks: list[tuple[Any, str, Any]] = [(agent, "move_head", mh)]
+
+    def _track(owner: Any, attr: str, is_buf: bool = False) -> int:
+        nonlocal can_cache
+        t = owner._buffers.get(attr) if is_buf else owner._parameters.get(attr)
+        if t is None:
+            return _NULL_V
+        pinned_refs.append(t)
+        ptr = int(t.data_ptr())
+        if t.is_inference():
+            can_cache = False
+        else:
+            p_checks.append((owner, attr, is_buf, t, int(t._version), ptr))
+        return ptr
+
+    w_mh = _track(mh, "weight")
+    b_mh = _track(mh, "bias")
+    w_acm = _NULL_V
+    b_acm = _NULL_V
+    aim_tbl_ptr = _NULL_V
+    num_aim = 0
+    if has_acm:
+        hook_mods.append(acm)
+        child_checks.append((agent, "aim_comp_move_proj", acm))
+        w_acm = _track(acm, "weight")
+        b_acm = _track(acm, "bias")
+        _track(agent, "_acm_nav_offs", True)
+        tbl_buf = agent._buffers.get("_acm_aim_tbl")
+        if tbl_buf is not None:
+            if (
+                not isinstance(tbl_buf, torch.Tensor)
+                or tbl_buf.device.type != "cpu"
+                or tbl_buf.dtype != torch.float32
+                or tbl_buf.ndim != 1
+                or tbl_buf.numel() <= 0
+                or not tbl_buf.is_contiguous()
+            ):
+                return None
+            aim_tbl_ptr = _track(agent, "_acm_aim_tbl", True)
+            num_aim = int(tbl_buf.numel())
+        elif aim_tbl_fallback is not None:
+            if (
+                aim_tbl_fallback.device.type != "cpu"
+                or aim_tbl_fallback.dtype != torch.float32
+                or aim_tbl_fallback.ndim != 1
+                or aim_tbl_fallback.numel() <= 0
+                or not aim_tbl_fallback.is_contiguous()
+            ):
+                return None
+            pinned_refs.append(aim_tbl_fallback)
+            aim_tbl_ptr = int(aim_tbl_fallback.data_ptr())
+            num_aim = int(aim_tbl_fallback.numel())
+            can_cache = False
+        else:
+            return None
+
+    if has_dmh and dmh is not None:
+        dmh_cached = dmh.__dict__.get("_dmh_cpu_plan")
+        if dmh_cached is None:
+            can_cache = False
+        else:
+            hook_mods.extend(dmh_cached[1])
+            child_checks.append((agent, "dir_move_head", dmh))
+            child_checks.extend(dmh_cached[2])
+            p_checks.extend(dmh_cached[3])
+    ptrs = (w_acm, b_acm, aim_tbl_ptr, num_aim, w_mh, b_mh, dmh_ptrs, tuple(pinned_refs))
+    if can_cache:
+        ad["_move_cpu_plan"] = (
+            key,
+            tuple(hook_mods),
+            tuple(child_checks),
+            tuple(p_checks),
+            ptrs,
+        )
+    else:
+        ad.pop("_move_cpu_plan", None)
+    return ptrs
+
+
+def move_logits_forward(
+    agent: Any,
+    feat: torch.Tensor,
+    *,
+    need_acm: bool,
+    need_dmh: bool,
+    nav_dir_base: torch.Tensor | None,
+    nav_obs: torch.Tensor | None,
+    self_obs: torch.Tensor | None,
+    prev_act: torch.Tensor | None,
+    move_mask: torch.Tensor | None,
+    rule_card: torch.Tensor | None,
+    raw_move_logits: bool,
+    aim_action: torch.Tensor | None,
+    aim_tbl_fallback: torch.Tensor | None = None,
+    mask_fill: float = -1e4,
+) -> torch.Tensor | None:
+    """Return fused ``(B, 9)`` CPU float32 ``move_logits`` (ACM + move_head + DMH + mask), or ``None``."""
+    lib = LIB
+    if (
+        lib is None
+        or not _dmh_bound
+        or agent.__dict__.get("training", True)
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or feat.ndim != 2
+        or feat.device.type != "cpu"
+        or feat.dtype != torch.float32
+    ):
+        return None
+    bsz = int(feat.shape[0])
+    d_model = int(feat.shape[1])
+    if bsz <= 0 or d_model <= 0:
+        return None
+
+    has_acm = bool(need_acm and aim_action is not None and nav_dir_base is not None)
+    has_dmh = bool(need_dmh and nav_dir_base is not None)
+    if not (has_acm or has_dmh):
+        return None
+
+    if nav_dir_base is not None and (
+        nav_dir_base.ndim != 2
+        or nav_dir_base.device.type != "cpu"
+        or nav_dir_base.dtype != torch.float32
+        or int(nav_dir_base.shape[0]) != bsz
+        or int(nav_dir_base.shape[1]) < _DMH_NAV_MIN
+    ):
+        return None
+    if has_acm and aim_action is not None and (
+        aim_action.ndim != 1
+        or aim_action.device.type != "cpu"
+        or aim_action.dtype != torch.int64
+        or int(aim_action.shape[0]) != bsz
+    ):
+        return None
+    if self_obs is not None and (
+        self_obs.ndim != 2
+        or self_obs.device.type != "cpu"
+        or self_obs.dtype != torch.float32
+        or int(self_obs.shape[0]) != bsz
+    ):
+        return None
+    if prev_act is not None and (
+        prev_act.ndim != 2
+        or prev_act.device.type != "cpu"
+        or prev_act.dtype != torch.float32
+        or int(prev_act.shape[0]) != bsz
+    ):
+        return None
+
+    apply_mask = bool(agent.use_move_mask and agent.ego_move_frame and not raw_move_logits)
+    mask_c = None
+    mask_ptr = _NULL_V
+    nav_orig_c = None
+    nav_orig_ptr = _NULL_V
+    nav_orig_stride = 0
+    rc_c = None
+    rc_ptr = _NULL_V
+    rc_stride = 0
+    rc_rows = 0
+    if apply_mask:
+        if move_mask is not None:
+            if (
+                move_mask.ndim != 2
+                or move_mask.device.type != "cpu"
+                or tuple(move_mask.shape) != (bsz, _DMH_MOVE_DIRS)
+            ):
+                return None
+            if move_mask.dtype == torch.bool:
+                mt = move_mask.view(torch.uint8)
+                mask_c = mt if mt.is_contiguous() else mt.contiguous()
+            elif move_mask.dtype == torch.uint8:
+                mask_c = move_mask if move_mask.is_contiguous() else move_mask.contiguous()
+            else:
+                return None
+            mask_ptr = int(mask_c.data_ptr())
+        elif nav_obs is not None:
+            if (
+                nav_obs.ndim != 2
+                or nav_obs.device.type != "cpu"
+                or nav_obs.dtype != torch.float32
+                or int(nav_obs.shape[0]) != bsz
+                or int(nav_obs.shape[1]) < _DMH_DIRS
+            ):
+                return None
+            nav_orig_c = nav_obs if nav_obs.is_contiguous() else nav_obs.contiguous()
+            nav_orig_ptr = int(nav_orig_c.data_ptr())
+            nav_orig_stride = int(nav_orig_c.shape[1])
+            if rule_card is not None:
+                if rule_card.device.type != "cpu" or rule_card.dtype != torch.float32:
+                    return None
+                if rule_card.ndim == 1 and int(rule_card.shape[0]) >= 8:
+                    rc_c = rule_card if rule_card.is_contiguous() else rule_card.contiguous()
+                    rc_stride = int(rc_c.shape[0])
+                    rc_rows = 1
+                elif rule_card.ndim == 2 and int(rule_card.shape[1]) >= 8 and int(rule_card.shape[0]) in (1, bsz):
+                    rc_c = rule_card if rule_card.is_contiguous() else rule_card.contiguous()
+                    rc_stride = int(rc_c.shape[1])
+                    rc_rows = int(rc_c.shape[0])
+                else:
+                    return None
+                rc_ptr = int(rc_c.data_ptr())
+        else:
+            apply_mask = False
+
+    ptrs = _get_move_plan(agent, d_model, has_acm, has_dmh, aim_tbl_fallback)
+    if ptrs is None:
+        return None
+    w_acm, b_acm, aim_tbl_ptr, num_aim, w_mh, b_mh, dmh_ptrs, mv_refs = ptrs
+    _ = (w_mh, b_mh)
+
+    feat_c = feat if feat.is_contiguous() else feat.contiguous()
+    nav_c = None
+    nav_ptr = _NULL_V
+    nav_stride = 0
+    if nav_dir_base is not None:
+        nav_c = nav_dir_base if nav_dir_base.is_contiguous() else nav_dir_base.contiguous()
+        nav_ptr = int(nav_c.data_ptr())
+        nav_stride = int(nav_c.shape[1])
+    aim_c = None
+    aim_ptr = _NULL_V
+    if has_acm and aim_action is not None:
+        aim_c = aim_action if aim_action.is_contiguous() else aim_action.contiguous()
+        aim_ptr = int(aim_c.data_ptr())
+    so_c = None
+    so_ptr = _NULL_V
+    so_stride = 0
+    if self_obs is not None:
+        so_c = self_obs if self_obs.is_contiguous() else self_obs.contiguous()
+        so_ptr = int(so_c.data_ptr())
+        so_stride = int(so_c.shape[1])
+    pa_c = None
+    pa_ptr = _NULL_V
+    pa_stride = 0
+    if prev_act is not None:
+        pa_c = prev_act if prev_act.is_contiguous() else prev_act.contiguous()
+        pa_ptr = int(pa_c.data_ptr())
+        pa_stride = int(pa_c.shape[1])
+
+    if dmh_ptrs is not None:
+        ctx_dim, hidden_dim, w_ctx, b_ctx, w_c2h, w_dir, b_dir, w_out, geo_cos, geo_sin, dmh_refs = dmh_ptrs
+    else:
+        ctx_dim = hidden_dim = 0
+        w_ctx = b_ctx = w_c2h = w_dir = b_dir = w_out = geo_cos = geo_sin = _NULL_V
+        dmh_refs = ()
+
+    realism_on = 1 if (agent.env_realism_rules is None or bool(agent.env_realism_rules)) else 0
+    dyn_on = 1 if (agent.env_dynamic_movement is not None and bool(agent.env_dynamic_movement)) else 0
+
+    mh_mod = agent._modules["move_head"]
+    feat_eff = feat_c
+    nav_eff_t = nav_c
+    nav_eff_ptr = nav_ptr
+    nav_eff_stride = nav_stride
+    if has_acm and aim_c is not None:
+        feat_eff = torch.empty((bsz, d_model), dtype=torch.float32)
+        if has_dmh:
+            nav_eff_t = torch.empty((bsz, _DMH_NAV_MIN), dtype=torch.float32)
+            nav_eff_ptr = int(nav_eff_t.data_ptr())
+            nav_eff_stride = _DMH_NAV_MIN
+        else:
+            nav_eff_t = None
+            nav_eff_ptr = _NULL_V
+            nav_eff_stride = 0
+        rc_acm = lib.ts_acm_prep_cpu(
+            bsz, d_model,
+            int(feat_c.data_ptr()),
+            aim_ptr, aim_tbl_ptr, num_aim,
+            realism_on, dyn_on,
+            w_acm, b_acm,
+            nav_ptr, nav_stride,
+            so_ptr, so_stride,
+            int(feat_eff.data_ptr()),
+            nav_eff_ptr,
+        )
+        if rc_acm != 0:
+            _ = (feat_c, nav_c, aim_c, so_c, aim_tbl_fallback, mv_refs, dmh_refs)
+            return None
+
+    # Reuse PyTorch linear for move_head so logits match base / evaluate_actions bit-for-bit.
+    out_t = torch._C._nn.linear(feat_eff, mh_mod._parameters["weight"], mh_mod._parameters.get("bias"))
+    if not out_t.is_contiguous():
+        out_t = out_t.contiguous()
+    if not has_dmh and not apply_mask:
+        _ = (feat_c, nav_c, aim_c, so_c, pa_c, mask_c, nav_orig_c, rc_c, aim_tbl_fallback, feat_eff, nav_eff_t, mv_refs, dmh_refs)
+        return out_t
+
+    rc = lib.ts_dmh_add_and_mask_cpu(
+        bsz, d_model,
+        int(feat_eff.data_ptr()),
+        1 if has_dmh else 0, ctx_dim, hidden_dim,
+        w_ctx, b_ctx, w_c2h, w_dir, b_dir, w_out, geo_cos, geo_sin,
+        nav_eff_ptr, nav_eff_stride,
+        so_ptr, so_stride,
+        pa_ptr, pa_stride,
+        1 if apply_mask else 0,
+        mask_ptr,
+        nav_orig_ptr, nav_orig_stride,
+        rc_ptr, rc_stride, rc_rows,
+        float(mask_fill),
+        int(out_t.data_ptr()),
+    )
+    _ = (feat_c, nav_c, aim_c, so_c, pa_c, mask_c, nav_orig_c, rc_c, aim_tbl_fallback, feat_eff, nav_eff_t, mv_refs, dmh_refs)
+    return out_t if rc == 0 else None
