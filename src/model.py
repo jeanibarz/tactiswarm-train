@@ -88,6 +88,7 @@ from sim.contract import (
     VIS_NUM_TOKENS,
     VIS_W,
 )
+from src import km_native as _km_native
 from src.modalities import (
     AudioEnvelopeStem,
     NanoPatchPixelStem,
@@ -5318,6 +5319,7 @@ class TactiSwarmAgent(nn.Module):
         st = self.__dict__.copy()
         st["_cpu_enc_plan"] = None
         st["_cpu_actor_plan"] = None
+        st["_km_cpu_plan"] = None
         return st
 
     def _get_cpu_enc_plan(self) -> tuple[Any, ...] | None:
@@ -6459,6 +6461,7 @@ class TactiSwarmAgent(nn.Module):
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
         dynamic_map_plan: torch.Tensor | None = None,
+        _km_residual: torch.Tensor | None = None,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         if (
@@ -6693,29 +6696,53 @@ class TactiSwarmAgent(nn.Module):
                                 env_dims=env_dims,
                             )
                             feat = feat + (gp_s if gp_s.dtype == torch.float32 else gp_s.to(torch.float32))
-                    if use_smap and self_obs is not None:
-                        smap_m = self._modules.get("static_map_encoder")
-                        if smap_m is not None:
-                            bp_in = static_blueprint
-                            if bp_in is None and static_tiles is not None and self_obs.shape[-1] > 9:
-                                bp_in = smap_m.encode_tiles(static_tiles, self_obs[..., 9], env_dims=env_dims)
-                            if bp_in is not None:
-                                smap_r = smap_m.read_actor(bp_in, self_obs, env_dims=env_dims)
-                                feat = feat + (smap_r if smap_r.dtype == torch.float32 else smap_r.to(torch.float32))
-                    if use_mb and self_obs is not None:
-                        mb_m = self._modules.get("match_brief_mlp")
-                        if mb_m is not None:
-                            if match_brief is not None:
-                                mb_r = mb_m(match_brief, self_obs=self_obs, is_ego_relative=True)
-                                feat = feat + (mb_r if mb_r.dtype == torch.float32 else mb_r.to(torch.float32))
-                            elif match_brief_base is not None:
-                                mb_r = mb_m(match_brief_base, self_obs=self_obs, is_ego_relative=False)
-                                feat = feat + (mb_r if mb_r.dtype == torch.float32 else mb_r.to(torch.float32))
-                    if use_dmp and dynamic_map_plan is not None and self_obs is not None:
-                        dmp_m = self._modules.get("dynamic_map_planner")
-                        if dmp_m is not None:
-                            dmp_r = dmp_m.read_actor(dynamic_map_plan, self_obs, env_dims=env_dims)
-                            feat = feat + (dmp_r if dmp_r.dtype == torch.float32 else dmp_r.to(torch.float32))
+                    if _km_residual is not None:
+                        feat = feat + (
+                            _km_residual if _km_residual.dtype == torch.float32 else _km_residual.to(torch.float32)
+                        )
+                    elif (use_smap or use_mb or use_dmp) and self_obs is not None:
+                        km_res_cpu = (
+                            _km_native.forward_batched(
+                                self,
+                                self_obs,
+                                static_blueprint=static_blueprint,
+                                dynamic_map_plan=dynamic_map_plan,
+                                match_brief=match_brief,
+                                match_brief_base=match_brief_base,
+                                env_dims=env_dims,
+                            )
+                            if (
+                                _km_native.LIB is not None
+                                and not (use_smap and static_blueprint is None and static_tiles is not None)
+                            )
+                            else None
+                        )
+                        if km_res_cpu is not None:
+                            feat = feat + km_res_cpu
+                        else:
+                            if use_smap:
+                                smap_m = self._modules.get("static_map_encoder")
+                                if smap_m is not None:
+                                    bp_in = static_blueprint
+                                    if bp_in is None and static_tiles is not None and self_obs.shape[-1] > 9:
+                                        bp_in = smap_m.encode_tiles(static_tiles, self_obs[..., 9], env_dims=env_dims)
+                                    if bp_in is not None:
+                                        smap_r = smap_m.read_actor(bp_in, self_obs, env_dims=env_dims)
+                                        feat = feat + (smap_r if smap_r.dtype == torch.float32 else smap_r.to(torch.float32))
+                            if use_mb:
+                                mb_m = self._modules.get("match_brief_mlp")
+                                if mb_m is not None:
+                                    if match_brief is not None:
+                                        mb_r = mb_m(match_brief, self_obs=self_obs, is_ego_relative=True)
+                                        feat = feat + (mb_r if mb_r.dtype == torch.float32 else mb_r.to(torch.float32))
+                                    elif match_brief_base is not None:
+                                        mb_r = mb_m(match_brief_base, self_obs=self_obs, is_ego_relative=False)
+                                        feat = feat + (mb_r if mb_r.dtype == torch.float32 else mb_r.to(torch.float32))
+                            if use_dmp and dynamic_map_plan is not None:
+                                dmp_m = self._modules.get("dynamic_map_planner")
+                                if dmp_m is not None:
+                                    dmp_r = dmp_m.read_actor(dynamic_map_plan, self_obs, env_dims=env_dims)
+                                    feat = feat + (dmp_r if dmp_r.dtype == torch.float32 else dmp_r.to(torch.float32))
                     if voice_film is not None and use_vf:
                         feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
                     move_logits = c_lin(feat, mh_wb[0], mh_wb[1])
@@ -6893,31 +6920,56 @@ class TactiSwarmAgent(nn.Module):
             if gp_res.dtype != feat.dtype:
                 gp_res = gp_res.to(dtype=feat.dtype)
             feat = feat + gp_res
-        if self.use_static_map_obs and self.static_map_encoder is not None and self_obs is not None:
-            bp_in = static_blueprint
-            if bp_in is None and static_tiles is not None and self_obs.shape[-1] > 9:
-                bp_in = self.static_map_encoder.encode_tiles(static_tiles, self_obs[..., 9], env_dims=env_dims)
-            if bp_in is not None:
-                smap_res = self.static_map_encoder.read_actor(bp_in, self_obs, env_dims=env_dims)
-                if smap_res.dtype != feat.dtype:
-                    smap_res = smap_res.to(dtype=feat.dtype)
-                feat = feat + smap_res
-        if self.use_match_brief and self.match_brief_mlp is not None and self_obs is not None:
-            if match_brief is not None:
-                mb_res = self.match_brief_mlp(match_brief, self_obs=self_obs, is_ego_relative=True)
-                if mb_res.dtype != feat.dtype:
-                    mb_res = mb_res.to(dtype=feat.dtype)
-                feat = feat + mb_res
-            elif match_brief_base is not None:
-                mb_res = self.match_brief_mlp(match_brief_base, self_obs=self_obs, is_ego_relative=False)
-                if mb_res.dtype != feat.dtype:
-                    mb_res = mb_res.to(dtype=feat.dtype)
-                feat = feat + mb_res
-        if self.use_dynamic_map_planner and self.dynamic_map_planner is not None and dynamic_map_plan is not None and self_obs is not None:
-            dmp_res = self.dynamic_map_planner.read_actor(dynamic_map_plan, self_obs, env_dims=env_dims)
-            if dmp_res.dtype != feat.dtype:
-                dmp_res = dmp_res.to(dtype=feat.dtype)
-            feat = feat + dmp_res
+        if _km_residual is not None:
+            feat = feat + (_km_residual if _km_residual.dtype == feat.dtype else _km_residual.to(dtype=feat.dtype))
+        elif (
+            (self.use_static_map_obs or self.use_match_brief or self.use_dynamic_map_planner)
+            and self_obs is not None
+        ):
+            km_res_fb = (
+                _km_native.forward_batched(
+                    self,
+                    self_obs,
+                    static_blueprint=static_blueprint,
+                    dynamic_map_plan=dynamic_map_plan,
+                    match_brief=match_brief,
+                    match_brief_base=match_brief_base,
+                    env_dims=env_dims,
+                )
+                if (
+                    _km_native.LIB is not None
+                    and not (self.use_static_map_obs and static_blueprint is None and static_tiles is not None)
+                )
+                else None
+            )
+            if km_res_fb is not None:
+                feat = feat + (km_res_fb if km_res_fb.dtype == feat.dtype else km_res_fb.to(dtype=feat.dtype))
+            else:
+                if self.use_static_map_obs and self.static_map_encoder is not None:
+                    bp_in = static_blueprint
+                    if bp_in is None and static_tiles is not None and self_obs.shape[-1] > 9:
+                        bp_in = self.static_map_encoder.encode_tiles(static_tiles, self_obs[..., 9], env_dims=env_dims)
+                    if bp_in is not None:
+                        smap_res = self.static_map_encoder.read_actor(bp_in, self_obs, env_dims=env_dims)
+                        if smap_res.dtype != feat.dtype:
+                            smap_res = smap_res.to(dtype=feat.dtype)
+                        feat = feat + smap_res
+                if self.use_match_brief and self.match_brief_mlp is not None:
+                    if match_brief is not None:
+                        mb_res = self.match_brief_mlp(match_brief, self_obs=self_obs, is_ego_relative=True)
+                        if mb_res.dtype != feat.dtype:
+                            mb_res = mb_res.to(dtype=feat.dtype)
+                        feat = feat + mb_res
+                    elif match_brief_base is not None:
+                        mb_res = self.match_brief_mlp(match_brief_base, self_obs=self_obs, is_ego_relative=False)
+                        if mb_res.dtype != feat.dtype:
+                            mb_res = mb_res.to(dtype=feat.dtype)
+                        feat = feat + mb_res
+                if self.use_dynamic_map_planner and self.dynamic_map_planner is not None and dynamic_map_plan is not None:
+                    dmp_res = self.dynamic_map_planner.read_actor(dynamic_map_plan, self_obs, env_dims=env_dims)
+                    if dmp_res.dtype != feat.dtype:
+                        dmp_res = dmp_res.to(dtype=feat.dtype)
+                    feat = feat + dmp_res
         if voice_film is not None and self.use_voice_film:
             feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
         move_logits = self.move_head(feat)
@@ -7711,9 +7763,31 @@ class TactiSwarmAgent(nn.Module):
                     next_state.macro_prev_armed = next_armed_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
                     next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
 
+        km_res_eff: torch.Tensor | None = None
+        if (
+            _km_native.LIB is not None
+            and not self.__dict__.get("training", True)
+            and (self.use_static_map_obs or self.use_match_brief or self.use_dynamic_map_planner)
+            and not (self.use_static_map_obs and static_blueprint is None and static_tiles is not None)
+        ):
+            km_res_eff = _km_native.forward_batched(
+                self,
+                self_obs,
+                static_blueprint=static_blueprint,
+                dynamic_map_plan=dynamic_map_plan,
+                match_brief=match_brief,
+                match_brief_base=match_brief_base,
+                tokens=tokens,
+                token_mask=token_mask,
+                rule_card=rule_card,
+                env_dims=env_dims,
+                team_size=team_size,
+            )
+
         dyn_plan_eff = dynamic_map_plan
         if (
-            self.use_dynamic_map_planner
+            km_res_eff is None
+            and self.use_dynamic_map_planner
             and self.dynamic_map_planner is not None
             and dyn_plan_eff is None
         ):
@@ -7778,6 +7852,7 @@ class TactiSwarmAgent(nn.Module):
                 match_brief_base=match_brief_base,
                 match_brief=match_brief,
                 dynamic_map_plan=dyn_plan_eff,
+                _km_residual=km_res_eff,
             )
         else:
             move_logits, aim_logits, stance_logits = self.actor_logits(
@@ -7815,6 +7890,7 @@ class TactiSwarmAgent(nn.Module):
                 match_brief_base=match_brief_base,
                 match_brief=match_brief,
                 dynamic_map_plan=dyn_plan_eff,
+                _km_residual=km_res_eff,
             )
 
         out: dict[str, Any] = {
