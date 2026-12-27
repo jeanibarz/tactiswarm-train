@@ -83,6 +83,7 @@ struct TSCudaBatch {
     TSCommsStats *d_comms_stats_buf;     /* [n_envs] lazy */
     uint8_t *d_posture_buf;         /* [n_envs * TS_MAX_AGENTS] lazy */
     uint8_t *d_static_tiles;        /* [n_envs * TS_MAP_CELLS] lazy */
+    float *d_static_site_params;    /* [n_envs * 6] lazy, paired with d_static_tiles */
     uint8_t *d_site_bfs;            /* [n_envs * 2 * TS_MAP_CELLS] lazy */
     uint8_t *d_bfs_dirty;           /* [n_envs] on device */
     uint8_t *d_static_dirty;        /* [n_envs] on device */
@@ -98,9 +99,38 @@ static inline cudaStream_t to_stream(void *cuda_stream) {
  * Device Kernels
  * ============================================================================ */
 
+#define TS_RESET_MODE_FULL 0u
+#define TS_RESET_MODE_AUTO_PRESERVE_EVENTS 1u
+#define TS_RESET_MODE_RECONSTRUCT_STATIC 2u
+
+#define TS_STATIC_DIRTY_CLEAN 0u
+#define TS_STATIC_DIRTY_NEEDS_STATIC 1u
+#define TS_STATIC_DIRTY_HAS_STATIC 2u
+
+/* Shared predicate determining whether live tick==0 env->tiles and site coords
+ * match pre-mutator static geometry bit-for-bit (preserving TS_RULE_BALANCED_SPAWNS).
+ * Shared by k_batch_reset(mode=2) and k_batch_update_nav_cache so both agree. */
+TS_HD static inline bool ts_can_reuse_live_static_tiles(const TSEnv *env) {
+    const uint32_t non_obstacle_mask =
+        TS_RULE_BALANCED_SPAWNS | TS_RULE_TACTICAL_REALISM |
+        TS_RULE_EGO_MOVE_FRAME | TS_RULE_LIVE_SWEPT_NAV |
+        TS_RULE_SHOTGUN_SHELL_RELOAD | TS_RULE_LEGACY_DEFUSE |
+        TS_RULE_SMOOTH_NAV | TS_RULE_FINE_AIM | TS_RULE_HUMAN_CONT_AIM |
+        TS_RULE_SMOKE_CQB_LOS | TS_RULE_AMMO_CQB | TS_RULE_HE_GRENADES |
+        TS_RULE_DYNAMIC_MOVEMENT | TS_RULE_TEAM_COMMS | TS_RULE_COMMS_VOICE_ONLY |
+        TS_RULE_LEGACY_ACOUSTICS | TS_RULE_LEGACY_FLASH;
+    return (env->tick == 0u) &&
+           (env->map_dirty == 0u) &&
+           ((env->spec.rule_flags & ~non_obstacle_mask) == 0u);
+}
+
 /* Per-env reset kernel: 1 block of 1 thread per env (skips unmasked slots immediately).
- * Reused for step auto-reset (preserve_events=1) so nvcc emits one less clone of
- * reset_env / generate_map and k_batch_step_physics carries zero reset stack frame. */
+ * Reused for:
+ *   reset_mode == 0: full reset from specs[e]/seeds[e]
+ *   reset_mode == 1: step auto-reset preserving events/comms (no clone in step kernel)
+ *   reset_mode == 2: pre-mutator static-tile reconstruction into scratch_envs +
+ *                    out_static_tiles + out_static_site_params (grid = n_scratch_envs,
+ *                    so generate_map is compiled into only one CUDA kernel). */
 __global__ void k_batch_reset(
     TSEnv *envs,
     int n_envs,
@@ -109,18 +139,63 @@ __global__ void k_batch_reset(
     const uint8_t *reset_mask,
     uint8_t *bfs_dirty,
     uint8_t *static_dirty,
-    uint8_t preserve_events
+    uint8_t reset_mode,
+    TSEnv *scratch_envs,
+    uint8_t *out_static_tiles,
+    float *out_static_site_params
 ) {
+    if (threadIdx.x != 0) return;
+
+    if (reset_mode == TS_RESET_MODE_RECONSTRUCT_STATIC) {
+        if (scratch_envs == nullptr || out_static_tiles == nullptr ||
+            out_static_site_params == nullptr || static_dirty == nullptr) {
+            return;
+        }
+        TSEnv *tmp = &scratch_envs[blockIdx.x];
+        uint4 *tmp_u4 = reinterpret_cast<uint4 *>(tmp);
+        constexpr int n_u4 = (int)(sizeof(TSEnv) / sizeof(uint4));
+        const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
+
+        for (int e = blockIdx.x; e < n_envs; e += gridDim.x) {
+            if (static_dirty[e] != TS_STATIC_DIRTY_NEEDS_STATIC) continue;
+            const TSEnv *env = &envs[e];
+            if (ts_can_reuse_live_static_tiles(env)) continue;
+
+            for (int k = 0; k < n_u4; ++k) {
+                tmp_u4[k] = zero_u4;
+            }
+            tmp->spec = env->spec;
+            tmp->spec.rule_flags = env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS;
+            TSMapSpawns spawns;
+            memset(&spawns, 0, sizeof(spawns));
+            generate_map(tmp, &spawns);
+
+            const uint4 *src_u4 = reinterpret_cast<const uint4 *>(tmp->tiles);
+            uint4 *dst_u4 = reinterpret_cast<uint4 *>(&out_static_tiles[(size_t)e * TS_MAP_CELLS]);
+            for (int k = 0; k < (TS_MAP_CELLS / 16); ++k) {
+                dst_u4[k] = src_u4[k];
+            }
+            float *sp = &out_static_site_params[(size_t)e * 6u];
+            sp[0] = tmp->site_a_x;
+            sp[1] = tmp->site_a_y;
+            sp[2] = tmp->site_a_r;
+            sp[3] = tmp->site_b_x;
+            sp[4] = tmp->site_b_y;
+            sp[5] = tmp->site_b_r;
+            static_dirty[e] = TS_STATIC_DIRTY_HAS_STATIC;
+        }
+        return;
+    }
+
     int e = blockIdx.x;
     if (e >= n_envs) return;
     if (reset_mask != nullptr && reset_mask[e] == 0u) return;
-    if (threadIdx.x != 0) return;
 
     TSEnv *env = &envs[e];
-    if (preserve_events == 0u) {
+    if (reset_mode == TS_RESET_MODE_FULL) {
         reset_env(env, &specs[e], seeds[e]);
         if (bfs_dirty != nullptr) bfs_dirty[e] = 1u;
-        if (static_dirty != nullptr) static_dirty[e] = 1u;
+        if (static_dirty != nullptr) static_dirty[e] = TS_STATIC_DIRTY_NEEDS_STATIC;
         return;
     }
 
@@ -157,7 +232,7 @@ __global__ void k_batch_reset(
         memcpy(env->comms.events, saved_ce, (size_t)saved_ce_cnt * sizeof(TSCommsEvent));
     }
     if (bfs_dirty != nullptr) bfs_dirty[e] = 1u;
-    if (static_dirty != nullptr) static_dirty[e] = 1u;
+    if (static_dirty != nullptr) static_dirty[e] = TS_STATIC_DIRTY_NEEDS_STATIC;
 }
 
 __global__ void k_batch_step_physics(
@@ -1179,7 +1254,9 @@ __device__ static void compute_single_site_bfs_block(
     __syncthreads();
 }
 
-/* Block-parallel BFS & pre-mutator static nav cache kernel (128 threads/block). */
+/* Block-parallel BFS & pre-mutator static nav cache kernel (128 threads/block).
+ * Non-reusable (!ts_can_reuse_live_static_tiles) static tiles are reconstructed
+ * beforehand by k_batch_reset(mode=2), keeping generate_map out of this kernel. */
 __global__ void k_batch_update_nav_cache(
     const TSEnv *envs,
     int n_envs,
@@ -1189,8 +1266,7 @@ __global__ void k_batch_update_nav_cache(
     uint8_t *static_dirty,
     uint8_t *out_static_tiles,
     uint8_t *out_site_bfs,
-    TSEnv *scratch_envs,
-    int strict_static_tiles
+    float *static_site_params
 ) {
     __shared__ alignas(16) uint8_t s_tiles[TS_MAP_CELLS];
     __shared__ alignas(16) uint8_t s_dist[TS_MAP_CELLS];
@@ -1202,40 +1278,21 @@ __global__ void k_batch_update_nav_cache(
         const uint32_t e_flags = envs[e].spec.rule_flags;
         const int smooth_nav = ((e_flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
         const int e_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&envs[e].spec));
-        bool do_static = (need_static_tiles != 0) && (
+        const uint8_t sd = (static_dirty != nullptr)
+            ? static_dirty[e]
+            : (uint8_t)TS_STATIC_DIRTY_NEEDS_STATIC;
+        const bool do_static = (need_static_tiles != 0) && (
             static_dirty == nullptr ||
-            static_dirty[e] != 0u ||
-            (strict_static_tiles != 0 && (e_flags & TS_RULE_BALANCED_SPAWNS) != 0u)
+            sd == TS_STATIC_DIRTY_NEEDS_STATIC ||
+            (sd == TS_STATIC_DIRTY_HAS_STATIC && out_site_bfs != nullptr)
         );
-        bool do_bfs = (need_site_bfs != 0) && (bfs_dirty == nullptr || bfs_dirty[e] != 0u);
+        const bool do_bfs = (need_site_bfs != 0) && (bfs_dirty == nullptr || bfs_dirty[e] != 0u);
         if (!do_static && !do_bfs) continue;
 
         if (need_static_tiles != 0) {
             const TSEnv *env = &envs[e];
-            /* Fast path: when env is freshly reset (tick==0, !map_dirty) and only
-             * non-obstacle rule flags are set (BALANCED_SPAWNS only moves spawn pads,
-             * TACTICAL_REALISM leaves tiles untouched), env->tiles has identical
-             * obstacle geometry & site coords/radii for raycast_move_tiles and BFS.
-             * Diagnostic ts_cuda_get_static_tiles passes strict_static_tiles=1 so
-             * spawn-pad tiles match CPU rule_flags=0 bit-for-bit. */
-            /* Both BALANCED_SPAWNS and TACTICAL_REALISM preserve walls/cover/doors/sites/BFS,
-             * and static cache reconstruction also preserves TS_RULE_BALANCED_SPAWNS so live
-             * tick==0 tiles match reconstructed static tiles bit-for-bit across CPU/CUDA/retake. */
-            (void)strict_static_tiles;
-            const uint32_t non_obstacle_mask =
-                TS_RULE_BALANCED_SPAWNS | TS_RULE_TACTICAL_REALISM |
-                TS_RULE_EGO_MOVE_FRAME | TS_RULE_LIVE_SWEPT_NAV |
-                TS_RULE_SHOTGUN_SHELL_RELOAD | TS_RULE_LEGACY_DEFUSE |
-                TS_RULE_SMOOTH_NAV | TS_RULE_FINE_AIM | TS_RULE_HUMAN_CONT_AIM |
-                TS_RULE_SMOKE_CQB_LOS | TS_RULE_AMMO_CQB | TS_RULE_HE_GRENADES |
-                TS_RULE_DYNAMIC_MOVEMENT | TS_RULE_TEAM_COMMS | TS_RULE_COMMS_VOICE_ONLY |
-                TS_RULE_LEGACY_ACOUSTICS | TS_RULE_LEGACY_FLASH;
-            const bool can_reuse_live =
-                (env->tick == 0u) &&
-                (env->map_dirty == 0u) &&
-                ((env->spec.rule_flags & ~non_obstacle_mask) == 0u);
-
-            if (can_reuse_live) {
+            if (sd == TS_STATIC_DIRTY_NEEDS_STATIC && ts_can_reuse_live_static_tiles(env)) {
+                /* Fast path: live tick==0 tiles match pre-mutator static geometry. */
                 for (int k = tid; k < (TS_MAP_CELLS / 16); k += 128) {
                     uint4 v = reinterpret_cast<const uint4 *>(env->tiles)[k];
                     reinterpret_cast<uint4 *>(s_tiles)[k] = v;
@@ -1250,41 +1307,38 @@ __global__ void k_batch_update_nav_cache(
                     s_site_params[3] = env->site_b_x;
                     s_site_params[4] = env->site_b_y;
                     s_site_params[5] = env->site_b_r;
-                }
-                __syncthreads();
-            } else {
-                /* Reconstruct pre-mutator (rule_flags=0) static tiles in block's scratch TSEnv */
-                TSEnv *tmp = &scratch_envs[blockIdx.x];
-                uint32_t *tmp_u32 = reinterpret_cast<uint32_t *>(tmp);
-                constexpr int n_u32 = (int)(sizeof(TSEnv) / sizeof(uint32_t));
-                for (int k = tid; k < n_u32; k += 128) {
-                    tmp_u32[k] = 0u;
-                }
-                __syncthreads();
-
-                if (tid == 0) {
-                    tmp->spec = env->spec;
-                    tmp->spec.rule_flags = env->spec.rule_flags & TS_RULE_BALANCED_SPAWNS;
-                    TSMapSpawns spawns;
-                    memset(&spawns, 0, sizeof(spawns));
-                    generate_map(tmp, &spawns);
-                    s_site_params[0] = tmp->site_a_x;
-                    s_site_params[1] = tmp->site_a_y;
-                    s_site_params[2] = tmp->site_a_r;
-                    s_site_params[3] = tmp->site_b_x;
-                    s_site_params[4] = tmp->site_b_y;
-                    s_site_params[5] = tmp->site_b_r;
-                }
-                __syncthreads();
-
-                for (int k = tid; k < (TS_MAP_CELLS / 16); k += 128) {
-                    uint4 v = reinterpret_cast<const uint4 *>(tmp->tiles)[k];
-                    reinterpret_cast<uint4 *>(s_tiles)[k] = v;
-                    if (out_static_tiles != nullptr) {
-                        reinterpret_cast<uint4 *>(&out_static_tiles[(size_t)e * TS_MAP_CELLS])[k] = v;
+                    if (static_site_params != nullptr) {
+                        float *sp = &static_site_params[(size_t)e * 6u];
+                        sp[0] = s_site_params[0];
+                        sp[1] = s_site_params[1];
+                        sp[2] = s_site_params[2];
+                        sp[3] = s_site_params[3];
+                        sp[4] = s_site_params[4];
+                        sp[5] = s_site_params[5];
                     }
                 }
                 __syncthreads();
+            } else if (sd == TS_STATIC_DIRTY_HAS_STATIC || (sd == TS_STATIC_DIRTY_CLEAN && do_bfs)) {
+                /* Static tiles + site params were already populated by k_batch_reset(mode=2)
+                 * or an earlier fast-path copy. */
+                if (out_static_tiles != nullptr) {
+                    for (int k = tid; k < (TS_MAP_CELLS / 16); k += 128) {
+                        reinterpret_cast<uint4 *>(s_tiles)[k] =
+                            reinterpret_cast<const uint4 *>(&out_static_tiles[(size_t)e * TS_MAP_CELLS])[k];
+                    }
+                }
+                if (tid == 0 && static_site_params != nullptr) {
+                    const float *sp = &static_site_params[(size_t)e * 6u];
+                    s_site_params[0] = sp[0];
+                    s_site_params[1] = sp[1];
+                    s_site_params[2] = sp[2];
+                    s_site_params[3] = sp[3];
+                    s_site_params[4] = sp[4];
+                    s_site_params[5] = sp[5];
+                }
+                __syncthreads();
+            } else {
+                continue;
             }
 
             if (out_site_bfs != nullptr && (do_bfs || do_static)) {
@@ -1294,7 +1348,11 @@ __global__ void k_batch_update_nav_cache(
                 compute_single_site_bfs_block(s_tiles, e_dim, s_site_params[3], s_site_params[4], s_site_params[5], smooth_nav, s_dist, &s_changed, db);
             }
             if (tid == 0) {
-                if (static_dirty != nullptr) static_dirty[e] = 0u;
+                if (static_dirty != nullptr) {
+                    static_dirty[e] = (out_site_bfs != nullptr)
+                        ? (uint8_t)TS_STATIC_DIRTY_CLEAN
+                        : (uint8_t)TS_STATIC_DIRTY_HAS_STATIC;
+                }
                 if (out_site_bfs != nullptr && bfs_dirty != nullptr) bfs_dirty[e] = 0u;
             }
             __syncthreads();
@@ -1897,6 +1955,7 @@ void ts_cuda_batch_destroy(TSCudaBatch *b) {
     if (b->d_comms_stats_buf) cudaFree(b->d_comms_stats_buf);
     if (b->d_posture_buf) cudaFree(b->d_posture_buf);
     if (b->d_static_tiles) cudaFree(b->d_static_tiles);
+    if (b->d_static_site_params) cudaFree(b->d_static_site_params);
     if (b->d_site_bfs) cudaFree(b->d_site_bfs);
     if (b->d_bfs_dirty) cudaFree(b->d_bfs_dirty);
     if (b->d_static_dirty) cudaFree(b->d_static_dirty);
@@ -1937,7 +1996,8 @@ int ts_cuda_batch_reset(
 
     k_batch_reset<<<b->n_envs, 1, 0, stream>>>(
         b->d_envs, b->n_envs, b->d_specs, b->d_seeds, mask_dev,
-        b->d_bfs_dirty, b->d_static_dirty, 0u
+        b->d_bfs_dirty, b->d_static_dirty, TS_RESET_MODE_FULL,
+        nullptr, nullptr, nullptr
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
@@ -2065,7 +2125,8 @@ int ts_cuda_batch_step_ex(
          * Reads 1-byte d_dones[e] before touching TSEnv; never mutates d_dones. */
         k_batch_reset<<<b->n_envs, 1, 0, stream>>>(
             b->d_envs, b->n_envs, nullptr, nullptr, d_dones,
-            b->d_bfs_dirty, b->d_static_dirty, 1u
+            b->d_bfs_dirty, b->d_static_dirty, TS_RESET_MODE_AUTO_PRESERVE_EVENTS,
+            nullptr, nullptr, nullptr
         );
         if (cudaGetLastError() != cudaSuccess) return -3;
     }
@@ -2128,20 +2189,57 @@ int ts_cuda_batch_step(
 static int ensure_cache_buffers(
     TSCudaBatch *b, int need_static_tiles, int need_site_bfs, cudaStream_t stream
 ) {
-    if (need_static_tiles && b->d_static_tiles == nullptr) {
-        if (cudaMalloc(&b->d_static_tiles, (size_t)b->n_envs * TS_MAP_CELLS) != cudaSuccess) return -2;
-        if (cudaMemsetAsync(b->d_static_dirty, 1, (size_t)b->n_envs, stream) != cudaSuccess) return -2;
-    }
-    if (need_static_tiles && b->d_scratch_envs == nullptr) {
-        int n_sc = (b->n_envs < TS_CUDA_SCRATCH_CAP) ? b->n_envs : TS_CUDA_SCRATCH_CAP;
-        if (cudaMalloc(&b->d_scratch_envs, (size_t)n_sc * sizeof(TSEnv)) != cudaSuccess) return -2;
-        b->n_scratch_envs = n_sc;
+    if (need_static_tiles) {
+        bool static_alloc = false;
+        if (b->d_static_tiles == nullptr) {
+            if (cudaMalloc(&b->d_static_tiles, (size_t)b->n_envs * TS_MAP_CELLS) != cudaSuccess) return -2;
+            static_alloc = true;
+        }
+        if (b->d_static_site_params == nullptr) {
+            if (cudaMalloc(&b->d_static_site_params, (size_t)b->n_envs * 6u * sizeof(float)) != cudaSuccess) return -2;
+            static_alloc = true;
+        }
+        if (static_alloc) {
+            if (cudaMemsetAsync(b->d_static_dirty, TS_STATIC_DIRTY_NEEDS_STATIC, (size_t)b->n_envs, stream) != cudaSuccess) return -2;
+        }
+        if (b->d_scratch_envs == nullptr) {
+            int n_sc = (b->n_envs < TS_CUDA_SCRATCH_CAP) ? b->n_envs : TS_CUDA_SCRATCH_CAP;
+            if (cudaMalloc(&b->d_scratch_envs, (size_t)n_sc * sizeof(TSEnv)) != cudaSuccess) return -2;
+            b->n_scratch_envs = n_sc;
+        }
     }
     if (need_site_bfs && b->d_site_bfs == nullptr) {
         if (cudaMalloc(&b->d_site_bfs, (size_t)b->n_envs * 2u * TS_MAP_CELLS) != cudaSuccess) return -2;
         if (cudaMemsetAsync(b->d_bfs_dirty, 1, (size_t)b->n_envs, stream) != cudaSuccess) return -2;
     }
     return 0;
+}
+
+static int launch_nav_cache_update(
+    TSCudaBatch *b,
+    int need_static_tiles,
+    int need_site_bfs,
+    uint8_t *bfs_dirty,
+    uint8_t *out_site_bfs,
+    cudaStream_t stream
+) {
+    if (need_static_tiles) {
+        k_batch_reset<<<b->n_scratch_envs, 1, 0, stream>>>(
+            b->d_envs, b->n_envs, nullptr, nullptr, nullptr,
+            nullptr, b->d_static_dirty, TS_RESET_MODE_RECONSTRUCT_STATIC,
+            b->d_scratch_envs, b->d_static_tiles, b->d_static_site_params
+        );
+        if (cudaGetLastError() != cudaSuccess) return -3;
+    }
+    k_batch_update_nav_cache<<<b->n_envs, 128, 0, stream>>>(
+        b->d_envs, b->n_envs,
+        need_static_tiles, need_site_bfs,
+        bfs_dirty, b->d_static_dirty,
+        need_static_tiles ? b->d_static_tiles : nullptr,
+        out_site_bfs,
+        need_static_tiles ? b->d_static_site_params : nullptr
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
 int ts_cuda_ensure_nav_cache(
@@ -2158,16 +2256,11 @@ int ts_cuda_ensure_nav_cache(
     int rc = ensure_cache_buffers(b, need_static_tiles, need_site_bfs, stream);
     if (rc != 0) return rc;
 
-    int grid = need_static_tiles ? b->n_scratch_envs : b->n_envs;
-    k_batch_update_nav_cache<<<grid, 128, 0, stream>>>(
-        b->d_envs, b->n_envs,
-        need_static_tiles, need_site_bfs,
-        b->d_bfs_dirty, b->d_static_dirty,
-        b->d_static_tiles, b->d_site_bfs,
-        b->d_scratch_envs,
-        0
+    return launch_nav_cache_update(
+        b, need_static_tiles, need_site_bfs,
+        b->d_bfs_dirty, need_site_bfs ? b->d_site_bfs : nullptr,
+        stream
     );
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
 int ts_cuda_batch_compute_rollout_extras(
@@ -2190,16 +2283,12 @@ int ts_cuda_batch_compute_rollout_extras(
     if (rc != 0) return rc;
 
     if (refresh_cache) {
-        int grid = need_static ? b->n_scratch_envs : b->n_envs;
-        k_batch_update_nav_cache<<<grid, 128, 0, stream>>>(
-            b->d_envs, b->n_envs,
-            need_static, need_bfs,
-            b->d_bfs_dirty, b->d_static_dirty,
-            b->d_static_tiles, b->d_site_bfs,
-            b->d_scratch_envs,
-            0
+        rc = launch_nav_cache_update(
+            b, need_static, need_bfs,
+            b->d_bfs_dirty, b->d_site_bfs,
+            stream
         );
-        if (cudaGetLastError() != cudaSuccess) return -3;
+        if (rc != 0) return rc;
     }
 
     k_batch_compute_rollout_extras<<<b->n_envs, 128, 0, stream>>>(
@@ -2227,14 +2316,12 @@ int ts_cuda_batch_query_site_bfs(
     if (rc != 0) return rc;
 
     if (refresh_cache) {
-        k_batch_update_nav_cache<<<b->n_envs, 128, 0, stream>>>(
-            b->d_envs, b->n_envs, 0, 1,
-            b->d_bfs_dirty, b->d_static_dirty,
-            b->d_static_tiles, b->d_site_bfs,
-            b->d_scratch_envs,
-            0
+        rc = launch_nav_cache_update(
+            b, 0, 1,
+            b->d_bfs_dirty, b->d_site_bfs,
+            stream
         );
-        if (cudaGetLastError() != cudaSuccess) return -3;
+        if (rc != 0) return rc;
     }
 
     int threads = 64;
@@ -2498,15 +2585,8 @@ int ts_cuda_get_static_tiles(TSCudaBatch *b, uint8_t *h_out_tiles, void *cuda_st
     cudaStream_t stream = to_stream(cuda_stream);
     int rc = ensure_cache_buffers(b, 1, 0, stream);
     if (rc != 0) return rc;
-    k_batch_update_nav_cache<<<b->n_scratch_envs, 128, 0, stream>>>(
-        b->d_envs, b->n_envs,
-        1, 0,
-        nullptr, b->d_static_dirty,
-        b->d_static_tiles, nullptr,
-        b->d_scratch_envs,
-        1
-    );
-    if (cudaGetLastError() != cudaSuccess) return -3;
+    rc = launch_nav_cache_update(b, 1, 0, nullptr, nullptr, stream);
+    if (rc != 0) return rc;
     if (cudaMemcpyAsync(
             h_out_tiles, b->d_static_tiles, (size_t)b->n_envs * TS_MAP_CELLS,
             cudaMemcpyDeviceToHost, stream
@@ -2569,15 +2649,8 @@ int ts_cuda_copy_static_tiles_device(
     int rc = ensure_cache_buffers(b, 1, 0, stream);
     if (rc != 0) return rc;
     if (refresh_cache != 0) {
-        k_batch_update_nav_cache<<<b->n_scratch_envs, 128, 0, stream>>>(
-            b->d_envs, b->n_envs,
-            1, 0,
-            nullptr, b->d_static_dirty,
-            b->d_static_tiles, nullptr,
-            b->d_scratch_envs,
-            0
-        );
-        if (cudaGetLastError() != cudaSuccess) return -3;
+        rc = launch_nav_cache_update(b, 1, 0, nullptr, nullptr, stream);
+        if (rc != 0) return rc;
     }
     if (cudaMemcpyAsync(
             d_out_tiles, b->d_static_tiles, (size_t)b->n_envs * TS_MAP_CELLS,
