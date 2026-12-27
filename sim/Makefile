@@ -4,7 +4,7 @@ LDFLAGS := -lm
 TARGET  := libtactiswarm.so
 ASAN_TARGET  := libtactiswarm_asan.so
 UBSAN_TARGET := libtactiswarm_ubsan.so
-ASAN_FLAGS   := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -ffp-contract=off -fno-fast-math -Wall -Wextra -shared -fPIC
+ASAN_FLAGS   := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -ffp-contract=off -fno-fast-math -Wall -Wextra -shared -fPIC
 UBSAN_FLAGS  := -O1 -g -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -ffp-contract=off -fno-fast-math -Wall -Wextra -shared -fPIC
 WCONV_FLAGS  := -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Wconversion -fsyntax-only -fPIC
 SRC     := tactiswarm_core.c tactiswarm_bots.c

@@ -5,13 +5,13 @@
  * ============================================================================ */
 
 TS_HD static void sanitize_spec(TSMutatorSpec *s) {
-    if (s->speed_mult <= 0.05f) s->speed_mult = 1.0f;
-    if (s->hp_mult <= 0.05f) s->hp_mult = 1.0f;
-    if (s->flank_dmg_mult < 1.0f) s->flank_dmg_mult = 1.0f;
-    if (s->fov_deg <= 5.0f) s->fov_deg = 100.0f;
-    if (s->vision_range <= 1.0f) s->vision_range = TS_DEFAULT_VISION_RANGE;
-    if (s->sound_range_mult < 0.0f) s->sound_range_mult = 1.0f;
-    if (s->radio_range <= 0.0f) s->radio_range = 14.0f;
+    if (!isfinite(s->speed_mult) || s->speed_mult <= 0.05f) s->speed_mult = 1.0f;
+    if (!isfinite(s->hp_mult) || s->hp_mult <= 0.05f) s->hp_mult = 1.0f;
+    if (!isfinite(s->flank_dmg_mult) || s->flank_dmg_mult < 1.0f) s->flank_dmg_mult = 1.0f;
+    if (!isfinite(s->fov_deg) || s->fov_deg <= 5.0f) s->fov_deg = 100.0f;
+    if (!isfinite(s->vision_range) || s->vision_range <= 1.0f) s->vision_range = TS_DEFAULT_VISION_RANGE;
+    if (!isfinite(s->sound_range_mult) || s->sound_range_mult < 0.0f) s->sound_range_mult = 1.0f;
+    if (!isfinite(s->radio_range) || s->radio_range <= 0.0f) s->radio_range = 14.0f;
     if (s->capture_ticks == 0) s->capture_ticks = 80;
     if (s->rule_flags & TS_RULE_LEGACY_DEFUSE) {
         if (s->defuse_ticks == 0u || s->defuse_ticks == (uint16_t)TS_DEFAULT_DEFUSE_TICKS) {
@@ -28,12 +28,13 @@ TS_HD static void sanitize_spec(TSMutatorSpec *s) {
     if (s->team_size > TS_MAX_PER_TEAM) s->team_size = TS_MAX_PER_TEAM;
     if (s->action_delay_ticks > 3) s->action_delay_ticks = 3;
     if (s->smoke_duration_s == 0) s->smoke_duration_s = 8;
-    if (s->friction <= 0.05f) s->friction = 1.0f;
+    if (s->protocol_b_card > 1u) s->protocol_b_card = 1u;
+    if (!isfinite(s->friction) || s->friction <= 0.05f) s->friction = 1.0f;
     if (s->map_flags == TS_MAPF_LEGACY_1F) s->map_flags = 0u;
     if (s->map_select > TS_MAPSEL_POOL_ALL) s->map_select = TS_MAPSEL_EXPLICIT;
     if (s->map_id >= TS_NUM_TOTAL_MAPS) s->map_id = 0u;
     if (s->max_ticks == 0) s->max_ticks = ts_map_default_max_ticks(ts_resolve_map_id_impl(s));
-    if (s->smoke_radius <= 0.5f) s->smoke_radius = 4.5f;
+    if (!isfinite(s->smoke_radius) || s->smoke_radius <= 0.5f) s->smoke_radius = 4.5f;
     if (s->spread_mult_q4 == 0u) s->spread_mult_q4 = 16u;
     if (s->suppress_mult_q4 == 0u) s->suppress_mult_q4 = 16u;
     if (s->mag_mult_q4 == 0u) s->mag_mult_q4 = 16u;
