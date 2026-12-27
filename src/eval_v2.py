@@ -3909,6 +3909,10 @@ def play_matchup(
 ) -> MatchResult:
     """Run exactly one round in each of ``n_episodes`` environments (no auto-reset)."""
     _assert_no_human_cont_aim(rule_flags_or)
+    base_preset_rf = int(PRESET_RULE_FLAGS.get(int(preset_id), int(DEFAULT_RULE_FLAGS)))
+    resolved_rf_pm = (base_preset_rf | int(rule_flags_or)) & ~int(rule_flags_clear)
+    _assert_no_km2_voice_only(getattr(blue, "agent", blue), resolved_rf_pm, context="play_matchup blue")
+    _assert_no_km2_voice_only(getattr(red, "agent", red), resolved_rf_pm, context="play_matchup red")
     rng = np.random.default_rng(seed)
     pool = _resolve_eval_map_pool(map_pool=map_pool, map_id=map_id)
     specs = []
@@ -4323,6 +4327,11 @@ def play_batched_matchups(
     opp_groups: dict[int, tuple[TactiSwarmAgent, list[int], list[int]]] = {}
 
     for b_idx, (l_team, opp, pid, b_seed) in enumerate(buckets):
+        base_preset_rf = int(PRESET_RULE_FLAGS.get(int(pid), int(DEFAULT_RULE_FLAGS)))
+        resolved_rf_b = (base_preset_rf | int(rule_flags_or)) & ~int(rule_flags_clear)
+        _assert_no_km2_voice_only(learner, resolved_rf_b, context=f"play_batched_matchups learner bucket={b_idx}")
+        if isinstance(opp, TactiSwarmAgent):
+            _assert_no_km2_voice_only(opp, resolved_rf_b, context=f"play_batched_matchups opponent bucket={b_idx}")
         sl = slice(b_idx * n_ep, (b_idx + 1) * n_ep)
         bucket_slices.append(sl)
         learner_team_arr[sl] = int(l_team)
@@ -5370,7 +5379,8 @@ def eval_vs_checkpoints(
 ) -> dict[str, Any]:
     """Batched GPU side-swapped AI-vs-AI head-to-head evaluation against checkpoint(s)."""
     _assert_no_human_cont_aim(rule_flags_or, context="eval_vs_checkpoints")
-    resolved_rf_h2h = (int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)
+    base_preset_rf = int(PRESET_RULE_FLAGS.get(int(preset_id), int(DEFAULT_RULE_FLAGS)))
+    resolved_rf_h2h = (base_preset_rf | int(rule_flags_or)) & ~int(rule_flags_clear)
     _assert_no_km2_voice_only(learner, resolved_rf_h2h, context="eval_vs_checkpoints learner")
     if not isinstance(learner, TactiSwarmAgent):
         raise TypeError(f"eval_vs_checkpoints requires TactiSwarmAgent learner, got {type(learner).__name__}")
@@ -5437,7 +5447,6 @@ def eval_vs_checkpoints(
     )
 
     n_opp = len(opp_records)
-    base_preset_rf = int(PRESET_RULE_FLAGS.get(int(preset_id), int(DEFAULT_RULE_FLAGS)))
     he_active = bool(
         collect_he
         and (((base_preset_rf | int(rule_flags_or)) & ~int(rule_flags_clear)) & int(RULE_HE_GRENADES))
