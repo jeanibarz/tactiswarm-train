@@ -2301,6 +2301,7 @@ def compute_event_gated_caps_loss(
     prev_move: torch.Tensor | None = None,
     move_mask: torch.Tensor | None = None,
     gate_aim_on_visible: bool = False,
+    aim_action: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Boundary- & event-gated symmetric stop-grad CAPS smoothness loss (RFC #32 §4 A2).
 
@@ -2316,8 +2317,9 @@ def compute_event_gated_caps_loss(
     transition where at least one visible enemy is present at ``t`` or ``t+1`` so active
     firefight micro-aiming is never penalized while calm-transit aim CAPS stays active.
     Move CAPS additionally gates off (keeping aim CAPS smooth) on move-mask flips, obstacle
-    velocity stalls (``prev_move != 0``, not vaulting, ``spd < 1.0``), and forward swept
-    clearance collapse (``nav_obs[..., 0]`` dropping below ``0.06``).
+    velocity stalls (``prev_move != 0``, not vaulting, ``spd < 1.0``), forward swept
+    clearance collapse (``nav_obs[..., 0]`` dropping below ``0.06``), and (when ``aim_action``
+    is passed under Aim-Compensated ``Aim -> Move``) any turn change ``aim_action[1:] != aim_action[:-1]``.
     Stance CAPS additionally gates off on stance-mask flips (cooldown/ammo/stamina transitions)
     and bomb-site boundary crossings (``so[30]``).
     """
@@ -2400,6 +2402,9 @@ def compute_event_gated_caps_loss(
         fwd_clr = nav_obs[..., 0].float()
         fwd_collapse = (fwd_clr[1:] < 0.06) & (fwd_clr[:-1] >= 0.06)
         m_gate_off = fwd_collapse if m_gate_off is None else (m_gate_off | fwd_collapse)
+    if aim_action is not None:
+        aim_changed = aim_action[1:] != aim_action[:-1]
+        m_gate_off = aim_changed if m_gate_off is None else (m_gate_off | aim_changed)
 
     move_caps = _sym_kl_sg_masked(m_logits[:-1], m_logits[1:], mm_both)
     if m_gate_off is not None:
@@ -3880,6 +3885,8 @@ def run_fine_aim_alignment(
             c_m_ref = torch.empty((cur_t, n_streams_align, NUM_MOVE_DIRS), device=device, dtype=torch.float32)
             c_a_ref = torch.empty((cur_t, n_streams_align, cur_num_aim), device=device, dtype=torch.float32)
             c_s_ref = torch.empty((cur_t, n_streams_align, cur_num_stance), device=device, dtype=torch.float32)
+            use_acm_align = bool(getattr(agent, "use_aim_comp_move", False))
+            c_a_idx = torch.empty((cur_t, n_streams_align), device=device, dtype=torch.long) if use_acm_align else None
 
             ref_agent.eval()
             with torch.no_grad():
@@ -3994,6 +4001,8 @@ def run_fine_aim_alignment(
                     c_m_ref[t] = out["move_logits"].float()
                     c_a_ref[t] = out["aim_logits"].float()
                     c_s_ref[t] = out["stance_logits"].float()
+                    if c_a_idx is not None:
+                        c_a_idx[t] = out["aim_delta"].long()
 
                     m_blue = out["sim_move_dir"].view(n_e, ts).cpu().numpy().astype(np.uint8)
                     a_blue = out["aim_delta"].view(n_e, ts).cpu().numpy().astype(np.uint8)
@@ -4048,6 +4057,7 @@ def run_fine_aim_alignment(
             f_m_ref = c_m_ref.reshape(tb, NUM_MOVE_DIRS)
             f_a_ref = c_a_ref.reshape(tb, cur_num_aim)
             f_s_ref = c_s_ref.reshape(tb, cur_num_stance)
+            f_a_idx = c_a_idx.reshape(tb) if c_a_idx is not None else None
 
             agent.train()
             for ep in range(n_epochs):
@@ -4078,6 +4088,7 @@ def run_fine_aim_alignment(
                     mref_mb = f_m_ref.index_select(0, idx)
                     aref_mb = f_a_ref.index_select(0, idx)
                     sref_mb = f_s_ref.index_select(0, idx)
+                    aidx_mb = f_a_idx.index_select(0, idx) if f_a_idx is not None else None
 
                     opt.zero_grad(set_to_none=True)
                     h_s = agent.encode_obs(
@@ -4108,6 +4119,7 @@ def run_fine_aim_alignment(
                         spatial_mem=smem_mb,
                         prev_act=pa_mb,
                         env_dims=env_dims_mb,
+                        aim_action=aidx_mb,
                     )
 
                     vis_mask = (tm_mb > 0) & (tk_mb[..., 1] > 0.5)
@@ -4879,6 +4891,9 @@ def _async_eval_worker_loop(
     eval_agent = TactiSwarmAgent(**agent_cfg).to(cpu_dev).eval()
     eval_agent.env_dynamic_movement = bool(
         int(rule_flags_or) & int(RULE_DYNAMIC_MOVEMENT) & ~int(rule_flags_clear)
+    )
+    eval_agent.env_realism_rules = bool(
+        ((int(DEFAULT_RULE_FLAGS) | int(rule_flags_or)) & ~int(rule_flags_clear)) & int(RULE_TACTICAL_REALISM)
     )
     while True:
         item = req_q.get()
@@ -7523,6 +7538,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Nav loop KM-2 (#1011): add opt-in once-per-team G=16, C=16 DW-sep TeamMapPlanner over cached static blueprint + honest 5-ch dynamic token overlay (requires --use-static-map-obs; Single-Zero step-0 logit parity)",
     )
     p.add_argument(
+        "--use-aim-comp-move",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Decoupled aim-move Slice A2: sample aim_delta before move_dir, rotating ego nav_obs into the post-turn frame and conditioning move on [sin(d_aim_eff), cos(d_aim_eff)-1, d_aim_eff/pi] (requires --use-dir-move-head; zero-init projection)",
+    )
+    p.add_argument(
         "--nav-door-lr-mult",
         type=float,
         default=None,
@@ -8952,8 +8973,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         use_match_brief_arg = bool(getattr(args, "use_match_brief", False))
         use_dynamic_map_planner_arg = bool(getattr(args, "use_dynamic_map_planner", False))
+        use_aim_comp_move_arg = bool(getattr(args, "use_aim_comp_move", False))
         if use_dynamic_map_planner_arg and not (use_static_map_obs_arg or args.resume or init_from_arg):
             raise ValueError("--use-dynamic-map-planner requires --use-static-map-obs")
+        if use_aim_comp_move_arg and not (use_dir_move_head_arg or args.resume or init_from_arg):
+            raise ValueError("--use-aim-comp-move requires --use-dir-move-head")
         if use_dynamic_map_planner_arg and comms_voice_only_arg:
             raise ValueError(
                 "--use-dynamic-map-planner cannot be combined with --comms-voice-only "
@@ -9288,6 +9312,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_dynamic_map_planner": bool(
                         getattr(agent, "use_dynamic_map_planner", False) or use_dynamic_map_planner_arg
                     ),
+                    "use_aim_comp_move": bool(
+                        getattr(agent, "use_aim_comp_move", False) or use_aim_comp_move_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9478,6 +9505,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_dynamic_map_planner_arg and not bool(getattr(agent, "use_dynamic_map_planner", False)):
                     raise ValueError(
                         "--resume with --use-dynamic-map-planner requires a checkpoint trained with use_dynamic_map_planner=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_aim_comp_move_arg and not bool(getattr(agent, "use_aim_comp_move", False)):
+                    raise ValueError(
+                        "--resume with --use-aim-comp-move requires a checkpoint trained with use_aim_comp_move=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
@@ -9731,6 +9763,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_dynamic_map_planner": bool(
                         getattr(agent, "use_dynamic_map_planner", False) or use_dynamic_map_planner_arg
                     ),
+                    "use_aim_comp_move": bool(
+                        getattr(agent, "use_aim_comp_move", False) or use_aim_comp_move_arg
+                    ),
                     "use_unit_bearing_enc": bool(
                         getattr(agent, "use_unit_bearing_enc", False) or use_unit_bearing_enc_arg
                     ),
@@ -9922,6 +9957,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-dynamic-map-planner requires a checkpoint trained with use_dynamic_map_planner=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_aim_comp_move_arg and not bool(getattr(agent, "use_aim_comp_move", False)):
+                    raise ValueError(
+                        "--init-from with --use-aim-comp-move requires a checkpoint trained with use_aim_comp_move=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_callout_head_arg and not bool(getattr(agent, "use_callout_head", False)):
                     raise ValueError(
                         "--init-from with --use-callout-head requires a checkpoint trained with use_callout_head=True "
@@ -10036,6 +10076,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 static_map_pool_mode=static_map_pool_mode_arg,
                 use_match_brief=use_match_brief_arg,
                 use_dynamic_map_planner=use_dynamic_map_planner_arg,
+                use_aim_comp_move=use_aim_comp_move_arg,
                 use_structured_rays=use_structured_rays_arg,
                 use_slam_obs=use_slam_obs_arg,
                 use_spatial_mem=use_spatial_mem_arg,
@@ -10095,6 +10136,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         agent_num_stance_acts = int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS))
         # Set before the deepcopies (EMA, PFSP opponent slots, alignment refs) so they mask EVADE like the env.
         agent.env_dynamic_movement = bool(int(resolved_rule_flags) & int(RULE_DYNAMIC_MOVEMENT))
+        agent.env_realism_rules = bool(int(resolved_rule_flags) & int(RULE_TACTICAL_REALISM))
         if team_comms_arg:
             agent.comms_trained = True
         use_callout_head_active = bool(
@@ -10116,6 +10158,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         static_map_pool_mode_active = str(getattr(agent, "static_map_pool_mode", "adaptive"))
         use_match_brief_active = bool(getattr(agent, "use_match_brief", False))
         use_dynamic_map_planner_active = bool(getattr(agent, "use_dynamic_map_planner", False))
+        use_aim_comp_move_active = bool(getattr(agent, "use_aim_comp_move", False))
         if use_dynamic_map_planner_active and (int(resolved_rule_flags) & int(RULE_COMMS_VOICE_ONLY)):
             raise ValueError(
                 "use_dynamic_map_planner=True cannot run with TS_RULE_COMMS_VOICE_ONLY (bit 28 is not "
@@ -10265,6 +10308,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             t_ckpt = load_checkpoint(teacher_ckpt_arg, device=device, load_critic=False)
             teacher_agent = t_ckpt["agent"].to(device).eval()
             teacher_agent.env_dynamic_movement = agent.env_dynamic_movement
+            teacher_agent.env_realism_rules = agent.env_realism_rules
             for p in teacher_agent.parameters():
                 p.requires_grad_(False)
             if isinstance(t_ckpt.get("meta"), dict):
@@ -10724,6 +10768,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_match_brief_resolved"] = bool(use_match_brief_active)
         save_config["use_dynamic_map_planner"] = bool(use_dynamic_map_planner_active)
         save_config["use_dynamic_map_planner_resolved"] = bool(use_dynamic_map_planner_active)
+        save_config["use_aim_comp_move"] = bool(use_aim_comp_move_active)
+        save_config["use_aim_comp_move_resolved"] = bool(use_aim_comp_move_active)
         save_config["use_unit_bearing_enc"] = bool(use_unit_bearing_enc_active)
         save_config["use_unit_bearing_enc_resolved"] = bool(use_unit_bearing_enc_active)
         save_config["armed_relative_nav"] = bool(armed_relative_nav_active)
@@ -11364,9 +11410,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             core_params = [p for p in core_params if id(p) not in r4_ids]
             phys_params = [p for p in phys_params if id(p) not in r4_ids]
         dir_head_params: list[nn.Parameter] = (
-            list(agent.dir_move_head.parameters())
-            if getattr(agent, "dir_move_head", None) is not None
-            else []
+            (list(agent.dir_move_head.parameters()) if getattr(agent, "dir_move_head", None) is not None else [])
+            + (
+                list(agent.aim_comp_move_proj.parameters())
+                if getattr(agent, "aim_comp_move_proj", None) is not None
+                else []
+            )
         )
         if dir_head_params:
             dir_head_ids = {id(p) for p in dir_head_params}
@@ -14182,6 +14231,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             static_blueprint=mb_bp_s,
                             match_brief_base=mb_brief_s,
                             dynamic_map_plan=mb_dyn_plan_s,
+                            aim_action=(mb_aim if use_aim_comp_move_active else None),
                         )
                     else:
                         m_logits, a_logits, s_logits = agent.actor_logits(
@@ -14208,6 +14258,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             static_blueprint=mb_bp_s,
                             match_brief_base=mb_brief_s,
                             dynamic_map_plan=mb_dyn_plan_s,
+                            aim_action=(mb_aim if use_aim_comp_move_active else None),
                         )
 
                     # Factored fp32 log-prob + per-head entropies (single log_softmax per head).
@@ -14282,6 +14333,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             prev_move=(mb_prev_act[..., 1:NUM_MOVE_DIRS] > 0.5).any(dim=-1),
                             move_mask=mb_mm,
                             gate_aim_on_visible=use_caps_gate_aim_static,
+                            aim_action=(mb_aim if use_aim_comp_move_active else None),
                         )
                     else:
                         caps_loss = pg_loss.new_zeros(())
@@ -14891,6 +14943,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 c_static_tiles_sq: torch.Tensor | None = None,
                 c_match_brief_base_sq: torch.Tensor | None = None,
                 c_static_blueprint_sq: torch.Tensor | None = None,
+                c_aim: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 c_b_i = c_self.shape[1]
                 c_q_i = c_rc_sq.shape[1]
@@ -15096,6 +15149,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         static_blueprint=ema_bp_s,
                         match_brief_base=ema_brief_s,
                         dynamic_map_plan=ema_dyn_plan_s,
+                        aim_action=(c_aim if use_aim_comp_move_active else None),
                     )
                 return em_l.float(), ea_l.float(), es_l.float()
 
@@ -19745,6 +19799,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 if (use_static_map_obs_active and buf_static_tiles_env is not None)
                                 else None
                             ),
+                            buf_aim[:t_len, s_lo:s_hi] if use_aim_comp_move_active else None,
                         )
                         buf_ema_m[:, s_lo:s_hi].copy_(em_l)
                         buf_ema_a[:, s_lo:s_hi].copy_(ea_l)

@@ -5557,6 +5557,7 @@ def eval_vs_checkpoints(
             opp_agent.env_dynamic_movement = bool(
                 int(rule_flags_or) & int(RULE_DYNAMIC_MOVEMENT) & ~int(rule_flags_clear)
             )
+            opp_agent.env_realism_rules = bool(resolved_rf_h2h & int(RULE_TACTICAL_REALISM))
             opp_step = int(ckpt_opp.get("step", 0))
             loaded_cache[opp_res] = (opp_agent, opp_step)
         opp_records.append(
@@ -5577,24 +5578,29 @@ def eval_vs_checkpoints(
         s_red = seed * 100 + 10 * o_i + 2
         buckets.append((1, rec["agent"], preset_id, s_red))
 
-    res_all = play_batched_matchups(
-        learner,
-        device,
-        buckets,
-        n_episodes,
-        max_ticks=max_ticks,
-        map_pool=map_pool,
-        map_id=map_id,
-        rule_flags_or=rule_flags_or,
-        rule_flags_clear=rule_flags_clear,
-        temperature=temperature,
-        collect_aim=collect_aim,
-        deterministic=deterministic,
-        compile_agent=compile_agent,
-        batch_seed=seed * 100 + 1,
-        auto_posture=auto_posture,
-        collect_camping=collect_camping,
-    )
+    prev_learner_realism = getattr(learner, "env_realism_rules", None)
+    learner.env_realism_rules = bool(resolved_rf_h2h & int(RULE_TACTICAL_REALISM))
+    try:
+        res_all = play_batched_matchups(
+            learner,
+            device,
+            buckets,
+            n_episodes,
+            max_ticks=max_ticks,
+            map_pool=map_pool,
+            map_id=map_id,
+            rule_flags_or=rule_flags_or,
+            rule_flags_clear=rule_flags_clear,
+            temperature=temperature,
+            collect_aim=collect_aim,
+            deterministic=deterministic,
+            compile_agent=compile_agent,
+            batch_seed=seed * 100 + 1,
+            auto_posture=auto_posture,
+            collect_camping=collect_camping,
+        )
+    finally:
+        learner.env_realism_rules = prev_learner_realism
 
     n_opp = len(opp_records)
     he_active = bool(
@@ -15040,6 +15046,7 @@ def evaluate_checkpoint(
     he_grenades_active = bool(resolved_rule_flags & int(RULE_HE_GRENADES))
     # No observation carries bit 24: tell the agent, so its stance masks drop EVADE when the rule is off.
     agent.env_dynamic_movement = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))
+    agent.env_realism_rules = bool(resolved_rule_flags & int(RULE_TACTICAL_REALISM))
     _assert_no_human_cont_aim(rule_flags_or)
     bots_tuple = tuple(bots)
     report: dict[str, Any] = {

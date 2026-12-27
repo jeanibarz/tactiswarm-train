@@ -35,6 +35,8 @@ import torch.nn.functional as F
 
 import sim.contract as _sim_contract
 from sim.contract import (
+    AIM_DELTAS_DEG,
+    AIM_DELTAS_FINE_DEG,
     AIM_IDX_ZERO,
     AUDIO_DIM,
     AUDIO_EARS,
@@ -45,6 +47,8 @@ from sim.contract import (
     DEFAULT_VISION_RANGE,
     EGO_DIR_COS,
     EGO_DIR_SIN,
+    EVADE_SHIELD_RUSH,
+    EVADE_VAULT,
     GLOBAL_STATE_DIM,
     MAP_H,
     MAP_W,
@@ -71,6 +75,10 @@ from sim.contract import (
     RULE_DYNAMIC_MOVEMENT,
     RULE_FINE_AIM,
     SELF_OBS_DIM,
+    SO_EVADE_KIND,
+    SO_EVADE_TICKS,
+    SO_POSTURE,
+    SO_SUPPRESSION,
     STATIC_MAP_CHANNELS,
     STATIC_MAP_GRID,
     TILE_DOOR,
@@ -590,6 +598,150 @@ def compute_move_mask(
     v_idle = torch.ones((*lead, 1), dtype=torch.bool, device=nav.device)
     v_dirs = (delay.unsqueeze(-1) > 0.5) | (nav[..., :8] >= thresh_clr)
     return torch.cat([v_idle, v_dirs], dim=-1)
+
+
+_AIM_DELTAS_RAD_NP = np.deg2rad(np.asarray(AIM_DELTAS_DEG, dtype=np.float32)).astype(np.float32)
+_AIM_DELTAS_FINE_RAD_NP = np.deg2rad(np.asarray(AIM_DELTAS_FINE_DEG, dtype=np.float32)).astype(np.float32)
+_AIM_DELTAS_RAD_T = torch.from_numpy(_AIM_DELTAS_RAD_NP.copy())
+_AIM_DELTAS_FINE_RAD_T = torch.from_numpy(_AIM_DELTAS_FINE_RAD_NP.copy())
+_AIM_CAP_15_RAD = float(math.radians(15.0))
+_AIM_CAP_5_RAD = float(math.radians(5.0))
+_SUPPRESS_TURN_THRESH = 0.50
+_INV_45_DEG_RAD = float(4.0 / math.pi)
+_INV_PI = float(1.0 / math.pi)
+_NAV_DIR_OFFSETS_T = torch.arange(8, dtype=torch.float32)
+_NAV_DIR_OFFSETS_NP = np.arange(8, dtype=np.float32)
+
+
+def compute_effective_aim_delta_rad(
+    aim_idx: torch.Tensor,
+    self_obs: torch.Tensor | None = None,
+    *,
+    num_aim_deltas: int = NUM_AIM_DELTAS,
+    realism_rules: bool | None = None,
+    dynamic_movement: bool | None = None,
+    aim_table: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute pre-move post-clamp effective ``d_aim_rad`` matching ``sim/core_step.inc:1277-1295``.
+
+    Applies the ``self_obs``-observable turn clamps:
+      * heavy suppression (``so[SO_SUPPRESSION] >= 0.50``) -> ``+-15 deg`` when ``realism_rules``
+        (default ``True`` when ``None``) or ``dynamic_movement`` is active;
+      * prone (``so[SO_POSTURE] >= 0.75``) -> ``+-15 deg`` when ``dynamic_movement`` is active
+        (note: C checks ``low_lock`` unconditionally at ``core_step.inc:1286``, while ``so[60]``
+        is zeroed when ``TS_RULE_DYNAMIC_MOVEMENT`` is off at ``core_obs.inc:74``);
+      * active evade maneuver (``so[SO_EVADE_TICKS] > 0``) -> ``+-15 deg`` for shield-rush/vault
+        else ``+-5 deg`` when ``dynamic_movement`` is active.
+
+    Pre-move caveats where ``d_aim_eff`` can differ from realized C99 turn:
+      * forward-sprint clamping (``want_forward_sprint`` in ``core_step.inc:1277``) depends on
+        ``move_dir`` and ``stance_act``, which are not sampled yet under ``Aim -> Move`` ordering;
+      * suppression decays at ``core_step.inc:1062-1076`` before the clamp is checked;
+      * posture requests issued on the current tick apply at ``core_step.inc:1251-1254`` (and
+        transient ``posture_shift_ticks`` / ``request==PRONE`` is not exposed in ``self_obs``);
+      * the action-delay queue (``core_step.inc:1242-1249``) can execute a queued prior action;
+      * without ``RULE_FINE_AIM``, C maps fine-aim bin indices outside ``0..6`` to zero.
+    Pure tensor ops (zero host syncs, compile-safe).
+    """
+    dev = aim_idx.device
+    if aim_table is not None:
+        tbl = aim_table.to(device=dev, dtype=torch.float32)
+    else:
+        base_tbl = _AIM_DELTAS_FINE_RAD_T if int(num_aim_deltas) >= NUM_AIM_DELTAS_FINE else _AIM_DELTAS_RAD_T
+        tbl = base_tbl.to(device=dev, dtype=torch.float32)
+    idx_l = (aim_idx if aim_idx.dtype == torch.long else aim_idx.long()).clamp(0, tbl.shape[0] - 1)
+    d_aim = tbl[idx_l]
+    if self_obs is None:
+        return d_aim
+
+    realism_on = True if realism_rules is None else bool(realism_rules)
+    dyn_on = bool(dynamic_movement) if dynamic_movement is not None else False
+    so_f = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
+    if so_f.device != dev:
+        so_f = so_f.to(device=dev)
+    so_dim = int(so_f.shape[-1])
+
+    if (realism_on or dyn_on) and so_dim > SO_SUPPRESSION:
+        sup_on = so_f[..., SO_SUPPRESSION] >= _SUPPRESS_TURN_THRESH
+        d_aim = torch.where(sup_on, d_aim.clamp(-_AIM_CAP_15_RAD, _AIM_CAP_15_RAD), d_aim)
+    if dyn_on and so_dim > SO_POSTURE:
+        prone_on = so_f[..., SO_POSTURE] >= 0.75
+        d_aim = torch.where(prone_on, d_aim.clamp(-_AIM_CAP_15_RAD, _AIM_CAP_15_RAD), d_aim)
+    if dyn_on and so_dim > SO_EVADE_KIND:
+        evade_on = so_f[..., SO_EVADE_TICKS] > 0.0
+        evade_k = torch.round(so_f[..., SO_EVADE_KIND] * 6.0)
+        wide_evade = (evade_k == float(EVADE_SHIELD_RUSH)) | (evade_k == float(EVADE_VAULT))
+        ev_cap = torch.where(wide_evade, _AIM_CAP_15_RAD, _AIM_CAP_5_RAD)
+        d_aim = torch.where(evade_on, d_aim.clamp(-ev_cap, ev_cap), d_aim)
+    return d_aim
+
+
+def rotate_nav_obs_for_aim_delta(
+    nav_obs: torch.Tensor,
+    d_aim_rad: torch.Tensor,
+    *,
+    dir_offsets: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Rotate ego-frame ``nav_obs`` slots into the post-turn frame ``aim' = aim + d_aim_rad``.
+
+    Matches ``sim/core_slam.inc:355-402``:
+      * ``nav[..., 0:8]`` clearances: circular linear interpolation at ``u = (k + d / 45 deg) mod 8``.
+      * ``nav[..., 8:16]`` discrete tile flags (``0.0`` empty/wall, ``0.5`` door, ``1.0`` low cover):
+        circular **nearest-neighbor** so interpolating ``0.0`` and ``1.0`` never hallucinates a door.
+      * ``nav[..., 19:21]`` and ``nav[..., 24:26]`` ego-frame BFS gradients: exact 2D rotation by
+        ``-d_aim_rad``.
+      * Scalar distances (``16``, ``21``), world-frame gradients (``17:19``, ``22:24``), and posture/K6
+        slots (``26:``) stay strictly untouched. Never mutates ``nav_obs``.
+    """
+    if int(nav_obs.shape[-1]) < 26:
+        raise ValueError(f"rotate_nav_obs_for_aim_delta requires nav_obs dim >= 26, got {nav_obs.shape[-1]}")
+    orig_dtype = nav_obs.dtype
+    nav_f = nav_obs if orig_dtype == torch.float32 else nav_obs.float()
+    d = d_aim_rad.to(device=nav_f.device, dtype=torch.float32)
+    while d.ndim < nav_f.ndim - 1:
+        d = d.unsqueeze(0)
+    d = torch.broadcast_to(d, nav_f.shape[:-1])
+
+    offs = (
+        dir_offsets.to(device=nav_f.device, dtype=torch.float32)
+        if dir_offsets is not None
+        else _NAV_DIR_OFFSETS_T.to(device=nav_f.device, dtype=torch.float32)
+    )
+    u = torch.remainder(offs + d.unsqueeze(-1) * _INV_45_DEG_RAD, 8.0)
+    i0 = torch.floor(u).long() % 8
+    i1 = (i0 + 1) % 8
+    w = u - torch.floor(u)
+
+    clr = nav_f[..., :8]
+    clr_rot = (1.0 - w) * clr.gather(-1, i0) + w * clr.gather(-1, i1)
+
+    tflags = nav_f[..., 8:16]
+    i_nn = torch.floor(u + 0.5).long() % 8
+    tflags_rot = tflags.gather(-1, i_nn)
+
+    cd = torch.cos(d)
+    sd = torch.sin(d)
+    ga_x, ga_y = nav_f[..., 19], nav_f[..., 20]
+    ga_xr = ga_x * cd + ga_y * sd
+    ga_yr = -ga_x * sd + ga_y * cd
+    gb_x, gb_y = nav_f[..., 24], nav_f[..., 25]
+    gb_xr = gb_x * cd + gb_y * sd
+    gb_yr = -gb_x * sd + gb_y * cd
+
+    parts = [
+        clr_rot,
+        tflags_rot,
+        nav_f[..., 16:19],
+        ga_xr.unsqueeze(-1),
+        ga_yr.unsqueeze(-1),
+        nav_f[..., 21:24],
+        gb_xr.unsqueeze(-1),
+        gb_yr.unsqueeze(-1),
+    ]
+    if int(nav_f.shape[-1]) > 26:
+        parts.append(nav_f[..., 26:])
+    out = torch.cat(parts, dim=-1)
+    return out if out.dtype == orig_dtype else out.to(dtype=orig_dtype)
 
 
 def default_silent_callout_mask(
@@ -4178,6 +4330,7 @@ class TactiSwarmAgent(nn.Module):
         static_map_pool_mode: str = "adaptive",
         use_match_brief: bool = False,
         use_dynamic_map_planner: bool = False,
+        use_aim_comp_move: bool = False,
     ) -> None:
         super().__init__()
         if str(static_map_pool_mode) not in VALID_STATIC_MAP_POOL_MODES:
@@ -4187,6 +4340,10 @@ class TactiSwarmAgent(nn.Module):
             )
         if bool(use_dynamic_map_planner) and not bool(use_static_map_obs):
             raise ValueError("use_dynamic_map_planner=True requires use_static_map_obs=True")
+        if bool(use_aim_comp_move) and not bool(use_dir_move_head):
+            raise ValueError("use_aim_comp_move=True requires use_dir_move_head=True")
+        if bool(use_aim_comp_move) and not bool(ego_move_frame):
+            raise ValueError("use_aim_comp_move=True requires ego_move_frame=True")
         if bool(revisit_local_ring) and not bool(use_revisit_mem):
             raise ValueError("revisit_local_ring=True requires use_revisit_mem=True")
         if bool(spatial_mem_local_ring) and not bool(use_spatial_mem):
@@ -4301,6 +4458,7 @@ class TactiSwarmAgent(nn.Module):
         self.static_map_pool_mode = str(static_map_pool_mode)
         self.use_match_brief = bool(use_match_brief)
         self.use_dynamic_map_planner = bool(use_dynamic_map_planner)
+        self.use_aim_comp_move = bool(use_aim_comp_move)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_armed_site_canon = bool(use_armed_site_canon)
         self.use_armed_site_mask = bool(use_armed_site_mask)
@@ -4348,6 +4506,9 @@ class TactiSwarmAgent(nn.Module):
         # mask then masks EVADE when it is False. Runtime-only: not a buffer, not saved in checkpoints. ``None``
         # keeps the old default (EVADE maskable-valid for an 8-action head, which training always runs with).
         self.env_dynamic_movement: bool | None = None
+        # Runtime-only mirror of TS_RULE_TACTICAL_REALISM (bit 12, not carried in rule_card[8..15]).
+        # ``None`` defaults to True (Era-6 realism) in compute_effective_aim_delta_rad.
+        self.env_realism_rules: bool | None = None
 
         ray_in_dim = num_rays * ray_feat_dim
         entity_in_dim = token_dim + (UNIT_BEARING_DIM if self.use_unit_bearing_enc else 0)
@@ -4846,6 +5007,23 @@ class TactiSwarmAgent(nn.Module):
                 )
         else:
             self.dynamic_map_planner = None
+
+        # RFC docs/rfc-decoupled-aim-move-and-threat-preaim.md Slice A2:
+        # zero-init conditioning on [sin(d_aim_eff), cos(d_aim_eff)-1, d_aim_eff/pi] for Aim -> Move.
+        # Created strictly last inside fork_rng so legacy RNG order is bit-identical when False.
+        if self.use_aim_comp_move:
+            with torch.random.fork_rng(devices=[]):
+                self.aim_comp_move_proj: nn.Linear | None = nn.Linear(3, d_model, bias=False)
+                nn.init.zeros_(self.aim_comp_move_proj.weight)
+            _acm_tbl = (
+                _AIM_DELTAS_FINE_RAD_T
+                if self.num_aim_deltas >= NUM_AIM_DELTAS_FINE
+                else _AIM_DELTAS_RAD_T
+            )
+            self.register_buffer("_acm_aim_tbl", _acm_tbl.clone(), persistent=False)
+            self.register_buffer("_acm_nav_offs", _NAV_DIR_OFFSETS_T.clone(), persistent=False)
+        else:
+            self.aim_comp_move_proj = None
 
     def compute_dynamic_map_plan(
         self,
@@ -6463,6 +6641,198 @@ class TactiSwarmAgent(nn.Module):
             return z_phys_seq, z_team_seq, z_opp_seq, h_phys_last, h_social_last
         return z_phys_seq, z_team_seq, z_opp_seq
 
+    @staticmethod
+    def _compute_acm_features_and_rotate_cpu_np(
+        nav_np: np.ndarray,
+        aim_np: np.ndarray | None,
+        so_np: np.ndarray | None,
+        aim_tbl_np: np.ndarray,
+        realism_on: bool,
+        dyn_on: bool,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        bsz = int(nav_np.shape[0])
+        if aim_np is None:
+            acm_in = np.zeros((bsz, 3), dtype=np.float32)
+            return acm_in, nav_np
+        idx = np.clip(aim_np, 0, aim_tbl_np.shape[0] - 1)
+        d = aim_tbl_np[idx].astype(np.float32, copy=True)
+        if so_np is not None:
+            so_dim = int(so_np.shape[-1])
+            if (realism_on or dyn_on) and so_dim > SO_SUPPRESSION:
+                sup_on = so_np[:, SO_SUPPRESSION] >= np.float32(_SUPPRESS_TURN_THRESH)
+                d = np.where(sup_on, np.clip(d, np.float32(-_AIM_CAP_15_RAD), np.float32(_AIM_CAP_15_RAD)), d)
+            if dyn_on and so_dim > SO_POSTURE:
+                prone_on = so_np[:, SO_POSTURE] >= np.float32(0.75)
+                d = np.where(prone_on, np.clip(d, np.float32(-_AIM_CAP_15_RAD), np.float32(_AIM_CAP_15_RAD)), d)
+            if dyn_on and so_dim > SO_EVADE_KIND:
+                evade_on = so_np[:, SO_EVADE_TICKS] > np.float32(0.0)
+                evade_k = np.rint(so_np[:, SO_EVADE_KIND] * np.float32(6.0))
+                wide_evade = (evade_k == np.float32(EVADE_SHIELD_RUSH)) | (evade_k == np.float32(EVADE_VAULT))
+                ev_cap = np.where(wide_evade, np.float32(_AIM_CAP_15_RAD), np.float32(_AIM_CAP_5_RAD))
+                d = np.where(evade_on, np.clip(d, -ev_cap, ev_cap), d)
+        sd = np.sin(d)
+        cd = np.cos(d)
+        acm_in = np.stack(
+            (sd, cd - np.float32(1.0), d * np.float32(_INV_PI)), axis=-1
+        ).astype(np.float32, copy=False)
+
+        u = np.mod(_NAV_DIR_OFFSETS_NP[None, :] + d[:, None] * np.float32(_INV_45_DEG_RAD), np.float32(8.0))
+        uf = np.floor(u)
+        i0 = uf.astype(np.intp) & 7
+        i1 = (i0 + 1) & 7
+        w = (u - uf).astype(np.float32, copy=False)
+        i_nn = np.floor(u + np.float32(0.5)).astype(np.intp) & 7
+
+        nav_rot = nav_np.copy()
+        clr = nav_np[:, :8]
+        tflags = nav_np[:, 8:16]
+        rows = np.arange(bsz)[:, None]
+        nav_rot[:, :8] = (np.float32(1.0) - w) * clr[rows, i0] + w * clr[rows, i1]
+        nav_rot[:, 8:16] = tflags[rows, i_nn]
+        ga_x, ga_y = nav_np[:, 19], nav_np[:, 20]
+        nav_rot[:, 19] = ga_x * cd + ga_y * sd
+        nav_rot[:, 20] = -ga_x * sd + ga_y * cd
+        gb_x, gb_y = nav_np[:, 24], nav_np[:, 25]
+        nav_rot[:, 24] = gb_x * cd + gb_y * sd
+        nav_rot[:, 25] = -gb_x * sd + gb_y * cd
+        return acm_in, nav_rot
+
+    def _compute_move_logits(
+        self,
+        feat: torch.Tensor,
+        *,
+        nav_obs: torch.Tensor | None = None,
+        nav_canon_act: torch.Tensor | None = None,
+        self_obs: torch.Tensor | None = None,
+        prev_act: torch.Tensor | None = None,
+        move_mask: torch.Tensor | None = None,
+        rule_card: torch.Tensor | None = None,
+        raw_move_logits: bool = False,
+        aim_action: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute ``move_logits`` from actor trunk ``feat`` (optionally conditioned on ``aim_action``)."""
+        feat_m = feat
+        need_acm = bool(
+            self.use_aim_comp_move
+            and self.aim_comp_move_proj is not None
+            and self.ego_move_frame
+        )
+        need_dmh = bool(
+            self.use_dir_move_head
+            and self.dir_move_head is not None
+            and self.ego_move_frame
+        )
+        nav_dir_base: torch.Tensor | None = None
+        if (need_acm or need_dmh) and (nav_canon_act is not None or nav_obs is not None):
+            nav_dir_base = (
+                nav_canon_act
+                if nav_canon_act is not None
+                else self._adapt_nav_obs(nav_obs)  # type: ignore[arg-type]
+            )
+        nav_dir = nav_dir_base
+        used_cpu_fast = False
+        if need_acm and nav_dir_base is not None:
+            acm_proj = self.aim_comp_move_proj
+            assert acm_proj is not None
+            nn_mod = torch.nn.modules.module
+            mh = self.move_head
+            if (
+                not self.__dict__.get("training", True)
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not nn_mod._global_forward_hooks
+                and not nn_mod._global_forward_pre_hooks
+                and not acm_proj._forward_hooks
+                and not acm_proj._forward_pre_hooks
+                and type(acm_proj) is nn.Linear
+                and type(mh) is nn.Linear
+                and not mh._forward_hooks
+                and not mh._forward_pre_hooks
+                and feat.ndim == 2
+                and feat.device.type == "cpu"
+                and feat.dtype == torch.float32
+                and nav_dir_base.ndim == 2
+                and nav_dir_base.device.type == "cpu"
+                and nav_dir_base.dtype == torch.float32
+                and int(nav_dir_base.shape[-1]) >= 26
+                and (aim_action is None or (aim_action.ndim == 1 and aim_action.device.type == "cpu"))
+                and (self_obs is None or (self_obs.ndim == 2 and self_obs.device.type == "cpu"))
+                and acm_proj.weight.device.type == "cpu"
+                and acm_proj.weight.dtype == torch.float32
+                and mh.weight.device.type == "cpu"
+                and mh.weight.dtype == torch.float32
+            ):
+                tbl_buf = getattr(self, "_acm_aim_tbl", None)
+                if tbl_buf is not None and tbl_buf.device.type == "cpu" and tbl_buf.dtype == torch.float32:
+                    aim_tbl_np = tbl_buf.detach().numpy()
+                else:
+                    aim_tbl_np = (
+                        _AIM_DELTAS_FINE_RAD_NP
+                        if int(self.num_aim_deltas) >= NUM_AIM_DELTAS_FINE
+                        else _AIM_DELTAS_RAD_NP
+                    )
+                nav_np = nav_dir_base.detach().numpy()
+                aim_np = aim_action.detach().numpy() if aim_action is not None else None
+                so_np = (
+                    (self_obs.detach().numpy() if self_obs.dtype == torch.float32 else self_obs.detach().float().numpy())
+                    if self_obs is not None
+                    else None
+                )
+                realism_on = True if self.env_realism_rules is None else bool(self.env_realism_rules)
+                dyn_on = bool(self.env_dynamic_movement) if self.env_dynamic_movement is not None else False
+                acm_in_np, nav_rot_np = self._compute_acm_features_and_rotate_cpu_np(
+                    nav_np, aim_np, so_np, aim_tbl_np, realism_on, dyn_on
+                )
+                c_lin = torch._C._nn.linear
+                if aim_np is not None:
+                    feat_m = feat + c_lin(torch.from_numpy(acm_in_np), acm_proj.weight, acm_proj.bias)
+                nav_dir = nav_dir_base if aim_np is None else torch.from_numpy(nav_rot_np)
+                move_logits = c_lin(feat_m, mh.weight, mh.bias)
+                used_cpu_fast = True
+            else:
+                if aim_action is None:
+                    d_aim_eff = feat.new_zeros(feat.shape[:-1], dtype=torch.float32)
+                else:
+                    d_aim_eff = compute_effective_aim_delta_rad(
+                        aim_action,
+                        self_obs=self_obs,
+                        num_aim_deltas=self.num_aim_deltas,
+                        realism_rules=self.env_realism_rules,
+                        dynamic_movement=self.env_dynamic_movement,
+                        aim_table=getattr(self, "_acm_aim_tbl", None),
+                    )
+                acm_in = torch.stack(
+                    (torch.sin(d_aim_eff), torch.cos(d_aim_eff) - 1.0, d_aim_eff * _INV_PI),
+                    dim=-1,
+                )
+                if acm_in.dtype != feat.dtype:
+                    acm_in = acm_in.to(dtype=feat.dtype)
+                feat_m = feat + acm_proj(acm_in)
+                nav_dir = rotate_nav_obs_for_aim_delta(
+                    nav_dir_base, d_aim_eff, dir_offsets=getattr(self, "_acm_nav_offs", None)
+                )
+
+        if not used_cpu_fast:
+            move_logits = self.move_head(feat_m)
+        if need_dmh and self.dir_move_head is not None and nav_dir is not None:
+            delta_dirs = self.dir_move_head(
+                feat_m,
+                nav_dir,
+                self_obs=self_obs,
+                prev_act=prev_act,
+            )
+            if delta_dirs.dtype != move_logits.dtype:
+                delta_dirs = delta_dirs.to(dtype=move_logits.dtype)
+            move_logits = torch.cat([move_logits[..., :1], move_logits[..., 1:] + delta_dirs], dim=-1)
+        if self.use_move_mask and self.ego_move_frame and not raw_move_logits:
+            m_mask = (
+                move_mask
+                if move_mask is not None
+                else (compute_move_mask(nav_obs, rule_card) if nav_obs is not None else None)
+            )
+            move_logits = apply_move_mask(move_logits, m_mask)
+        return move_logits
+
     def actor_logits(
         self,
         h_t: torch.Tensor,
@@ -6499,7 +6869,10 @@ class TactiSwarmAgent(nn.Module):
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
         dynamic_map_plan: torch.Tensor | None = None,
+        aim_action: torch.Tensor | None = None,
         _km_residual: torch.Tensor | None = None,
+        _return_actor_feat: bool = False,
+        _skip_move_logits: bool = False,
     ) -> Any:
         """Compute factored logits ``(move_logits, aim_logits, stance_logits)``, or 4-tuple with ``callout_logits`` when ``return_callout=True``."""
         if (
@@ -6546,6 +6919,7 @@ class TactiSwarmAgent(nn.Module):
                 n_st = d.get("num_stance_acts", NUM_STANCE_ACTS)
                 env_dyn = d.get("env_dynamic_movement", None)
                 use_ch = d.get("use_callout_head", False)
+                use_acm = d.get("use_aim_comp_move", False)
                 nav_dim = d.get("nav_obs_dim", NAV_OBS_DIM)
                 hp_mod = self._modules.get("horizon_pyramid_bottleneck")
                 if not (use_hp and hp_mod is not None and forecast_residual is None):
@@ -6783,26 +7157,41 @@ class TactiSwarmAgent(nn.Module):
                                     feat = feat + (dmp_r if dmp_r.dtype == torch.float32 else dmp_r.to(torch.float32))
                     if voice_film is not None and use_vf:
                         feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
-                    move_logits = c_lin(feat, mh_wb[0], mh_wb[1])
-                    if use_dmh and ego_mf and nav_obs is not None:
-                        dmh_m = self._modules.get("dir_move_head")
-                        if dmh_m is not None:
-                            nav_dir = (
-                                nav_canon_cpu
-                                if nav_canon_cpu is not None
-                                else (nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs))
-                            )
-                            dd = dmh_m(feat, nav_dir, self_obs=self_obs, prev_act=prev_act)
-                            if dd.dtype != torch.float32:
-                                dd = dd.to(torch.float32)
-                            move_logits = torch.cat((move_logits[..., :1], move_logits[..., 1:] + dd), dim=-1)
-                    if use_mmask and ego_mf and not raw_move_logits:
-                        m_mask = (
-                            move_mask
-                            if move_mask is not None
-                            else (compute_move_mask(nav_obs, rule_card) if nav_obs is not None else None)
+                    if _skip_move_logits:
+                        move_logits = feat.new_zeros((*feat.shape[:-1], NUM_MOVE_DIRS))
+                    elif use_acm and ego_mf and nav_obs is not None:
+                        move_logits = self._compute_move_logits(
+                            feat,
+                            nav_obs=nav_obs,
+                            nav_canon_act=nav_canon_cpu,
+                            self_obs=self_obs,
+                            prev_act=prev_act,
+                            move_mask=move_mask,
+                            rule_card=rule_card,
+                            raw_move_logits=raw_move_logits,
+                            aim_action=aim_action,
                         )
-                        move_logits = apply_move_mask(move_logits, m_mask)
+                    else:
+                        move_logits = c_lin(feat, mh_wb[0], mh_wb[1])
+                        if use_dmh and ego_mf and nav_obs is not None:
+                            dmh_m = self._modules.get("dir_move_head")
+                            if dmh_m is not None:
+                                nav_dir = (
+                                    nav_canon_cpu
+                                    if nav_canon_cpu is not None
+                                    else (nav_obs if nav_obs.shape[-1] == nav_dim else self._adapt_nav_obs(nav_obs))
+                                )
+                                dd = dmh_m(feat, nav_dir, self_obs=self_obs, prev_act=prev_act)
+                                if dd.dtype != torch.float32:
+                                    dd = dd.to(torch.float32)
+                                move_logits = torch.cat((move_logits[..., :1], move_logits[..., 1:] + dd), dim=-1)
+                        if use_mmask and ego_mf and not raw_move_logits:
+                            m_mask = (
+                                move_mask
+                                if move_mask is not None
+                                else (compute_move_mask(nav_obs, rule_card) if nav_obs is not None else None)
+                            )
+                            move_logits = apply_move_mask(move_logits, m_mask)
                     stance_logits = c_lin(feat, sh_wb[0], sh_wb[1])
                     if use_smask and not raw_stance_logits:
                         if stance_mask is not None:
@@ -6823,6 +7212,8 @@ class TactiSwarmAgent(nn.Module):
                         stance_logits = apply_stance_mask(stance_logits, mask)
                     aim_logits = c_lin(feat, ah_wb[0], ah_wb[1])
                     if not return_callout:
+                        if _return_actor_feat:
+                            return move_logits, aim_logits, stance_logits, feat, nav_canon_cpu
                         return move_logits, aim_logits, stance_logits
                     callout_logits: torch.Tensor | None = None
                     if use_ch and ch_wb is not None:
@@ -6830,6 +7221,8 @@ class TactiSwarmAgent(nn.Module):
                         if not raw_callout_logits:
                             cm = _resolve_callout_mask(callout_logits, callout_mask, self_obs)
                             callout_logits = _apply_resolved_callout_mask(callout_logits, cm)
+                    if _return_actor_feat:
+                        return move_logits, aim_logits, stance_logits, callout_logits, feat, nav_canon_cpu
                     return move_logits, aim_logits, stance_logits, callout_logits
 
         # When JEPA is enabled, detach z_phys into the actor so PPO never leaks policy bias
@@ -7010,25 +7403,20 @@ class TactiSwarmAgent(nn.Module):
                     feat = feat + dmp_res
         if voice_film is not None and self.use_voice_film:
             feat = _apply_cached_film(feat, voice_film.actor_scale, voice_film.actor_shift)
-        move_logits = self.move_head(feat)
-        if self.use_dir_move_head and self.dir_move_head is not None and self.ego_move_frame and nav_obs is not None:
-            nav_dir = nav_canon_act if nav_canon_act is not None else self._adapt_nav_obs(nav_obs)
-            delta_dirs = self.dir_move_head(
+        if _skip_move_logits:
+            move_logits = feat.new_zeros((*feat.shape[:-1], NUM_MOVE_DIRS))
+        else:
+            move_logits = self._compute_move_logits(
                 feat,
-                nav_dir,
+                nav_obs=nav_obs,
+                nav_canon_act=nav_canon_act,
                 self_obs=self_obs,
                 prev_act=prev_act,
+                move_mask=move_mask,
+                rule_card=rule_card,
+                raw_move_logits=raw_move_logits,
+                aim_action=aim_action,
             )
-            if delta_dirs.dtype != move_logits.dtype:
-                delta_dirs = delta_dirs.to(dtype=move_logits.dtype)
-            move_logits = torch.cat([move_logits[..., :1], move_logits[..., 1:] + delta_dirs], dim=-1)
-        if self.use_move_mask and self.ego_move_frame and not raw_move_logits:
-            m_mask = (
-                move_mask
-                if move_mask is not None
-                else (compute_move_mask(nav_obs, rule_card) if nav_obs is not None else None)
-            )
-            move_logits = apply_move_mask(move_logits, m_mask)
         stance_logits = self.stance_head(feat)
         if self.use_stance_mask and not raw_stance_logits:
             if stance_mask is not None:
@@ -7049,6 +7437,8 @@ class TactiSwarmAgent(nn.Module):
             stance_logits = apply_stance_mask(stance_logits, mask)
         aim_logits = self.aim_head(feat)
         if not return_callout:
+            if _return_actor_feat:
+                return move_logits, aim_logits, stance_logits, feat, nav_canon_act
             return move_logits, aim_logits, stance_logits
         callout_logits: torch.Tensor | None = None
         if self.use_callout_head and self.callout_head is not None:
@@ -7056,6 +7446,8 @@ class TactiSwarmAgent(nn.Module):
             if not raw_callout_logits:
                 cm = _resolve_callout_mask(callout_logits, callout_mask, self_obs)
                 callout_logits = _apply_resolved_callout_mask(callout_logits, cm)
+        if _return_actor_feat:
+            return move_logits, aim_logits, stance_logits, callout_logits, feat, nav_canon_act
         return move_logits, aim_logits, stance_logits, callout_logits
 
     def predict_spatial_belief(
@@ -7290,6 +7682,9 @@ class TactiSwarmAgent(nn.Module):
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
         dynamic_map_plan: torch.Tensor | None = None,
+        aim_action: torch.Tensor | None = None,
+        _return_actor_feat: bool = False,
+        _skip_move_logits: bool = False,
     ) -> dict[str, Any]:
         """Single-tick forward pass for a batch of ``B`` agents (e.g., B=3, 5, 8, 12 or N*A).
 
@@ -7851,8 +8246,10 @@ class TactiSwarmAgent(nn.Module):
                 )
 
         callout_logits: torch.Tensor | None = None
+        actor_feat_ret: torch.Tensor | None = None
+        nav_canon_ret: torch.Tensor | None = None
         if self.use_callout_head and self.callout_head is not None:
-            move_logits, aim_logits, stance_logits, callout_logits = self.actor_logits(
+            al_res = self.actor_logits(
                 h_t,
                 z_phys,
                 z_team,
@@ -7890,10 +8287,17 @@ class TactiSwarmAgent(nn.Module):
                 match_brief_base=match_brief_base,
                 match_brief=match_brief,
                 dynamic_map_plan=dyn_plan_eff,
+                aim_action=aim_action,
                 _km_residual=km_res_eff,
+                _return_actor_feat=_return_actor_feat,
+                _skip_move_logits=_skip_move_logits,
             )
+            if _return_actor_feat:
+                move_logits, aim_logits, stance_logits, callout_logits, actor_feat_ret, nav_canon_ret = al_res
+            else:
+                move_logits, aim_logits, stance_logits, callout_logits = al_res
         else:
-            move_logits, aim_logits, stance_logits = self.actor_logits(
+            al_res = self.actor_logits(
                 h_t,
                 z_phys,
                 z_team,
@@ -7928,8 +8332,15 @@ class TactiSwarmAgent(nn.Module):
                 match_brief_base=match_brief_base,
                 match_brief=match_brief,
                 dynamic_map_plan=dyn_plan_eff,
+                aim_action=aim_action,
                 _km_residual=km_res_eff,
+                _return_actor_feat=_return_actor_feat,
+                _skip_move_logits=_skip_move_logits,
             )
+            if _return_actor_feat:
+                move_logits, aim_logits, stance_logits, actor_feat_ret, nav_canon_ret = al_res
+            else:
+                move_logits, aim_logits, stance_logits = al_res
 
         out: dict[str, Any] = {
             "h_t": h_t,
@@ -7943,6 +8354,9 @@ class TactiSwarmAgent(nn.Module):
             "state": next_state,
             "hidden": next_state,
         }
+        if _return_actor_feat:
+            out["_actor_feat"] = actor_feat_ret
+            out["_nav_canon_act"] = nav_canon_ret
         if callout_logits is not None:
             out["callout_logits"] = callout_logits
         if next_h_spatial_mem is not None:
@@ -8055,6 +8469,23 @@ class TactiSwarmAgent(nn.Module):
             if (self.use_move_mask and self.ego_move_frame and nav_obs is not None)
             else None
         )
+        use_acm_step = bool(
+            self.use_aim_comp_move
+            and self.aim_comp_move_proj is not None
+            and self.ego_move_frame
+            and nav_obs is not None
+        )
+        st_in_acm = state if state is not None else hidden
+        prev_act_acm = (
+            st_in_acm.prev_act * st_in_acm.has_prev.to(st_in_acm.prev_act.dtype).unsqueeze(-1)
+            if (
+                use_acm_step
+                and st_in_acm is not None
+                and isinstance(st_in_acm, AgentState)
+                and st_in_acm.h_phys.shape[0] == self_obs.shape[0]
+            )
+            else None
+        )
         out = self.forward(
             self_obs,
             ray_obs,
@@ -8100,7 +8531,11 @@ class TactiSwarmAgent(nn.Module):
             match_brief_base=match_brief_base,
             match_brief=match_brief,
             dynamic_map_plan=dynamic_map_plan,
+            _return_actor_feat=use_acm_step,
+            _skip_move_logits=use_acm_step,
         )
+        acm_feat = out.pop("_actor_feat", None)
+        acm_nav_canon = out.pop("_nav_canon_act", None)
         m_raw = out["move_logits"]
         a_raw = out["aim_logits"]
         s_raw = out["stance_logits"]
@@ -8134,20 +8569,66 @@ class TactiSwarmAgent(nn.Module):
 
         callout: torch.Tensor | None = None
         if deterministic:
+            aim = a_logits_f.argmax(dim=-1)
+            if use_acm_step and acm_feat is not None:
+                m_cond_raw = self._compute_move_logits(
+                    acm_feat,
+                    nav_obs=nav_obs,
+                    nav_canon_act=acm_nav_canon,
+                    self_obs=self_obs,
+                    prev_act=prev_act_acm,
+                    move_mask=mm,
+                    rule_card=rule_card,
+                    raw_move_logits=(temperature != 1.0),
+                    aim_action=aim,
+                )
+                m_logits_f = m_cond_raw if m_cond_raw.dtype == torch.float32 else m_cond_raw.float()
+                if temperature != 1.0:
+                    inv_t_m = 1.0 / max(float(temperature), 1e-3)
+                    m_logits_f = m_logits_f * inv_t_m
+                    if mm is not None:
+                        m_logits_f = apply_move_mask(m_logits_f, mm)
+                        m_cond_raw = apply_move_mask(m_cond_raw, mm)
+                out["move_logits"] = m_cond_raw
             m_det = m_logits_f.masked_fill(~mm.bool(), float("-inf")) if mm is not None else m_logits_f
             move = m_det.argmax(dim=-1)
-            aim = a_logits_f.argmax(dim=-1)
             stance = s_logits_f.argmax(dim=-1)
             if c_logits_f is not None:
                 c_det = c_logits_f.masked_fill(~cm.bool(), float("-inf")) if cm is not None else c_logits_f
                 callout = c_det.argmax(dim=-1)
         else:
             # Fused fp32 Gumbel-Max sampling (exact Categorical without Distribution overhead).
-            q_m = torch.empty_like(m_logits_f).exponential_()
-            m_gumbel = apply_move_mask(m_logits_f - q_m.clamp_min(1e-30).log(), mm)
-            move = m_gumbel.argmax(dim=-1)
-            q_a = torch.empty_like(a_logits_f).exponential_()
-            aim = (a_logits_f - q_a.clamp_min(1e-30).log()).argmax(dim=-1)
+            if use_acm_step and acm_feat is not None:
+                q_a = torch.empty_like(a_logits_f).exponential_()
+                aim = (a_logits_f - q_a.clamp_min(1e-30).log()).argmax(dim=-1)
+                m_cond_raw = self._compute_move_logits(
+                    acm_feat,
+                    nav_obs=nav_obs,
+                    nav_canon_act=acm_nav_canon,
+                    self_obs=self_obs,
+                    prev_act=prev_act_acm,
+                    move_mask=mm,
+                    rule_card=rule_card,
+                    raw_move_logits=(temperature != 1.0),
+                    aim_action=aim,
+                )
+                m_logits_f = m_cond_raw if m_cond_raw.dtype == torch.float32 else m_cond_raw.float()
+                if temperature != 1.0:
+                    inv_t_m = 1.0 / max(float(temperature), 1e-3)
+                    m_logits_f = m_logits_f * inv_t_m
+                    if mm is not None:
+                        m_logits_f = apply_move_mask(m_logits_f, mm)
+                        m_cond_raw = apply_move_mask(m_cond_raw, mm)
+                out["move_logits"] = m_cond_raw
+                q_m = torch.empty_like(m_logits_f).exponential_()
+                m_gumbel = apply_move_mask(m_logits_f - q_m.clamp_min(1e-30).log(), mm)
+                move = m_gumbel.argmax(dim=-1)
+            else:
+                q_m = torch.empty_like(m_logits_f).exponential_()
+                m_gumbel = apply_move_mask(m_logits_f - q_m.clamp_min(1e-30).log(), mm)
+                move = m_gumbel.argmax(dim=-1)
+                q_a = torch.empty_like(a_logits_f).exponential_()
+                aim = (a_logits_f - q_a.clamp_min(1e-30).log()).argmax(dim=-1)
             q_s = torch.empty_like(s_logits_f).exponential_()
             s_gumbel = s_logits_f - q_s.clamp_min(1e-30).log()
             if sm is not None:
@@ -8872,6 +9353,7 @@ class TactiSwarmAgent(nn.Module):
             "static_map_pool_mode": self.static_map_pool_mode,
             "use_match_brief": self.use_match_brief,
             "use_dynamic_map_planner": self.use_dynamic_map_planner,
+            "use_aim_comp_move": self.use_aim_comp_move,
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -9826,6 +10308,7 @@ def upgrade_agent_checkpoint(
         "use_static_map_obs",
         "use_match_brief",
         "use_dynamic_map_planner",
+        "use_aim_comp_move",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -9912,6 +10395,10 @@ def upgrade_agent_checkpoint(
         )
     if dst_cfg.get("use_dynamic_map_planner") and not dst_cfg.get("use_static_map_obs"):
         raise ValueError("use_dynamic_map_planner=True requires use_static_map_obs=True")
+    if dst_cfg.get("use_aim_comp_move") and not dst_cfg.get("use_dir_move_head"):
+        raise ValueError("use_aim_comp_move=True requires use_dir_move_head=True")
+    if dst_cfg.get("use_aim_comp_move") and not dst_cfg.get("ego_move_frame"):
+        raise ValueError("use_aim_comp_move=True requires ego_move_frame=True")
     if dst_cfg["use_unit_bearing_enc"] and dst_cfg["token_dim"] < 10:
         raise ValueError(f"use_unit_bearing_enc requires token_dim >= 10, got {dst_cfg['token_dim']}")
     if src_cfg["use_macro_mingru"] and dst_cfg["macro_dim"] != src_cfg["macro_dim"]:
@@ -10039,6 +10526,7 @@ def upgrade_agent_checkpoint(
         "use_static_map_obs",
         "use_match_brief",
         "use_dynamic_map_planner",
+        "use_aim_comp_move",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -10079,6 +10567,7 @@ def upgrade_agent_checkpoint(
     )
     upgraded = TactiSwarmAgent(**dst_cfg).to(resolved_device)
     upgraded.env_dynamic_movement = getattr(src_agent, "env_dynamic_movement", None)
+    upgraded.env_realism_rules = getattr(src_agent, "env_realism_rules", None)
     src_sd = src_agent.state_dict()
 
     spliced_weight_keys: set[str] = set()
@@ -10682,6 +11171,7 @@ def build_agent_from_payload(
         "static_map_pool_mode",
         "use_match_brief",
         "use_dynamic_map_planner",
+        "use_aim_comp_move",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
