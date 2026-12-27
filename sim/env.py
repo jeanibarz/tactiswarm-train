@@ -52,6 +52,12 @@ from .contract import (
     SLAM_GRID,
     TILE_SPAWN_BLUE,
     TILE_SPAWN_RED,
+    TOK_ALLY as TOK_ALLY,
+    TOK_ENEMY_MEM as TOK_ENEMY_MEM,
+    TOK_ENEMY_VIS as TOK_ENEMY_VIS,
+    TOK_PING as TOK_PING,
+    TOK_SMOKE as TOK_SMOKE,
+    TOK_SOUND as TOK_SOUND,
     TOKEN_DIM,
     VIS_C,
     VIS_H,
@@ -79,14 +85,6 @@ EVENT_DTYPE = np.dtype(EVENT_DTYPE_FIELDS)
 assert EVENT_DTYPE.itemsize == 16
 COMMS_EVENT_DTYPE = np.dtype(COMMS_EVENT_DTYPE_FIELDS)
 assert COMMS_EVENT_DTYPE.itemsize == 24
-
-# Token type indices mirroring TS_TOK_* in tactiswarm_core.h
-TOK_ALLY = 0
-TOK_ENEMY_VIS = 1
-TOK_ENEMY_MEM = 2
-TOK_SMOKE = 3
-TOK_SOUND = 4
-TOK_PING = 5
 
 # Geodesic BFS unreachable sentinel mirroring TS_BFS_UNREACHABLE in tactiswarm_core.h
 BFS_UNREACHABLE = 255
