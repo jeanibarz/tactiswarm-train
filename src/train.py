@@ -223,6 +223,7 @@ from src.model import (
     compute_call_listener_loss,
     compute_callout_ppo_terms,
     compute_move_mask,
+    compute_reload_ppo_terms,
     compute_stance_mask,
     encode_factored_action,
     extract_spatial_wm_targets,
@@ -2239,15 +2240,17 @@ def compute_ent_reg_term(
     ent_c_mean: torch.Tensor,
     *,
     use_prior_kl: bool,
+    ent_extra_mean: torch.Tensor | float = 0.0,
 ) -> torch.Tensor:
-    """Compute PPO entropy/prior-KL regularization while preserving callout entropy.
+    """Compute PPO entropy/prior-KL regularization while preserving callout and reload entropy.
 
     ``compute_prior_kl_loss`` covers only ``(move, aim, stance)``; when
-    ``use_prior_kl`` is enabled under realism rules, subtract ``cur_ent_coef * ent_c_mean``
-    so spoken callout exploration (``--callout-ent-scale``) is not silently dropped.
+    ``use_prior_kl`` is enabled under realism rules, subtract ``cur_ent_coef * (ent_c_mean + ent_extra_mean)``
+    so spoken callout exploration (``--callout-ent-scale``) and manual-reload exploration
+    (``--reload-ent-scale``) are not silently dropped.
     """
     if use_prior_kl:
-        return cur_ent_coef * prior_kl_weighted - cur_ent_coef * ent_c_mean
+        return cur_ent_coef * prior_kl_weighted - cur_ent_coef * (ent_c_mean + ent_extra_mean)
     return -cur_ent_coef * ent_weighted
 
 
@@ -5162,6 +5165,10 @@ def _widen_pfsp_seed_obs_and_stance(seed_agent: TactiSwarmAgent, learner_agent: 
     ):
         target["use_callout_head"] = True
         target["num_callout_acts"] = int(getattr(learner_agent, "num_callout_acts", 20))
+    if not bool(getattr(seed_agent, "use_reload_head", False)) and bool(
+        getattr(learner_agent, "use_reload_head", False)
+    ):
+        target["use_reload_head"] = True
     if not target:
         return seed_agent
     widened = upgrade_agent_checkpoint(seed_agent, target, device="cpu")
@@ -6698,8 +6705,9 @@ class MixedTeamController:
         aim_full: np.ndarray,
         act_full: np.ndarray,
         callout_full: np.ndarray | None,
+        reload_full: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Overlay scripted-bot actions & callouts onto mixed-team learner seats.
+        """Overlay scripted-bot actions & callouts onto mixed-team learner seats (resetting reloads to AUTO=0).
 
         Returns ``bot_stream_mask [n_streams]`` bool (True for bot-controlled learner seats
         that must be masked out of PPO loss).
@@ -6727,6 +6735,8 @@ class MixedTeamController:
                     act_full[ei, ag] = bs[ei, off]
                     if callout_full is not None and bc is not None:
                         callout_full[ei, ag] = bc[ei, off]
+                    if reload_full is not None:
+                        reload_full[ei, ag] = 0
                     bot_mask[st_id] = True
         return bot_mask
 
@@ -8046,6 +8056,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="LR multiplier for callout_head/call_kind_emb/call_listener_head param group (capped at 3e-3 while --callout-bc-coef is active, 1e-3 otherwise; default: 1.0)",
     )
     p.add_argument(
+        "--use-reload-head",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Attach optional 3-way manual reload action head ([AUTO=0, HOLD=1, RELOAD=2], zero-init preserving AUTO at step 0)",
+    )
+    p.add_argument(
+        "--reload-ent-scale",
+        type=float,
+        default=0.25,
+        help="Entropy coefficient multiplier for the 3-way reload action head relative to base entropy (default: 0.25)",
+    )
+    p.add_argument(
+        "--reload-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for reload_head param group (split & capped at 1e-3 when != 1.0; default: 1.0)",
+    )
+    p.add_argument(
         "--mixed-team",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -9335,6 +9363,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         callout_bc_coef_init = max(0.0, float(getattr(args, "callout_bc_coef", 0.0)))
         callout_bc_decay_frac = max(0.0, min(1.0, float(getattr(args, "callout_bc_decay_frac", 0.5))))
         callout_lr_mult = max(0.0, float(getattr(args, "callout_lr_mult", 1.0)))
+        use_reload_head_arg = bool(getattr(args, "use_reload_head", False))
+        reload_ent_scale_f = float(getattr(args, "reload_ent_scale", 0.25))
+        if not math.isfinite(reload_ent_scale_f) or reload_ent_scale_f < 0.0:
+            raise ValueError(f"--reload-ent-scale must be finite and >= 0.0, got {reload_ent_scale_f}")
+        reload_lr_mult = float(getattr(args, "reload_lr_mult", 1.0))
+        if not math.isfinite(reload_lr_mult) or reload_lr_mult < 0.0:
+            raise ValueError(f"--reload-lr-mult must be finite and >= 0.0, got {reload_lr_mult}")
         fine_aim_lr_mult = float(getattr(args, "fine_aim_lr_mult", 4.0))
         if not math.isfinite(fine_aim_lr_mult) or fine_aim_lr_mult < 0.0:
             raise ValueError(f"--fine-aim-lr-mult must be finite and >= 0.0, got {fine_aim_lr_mult}")
@@ -9932,6 +9967,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "num_aim_deltas": max(prev_num_aim_deltas, int(num_aim_deltas_arg)),
                     "num_stance_acts": max(prev_num_stance_acts, int(num_stance_acts_arg)),
                     "use_callout_head": bool(getattr(agent, "use_callout_head", False) or use_callout_head_arg),
+                    "use_reload_head": bool(getattr(agent, "use_reload_head", False) or use_reload_head_arg),
                     "use_vq_radio": bool(getattr(agent, "use_vq_radio", False) or use_vq_radio_arg),
                     "use_nav_obs": bool(
                         getattr(agent, "use_nav_obs", False)
@@ -10188,6 +10224,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--resume with --use-callout-head requires a checkpoint trained with use_callout_head=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_reload_head_arg and not bool(getattr(agent, "use_reload_head", False)):
+                    raise ValueError(
+                        "--resume with --use-reload-head requires a checkpoint trained with use_reload_head=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_unit_bearing_enc_arg and not bool(getattr(agent, "use_unit_bearing_enc", False)):
                     raise ValueError(
                         "--resume with --use-unit-bearing-enc requires a checkpoint trained with use_unit_bearing_enc=True "
@@ -10383,6 +10424,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "num_aim_deltas": max(prev_num_aim_deltas, int(num_aim_deltas_arg)),
                     "num_stance_acts": max(prev_num_stance_acts, int(num_stance_acts_arg)),
                     "use_callout_head": bool(getattr(agent, "use_callout_head", False) or use_callout_head_arg),
+                    "use_reload_head": bool(getattr(agent, "use_reload_head", False) or use_reload_head_arg),
                     "use_vq_radio": bool(getattr(agent, "use_vq_radio", False) or use_vq_radio_arg),
                     "use_nav_obs": bool(
                         getattr(agent, "use_nav_obs", False)
@@ -10638,6 +10680,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-callout-head requires a checkpoint trained with use_callout_head=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_reload_head_arg and not bool(getattr(agent, "use_reload_head", False)):
+                    raise ValueError(
+                        "--init-from with --use-reload-head requires a checkpoint trained with use_reload_head=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_unit_bearing_enc_arg and not bool(getattr(agent, "use_unit_bearing_enc", False)):
                     raise ValueError(
                         "--init-from with --use-unit-bearing-enc requires a checkpoint trained with use_unit_bearing_enc=True "
@@ -10755,6 +10802,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 num_stance_acts=num_stance_acts_arg,
                 use_unit_bearing_enc=use_unit_bearing_enc_arg,
                 use_callout_head=use_callout_head_arg,
+                use_reload_head=use_reload_head_arg,
                 use_horizon_pyramid=use_horizon_pyramid_arg,
                 pyramid_dim=pyramid_dim_arg,
                 pyramid_grid_size=pyramid_grid_size_arg,
@@ -10813,6 +10861,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_callout_head_active = bool(
             getattr(agent, "use_callout_head", False) and getattr(agent, "callout_head", None) is not None
         )
+        use_reload_head_active = bool(
+            getattr(agent, "use_reload_head", False) and getattr(agent, "reload_head", None) is not None
+        )
+        if use_reload_head_active and int(getattr(args, "eval_every", 0) or 0) > 0:
+            raise ValueError(
+                "--use-reload-head requires --eval-every 0 until run_eval_suite / eval_v2 "
+                "reload pass-through lands (see #1452)"
+            )
         use_voice_film_active = bool(agent.use_voice_film)
         ego_move_frame_active = bool(getattr(agent, "ego_move_frame", False))
         use_dir_move_head_active = bool(getattr(agent, "use_dir_move_head", False))
@@ -11384,6 +11440,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["callout_bc_coef"] = float(callout_bc_coef_init)
         save_config["callout_bc_decay_frac"] = float(callout_bc_decay_frac)
         save_config["callout_lr_mult"] = float(callout_lr_mult)
+        save_config["use_reload_head_resolved"] = bool(use_reload_head_active)
+        save_config["reload_ent_scale"] = float(reload_ent_scale_f)
+        save_config["reload_lr_mult"] = float(reload_lr_mult)
         mixed_team_active = bool(getattr(args, "mixed_team", False))
         mixed_team_bots = int(getattr(args, "mixed_team_bots", 1))
         mixed_team_frac = float(getattr(args, "mixed_team_frac", 0.5))
@@ -11826,6 +11885,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "use_callout_head",
                 "num_callout_acts",
                 "comms_trained",
+                "use_reload_head",
             }
             learner_cfg_snap = agent.config_dict()
             for seed_p in pfsp_seed_paths:
@@ -11836,7 +11896,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 non_widen_diff = [
                     k
                     for k in sorted(set(raw_cfg_snap.keys()) | set(learner_cfg_snap.keys()))
-                    if k not in _pfsp_widenable_keys
+                    if (
+                        k not in _pfsp_widenable_keys
+                        or (
+                            k == "use_reload_head"
+                            and bool(raw_cfg_snap.get(k, False))
+                            and not bool(learner_cfg_snap.get(k, False))
+                        )
+                    )
                     and (
                         raw_cfg_snap.get(k, _PFSP_CFG_MISSING) != learner_cfg_snap.get(k, _PFSP_CFG_MISSING)
                         or isinstance(raw_cfg_snap.get(k, False), bool)
@@ -12209,6 +12276,27 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 callout_ids = {id(p) for p in callout_params}
                 core_params = [p for p in core_params if id(p) not in callout_ids]
         save_config["callout_lr_mult_resolved"] = float(callout_lr_mult) if callout_params else None
+        reload_params: list[nn.Parameter] = []
+        if use_reload_head_active and reload_lr_mult != 1.0 and agent.reload_head is not None:
+            excluded_rl_ids = {
+                id(p)
+                for p in (
+                    list(phys_params)
+                    + list(r4_params)
+                    + list(dir_head_params)
+                    + list(fine_aim_params)
+                    + list(callout_params)
+                    + list(jepa_params)
+                    + list(radio_params)
+                )
+            }
+            for p in agent.reload_head.parameters():
+                if id(p) not in excluded_rl_ids:
+                    reload_params.append(p)
+            if reload_params:
+                reload_ids = {id(p) for p in reload_params}
+                core_params = [p for p in core_params if id(p) not in reload_ids]
+        save_config["reload_lr_mult_resolved"] = float(reload_lr_mult) if reload_params else None
         save_config["phys_lr_floor_resolved"] = (
             float(phys_lr_floor_resolved) if decouple_phys_opt and phys_lr_floor_resolved is not None else None
         )
@@ -12230,6 +12318,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             + list(dir_head_params)
             + list(fine_aim_params)
             + list(callout_params)
+            + list(reload_params)
             + aux_opt_params
         )
 
@@ -12261,6 +12350,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             clip_groups.append(fine_aim_params)
         if callout_params:
             clip_groups.append(callout_params)
+        if reload_params:
+            clip_groups.append(reload_params)
         if jepa_params:
             idx_jepa_gn = len(clip_groups)
             clip_groups.append(jepa_params)
@@ -12508,6 +12599,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             idx_opt_callout = len(opt_groups)
             co_cap = 3e-3 if callout_bc_coef_init > 0.0 else 1e-3
             opt_groups.append({"params": callout_params, "lr": min(co_cap, callout_lr_mult * float(args.lr)), "eps": 1e-8})
+        idx_opt_reload = -1
+        if reload_params:
+            idx_opt_reload = len(opt_groups)
+            opt_groups.append({"params": reload_params, "lr": min(1e-3, reload_lr_mult * float(args.lr)), "eps": 1e-8})
         idx_opt_arn_actor = -1
         idx_opt_arn_critic = -1
         if arn_actor_params:
@@ -12844,6 +12939,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         buf_callout_mask: torch.Tensor | None = (
             torch.zeros((t_len, n_streams, int(getattr(agent, "num_callout_acts", NUM_CALLOUT_ACTS))), dtype=torch.bool, device=device)
             if use_callout_head_active
+            else None
+        )
+        buf_reload: torch.Tensor | None = (
+            torch.zeros((t_len, n_streams), dtype=torch.int64, device=device)
+            if use_reload_head_active
+            else None
+        )
+        buf_reload_mask: torch.Tensor | None = (
+            torch.zeros((t_len, n_streams), dtype=torch.bool, device=device)
+            if use_reload_head_active
             else None
         )
         use_callout_bc_static = bool(use_callout_head_active and callout_bc_coef_init > 0.0)
@@ -13332,6 +13437,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if ((use_callout_head_active or mixed_ctrl is not None) and not use_cuda_sim)
             else None
         )
+        reload_full: np.ndarray | None = (
+            np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
+            if (use_reload_head_active and not use_cuda_sim)
+            else None
+        )
         posture_full: np.ndarray | None = (
             np.zeros((n_envs, MAX_AGENTS), dtype=np.uint8)
             if (train_auto_posture_active and not use_cuda_sim)
@@ -13341,6 +13451,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         aim_full_gpu: torch.Tensor | None = None
         act_full_gpu: torch.Tensor | None = None
         callout_full_gpu: torch.Tensor | None = None
+        reload_full_gpu: torch.Tensor | None = None
         posture_full_gpu: torch.Tensor | None = None
         auto_posture_ctrl: GpuBatchAutoPosture | None = (
             GpuBatchAutoPosture(
@@ -13442,6 +13553,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             act_full_gpu = torch.zeros((n_envs, MAX_AGENTS), dtype=torch.uint8, device=device)
             if use_callout_head_active or mixed_ctrl is not None:
                 callout_full_gpu = torch.zeros((n_envs, MAX_AGENTS), dtype=torch.uint8, device=device)
+            if use_reload_head_active:
+                reload_full_gpu = torch.zeros((n_envs, MAX_AGENTS), dtype=torch.uint8, device=device)
             if train_auto_posture_active:
                 posture_full_gpu = torch.zeros((n_envs, MAX_AGENTS), dtype=torch.uint8, device=device)
                 if has_single_envs:
@@ -14233,6 +14346,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             h_gp_clr: torch.Tensor | None = None,
             static_blueprint_sq_t: torch.Tensor | None = None,
             match_brief_base_env_t: torch.Tensor | None = None,
+            reload_mask_t: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             rc_sq = rc_env_t.index_select(0, squad_to_env_t) if has_dual_envs else rc_env_t
             gs_sq = gs_env_t.index_select(0, squad_to_env_t) if has_dual_envs else gs_env_t
@@ -14378,6 +14492,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     team_size=team_size,
                     slam_obs=slam_f,
                     callout_mask=callout_mask_t if use_callout_head_active else None,
+                    reload_mask=reload_mask_t if use_reload_head_active else None,
                     env_dims=env_dims_s_t,
                     static_blueprint=static_bp_s_t,
                     match_brief_base=mb_base_s_t,
@@ -14531,6 +14646,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_callout_head_active:
                 c_act_t = out.get("callout_act")
                 res.append(torch.zeros_like(stance) if c_act_t is None else c_act_t.long())
+            if use_reload_head_active:
+                r_act_t = out.get("reload_act")
+                res.append(torch.zeros_like(stance) if r_act_t is None else r_act_t.long())
             if need_prev_xy_active:
                 assert ns.prev_xy is not None
                 res.append(ns.prev_xy.float())
@@ -14863,6 +14981,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_static_tiles_sq: torch.Tensor | None = None,
                 mb_match_brief_base_sq: torch.Tensor | None = None,
                 mb_static_blueprint_sq: torch.Tensor | None = None,
+                mb_reload: torch.Tensor | None = None,
+                mb_reload_mask: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 mb_b = mb_self.shape[1]
                 tb = t_len * mb_b
@@ -15166,8 +15286,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             .reshape(t_len, mb_b, MATCH_BRIEF_DIM)
                         )
                     c_logits: torch.Tensor | None = None
+                    r_logits: torch.Tensor | None = None
+                    want_reload_mb = bool(
+                        use_reload_head_active
+                        and agent.reload_head is not None
+                        and mb_reload is not None
+                    )
                     if use_callout_head_active and mb_callout is not None:
-                        m_logits, a_logits, s_logits, c_logits = agent.actor_logits(
+                        al_mb_res = agent.actor_logits(
                             h_seq,
                             z_phys_seq,
                             z_team_seq,
@@ -15194,9 +15320,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             match_brief_base=mb_brief_s,
                             dynamic_map_plan=mb_dyn_plan_s,
                             aim_action=(mb_aim if use_aim_comp_move_active else None),
+                            _return_actor_feat=want_reload_mb,
                         )
+                        if want_reload_mb:
+                            m_logits, a_logits, s_logits, c_logits, actor_feat_mb, _ = al_mb_res
+                            assert agent.reload_head is not None
+                            r_logits = agent.reload_head(actor_feat_mb)
+                        else:
+                            m_logits, a_logits, s_logits, c_logits = al_mb_res
                     else:
-                        m_logits, a_logits, s_logits = agent.actor_logits(
+                        al_mb_res = agent.actor_logits(
                             h_seq,
                             z_phys_seq,
                             z_team_seq,
@@ -15221,7 +15354,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             match_brief_base=mb_brief_s,
                             dynamic_map_plan=mb_dyn_plan_s,
                             aim_action=(mb_aim if use_aim_comp_move_active else None),
+                            _return_actor_feat=want_reload_mb,
                         )
+                        if want_reload_mb:
+                            m_logits, a_logits, s_logits, actor_feat_mb, _ = al_mb_res
+                            assert agent.reload_head is not None
+                            r_logits = agent.reload_head(actor_feat_mb)
+                        else:
+                            m_logits, a_logits, s_logits = al_mb_res
 
                     # Factored fp32 log-prob + per-head entropies (single log_softmax per head).
                     new_lp, ent_m, ent_a, ent_s = agent.factored_log_prob_and_head_entropies(
@@ -15245,7 +15385,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             ent_scale=callout_ent_scale_f,
                         )
                         new_lp = new_lp + lp_c
-                    entropy = ent_m + ent_a + ent_s + ent_c_scaled
+                    ent_r_scaled = ent_s.new_zeros(ent_s.shape)
+                    if use_reload_head_active and r_logits is not None and mb_reload is not None:
+                        lp_r, ent_r_scaled, _ = compute_reload_ppo_terms(
+                            r_logits,
+                            mb_reload,
+                            mb_reload_mask,
+                            mb_alive,
+                            ent_scale=reload_ent_scale_f,
+                        )
+                        new_lp = new_lp + lp_r
+                    entropy = ent_m + ent_a + ent_s + ent_c_scaled + ent_r_scaled
 
                     log_ratio = (new_lp - mb_old_lp).clamp(-10.0, 10.0)
                     ratio = torch.exp(log_ratio)
@@ -15257,7 +15407,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     ent_a_mean = (ent_a * mb_alive_f).sum() / alive_denom
                     ent_s_mean = (ent_s * mb_alive_f).sum() / alive_denom
                     ent_c_mean = (ent_c_scaled * mb_alive_f).sum() / alive_denom
-                    ent_weighted = ent_mult_0 * ent_m_mean + ent_mult_1 * ent_a_mean + ent_mult_2 * ent_s_mean + ent_c_mean
+                    ent_r_mean = (ent_r_scaled * mb_alive_f).sum() / alive_denom
+                    ent_weighted = (
+                        ent_mult_0 * ent_m_mean
+                        + ent_mult_1 * ent_a_mean
+                        + ent_mult_2 * ent_s_mean
+                        + ent_c_mean
+                        + ent_r_mean
+                    )
                     if use_callout_head_active and call_listener_coef_f > 0.0:
                         call_listener_loss = compute_call_listener_loss(
                             agent, h_seq, mb_tok, mb_tmask, mb_self, mb_alive
@@ -15636,6 +15793,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         ent_weighted,
                         ent_c_mean,
                         use_prior_kl=use_prior_kl_static,
+                        ent_extra_mean=ent_r_mean,
                     )
                     loss = (
                         cur_pg_scale
@@ -17347,6 +17505,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 optimizer.param_groups[idx_opt_callout]["lr"] = (
                     0.0 if critic_only_warmup else min(co_cap_cur, callout_lr_mult * cur_lr)
                 )
+            if idx_opt_reload >= 0:
+                optimizer.param_groups[idx_opt_reload]["lr"] = (
+                    0.0 if critic_only_warmup else min(1e-3, reload_lr_mult * cur_lr)
+                )
             ent_coef = cosine_anneal(frac, ent_coef_init, ent_coef_final)
             util_bc_coef_cur = (
                 0.0
@@ -17966,6 +18128,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 device=device, dtype=torch.bool, non_blocking=True
                             )
                         )
+                if use_reload_head_active and buf_reload_mask is not None:
+                    rm_raw = env.compute_reload_mask()
+                    if use_cuda_sim:
+                        buf_reload_mask[t].copy_(rm_raw[stream_to_env_t, stream_agent_slot_t].bool())
+                    else:
+                        buf_reload_mask[t].copy_(
+                            torch.from_numpy(rm_raw[stream_to_env_np, stream_agent_slot_np]).to(
+                                device=device, dtype=torch.bool, non_blocking=True
+                            )
+                        )
                 buf_prev_act[t].copy_(learner_state.prev_act.detach())
                 if buf_prev_xy is not None and learner_state.prev_xy is not None:
                     buf_prev_xy[t].copy_(learner_state.prev_xy.detach())
@@ -18081,6 +18253,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             learner_state.h_gp_clr if use_gp_clr_active else None,
                             cur_static_blueprint_sq if use_static_map_obs_active else None,
                             cur_match_brief_base_env if use_match_brief_active else None,
+                            buf_reload_mask[t] if (use_reload_head_active and buf_reload_mask is not None) else None,
                         )
                         s_i = 0
                         move_t = step_out[s_i]; s_i += 1
@@ -18205,6 +18378,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             callout_full_gpu.zero_()
                         elif callout_full is not None:
                             callout_full.fill(0)
+                        if use_reload_head_active and buf_reload is not None:
+                            reload_t = step_out[s_i]; s_i += 1
+                            buf_reload[t].copy_(reload_t)
+                            if use_cuda_sim and reload_full_gpu is not None:
+                                reload_full_gpu.zero_()
+                                reload_full_gpu[stream_to_env_t, stream_agent_slot_t] = reload_t.to(torch.uint8)
+                            elif reload_full is not None:
+                                reload_full.fill(0)
+                                reload_full[stream_to_env_np, stream_agent_slot_np] = (
+                                    reload_t.detach().cpu().numpy().astype(np.uint8)
+                                )
+                        elif use_cuda_sim and reload_full_gpu is not None:
+                            reload_full_gpu.zero_()
+                        elif reload_full is not None:
+                            reload_full.fill(0)
                         if need_prev_xy_active:
                             assert dst_state.prev_xy is not None
                             dst_state.prev_xy.copy_(step_out[s_i]); s_i += 1
@@ -18320,6 +18508,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 vis_obs=buf_vis[t] if (use_pixel_stem_active and buf_vis is not None) else None,
                                 slam_obs=slam_f_eager,
                                 callout_mask=buf_callout_mask[t] if (use_callout_head_active and buf_callout_mask is not None) else None,
+                                reload_mask=buf_reload_mask[t] if (use_reload_head_active and buf_reload_mask is not None) else None,
                                 env_dims=(
                                     cur_swm_env_dims_env.index_select(0, stream_to_env_t)
                                     if (
@@ -18524,6 +18713,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             callout_full_gpu.zero_()
                         elif callout_full is not None:
                             callout_full.fill(0)
+                        if use_reload_head_active and buf_reload is not None:
+                            reload_t = out.get("reload_act")
+                            reload_t = torch.zeros_like(stance_t) if reload_t is None else reload_t.long()
+                            buf_reload[t].copy_(reload_t)
+                            if use_cuda_sim and reload_full_gpu is not None:
+                                reload_full_gpu.zero_()
+                                reload_full_gpu[stream_to_env_t, stream_agent_slot_t] = reload_t.to(torch.uint8)
+                            elif reload_full is not None:
+                                reload_full.fill(0)
+                                reload_full[stream_to_env_np, stream_agent_slot_np] = (
+                                    reload_t.detach().cpu().numpy().astype(np.uint8)
+                                )
+                        elif use_cuda_sim and reload_full_gpu is not None:
+                            reload_full_gpu.zero_()
+                        elif reload_full is not None:
+                            reload_full.fill(0)
                         buf_logp[t].copy_(out["log_prob"].float())
                         buf_val[t].copy_(val_t)
                         val_t_for_smdp = buf_val[t]
@@ -19362,10 +19567,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             act_full_gpu.copy_(torch.from_numpy(act_full).to(device))
                             if callout_full_gpu is not None:
                                 callout_full_gpu.copy_(torch.from_numpy(mx_co_cpu).to(device))
-                            buf_alive[t].masked_fill_(torch.from_numpy(mx_bot_mask).to(device), False)
+                            mx_bot_t = torch.from_numpy(mx_bot_mask).to(device)
+                            if reload_full_gpu is not None:
+                                reload_full_gpu[stream_to_env_t[mx_bot_t], stream_agent_slot_t[mx_bot_t]] = 0
+                            buf_alive[t].masked_fill_(mx_bot_t, False)
                     else:
                         mx_bot_mask = mixed_ctrl.apply_step(
-                            obs, slot_to_stream, n_streams, move_full, aim_full, act_full, callout_full
+                            obs, slot_to_stream, n_streams, move_full, aim_full, act_full, callout_full,
+                            reload_full=reload_full,
                         )
                         if mx_bot_mask.any():
                             buf_alive[t].masked_fill_(torch.from_numpy(mx_bot_mask).to(device), False)
@@ -19381,7 +19590,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         and pin_dones_u8_np is not None
                         and gpu_dones_and_plant is not None
                     )
-                    if posture_full_gpu is not None or callout_full_gpu is not None:
+                    if posture_full_gpu is not None or callout_full_gpu is not None or reload_full_gpu is not None:
                         next_obs, rewards_gpu, dones_u8_gpu = env.step(
                             move_full_gpu,
                             aim_full_gpu,
@@ -19389,6 +19598,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             auto_reset=False,
                             callouts=callout_full_gpu,
                             postures=posture_full_gpu,
+                            reloads=reload_full_gpu,
                         )
                     else:
                         next_obs, rewards_gpu, dones_u8_gpu = env.step(
@@ -19512,7 +19722,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 [obs.self_obs[pe_cpu, pa_cpu, 6], obs.self_obs[pe_cpu, pa_cpu, 38]],
                                 axis=-1,
                             ).astype(np.float32, copy=True)
-                    if posture_full is not None or callout_full is not None:
+                    if posture_full is not None or callout_full is not None or reload_full is not None:
                         next_obs, rewards_np, dones_u8 = env.step(
                             move_full,
                             aim_full,
@@ -19520,6 +19730,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             auto_reset=False,
                             callouts=callout_full,
                             postures=posture_full,
+                            reloads=reload_full,
                         )
                     else:
                         next_obs, rewards_np, dones_u8 = env.step(
@@ -21392,6 +21603,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             if (use_static_map_obs_active and buf_static_tiles_env is not None)
                             else None
                         ),
+                        buf_reload[:, mb_idx_t] if (use_reload_head_active and buf_reload is not None) else None,
+                        buf_reload_mask[:, mb_idx_t] if (use_reload_head_active and buf_reload_mask is not None) else None,
                     )
                     out_i = 0
                     loss = fwd_out[out_i]; out_i += 1
@@ -22296,6 +22509,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "callout_speak_frac": (
                     round(float(((buf_callout > 0) & buf_alive).float().sum().item() / max(1.0, float(buf_alive.float().sum().item()))), 5)
                     if (use_callout_head_active and buf_callout is not None)
+                    else None
+                ),
+                "reload_hold_frac": (
+                    round(float(((buf_reload == 1) & buf_alive).float().sum().item() / max(1.0, float(buf_alive.float().sum().item()))), 5)
+                    if (use_reload_head_active and buf_reload is not None)
+                    else None
+                ),
+                "reload_manual_frac": (
+                    round(float(((buf_reload == 2) & buf_alive).float().sum().item() / max(1.0, float(buf_alive.float().sum().item()))), 5)
+                    if (use_reload_head_active and buf_reload is not None)
                     else None
                 ),
                 "teacher_kl": (

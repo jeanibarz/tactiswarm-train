@@ -890,6 +890,28 @@ def compute_callout_ppo_terms(
     return lp_c, ent_raw * float(ent_scale), ent_raw
 
 
+def compute_reload_ppo_terms(
+    reload_logits: torch.Tensor,
+    reload_act: torch.Tensor,
+    reload_mask: torch.Tensor | None,
+    alive_mask: torch.Tensor,
+    *,
+    ent_scale: float = 0.25,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute PPO 3-way reload log-prob, scaled entropy, and raw entropy.
+
+    Masks out illegal bin 2 (``RELOAD``) wherever ``reload_mask`` is False and zeroes log-prob,
+    entropy, and gradients on dead agents (``alive_mask == False``).
+    """
+    alive_f = alive_mask.to(device=reload_logits.device, dtype=torch.bool).to(dtype=torch.float32)
+    lp_r, ent_raw = TactiSwarmAgent.reload_log_prob_and_entropy(
+        reload_logits, reload_act, reload_mask=reload_mask
+    )
+    lp_r = lp_r * alive_f
+    ent_raw = ent_raw * alive_f
+    return lp_r, ent_raw * float(ent_scale), ent_raw
+
+
 def compute_call_listener_loss(
     agent: TactiSwarmAgent,
     feat: torch.Tensor,
@@ -8586,6 +8608,7 @@ class TactiSwarmAgent(nn.Module):
         slam_obs: torch.Tensor | None = None,
         ammo_cqb: bool | None = None,
         callout_mask: torch.Tensor | None = None,
+        reload_mask: torch.Tensor | None = None,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         static_blueprint: torch.Tensor | None = None,
         static_tiles: torch.Tensor | None = None,
@@ -8668,6 +8691,8 @@ class TactiSwarmAgent(nn.Module):
             ammo_cqb=ammo_cqb,
             callout_mask=callout_mask,
             raw_callout_logits=True if (self.use_callout_head and self.callout_head is not None) else (temperature != 1.0),
+            reload_mask=reload_mask,
+            raw_reload_logits=True if (self.use_reload_head and self.reload_head is not None) else (temperature != 1.0),
             env_dims=env_dims,
             static_blueprint=static_blueprint,
             static_tiles=static_tiles,
@@ -8691,6 +8716,16 @@ class TactiSwarmAgent(nn.Module):
         if c_raw is not None:
             c_logits_f = c_raw if c_raw.dtype == torch.float32 else c_raw.float()
             cm = _resolve_callout_mask(c_logits_f, callout_mask, self_obs)
+        r_raw = out.get("reload_logits")
+        r_logits_f: torch.Tensor | None = None
+        rm_b: torch.Tensor | None = None
+        if r_raw is not None:
+            r_logits_f = r_raw if r_raw.dtype == torch.float32 else r_raw.float()
+            rm_b = (
+                reload_mask.to(device=r_logits_f.device, dtype=torch.bool).reshape(r_logits_f.shape[:-1])
+                if reload_mask is not None
+                else None
+            )
         if temperature != 1.0:
             inv_t = 1.0 / max(float(temperature), 1e-3)
             m_logits_f = m_logits_f * inv_t
@@ -8707,10 +8742,20 @@ class TactiSwarmAgent(nn.Module):
             if c_logits_f is not None and cm is not None:
                 c_logits_f = _apply_resolved_callout_mask(c_logits_f * inv_t, cm)
                 out["callout_logits"] = _apply_resolved_callout_mask(out["callout_logits"], cm)
-        elif c_raw is not None and cm is not None:
-            out["callout_logits"] = _apply_resolved_callout_mask(c_raw, cm)
+            if r_logits_f is not None:
+                r_logits_f = r_logits_f * inv_t
+                if rm_b is not None:
+                    r_logits_f = apply_reload_mask(r_logits_f, rm_b)
+                    out["reload_logits"] = apply_reload_mask(out["reload_logits"], rm_b)
+        else:
+            if c_raw is not None and cm is not None:
+                out["callout_logits"] = _apply_resolved_callout_mask(c_raw, cm)
+            if r_raw is not None and r_logits_f is not None and rm_b is not None:
+                r_logits_f = apply_reload_mask(r_logits_f, rm_b)
+                out["reload_logits"] = apply_reload_mask(r_raw, rm_b)
 
         callout: torch.Tensor | None = None
+        reload_act: torch.Tensor | None = None
         if deterministic:
             aim = a_logits_f.argmax(dim=-1)
             if use_acm_step and acm_feat is not None:
@@ -8739,6 +8784,13 @@ class TactiSwarmAgent(nn.Module):
             if c_logits_f is not None:
                 c_det = c_logits_f.masked_fill(~cm.bool(), float("-inf")) if cm is not None else c_logits_f
                 callout = c_det.argmax(dim=-1)
+            if r_logits_f is not None:
+                if rm_b is not None:
+                    r_det = r_logits_f.clone()
+                    r_det[..., 2] = torch.where(rm_b, r_det[..., 2], r_det.new_full((), float("-inf")))
+                    reload_act = r_det.argmax(dim=-1)
+                else:
+                    reload_act = r_logits_f.argmax(dim=-1)
         else:
             # Fused fp32 Gumbel-Max sampling (exact Categorical without Distribution overhead).
             if use_acm_step and acm_feat is not None:
@@ -8781,6 +8833,12 @@ class TactiSwarmAgent(nn.Module):
                 q_c = torch.empty_like(c_logits_f).exponential_()
                 c_gumbel = apply_callout_mask(c_logits_f - q_c.clamp_min(1e-30).log(), cm)
                 callout = c_gumbel.argmax(dim=-1)
+            if r_logits_f is not None:
+                q_r = torch.empty_like(r_logits_f).exponential_()
+                r_gumbel = r_logits_f - q_r.clamp_min(1e-30).log()
+                if rm_b is not None:
+                    r_gumbel[..., 2] = torch.where(rm_b, r_gumbel[..., 2], r_gumbel.new_full((), float("-inf")))
+                reload_act = r_gumbel.argmax(dim=-1)
 
         if return_log_prob:
             lp_m = F.log_softmax(m_logits_f, dim=-1)
@@ -8794,6 +8852,9 @@ class TactiSwarmAgent(nn.Module):
             if c_logits_f is not None and callout is not None and cm is not None:
                 lp_c, _ = self.callout_log_prob_and_entropy(c_logits_f, callout, callout_mask=cm)
                 log_prob = log_prob + lp_c
+            if r_logits_f is not None and reload_act is not None:
+                lp_r, _ = self.reload_log_prob_and_entropy(r_logits_f, reload_act, reload_mask=rm_b)
+                log_prob = log_prob + lp_r
         else:
             log_prob = torch.zeros((self_obs.shape[0],), device=self_obs.device, dtype=torch.float32)
 
@@ -8887,8 +8948,37 @@ class TactiSwarmAgent(nn.Module):
         out["stance_act"] = stance
         if callout is not None:
             out["callout_act"] = callout
+        if reload_act is not None:
+            out["reload_act"] = reload_act
         out["log_prob"] = log_prob
         return out
+
+    @staticmethod
+    def reload_log_prob_and_entropy(
+        reload_logits: torch.Tensor,
+        reload_act: torch.Tensor,
+        reload_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact fp32 3-way reload log-probability and entropy, masking illegal bin 2."""
+        r_f = reload_logits.float()
+        lead = r_f.shape[:-1]
+        if reload_mask is not None:
+            rm = reload_mask.to(device=r_f.device, dtype=torch.bool).reshape(lead)
+            # Zero -inf / finite-fill anywhere in the graph: exact 2-way vs 3-way softmax
+            # avoids 0 * (-inf) = NaN gradients at extreme temperatures or huge logit gaps.
+            lp_2_all = F.log_softmax(r_f[..., :2], dim=-1)
+            p_2_all = lp_2_all.exp()
+            ent_2 = (-(p_2_all * lp_2_all).sum(dim=-1)).clamp_min(0.0)
+            lp_2 = lp_2_all.gather(-1, reload_act.long().clamp_max(1).unsqueeze(-1)).squeeze(-1)
+            lp_3_all = F.log_softmax(r_f, dim=-1)
+            p_3_all = lp_3_all.exp()
+            ent_3 = (-(p_3_all * lp_3_all).sum(dim=-1)).clamp_min(0.0)
+            lp_3 = lp_3_all.gather(-1, reload_act.long().unsqueeze(-1)).squeeze(-1)
+            return torch.where(rm, lp_3, lp_2), torch.where(rm, ent_3, ent_2)
+        lp_all = F.log_softmax(r_f, dim=-1)
+        ent = (-(lp_all.exp() * lp_all).sum(dim=-1)).clamp_min(0.0)
+        lp = lp_all.gather(-1, reload_act.long().unsqueeze(-1)).squeeze(-1)
+        return lp, ent
 
     @staticmethod
     def callout_log_prob_and_entropy(
