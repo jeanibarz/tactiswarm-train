@@ -75,9 +75,20 @@ from sim.contract import (
     RULE_DYNAMIC_MOVEMENT,
     RULE_FINE_AIM,
     SELF_OBS_DIM,
+    SO_AIM_COS,
+    SO_AIM_SIN,
+    SO_ARMED_A,
+    SO_ARMED_B,
+    SO_EVADE_CD,
     SO_EVADE_KIND,
     SO_EVADE_TICKS,
+    SO_GUN_READY,
+    SO_IN_SITE,
     SO_POSTURE,
+    SO_SITE_A_DX,
+    SO_SITE_A_DY,
+    SO_SITE_B_DX,
+    SO_SITE_B_DY,
     SO_SUPPRESSION,
     STATIC_MAP_CHANNELS,
     STATIC_MAP_GRID,
@@ -223,10 +234,10 @@ _STANCE_OH_NP = np.zeros((NUM_STANCE_ACTS_DYN, NUM_STANCE_ACTS), dtype=np.float3
 _STANCE_OH_NP[:NUM_STANCE_ACTS, :NUM_STANCE_ACTS] = np.eye(NUM_STANCE_ACTS, dtype=np.float32)
 _STANCE_OH_NP[NUM_STANCE_ACTS_DYN - 1, 1] = 1.0
 _VALID_NUM_STANCE_ACTS = (NUM_STANCE_ACTS, NUM_STANCE_ACTS_CQB, NUM_STANCE_ACTS_DYN)
-# RFC #188 self_obs slots (zero unless TS_RULE_DYNAMIC_MOVEMENT)
-_SO_EVADE_TICKS = 56
-_SO_EVADE_CD = 57
-_SO_GUN_READY = 58
+# RFC #188 self_obs slots come from sim.contract (zero unless TS_RULE_DYNAMIC_MOVEMENT)
+_SO_EVADE_TICKS = SO_EVADE_TICKS
+_SO_EVADE_CD = SO_EVADE_CD
+_SO_GUN_READY = SO_GUN_READY
 _DYN_EVADE_STAMINA = 0.25
 _AIM_BARY_CPU_F32 = torch.from_numpy(_AIM_BARY_NP)
 _AIM_BARY_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {
@@ -3891,13 +3902,13 @@ def compute_proprio_slip_features(
 # Honest-View Armed-Site Ego Compass (Turn 29, #1011)
 # ---------------------------------------------------------------------------
 ARMED_EGO_COMPASS_DIM = 5
-_SO_AIM_COS_IDX = 4
-_SO_AIM_SIN_IDX = 5
-_SO_SITE_A_DX_IDX = 17
-_SO_SITE_A_DY_IDX = 18
-_SO_SITE_B_DX_IDX = 20
-_SO_SITE_B_DY_IDX = 21
-_SO_IN_SITE_IDX = 30
+_SO_AIM_COS_IDX = SO_AIM_COS
+_SO_AIM_SIN_IDX = SO_AIM_SIN
+_SO_SITE_A_DX_IDX = SO_SITE_A_DX
+_SO_SITE_A_DY_IDX = SO_SITE_A_DY
+_SO_SITE_B_DX_IDX = SO_SITE_B_DX
+_SO_SITE_B_DY_IDX = SO_SITE_B_DY
+_SO_IN_SITE_IDX = SO_IN_SITE
 _ARMED_EGO_COMPASS_EPS = 1e-4
 
 
@@ -6559,30 +6570,13 @@ class TactiSwarmAgent(nn.Module):
             if init_state.h_macro is not None
             else h_seq.new_zeros((h_seq.shape[1], self.macro_dim))
         )
-        if restore_h_macro is None:
-            return self.macro_mingru.unroll(h_seq, done_prev_seq, h_init, clock_ratio=clock_ratio)
-        cell = self.macro_mingru
-        t_len = h_seq.shape[0]
-        in_dtype = h_seq.dtype
-        u_gate_all, cand_all = cell.proj(h_seq).chunk(2, dim=-1)
-        g_all = cell._bounded_gate(u_gate_all, clock_ratio=clock_ratio)
-        u_all = cand_all.float()
-        keep = (~done_prev_seq.bool()).to(torch.float32).unsqueeze(-1)  # (T, B, 1)
-
-        a = (1.0 - g_all) * keep
-        b = g_all * u_all + (1.0 - g_all) * (1.0 - keep) * restore_h_macro.float()
-        b0 = a[0] * h_init.float() + b[0]
-        if t_len == 1:
-            return cell.norm(b0.to(in_dtype)).unsqueeze(0), b0
-        b = torch.cat([b0.unsqueeze(0), b[1:]], dim=0)
-
-        step = 1
-        while step < t_len:
-            b = torch.cat([b[:step], a[step:] * b[:-step] + b[step:]], dim=0)
-            if (step << 1) < t_len:
-                a = torch.cat([a[:step], a[step:] * a[:-step]], dim=0)
-            step <<= 1
-        return cell.norm(b.to(in_dtype)), b[-1]
+        return self.macro_mingru.unroll(
+            h_seq,
+            done_prev_seq,
+            h_init,
+            restore_h_macro=restore_h_macro,
+            clock_ratio=clock_ratio,
+        )
 
     def unroll_context(
         self,
@@ -9477,7 +9471,7 @@ class TactiSwarmAgent(nn.Module):
 ARMED_REL_NAV_DIM = 5
 # self_obs slots of the armed flags (1.0 when that site's bomb is armed) and nav_obs blocks per site:
 # [geodesic distance / 64, gradient x, gradient y, gradient forward, gradient right].
-_SO_ARMED_A_IDX, _SO_ARMED_B_IDX = 23, 24
+_SO_ARMED_A_IDX, _SO_ARMED_B_IDX = SO_ARMED_A, SO_ARMED_B
 _NAV_SITE_A = slice(16, 21)
 _NAV_SITE_B = slice(21, 26)
 

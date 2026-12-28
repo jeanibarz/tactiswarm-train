@@ -1494,7 +1494,6 @@ def train_voice_film_adapter(
         "use_proprio_slip",
         "use_aim_comp_move",
         "use_audio_stem",
-        "use_callout_head",
     )
     active_unsupported = [flag for flag in unsupported_flags if bool(getattr(agent, flag, False))]
     if active_unsupported:
@@ -1713,6 +1712,10 @@ def train_voice_film_adapter(
             or getattr(agent, "use_dir_move_head", False)
             or use_move_mask
         )
+        use_callout_head = bool(
+            getattr(agent, "use_callout_head", False)
+            and getattr(agent, "callout_head", None) is not None
+        )
 
         # The preset alone lacks the rule bits the agent's heads assume (fine aim, CQB, EVADE): add them.
         env_spec = preset_mutator(preset_id=int(preset_id))
@@ -1723,6 +1726,7 @@ def train_voice_film_adapter(
             auto_reset=True,
             spec=env_spec,
             include_nav_obs=use_nav_obs,
+            include_callout_mask=use_callout_head,
         )
         try:
             team_size = int(env.team_size)
@@ -1819,6 +1823,19 @@ def train_voice_film_adapter(
                             nav_np = obs.nav_obs[:, :team_size]
                         nav_t = torch.from_numpy(np.ascontiguousarray(nav_np)).to(dev)
                         nav_list.append(nav_t)
+                    cm_t: torch.Tensor | None = None
+                    if use_callout_head and obs.callout_mask is not None:
+                        if n_red > 0:
+                            cm_np = np.concatenate(
+                                [
+                                    obs.callout_mask[:n_blue, :team_size],
+                                    obs.callout_mask[n_blue:, team_size : 2 * team_size],
+                                ],
+                                axis=0,
+                            )
+                        else:
+                            cm_np = obs.callout_mask[:, :team_size]
+                        cm_t = torch.from_numpy(np.ascontiguousarray(cm_np)).to(dev)
 
                     radio_prev_emb: torch.Tensor | None = None
                     radio_mask: torch.Tensor | None = None
@@ -1876,6 +1893,7 @@ def train_voice_film_adapter(
                         radio_prev_emb=radio_prev_emb,
                         radio_mask=radio_mask,
                         nav_obs=nav_t.reshape(n_envs * team_size, -1) if nav_t is not None else None,
+                        callout_mask=cm_t.reshape(n_envs * team_size, -1) if cm_t is not None else None,
                     )
                     state = out["state"]
                     base_m_list.append(out["move_logits"].reshape(n_envs, team_size, -1))
@@ -1916,10 +1934,23 @@ def train_voice_film_adapter(
                         t0_m, t0_a, t0_s = lm, la, ls
                         t1_m, t1_a, t1_s = rm, ra, rs
 
+                    callouts_step: np.ndarray | None = None
+                    lc_t = out.get("callout_act")
+                    if use_callout_head and lc_t is not None:
+                        lc = lc_t.to(torch.uint8).cpu().numpy().reshape(n_envs, team_size)
+                        zero_c = np.zeros((n_envs, team_size), dtype=np.uint8)
+                        if blue_bot is not None:
+                            t0_c = np.concatenate([lc[:n_blue], zero_c[n_blue:]], axis=0)
+                            t1_c = np.concatenate([zero_c[:n_blue], lc[n_blue:]], axis=0)
+                        else:
+                            t0_c, t1_c = lc, zero_c
+                        callouts_step = np.concatenate([t0_c, t1_c], axis=1)
+
                     obs, _, dones = env.step(
                         np.concatenate([t0_m, t1_m], axis=1),
                         np.concatenate([t0_a, t1_a], axis=1),
                         np.concatenate([t0_s, t1_s], axis=1),
+                        callouts=callouts_step,
                     )
                     done_np = np.asarray(dones, dtype=bool)
                     prev_done_env = torch.from_numpy(done_np).to(dev)

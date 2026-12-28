@@ -32,6 +32,7 @@ import copy
 import ctypes
 import functools
 import gc
+import hashlib
 import inspect
 import itertools
 import json
@@ -42,7 +43,9 @@ import sys
 import time
 from dataclasses import dataclass, replace, field
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Sequence
+from typing import Any, Sequence
+
+from src.rule_flags import ResolvedRuleFlags, resolve_checkpoint_rule_flags
 
 # Persist TorchInductor FX graphs across runs when --compile is enabled.
 os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
@@ -76,6 +79,11 @@ from sim.contract import (
     EVF_BACKSTAB,
     EVF_MELEE,
     EVF_PISTOL,
+    GS_FUSE_NORM,
+    GS_SITE_A_ARMED,
+    GS_SITE_B_ARMED,
+    GS_TEAM0_ALIVE_FRAC,
+    GS_TEAM1_ALIVE_FRAC,
     MAP_H,
     MAP_W,
     MATCH_BRIEF_DIM,
@@ -3192,6 +3200,7 @@ class MatchResult:
     defused: np.ndarray | None = None
     red_free_defuse_opps: int = 0
     red_free_defuse_convs: int = 0
+    loop_ticks: int = 0
 
     def win_rate(self, team: int) -> float:
         return float(np.mean(self.winners == team)) if len(self.winners) else 0.0
@@ -3200,6 +3209,70 @@ class MatchResult:
 def _seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     np.random.seed(seed % (2**32 - 1))
+
+
+def _pair_hash_v1_seeds(track_id: str, epoch: int, ep_idx: int, bot_role: str) -> tuple[int, int, int]:
+    """Order-independent ``(map_seed, env_seed, bot_seed)`` matching ``src.elo_ladder.episode_seeds``.
+
+    Inlined here so ``src/eval_v2.py`` stays self-contained when exported to ``tactiswarm-train``
+    (which does not bundle ``src/elo_ladder.py``). Tested for bit-exact parity in ``tests/test_eval_v2_crn.py``.
+    """
+    tid = str(track_id)
+    if not tid.strip() or "|" in tid:
+        raise ValueError(f"track_id must be non-empty and contain no '|', got {track_id!r}")
+    role = str(bot_role)
+    if not role.strip() or "|" in role:
+        raise ValueError(f"bot_role must be non-empty and contain no '|', got {bot_role!r}")
+    ep = int(epoch)
+    idx = int(ep_idx)
+    if ep < 0 or idx < 0:
+        raise ValueError(f"epoch and ep_idx must be >= 0, got epoch={ep}, ep_idx={idx}")
+
+    def _h(tag: str) -> int:
+        digest = hashlib.blake2b(f"{tid}|{ep}|{idx}|{tag}".encode("utf-8"), digest_size=8).digest()
+        return int.from_bytes(digest, "little") % (2**31 - 1) + 1
+
+    return _h("map"), _h("env"), _h(f"bot:{role}")
+
+
+def _classify_match_outcomes(
+    res: MatchResult,
+    loop_ticks: int,
+) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    """Classify one directed seat (team 0 attacks, team 1 defends) into 4-way counts and per-map counts."""
+    bound = int(loop_ticks) if int(loop_ticks) > 0 else int(getattr(res, "loop_ticks", 0) or 0)
+    wa = wd = ties = trunc = dl = 0
+    per_map: dict[str, dict[str, int]] = {}
+    mids = res.map_ids
+    for i in range(len(res.winners)):
+        w = int(res.winners[i])
+        t = int(res.ticks[i]) if i < len(res.ticks) else 0
+        mk = f"m{int(mids[i])}" if mids is not None and i < len(mids) else "m0"
+        cell = per_map.setdefault(mk, {"wa": 0, "wd": 0, "ties": 0, "trunc": 0, "dl": 0})
+        if w == 0:
+            wa += 1
+            cell["wa"] += 1
+        elif w == 1:
+            wd += 1
+            cell["wd"] += 1
+        elif w == 2:
+            dl += 1
+            cell["dl"] += 1
+        elif w == -1 and bound > 0 and t < bound:
+            ties += 1
+            cell["ties"] += 1
+        else:
+            trunc += 1
+            cell["trunc"] += 1
+    totals = {
+        "wins_attacker": wa,
+        "wins_defender": wd,
+        "ties_mutual_wipe": ties,
+        "truncated": trunc,
+        "double_loss": dl,
+        "decisive": wa + wd + ties,
+    }
+    return totals, {k: per_map[k] for k in sorted(per_map)}
 
 
 def make_policy(
@@ -4012,13 +4085,8 @@ def _update_realism_step_vectorized(
                     r_obj.ally_body_shots += 1
 
 
-# Global-state columns (see ``global_state[...]`` in sim/tactiswarm_core.c). C-core team 0 is
+# Global-state columns come from sim.contract (mirrors sim/core_obs.inc). C-core team 0 is
 # Red (T-Attack) and team 1 is Blue (CT-Defend) in the spectator view.
-_GS_SITE_A_ARMED = 7
-_GS_SITE_B_ARMED = 8
-_GS_FUSE_NORM = 10
-_GS_TEAM0_ALIVE_FRAC = 11
-_GS_TEAM1_ALIVE_FRAC = 12
 FREE_DEFUSE_MIN_FUSE_NORM = 0.45
 
 
@@ -4030,12 +4098,12 @@ def free_defuse_opportunity_mask(global_state: np.ndarray) -> np.ndarray:
     at least ``FREE_DEFUSE_MIN_FUSE_NORM`` of the fuse remains.
     """
     gs = np.asarray(global_state)
-    armed = (gs[:, _GS_SITE_A_ARMED] > 0.5) | (gs[:, _GS_SITE_B_ARMED] > 0.5)
+    armed = (gs[:, GS_SITE_A_ARMED] > 0.5) | (gs[:, GS_SITE_B_ARMED] > 0.5)
     return (
         armed
-        & (gs[:, _GS_TEAM0_ALIVE_FRAC] <= 0.0)
-        & (gs[:, _GS_TEAM1_ALIVE_FRAC] > 0.0)
-        & (gs[:, _GS_FUSE_NORM] >= FREE_DEFUSE_MIN_FUSE_NORM)
+        & (gs[:, GS_TEAM0_ALIVE_FRAC] <= 0.0)
+        & (gs[:, GS_TEAM1_ALIVE_FRAC] > 0.0)
+        & (gs[:, GS_FUSE_NORM] >= FREE_DEFUSE_MIN_FUSE_NORM)
     )
 
 
@@ -4494,6 +4562,11 @@ def play_batched_matchups(
     sensor_jam_p: float = 0.0,
     auto_posture: bool = False,
     collect_camping: bool = False,
+    seed_scheme: str = "legacy",
+    track_id: str | None = None,
+    epoch: int | None = None,
+    ep_start: int = 0,
+    skip_aux_diagnostics: bool = False,
 ) -> list[MatchResult]:
     """Run ``len(buckets)`` matchups in ONE ``TactiSwarmVecEnv`` & ONE learner forward pass/tick.
 
@@ -4502,12 +4575,30 @@ def play_batched_matchups(
     opponents (CPU scripted bots or GPU neural checkpoints) match sequential ``play_matchup``.
     """
     _assert_no_human_cont_aim(rule_flags_or)
+    if skip_aux_diagnostics:
+        collect_aim = False
+        collect_camping = False
+    if seed_scheme not in ("legacy", "pair_hash_v1"):
+        raise ValueError(f"unsupported seed_scheme {seed_scheme!r} (expected 'legacy' or 'pair_hash_v1')")
     k_buckets = len(buckets)
     if k_buckets == 0:
         return []
     n_ep = int(n_episodes)
     n_total = k_buckets * n_ep
     pool = _resolve_eval_map_pool(map_pool=map_pool, map_id=map_id)
+    if seed_scheme == "pair_hash_v1":
+        if n_ep <= 0 or n_ep % len(pool) != 0:
+            raise ValueError(
+                f"seed_scheme='pair_hash_v1' requires n_episodes ({n_ep}) to be a positive multiple "
+                f"of map pool size ({len(pool)})"
+            )
+        if int(ep_start) < 0:
+            raise ValueError(f"ep_start must be >= 0, got {ep_start}")
+        pool_slug = "heldout" if map_pool == "spatial_heldout" else map_pool
+        eff_track_id = track_id or f"era{CURRENT_PHYSICS_ERA}_std/5v5/{pool_slug}"
+        eff_epoch = int(batch_seed if epoch is None else epoch)
+        if eff_epoch < 0:
+            raise ValueError(f"epoch must be >= 0, got {eff_epoch}")
 
     specs: list[Any] = []
     seed_arr = np.empty(n_total, dtype=np.uint64)
@@ -4525,21 +4616,39 @@ def play_batched_matchups(
         sl = slice(b_idx * n_ep, (b_idx + 1) * n_ep)
         bucket_slices.append(sl)
         learner_team_arr[sl] = int(l_team)
-        rng = np.random.default_rng(b_seed)
-        base_env_seed = int(b_seed) * 1000 + 1
-        for i in range(n_ep):
-            sp = preset_mutator(
-                preset_id=pid,
-                map_seed=int(rng.integers(1, 2**31 - 1)),
-                map_id=pool[i % len(pool)],
-                map_select=MAP_SELECT_EXPLICIT,
-            )
-            _apply_rule_flags(sp, rule_flags_or, rule_flags_clear)
-            if int(max_ticks) > 0 and int(max_ticks) < int(sp.max_ticks):
-                sp.max_ticks = int(max_ticks)
-            specs.append(sp)
-            seed_arr[b_idx * n_ep + i] = np.uint64(base_env_seed + i)
         opp_team = 1 - int(l_team)
+        if seed_scheme == "pair_hash_v1":
+            bot_role = "attacker" if opp_team == 0 else "defender"
+            bot_seed_eff = int(_pair_hash_v1_seeds(eff_track_id, eff_epoch, int(ep_start), bot_role)[2])
+            for i in range(n_ep):
+                m_seed, e_seed, _ = _pair_hash_v1_seeds(eff_track_id, eff_epoch, int(ep_start) + i, bot_role)
+                sp = preset_mutator(
+                    preset_id=pid,
+                    map_seed=int(m_seed),
+                    map_id=pool[(int(ep_start) + i) % len(pool)],
+                    map_select=MAP_SELECT_EXPLICIT,
+                )
+                _apply_rule_flags(sp, rule_flags_or, rule_flags_clear)
+                if int(max_ticks) > 0 and int(max_ticks) < int(sp.max_ticks):
+                    sp.max_ticks = int(max_ticks)
+                specs.append(sp)
+                seed_arr[b_idx * n_ep + i] = np.uint64(e_seed)
+        else:
+            bot_seed_eff = int(b_seed)
+            rng = np.random.default_rng(b_seed)
+            base_env_seed = int(b_seed) * 1000 + 1
+            for i in range(n_ep):
+                sp = preset_mutator(
+                    preset_id=pid,
+                    map_seed=int(rng.integers(1, 2**31 - 1)),
+                    map_id=pool[i % len(pool)],
+                    map_select=MAP_SELECT_EXPLICIT,
+                )
+                _apply_rule_flags(sp, rule_flags_or, rule_flags_clear)
+                if int(max_ticks) > 0 and int(max_ticks) < int(sp.max_ticks):
+                    sp.max_ticks = int(max_ticks)
+                specs.append(sp)
+                seed_arr[b_idx * n_ep + i] = np.uint64(base_env_seed + i)
         if isinstance(opp, TactiSwarmAgent):
             oid = id(opp)
             if oid not in opp_groups:
@@ -4551,7 +4660,7 @@ def play_batched_matchups(
                 opp_groups[oid][2].extend(env_range)
         else:
             bucket_vr = _spec_vision_range(specs[sl.start]) if sl.start < len(specs) else float(DEFAULT_VISION_RANGE)
-            bots_inst.append((make_bot(str(opp), seed=b_seed, vision_range=bucket_vr), sl, opp_team))
+            bots_inst.append((make_bot(str(opp), seed=bot_seed_eff, vision_range=bucket_vr), sl, opp_team))
     any_he_active = any((int(sp.rule_flags) & int(RULE_HE_GRENADES)) != 0 for sp in specs)
     any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
 
@@ -5094,6 +5203,7 @@ def play_batched_matchups(
                     defused=defused[sl].copy(),
                     red_free_defuse_opps=int(red_free_defuse_opps_b[b_idx]),
                     red_free_defuse_convs=int(red_free_defuse_convs_b[b_idx]),
+                    loop_ticks=int(loop_ticks),
                 )
             )
         return results
@@ -5287,6 +5397,11 @@ def eval_vs_bots(
     sensor_jam_p: float = 0.0,
     auto_posture: bool = False,
     collect_camping: bool = False,
+    seed_scheme: str = "legacy",
+    track_id: str | None = None,
+    epoch: int | None = None,
+    ep_start: int = 0,
+    skip_aux_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Side-swapped win rates + learner-side telemetry vs each scripted bot.
 
@@ -5294,6 +5409,16 @@ def eval_vs_bots(
     ``SquadPolicyWrapper``); the scripted bots keep perfect sensors.
     """
     _assert_no_human_cont_aim(rule_flags_or)
+    if skip_aux_diagnostics:
+        collect_aim = False
+        collect_he = False
+        collect_camping = False
+    if seed_scheme not in ("legacy", "pair_hash_v1"):
+        raise ValueError(f"unsupported seed_scheme {seed_scheme!r} (expected 'legacy' or 'pair_hash_v1')")
+    if seed_scheme == "pair_hash_v1" and not batched:
+        raise ValueError("seed_scheme='pair_hash_v1' requires batched=True")
+    if seed_scheme == "pair_hash_v1" and not isinstance(learner, TactiSwarmAgent):
+        raise ValueError("seed_scheme='pair_hash_v1' requires a TactiSwarmAgent learner")
     out: dict[str, Any] = {}
     all_ticks: list[int] = []
     tot_f_inv = 0
@@ -5351,6 +5476,11 @@ def eval_vs_bots(
             sensor_jam_p=sensor_jam_p,
             auto_posture=auto_posture,
             collect_camping=collect_camping,
+            seed_scheme=seed_scheme,
+            track_id=track_id,
+            epoch=(int(seed) if epoch is None else int(epoch)),
+            ep_start=int(ep_start),
+            skip_aux_diagnostics=bool(skip_aux_diagnostics),
         )
         n_b = len(bots)
         for b_i, bot in enumerate(bots):
@@ -5590,9 +5720,18 @@ def eval_vs_checkpoints(
     deterministic: bool = False,
     auto_posture: bool = False,
     collect_camping: bool = False,
+    seed_scheme: str = "legacy",
+    track_id: str | None = None,
+    epoch: int | None = None,
+    ep_start: int = 0,
+    skip_aux_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Batched GPU side-swapped AI-vs-AI head-to-head evaluation against checkpoint(s)."""
     _assert_no_human_cont_aim(rule_flags_or, context="eval_vs_checkpoints")
+    if skip_aux_diagnostics:
+        collect_aim = False
+        collect_he = False
+        collect_camping = False
     base_preset_rf = int(PRESET_RULE_FLAGS.get(int(preset_id), int(DEFAULT_RULE_FLAGS)))
     resolved_rf_h2h = (base_preset_rf | int(rule_flags_or)) & ~int(rule_flags_clear)
     _assert_no_km2_voice_only(learner, resolved_rf_h2h, context="eval_vs_checkpoints learner")
@@ -5671,6 +5810,11 @@ def eval_vs_checkpoints(
             batch_seed=seed * 100 + 1,
             auto_posture=auto_posture,
             collect_camping=collect_camping,
+            seed_scheme=seed_scheme,
+            track_id=track_id,
+            epoch=(int(seed) if epoch is None else int(epoch)),
+            ep_start=int(ep_start),
+            skip_aux_diagnostics=bool(skip_aux_diagnostics),
         )
     finally:
         learner.env_realism_rules = prev_learner_realism
@@ -5729,6 +5873,37 @@ def eval_vs_checkpoints(
 
         blue_m = _learner_side_metrics(r_blue, 0)
         red_m = _learner_side_metrics(r_red, 1)
+        blue_outcomes, blue_per_map = _classify_match_outcomes(r_blue, int(r_blue.loop_ticks))
+        red_outcomes, red_per_map = _classify_match_outcomes(r_red, int(r_red.loop_ticks))
+        blue_m["outcomes"] = blue_outcomes
+        blue_m["per_map"] = blue_per_map
+        red_m["outcomes"] = red_outcomes
+        red_m["per_map"] = red_per_map
+        # Pooled outcomes from learner perspective (team 0 in r_blue, team 1 in r_red).
+        pooled_wins = blue_outcomes["wins_attacker"] + red_outcomes["wins_defender"]
+        pooled_losses = blue_outcomes["wins_defender"] + red_outcomes["wins_attacker"]
+        pooled_ties = blue_outcomes["ties_mutual_wipe"] + red_outcomes["ties_mutual_wipe"]
+        pooled_trunc = blue_outcomes["truncated"] + red_outcomes["truncated"]
+        pooled_dl = blue_outcomes["double_loss"] + red_outcomes["double_loss"]
+        pooled_outcomes = {
+            "wins": pooled_wins,
+            "losses": pooled_losses,
+            "ties_mutual_wipe": pooled_ties,
+            "truncated": pooled_trunc,
+            "double_loss": pooled_dl,
+            "decisive": pooled_wins + pooled_losses + pooled_ties,
+        }
+        opp_per_map: dict[str, dict[str, int]] = {}
+        for mk in sorted(set(blue_per_map) | set(red_per_map)):
+            bm = blue_per_map.get(mk, {"wa": 0, "wd": 0, "ties": 0, "trunc": 0, "dl": 0})
+            rm = red_per_map.get(mk, {"wa": 0, "wd": 0, "ties": 0, "trunc": 0, "dl": 0})
+            opp_per_map[mk] = {
+                "wins": bm["wa"] + rm["wd"],
+                "losses": bm["wd"] + rm["wa"],
+                "ties_mutual_wipe": bm["ties"] + rm["ties"],
+                "truncated": bm["trunc"] + rm["trunc"],
+                "double_loss": bm["dl"] + rm["dl"],
+            }
         wr = 0.5 * (float(blue_m["win_rate"]) + float(red_m["win_rate"]))
         wins = float(np.sum(r_blue.winners == 0) + np.sum(r_red.winners == 1))
         lo, hi = wilson_interval(wins, 2 * n_episodes)
@@ -5747,6 +5922,8 @@ def eval_vs_checkpoints(
             "win_rate": wr,
             "win_rate_ci95": [lo, hi],
             "elo_delta": _elo_delta_from_wr(wr),
+            "outcomes": pooled_outcomes,
+            "per_map": opp_per_map,
             "snag_4t_rate": float(opp_snag_4t / max(opp_cmd_move, 1)),
             "p50_flash_tick": float(np.median(opp_ticks)) if opp_ticks else None,
             "p_fire_on_cd": float(opp_f_cd / opp_f_inv) if opp_f_inv > 0 else 0.0,
@@ -15379,193 +15556,6 @@ def _current_git_sha() -> str:
     return proc.stdout.strip()
 
 
-class ResolvedRuleFlags(NamedTuple):
-    """Canonical rule flags resolved from a checkpoint's ``train_config`` and caller overrides."""
-
-    resolved: int
-    rule_flags_or: int
-    rule_flags_clear: int
-    explicit_rule_flags_clear: int
-
-
-def resolve_checkpoint_rule_flags(
-    agent: Any,
-    train_config: Mapping[str, Any] | None,
-    *,
-    base_rule_flags: int = DEFAULT_RULE_FLAGS,
-    caller_rule_flags_or: int = 0,
-    caller_rule_flags_clear: int = 0,
-    preserve_ckpt_or_bits: bool = False,
-    infer_dynamic_movement_from_head: bool = False,
-    live_swept_nav: bool | None = None,
-    smooth_nav: bool | None = None,
-    fine_aim: bool | None = None,
-    smoke_cqb_los: bool | None = None,
-    ammo_cqb: bool | None = None,
-    dynamic_movement: bool | None = None,
-    team_comms: bool | None = None,
-    he_grenades: bool | None = None,
-    legacy_defuse: bool = False,
-    legacy_acoustics: bool = False,
-    legacy_flash: bool = False,
-) -> ResolvedRuleFlags:
-    """Resolve ``(resolved, rule_flags_or, rule_flags_clear, explicit_rule_flags_clear)``.
-
-    Single canonical implementation shared by ``evaluate_checkpoint``,
-    ``src.nav_drill_bc._resolve_drill_rule_flags``,
-    ``src.train_duel2d.resolve_tactiswarm_eval_rule_flags``, ``src.bc_warmstart.main``, and
-    ``src.replay_collapse.evaluate_checkpoint_bits_per_tick``.
-
-    - Honors ``rule_flags_or_resolved`` (else ``rule_flags_or``) and
-      ``rule_flags_clear_resolved``, stripping ``RULE_HUMAN_CONT_AIM`` from checkpoint OR flags.
-    - Infers ``head_on`` for ``RULE_FINE_AIM`` (``num_aim_deltas > NUM_AIM_DELTAS``) and
-      ``RULE_AMMO_CQB`` (``num_stance_acts > NUM_STANCE_ACTS``), while keeping
-      ``RULE_DYNAMIC_MOVEMENT`` decoupled from 8-action heads (RFC #188).
-    - Auto-clears legacy default-ON bits when ``rule_flags_clear_resolved`` is absent:
-      ``RULE_TEAM_COMMS`` when ``comms_trained`` is missing/falsy; ``RULE_TACTICAL_REALISM``
-      when ``realism_rules_resolved`` (else ``realism_rules``) is literal ``False``;
-      ``RULE_BALANCED_SPAWNS`` when ``balanced_spawns`` is literal ``False``; and
-      ``RULE_HE_GRENADES`` when ``he_grenades`` is literal ``False``.
-    - Explicit caller overrides (``caller_rule_flags_or``, ``caller_rule_flags_clear``, and
-      non-``None`` tri-state kwargs) always take precedence over checkpoint-derived values.
-    """
-    cfg = train_config if isinstance(train_config, Mapping) else {}
-    raw_rf_val = cfg.get("rule_flags_or_resolved")
-    if raw_rf_val is None:
-        raw_rf_val = cfg.get("rule_flags_or", 0)
-    raw_ckpt_rf_or = int(raw_rf_val or 0) & ~int(RULE_HUMAN_CONT_AIM)
-    raw_ckpt_rf_clear = int(cfg.get("rule_flags_clear_resolved") or 0)
-    caller_rf_or = int(caller_rule_flags_or)
-    caller_rf_clear = int(caller_rule_flags_clear)
-    # Honor checkpoint-resolved clears except on bits explicitly forced ON by caller rule_flags_or;
-    # explicit_rf_clear tracks caller-supplied clears (and explicit False kwargs) separately so
-    # section-forced rules (aim_dual, cqb_dual, hard_cqb, strategy) are never disabled by
-    # checkpoint-derived clears while explicit caller clears still win.
-    rule_flags_or = (
-        (caller_rf_or | raw_ckpt_rf_or) if preserve_ckpt_or_bits else caller_rf_or
-    )
-    explicit_rf_clear = caller_rf_clear
-    rule_flags_clear = caller_rf_clear | (raw_ckpt_rf_clear & ~caller_rf_or)
-
-    def _resolve_tristate_flag(
-        override: bool | None,
-        bit: int,
-        cfg_key: str,
-        *,
-        head_on: bool = False,
-        default_on: bool = True,
-    ) -> None:
-        nonlocal rule_flags_or, rule_flags_clear, explicit_rf_clear
-        b = int(bit)
-        if override is True:
-            rule_flags_or |= b
-            rule_flags_clear &= ~b
-            explicit_rf_clear &= ~b
-            return
-        if override is False:
-            rule_flags_or &= ~b
-            rule_flags_clear |= b
-            explicit_rf_clear |= b
-            return
-        if (rule_flags_clear & b) != 0:
-            return
-        cfg_val = cfg.get(cfg_key)
-        if head_on or bool(cfg_val) or ((raw_ckpt_rf_or & b) != 0):
-            rule_flags_or |= b
-        elif default_on and cfg_val is False and (caller_rf_or & b) == 0:
-            rule_flags_clear |= b
-
-    _resolve_tristate_flag(live_swept_nav, RULE_LIVE_SWEPT_NAV, "live_swept_nav")
-    _resolve_tristate_flag(smooth_nav, RULE_SMOOTH_NAV, "smooth_nav")
-    _resolve_tristate_flag(
-        fine_aim,
-        RULE_FINE_AIM,
-        "fine_aim",
-        head_on=int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)) > NUM_AIM_DELTAS,
-    )
-    _resolve_tristate_flag(smoke_cqb_los, RULE_SMOKE_CQB_LOS, "smoke_cqb_los")
-    _resolve_tristate_flag(
-        ammo_cqb,
-        RULE_AMMO_CQB,
-        "ammo_cqb",
-        head_on=int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) > NUM_STANCE_ACTS,
-    )
-    # RFC #188: TS_RULE_DYNAMIC_MOVEMENT (bit 24) is decoupled from AMMO_CQB; auto-enable it only when the
-    # checkpoint trained with it (train_config or resolved rule flags), unless a caller opts into matching
-    # agent_env_rule_flags() via infer_dynamic_movement_from_head=True (e.g. nav_drill_bc).
-    env_dyn = getattr(agent, "env_dynamic_movement", None)
-    dyn_head_on = bool(
-        infer_dynamic_movement_from_head
-        and (
-            (int(getattr(agent, "num_stance_acts", NUM_STANCE_ACTS)) == NUM_STANCE_ACTS_DYN)
-            if env_dyn is None
-            else bool(env_dyn)
-        )
-    )
-    _resolve_tristate_flag(
-        dynamic_movement,
-        RULE_DYNAMIC_MOVEMENT,
-        "dynamic_movement",
-        head_on=dyn_head_on,
-        default_on=False,
-    )
-    # Team Communication RFC v7 §6.9 / Slice 8b: bit 26 is default-ON in DEFAULT_RULE_FLAGS,
-    # so auto-mode clears it for legacy checkpoints lacking comms_trained or saved bit 26
-    # (unless the caller explicitly forced RULE_TEAM_COMMS via rule_flags_or).
-    _resolve_tristate_flag(team_comms, RULE_TEAM_COMMS, "comms_trained", default_on=False)
-    if (
-        team_comms is None
-        and (rule_flags_or & int(RULE_TEAM_COMMS)) == 0
-        and (caller_rf_or & int(RULE_TEAM_COMMS)) == 0
-    ):
-        rule_flags_clear |= int(RULE_TEAM_COMMS)
-
-    # Propagate explicit literal False for default-ON flags without a tri-state kwarg on
-    # evaluate_checkpoint; unlike viewer/server.py (which also clears omitted keys), omitted keys
-    # stay at DEFAULT_RULE_FLAGS for legacy checkpoints.
-    raw_ckpt_realism = cfg.get("realism_rules_resolved")
-    if raw_ckpt_realism is None:
-        raw_ckpt_realism = cfg.get("realism_rules")
-    if (
-        raw_ckpt_realism is False
-        and (raw_ckpt_rf_or & int(RULE_TACTICAL_REALISM)) == 0
-        and (caller_rf_or & int(RULE_TACTICAL_REALISM)) == 0
-    ):
-        rule_flags_clear |= int(RULE_TACTICAL_REALISM)
-    if (
-        cfg.get("balanced_spawns") is False
-        and (raw_ckpt_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
-        and (caller_rf_or & int(RULE_BALANCED_SPAWNS)) == 0
-    ):
-        rule_flags_clear |= int(RULE_BALANCED_SPAWNS)
-    if legacy_defuse:
-        rule_flags_or |= int(RULE_LEGACY_DEFUSE)
-    if legacy_acoustics:
-        rule_flags_or |= int(RULE_LEGACY_ACOUSTICS)
-    if legacy_flash:
-        rule_flags_or |= int(RULE_LEGACY_FLASH)
-    if he_grenades is False:
-        rule_flags_clear |= int(RULE_HE_GRENADES)
-        explicit_rf_clear |= int(RULE_HE_GRENADES)
-    elif he_grenades is True:
-        rule_flags_clear &= ~int(RULE_HE_GRENADES)
-        explicit_rf_clear &= ~int(RULE_HE_GRENADES)
-    elif (
-        cfg.get("he_grenades") is False
-        and (caller_rf_or & int(RULE_HE_GRENADES)) == 0
-    ):
-        rule_flags_clear |= int(RULE_HE_GRENADES)
-    if rule_flags_clear:
-        rule_flags_or &= ~int(rule_flags_clear)
-    resolved_rule_flags = (int(base_rule_flags) | int(rule_flags_or)) & ~int(rule_flags_clear)
-    return ResolvedRuleFlags(
-        resolved=int(resolved_rule_flags),
-        rule_flags_or=int(rule_flags_or),
-        rule_flags_clear=int(rule_flags_clear),
-        explicit_rule_flags_clear=int(explicit_rf_clear),
-    )
-
-
 def eval_physics_era(resolved_rule_flags: int) -> int:
     """Return the default-ON physics era stamp for ``resolved_rule_flags``.
 
@@ -15630,6 +15620,10 @@ def evaluate_checkpoint(
     comms_episodes: int | None = None,
     spatial_ghost_stride: int = 2,
     spatial_probes: bool = True,
+    seed_scheme: str = "legacy",
+    track_id: str | None = None,
+    ep_start: int = 0,
+    skip_aux_diagnostics: bool = False,
 ) -> dict[str, Any]:
     _assert_no_human_cont_aim(rule_flags_or)
     if int(spatial_ghost_stride) < 1:
@@ -15645,6 +15639,7 @@ def evaluate_checkpoint(
         ckpt_train_cfg,
         caller_rule_flags_or=rule_flags_or,
         caller_rule_flags_clear=rule_flags_clear,
+        preserve_ckpt_or_bits=True,
         live_swept_nav=live_swept_nav,
         smooth_nav=smooth_nav,
         fine_aim=fine_aim,
@@ -15667,6 +15662,13 @@ def evaluate_checkpoint(
     agent.env_dynamic_movement = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))
     agent.env_realism_rules = bool(resolved_rule_flags & int(RULE_TACTICAL_REALISM))
     _assert_no_human_cont_aim(rule_flags_or)
+    if seed_scheme not in ("legacy", "pair_hash_v1"):
+        raise ValueError(f"unsupported seed_scheme {seed_scheme!r} (expected 'legacy' or 'pair_hash_v1')")
+    if seed_scheme == "pair_hash_v1" and any(s in sections for s in ("mask", "radio_ablation")):
+        raise ValueError(
+            "sections 'mask' and 'radio_ablation' do not yet forward seed_scheme='pair_hash_v1'; "
+            "run them with --seed-scheme legacy to preserve paired-seed comparability"
+        )
     bots_tuple = tuple(bots)
     report: dict[str, Any] = {
         "checkpoint": str(ckpt),
@@ -15749,12 +15751,17 @@ def evaluate_checkpoint(
             rule_flags_clear=rule_flags_clear,
             temperature=temperature,
             collect_realism=want_realism,
-            collect_aim=want_aim,
-            collect_he=he_grenades_active,
+            collect_aim=(False if skip_aux_diagnostics else want_aim),
+            collect_he=(False if skip_aux_diagnostics else he_grenades_active),
             max_ticks=max_ticks,
             compile_agent=compile_agent,
             auto_posture=bool(auto_posture),
-            collect_camping=bool(auto_posture),
+            collect_camping=(False if skip_aux_diagnostics else bool(auto_posture)),
+            seed_scheme=seed_scheme,
+            track_id=track_id,
+            epoch=seed,
+            ep_start=int(ep_start),
+            skip_aux_diagnostics=bool(skip_aux_diagnostics),
         )
     need_masked_on = ("mask" in sections) or ("radio_ablation" in sections and agent.use_vq_radio)
     if need_masked_on:
@@ -15929,12 +15936,17 @@ def evaluate_checkpoint(
             rule_flags_or=int(rule_flags_or) | hard_cqb_forced,
             rule_flags_clear=int(rule_flags_clear) & ~(hard_cqb_forced & ~int(explicit_rf_clear)),
             temperature=temperature,
-            collect_aim=want_aim,
-            collect_he=he_grenades_active,
+            collect_aim=(False if skip_aux_diagnostics else want_aim),
+            collect_he=(False if skip_aux_diagnostics else he_grenades_active),
             max_ticks=max_ticks,
             compile_agent=compile_agent,
             auto_posture=bool(auto_posture),
-            collect_camping=bool(auto_posture),
+            collect_camping=(False if skip_aux_diagnostics else bool(auto_posture)),
+            seed_scheme=seed_scheme,
+            track_id=track_id,
+            epoch=seed,
+            ep_start=int(ep_start),
+            skip_aux_diagnostics=bool(skip_aux_diagnostics),
         )
         hard_aim_summary = hard_cqb_res.pop("_aim", None)
         hard_he_summary = hard_cqb_res.pop("_he", None)
@@ -15978,12 +15990,17 @@ def evaluate_checkpoint(
             rule_flags_or=rule_flags_or,
             rule_flags_clear=rule_flags_clear,
             temperature=temperature,
-            collect_aim=want_aim,
-            collect_he=he_grenades_active,
+            collect_aim=(False if skip_aux_diagnostics else want_aim),
+            collect_he=(False if skip_aux_diagnostics else he_grenades_active),
             max_ticks=max_ticks,
             compile_agent=compile_agent,
             auto_posture=bool(auto_posture),
-            collect_camping=bool(auto_posture),
+            collect_camping=(False if skip_aux_diagnostics else bool(auto_posture)),
+            seed_scheme=seed_scheme,
+            track_id=track_id,
+            epoch=seed,
+            ep_start=int(ep_start),
+            skip_aux_diagnostics=bool(skip_aux_diagnostics),
         )
     if "presets" in sections:
         report["zero_shot_presets"] = zero_shot_presets(
@@ -16738,6 +16755,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Episodes per seat per opponent checkpoint for --sections h2h (default: --episodes)",
     )
     ap.add_argument(
+        "--seed-scheme",
+        choices=("legacy", "pair_hash_v1"),
+        default="legacy",
+        help="Episode seeding scheme for h2h/CRN evals ('pair_hash_v1' enables order-independent seeds and enforces n %% len(pool) == 0)",
+    )
+    ap.add_argument(
+        "--track-id",
+        type=str,
+        default=None,
+        help="Optional track_id label passed into pair_hash_v1 seeding (default: era<N>_std/5v5/<map_pool>)",
+    )
+    ap.add_argument(
+        "--ep-start",
+        type=int,
+        default=0,
+        help="Starting episode index for pair_hash_v1 disjoint stage slicing (e.g. 0 screen, 18 confirm)",
+    )
+    ap.add_argument(
+        "--skip-aux-diagnostics",
+        action="store_true",
+        help="Skip optional aim/HE/camping diagnostic collection during h2h eval for faster Elo sweeps",
+    )
+    ap.add_argument(
         "--jam-drop-prob",
         type=float,
         default=SENSOR_JAM_DEFAULT_P,
@@ -17004,6 +17044,10 @@ def main(*, _enforce_mirror: bool = False) -> None:
                 auto_posture=bool(args.auto_posture),
                 camping_episodes=args.camping_episodes,
                 comms_episodes=args.comms_episodes,
+                seed_scheme=str(args.seed_scheme),
+                track_id=args.track_id,
+                ep_start=int(args.ep_start),
+                skip_aux_diagnostics=bool(args.skip_aux_diagnostics),
             )
             print(format_report(rep), flush=True)
             reports.append(rep)

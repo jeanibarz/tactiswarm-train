@@ -18,14 +18,16 @@
  * the (K, F) block of a row must be contiguous.
  */
 
+#include "tactiswarm_core.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #define TS_TOK_DIM_MIN 16
-#define TOK_ALLY 0
-#define TOK_ENEMY_VIS 1
-#define TOK_SOUND 4
+#define TOK_ALLY TS_TOK_ALLY
+#define TOK_ENEMY_VIS TS_TOK_ENEMY_VIS
+#define TOK_SOUND TS_TOK_SOUND
+#define TOK_PING TS_TOK_PING
 #define TOK_DX 6
 #define TOK_DY 7
 #define TOK_DIST 10
@@ -46,6 +48,9 @@
 #define TS_BOTQ_N_PARAMS 4      /* entries of ts_bot_tok_index's p argument */
 /* ts_bot_tok_index_layout reports the constants above; src/bots_native.py (_LAYOUT) checks them at load. */
 #define TS_BOTQ_LAYOUT_LEN 10
+
+_Static_assert(TS_TOKEN_DIM >= TS_TOK_DIM_MIN, "TS_TOKEN_DIM must satisfy TS_TOK_DIM_MIN");
+_Static_assert(TS_MAX_TOKENS <= TS_BOTQ_MAX_TOK, "TS_MAX_TOKENS must fit TS_BOTQ_MAX_TOK");
 
 static const float F_POS_SCALE = 32.0f;
 static const float F_INF_D2 = 1e12f;
@@ -137,7 +142,7 @@ int ts_bot_tok_index(const float *tok, const uint8_t *mask, const int64_t *dims,
                     if (tk[q] > 0.5f) {
                         /* RFC Team Communication §6.6: TOK_PING shares slot 5 with received callouts
                          * (f11 == 0.5); only genuine tactical pings (f11 == 1.0) match the PING query. */
-                        if (q == 5 && tk[TOK_ATTR_11] <= 0.75f) continue;
+                        if (q == TOK_PING && tk[TOK_ATTR_11] <= 0.75f) continue;
                         ts_argmin_offer(&am[q], d2, k);
                     }
                 }

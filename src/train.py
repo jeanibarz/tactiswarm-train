@@ -118,6 +118,7 @@ from sim.contract import (
     RULE_TACTICAL_REALISM,
     RULE_TEAM_COMMS,
     SELF_OBS_DIM,
+    SO_ARMED_B,
     SLAM_CHANNELS,
     SLAM_GRID,
     TOKEN_DIM,
@@ -197,13 +198,16 @@ from src.macro import (
     compute_option_shaping,
     compute_option_shaping_torch,
 )
+from src.agent_capabilities import (
+    UNSUPPORTED_FINE_AIM_ALIGN_FLAGS as _UNSUPPORTED_FINE_AIM_ALIGN_FLAGS,
+    UNSUPPORTED_TEACHER_FLAGS as _UNSUPPORTED_TEACHER_FLAGS,
+)
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, evaluate_matchup
 from src.model import (
     ACTION_OH_DIM,
     STANCE_MASK_FILL,
     STATIC_BP_CHANNELS,
     STATIC_BP_GRID,
-    _SO_ARMED_B_IDX,
     AgentState,
     CTDECritic,
     SquadPolicyWrapper,
@@ -2532,23 +2536,7 @@ def init_teacher_rollout_state(
     return TeacherRolloutState(agent_state=st, radio_bus=rbus, macro_radio_bus=mbus)
 
 
-_UNSUPPORTED_TEACHER_FLAGS: tuple[str, ...] = (
-    "use_spatial_mem",
-    "use_revisit_mem",
-    "use_grid_prop",
-    "use_proprio_slip",
-    "use_pixel_stem",
-    "use_audio_stem",
-    "use_slam_obs",
-    "use_static_map_obs",
-    "use_match_brief",
-    "use_dynamic_map_planner",
-    "use_callout_head",
-    "use_voice_film",
-    "use_visual_cross_attn",
-    "use_aim_comp_move",
-    "use_macro_counterfactual",
-)
+# Derived from src.agent_capabilities.UNSUPPORTED_TEACHER_FLAGS (imported above).
 
 
 def _validate_teacher_agent_supported(teacher: TactiSwarmAgent) -> None:
@@ -3970,17 +3958,7 @@ def run_stage_a_stem_alignment(
             align_env.close()
 
 
-_UNSUPPORTED_FINE_AIM_ALIGN_FLAGS: tuple[str, ...] = (
-    "use_static_map_obs",
-    "use_match_brief",
-    "use_revisit_mem",
-    "use_grid_prop",
-    "use_proprio_slip",
-    "use_dynamic_map_planner",
-    "use_voice_film",
-    "use_vq_radio",
-    "use_macro_radio",
-)
+# Derived from src.agent_capabilities.UNSUPPORTED_FINE_AIM_ALIGN_FLAGS (imported above).
 
 
 def run_fine_aim_alignment(
@@ -4960,6 +4938,15 @@ class PFSPOpponentPool:
         self.win_ema_red: list[float] = []
         self.total_added: int = 0
         self._next_id: int = 0
+        self._native_agents: dict[int, TactiSwarmAgent] = {}
+
+    def register_native_agent(self, snap_id: int, native_agent: TactiSwarmAgent) -> None:
+        """Bind a frozen heterogeneous native ``TactiSwarmAgent`` to an existing ``snap_id``."""
+        self._native_agents[int(snap_id)] = native_agent
+
+    def get_native_agent(self, snap_id: int) -> TactiSwarmAgent | None:
+        """Return the frozen native ``TactiSwarmAgent`` bound to ``snap_id``, or ``None``."""
+        return self._native_agents.get(int(snap_id))
 
     def _effective_wr_at(self, idx: int) -> float:
         if self.side_split:
@@ -5182,15 +5169,135 @@ def _widen_pfsp_seed_obs_and_stance(seed_agent: TactiSwarmAgent, learner_agent: 
     return widened
 
 
+def _agent_needs_nav_obs(agent: Any) -> bool:
+    """Return True if ``agent`` consumes ``nav_obs`` (direct head, dir_move_head, or ego move_mask)."""
+    return bool(
+        getattr(agent, "use_nav_obs", False)
+        or getattr(agent, "use_dir_move_head", False)
+        or (getattr(agent, "use_move_mask", False) and getattr(agent, "ego_move_frame", False))
+    )
+
+
 def _validate_pfsp_seed_agent(
     seed_agent: TactiSwarmAgent,
     learner_agent: TactiSwarmAgent,
     *,
     ckpt_path: Path,
+    allow_heterogeneous: bool = False,
+    env_has_nav_obs: bool | None = None,
+    env_has_slam_obs: bool | None = None,
+    env_has_static_map_obs: bool | None = None,
+    env_has_match_brief: bool | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Validate strict architecture, state_dict key/shape, and weight finiteness for a PFSP league seed."""
+    """Validate architecture, state_dict key/shape, and weight finiteness for a PFSP league seed.
+
+    When ``allow_heterogeneous=False`` (default), enforces strict ``config_dict()`` parity with
+    ``learner_agent`` and returns a dtype-aligned CPU state dict for ``SLOT_SNAP_0``.
+    When ``allow_heterogeneous=True`` (issue #1050), allows cross-era ``TactiSwarmAgent`` anchors
+    to stay native (never altering legacy behavior via widening surgery) as long as their weights
+    are finite, ``strip_jepa_dyn`` is ``False``, core obs widths fit live env tensors, and any
+    optional sidecar obs the seed requires are enabled on the live env.
+    """
     seed_cfg = seed_agent.config_dict()
     learner_cfg = learner_agent.config_dict()
+    if allow_heterogeneous:
+        if bool(seed_cfg.get("strip_jepa_dyn", False)):
+            raise ValueError(
+                f"PFSP seed checkpoint {ckpt_path} has strip_jepa_dyn=True. "
+                "Pass a full best.pt or latest.pt checkpoint, not a stripped deployed.pt."
+            )
+        seed_so = int(getattr(seed_agent, "self_obs_dim", SELF_OBS_DIM))
+        seed_tok = int(getattr(seed_agent, "token_dim", TOKEN_DIM))
+        seed_rc = int(getattr(seed_agent, "rule_card_dim", RULE_CARD_DIM))
+        seed_nav = int(getattr(seed_agent, "nav_obs_dim", NAV_OBS_DIM))
+        if seed_so > int(SELF_OBS_DIM):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} requires self_obs_dim={seed_so} > env SELF_OBS_DIM={SELF_OBS_DIM}"
+            )
+        if seed_tok > int(TOKEN_DIM):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} requires token_dim={seed_tok} > env TOKEN_DIM={TOKEN_DIM}"
+            )
+        if seed_rc > int(RULE_CARD_DIM):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} requires rule_card_dim={seed_rc} > env RULE_CARD_DIM={RULE_CARD_DIM}"
+            )
+        if int(getattr(seed_agent, "num_rays", NUM_RAYS)) != int(getattr(learner_agent, "num_rays", NUM_RAYS)):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} num_rays={getattr(seed_agent, 'num_rays', None)} "
+                f"!= learner num_rays={getattr(learner_agent, 'num_rays', None)}"
+            )
+        if int(getattr(seed_agent, "ray_feat_dim", RAY_FEAT_DIM)) != int(
+            getattr(learner_agent, "ray_feat_dim", RAY_FEAT_DIM)
+        ):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} ray_feat_dim={getattr(seed_agent, 'ray_feat_dim', None)} "
+                f"!= learner ray_feat_dim={getattr(learner_agent, 'ray_feat_dim', None)}"
+            )
+        seed_aim = int(getattr(seed_agent, "num_aim_deltas", NUM_AIM_DELTAS))
+        learner_aim = int(getattr(learner_agent, "num_aim_deltas", NUM_AIM_DELTAS))
+        if seed_aim > learner_aim:
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} num_aim_deltas={seed_aim} "
+                f"> learner num_aim_deltas={learner_aim} (fine-aim actions would be silently clamped)"
+            )
+        seed_stance = int(getattr(seed_agent, "num_stance_acts", NUM_STANCE_ACTS))
+        learner_stance = int(getattr(learner_agent, "num_stance_acts", NUM_STANCE_ACTS))
+        if seed_stance > learner_stance:
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} num_stance_acts={seed_stance} "
+                f"> learner num_stance_acts={learner_stance}"
+            )
+        if bool(getattr(seed_agent, "use_pixel_stem", False)) or bool(
+            getattr(seed_agent, "use_audio_stem", False)
+        ):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} enables multimodal pixel/audio stems, "
+                "which are not supported in Pool B SLOT_SNAP_0."
+            )
+        has_nav = bool(env_has_nav_obs) if env_has_nav_obs is not None else _agent_needs_nav_obs(learner_agent)
+        has_slam = (
+            bool(env_has_slam_obs)
+            if env_has_slam_obs is not None
+            else bool(getattr(learner_agent, "use_slam_obs", False))
+        )
+        has_smap = (
+            bool(env_has_static_map_obs)
+            if env_has_static_map_obs is not None
+            else bool(getattr(learner_agent, "use_static_map_obs", False))
+        )
+        has_mb = (
+            bool(env_has_match_brief)
+            if env_has_match_brief is not None
+            else bool(getattr(learner_agent, "use_match_brief", False))
+        )
+        seed_needs_nav = _agent_needs_nav_obs(seed_agent)
+        if seed_needs_nav and (not has_nav or seed_nav > int(NAV_OBS_DIM)):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} requires nav_obs (dim={seed_nav}) "
+                f"but live env provides has_nav={has_nav}, NAV_OBS_DIM={NAV_OBS_DIM}."
+            )
+        if bool(getattr(seed_agent, "use_slam_obs", False)) and not has_slam:
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} requires use_slam_obs=True, "
+                "but live env does not emit slam_obs."
+            )
+        if bool(getattr(seed_agent, "use_static_map_obs", False)) and not has_smap:
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} requires use_static_map_obs=True, "
+                "but live env does not emit static_tiles."
+            )
+        if bool(getattr(seed_agent, "use_match_brief", False)) and not has_mb:
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} requires use_match_brief=True, "
+                "but live env does not emit match_brief_base."
+            )
+        seed_sd = seed_agent.state_dict()
+        for k, v in seed_sd.items():
+            if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+                raise ValueError(f"PFSP seed checkpoint {ckpt_path} contains non-finite weights in {k!r}")
+        return {k: v.detach().cpu().clone() for k, v in seed_sd.items()}
+
     all_keys = sorted(set(seed_cfg.keys()) | set(learner_cfg.keys()))
     mismatches: list[str] = []
     for k in all_keys:
@@ -10733,9 +10840,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if jepa_mask_armed_flips_arg:
             if not (bool(args.use_jepa) and getattr(agent, "use_jepa", True)):
                 raise ValueError("--jepa-mask-armed-flips requires active Mini-JEPA training (--use-jepa)")
-            if int(agent.self_obs_dim) <= _SO_ARMED_B_IDX:
+            if int(agent.self_obs_dim) <= SO_ARMED_B:
                 raise ValueError(
-                    f"--jepa-mask-armed-flips requires self_obs_dim >= {_SO_ARMED_B_IDX + 1}, got {agent.self_obs_dim}"
+                    f"--jepa-mask-armed-flips requires self_obs_dim >= {SO_ARMED_B + 1}, got {agent.self_obs_dim}"
                 )
         jepa_mask_armed_flips_active = jepa_mask_armed_flips_arg
         need_prev_xy_active = bool(use_proprio_slip_active or use_revisit_mem_active)
@@ -11705,13 +11812,68 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pfsp_pool = PFSPOpponentPool(seed=args.seed + 777, side_split=pfsp_side_split)
         warmup_snap_seeded = False
         seeded_anchor_paths: set[Path] = set()
+        heterogeneous_pfsp_active = False
+        hom_snap0_model: TactiSwarmAgent | None = opp_models.get(SLOT_SNAP_0)
         if pfsp_seed_paths:
             used_anchor_tags: set[str] = set()
             seeded_tags: list[str] = []
+            hetero_tags: list[str] = []
+            _pfsp_widenable_keys = {
+                "self_obs_dim",
+                "token_dim",
+                "nav_obs_dim",
+                "num_stance_acts",
+                "use_callout_head",
+                "num_callout_acts",
+                "comms_trained",
+            }
+            learner_cfg_snap = agent.config_dict()
             for seed_p in pfsp_seed_paths:
                 seed_ckpt = load_checkpoint(seed_p, device="cpu", load_critic=False)
-                seed_agent_obj = _widen_pfsp_seed_obs_and_stance(seed_ckpt["agent"], agent)
-                seed_sd = _validate_pfsp_seed_agent(seed_agent_obj, agent, ckpt_path=seed_p)
+                raw_seed_agent = seed_ckpt["agent"]
+                raw_cfg_snap = raw_seed_agent.config_dict()
+                native_seed_agent: TactiSwarmAgent | None = None
+                non_widen_diff = [
+                    k
+                    for k in sorted(set(raw_cfg_snap.keys()) | set(learner_cfg_snap.keys()))
+                    if k not in _pfsp_widenable_keys
+                    and (
+                        raw_cfg_snap.get(k, _PFSP_CFG_MISSING) != learner_cfg_snap.get(k, _PFSP_CFG_MISSING)
+                        or isinstance(raw_cfg_snap.get(k, False), bool)
+                        != isinstance(learner_cfg_snap.get(k, False), bool)
+                    )
+                ]
+                # Reject stripped deployed.pt immediately (both homogeneous and heterogeneous).
+                if bool(raw_cfg_snap.get("strip_jepa_dyn", False)):
+                    _validate_pfsp_seed_agent(
+                        raw_seed_agent, agent, ckpt_path=seed_p, allow_heterogeneous=True
+                    )
+                if not non_widen_diff:
+                    seed_agent_obj = _widen_pfsp_seed_obs_and_stance(raw_seed_agent, agent)
+                    seed_sd = _validate_pfsp_seed_agent(seed_agent_obj, agent, ckpt_path=seed_p)
+                else:
+                    # Cross-era anchor (issue #1050): keep native frozen TactiSwarmAgent untouched
+                    # so legacy policies never change behavior via widening surgery.
+                    seed_sd = _validate_pfsp_seed_agent(
+                        raw_seed_agent,
+                        agent,
+                        ckpt_path=seed_p,
+                        allow_heterogeneous=True,
+                        env_has_nav_obs=use_nav_obs_active,
+                        env_has_slam_obs=use_slam_obs_active,
+                        env_has_static_map_obs=use_static_map_obs_active,
+                        env_has_match_brief=use_match_brief_active,
+                    )
+                    native_seed_agent = raw_seed_agent.to(device).eval()
+                    native_seed_agent.env_dynamic_movement = bool(
+                        resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT)
+                    )
+                    native_seed_agent.env_realism_rules = bool(
+                        resolved_rule_flags & int(RULE_TACTICAL_REALISM)
+                    )
+                    for p_seed in native_seed_agent.parameters():
+                        p_seed.requires_grad_(False)
+                    heterogeneous_pfsp_active = True
                 base_tag = f"league:{seed_p.parent.name}/{seed_p.stem}"
                 tag = base_tag
                 suffix_idx = 2
@@ -11719,16 +11881,25 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     tag = f"{base_tag}#{suffix_idx}"
                     suffix_idx += 1
                 used_anchor_tags.add(tag)
-                pfsp_pool.add_snapshot(
+                sid_seeded = pfsp_pool.add_snapshot(
                     seed_sd,
                     int(seed_ckpt.get("step", 0)),
                     eval_wr=0.50,
                     pinned=True,
                     tag=tag,
                 )
+                if native_seed_agent is not None:
+                    pfsp_pool.register_native_agent(sid_seeded, native_seed_agent)
+                    hetero_tags.append(tag)
                 seeded_anchor_paths.add(seed_p)
                 seeded_tags.append(tag)
-            print(f"[PFSP-League] Seeded {len(seeded_tags)} pinned anchors: {seeded_tags}")
+            if hetero_tags:
+                print(
+                    f"[PFSP-League] Seeded {len(seeded_tags)} pinned anchors "
+                    f"({len(hetero_tags)} heterogeneous native): {seeded_tags}"
+                )
+            else:
+                print(f"[PFSP-League] Seeded {len(seeded_tags)} pinned anchors: {seeded_tags}")
         start_ckpt_raw = args.resume if args.resume else (init_from_arg if init_from_arg else None)
         start_ckpt_resolved: Path | None = (
             Path(start_ckpt_raw).expanduser().resolve() if start_ckpt_raw else None
@@ -13476,6 +13647,40 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 pin_opp_acts_by_slot[slot_id] = pa
                 pin_opp_acts_np_by_slot[slot_id] = pa.numpy()
         opp_step_fns: dict[int, Any] = {}
+        snap0_state: AgentState | None = None
+        snap0_radio_bus: RadioBusState | None = None
+        snap0_macro_radio_bus: MacroRadioBusState | None = None
+
+        def _load_snap0_entry(sid_new: int, sd_new: dict[str, torch.Tensor]) -> None:
+            """Load a homogeneous or heterogeneous native anchor into ``SLOT_SNAP_0`` (episode-atomic)."""
+            nonlocal snap0_state, snap0_radio_bus, snap0_macro_radio_bus
+            if not heterogeneous_pfsp_active:
+                opp_models[SLOT_SNAP_0].load_state_dict(sd_new)
+                _invalidate_opp_bp_slot(SLOT_SNAP_0)
+                slot_snap_ids[SLOT_SNAP_0] = sid_new
+                return
+            native_ag = pfsp_pool.get_native_agent(sid_new)
+            if native_ag is not None:
+                target_model = native_ag
+            else:
+                assert hom_snap0_model is not None
+                hom_snap0_model.load_state_dict(sd_new)
+                target_model = hom_snap0_model
+            opp_models[SLOT_SNAP_0] = target_model
+            opp_step_fns.pop(SLOT_SNAP_0, None)
+            _invalidate_opp_bp_slot(SLOT_SNAP_0)
+            snap0_state = target_model.init_state(n_opp_streams, device=device) if n_opp_envs > 0 else None
+            snap0_radio_bus = (
+                RadioChannel.init_state(n_opp_envs, team_size, device=device)
+                if (bool(getattr(target_model, "use_vq_radio", False)) and n_opp_envs > 0)
+                else None
+            )
+            snap0_macro_radio_bus = (
+                MacroRadioChannel.init_state(n_opp_envs, team_size, device=device)
+                if (bool(getattr(target_model, "use_macro_radio", False)) and n_opp_envs > 0)
+                else None
+            )
+            slot_snap_ids[SLOT_SNAP_0] = sid_new
 
         def _get_compiled_opp_step_fn(slot_id: int) -> Any:
             fn = opp_step_fns.get(slot_id)
@@ -16585,6 +16790,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     cur_opp_state is not None
                     and opp_env_start <= e < opp_env_end
                     and int(env_opp_slot[e]) != SLOT_SCRIPTED
+                    and not (heterogeneous_pfsp_active and int(env_opp_slot[e]) == SLOT_SNAP_0)
                 ):
                     opp_pfx = "r_" if e < opp_blue_learner_end else "b_"
                     loc = e - opp_env_start
@@ -17265,9 +17471,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         snap_slots_view = env_opp_slot[opp_env_sl]
                         if slot_snap_ids[SLOT_SNAP_0] < 0 and not np.any(snap_slots_view == SLOT_SNAP_0):
                             sid, sd = pfsp_pool.sample_snapshot()
-                            opp_models[SLOT_SNAP_0].load_state_dict(sd)
-                            _invalidate_opp_bp_slot(SLOT_SNAP_0)
-                            slot_snap_ids[SLOT_SNAP_0] = sid
+                            _load_snap0_entry(sid, sd)
                             snap_consec_renews = 0
                             snap_loaded_update = update
                             draining_snap = False
@@ -17289,9 +17493,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     )
                             if cand_sid != slot_snap_ids[SLOT_SNAP_0]:
                                 if not np.any(snap_slots_view == SLOT_SNAP_0):
-                                    opp_models[SLOT_SNAP_0].load_state_dict(cand_sd)
-                                    _invalidate_opp_bp_slot(SLOT_SNAP_0)
-                                    slot_snap_ids[SLOT_SNAP_0] = cand_sid
+                                    _load_snap0_entry(cand_sid, cand_sd)
                                     snap_consec_renews = 0
                                     snap_loaded_update = update
                                     draining_snap = False
@@ -17317,16 +17519,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     if pfsp_pool.snapshots:
                         if slot_snap_ids[SLOT_SNAP_0] < 0 and not np.any(env_opp_slot == SLOT_SNAP_0):
                             sid, sd = pfsp_pool.sample_snapshot()
-                            opp_models[SLOT_SNAP_0].load_state_dict(sd)
-                            _invalidate_opp_bp_slot(SLOT_SNAP_0)
-                            slot_snap_ids[SLOT_SNAP_0] = sid
+                            _load_snap0_entry(sid, sd)
                             draining_snap = False
                         elif update % 8 == 2 and not draining_latest:
                             if not np.any(env_opp_slot == SLOT_SNAP_0):
                                 sid, sd = pfsp_pool.sample_snapshot()
-                                opp_models[SLOT_SNAP_0].load_state_dict(sd)
-                                _invalidate_opp_bp_slot(SLOT_SNAP_0)
-                                slot_snap_ids[SLOT_SNAP_0] = sid
+                                _load_snap0_entry(sid, sd)
                                 draining_snap = False
                             else:
                                 draining_snap = True
@@ -18451,6 +18649,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     opp_slot_slice = env_opp_slot[opp_env_sl]
                     active_slot_masks: list[tuple[int, np.ndarray]] = []
                     for slot_id in active_neural_slots:
+                        if heterogeneous_pfsp_active and slot_id == SLOT_SNAP_0:
+                            continue
                         sm = opp_slot_slice == slot_id
                         if sm.any():
                             active_slot_masks.append((slot_id, sm))
@@ -18675,15 +18875,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 move_full[sl_opp_blue, :team_size][blue_m] = o_acts_np[n_opp_red:, :, 0][blue_m]
                                 aim_full[sl_opp_blue, :team_size][blue_m] = o_acts_np[n_opp_red:, :, 1][blue_m]
                                 act_full[sl_opp_blue, :team_size][blue_m] = o_acts_np[n_opp_red:, :, 2][blue_m]
-                elif ((not use_compile) or use_compile_blocked) and n_opp_envs > 0 and active_neural_slots:
+                eager_opp_slots: tuple[int, ...] = (
+                    (SLOT_SNAP_0,)
+                    if (
+                        use_compile
+                        and (not use_compile_blocked)
+                        and heterogeneous_pfsp_active
+                        and (SLOT_SNAP_0 in active_neural_slots)
+                    )
+                    else (active_neural_slots if ((not use_compile) or use_compile_blocked) else ())
+                )
+                if eager_opp_slots and n_opp_envs > 0:
                     assert opp_state is not None
                     opp_slot_slice = env_opp_slot[opp_env_sl]
-                    for slot_id in active_neural_slots:
+                    for slot_id in eager_opp_slots:
                         slot_envs_local = np.flatnonzero(opp_slot_slice == slot_id)
                         if slot_envs_local.size == 0:
                             continue
+                        use_snap0_native_st = bool(heterogeneous_pfsp_active and slot_id == SLOT_SNAP_0)
+                        cur_slot_state = snap0_state if use_snap0_native_st else opp_state
+                        assert cur_slot_state is not None, f"Missing state buffer for opponent slot {slot_id}"
+                        cur_slot_rbus = snap0_radio_bus if use_snap0_native_st else opp_radio_bus
+                        cur_slot_mbus = snap0_macro_radio_bus if use_snap0_native_st else opp_macro_radio_bus
                         slot_envs_global = opp_env_start + slot_envs_local
                         slot_model = opp_models[slot_id]
+                        slot_needs_nav = _agent_needs_nav_obs(slot_model)
                         k_slot = int(slot_envs_local.size)
                         slot_streams_local = (slot_envs_local[:, None] * team_size + team_offsets).reshape(-1)
                         slot_streams_t = torch.from_numpy(slot_streams_local).to(device)
@@ -18732,7 +18948,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                         ],
                                         dim=0,
                                     )
-                                    if (getattr(slot_model, "use_nav_obs", False) and obs.nav_obs is not None)
+                                    if (slot_needs_nav and obs.nav_obs is not None)
                                     else None
                                 )
                                 oslam_t = (
@@ -18757,7 +18973,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 otm_t = obs.token_mask.index_select(0, er_t)[:, team_size:n_active].reshape(-1, MAX_TOKENS)
                                 onav_t = (
                                     obs.nav_obs.index_select(0, er_t)[:, team_size:n_active].reshape(-1, NAV_OBS_DIM)
-                                    if (getattr(slot_model, "use_nav_obs", False) and obs.nav_obs is not None)
+                                    if (slot_needs_nav and obs.nav_obs is not None)
                                     else None
                                 )
                                 oslam_t = (
@@ -18774,7 +18990,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 otm_t = obs.token_mask.index_select(0, eb_t)[:, :team_size].reshape(-1, MAX_TOKENS)
                                 onav_t = (
                                     obs.nav_obs.index_select(0, eb_t)[:, :team_size].reshape(-1, NAV_OBS_DIM)
-                                    if (getattr(slot_model, "use_nav_obs", False) and obs.nav_obs is not None)
+                                    if (slot_needs_nav and obs.nav_obs is not None)
                                     else None
                                 )
                                 oslam_t = (
@@ -18787,7 +19003,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             orc_t = obs.rule_card.index_select(0, slot_glob_idx_t).repeat_interleave(team_size, dim=0)
                         else:
                             oso, oro, otk, otm, orc, e_red_opp, e_blue_opp = _slice_opp_obs_subset(obs, slot_envs_global)
-                            onav = _slice_opp_nav_subset(obs, e_red_opp, e_blue_opp) if getattr(slot_model, "use_nav_obs", False) else None
+                            onav = _slice_opp_nav_subset(obs, e_red_opp, e_blue_opp) if slot_needs_nav else None
                             oslam = _slice_opp_slam_subset(obs, e_red_opp, e_blue_opp) if getattr(slot_model, "use_slam_obs", False) else None
                             oso_t = torch.from_numpy(oso).to(device, non_blocking=True)
                             oro_t = torch.from_numpy(oro).to(device, non_blocking=True)
@@ -18796,7 +19012,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             orc_t = torch.from_numpy(orc).to(device, non_blocking=True)
                             onav_t = torch.from_numpy(onav).to(device, non_blocking=True) if onav is not None else None
                             oslam_t = torch.from_numpy(oslam).to(device, non_blocking=True) if oslam is not None else None
-                        sub_opp_state = _index_select_agent_state(opp_state, slot_streams_t)
+                        sub_opp_state = _index_select_agent_state(cur_slot_state, slot_streams_t)
                         if (
                             getattr(slot_model, "use_slam_obs", False)
                             or getattr(slot_model, "use_spatial_mem", False)
@@ -18834,16 +19050,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             sub_opp_bus: RadioBusState | None = None
                             if (
                                 slot_model.use_vq_radio
-                                and opp_radio_bus is not None
+                                and cur_slot_rbus is not None
                                 and opp_team_ids_t is not None
                             ):
                                 sub_opp_bus = RadioBusState(
-                                    prev_emb=opp_radio_bus.prev_emb[slot_envs_t],
-                                    prev_id=opp_radio_bus.prev_id[slot_envs_t],
-                                    prev_xy=opp_radio_bus.prev_xy[slot_envs_t],
-                                    prev_alive=opp_radio_bus.prev_alive[slot_envs_t],
-                                    prev_team=opp_radio_bus.prev_team[slot_envs_t],
-                                    has_prev=opp_radio_bus.has_prev[slot_envs_t],
+                                    prev_emb=cur_slot_rbus.prev_emb[slot_envs_t],
+                                    prev_id=cur_slot_rbus.prev_id[slot_envs_t],
+                                    prev_xy=cur_slot_rbus.prev_xy[slot_envs_t],
+                                    prev_alive=cur_slot_rbus.prev_alive[slot_envs_t],
+                                    prev_team=cur_slot_rbus.prev_team[slot_envs_t],
+                                    has_prev=cur_slot_rbus.has_prev[slot_envs_t],
                                 )
                                 opp_r_mask, opp_xy, opp_alive, opp_team = compute_rollout_radio_mask(
                                     obs,
@@ -18866,17 +19082,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             skip_opp_mr_tx = False
                             if (
                                 getattr(slot_model, "use_macro_radio", False)
-                                and opp_macro_radio_bus is not None
+                                and cur_slot_mbus is not None
                                 and opp_team_ids_t is not None
                             ):
                                 sub_opp_mbus = MacroRadioBusState(
-                                    latched_emb=opp_macro_radio_bus.latched_emb[slot_envs_t],
-                                    latched_code=opp_macro_radio_bus.latched_code[slot_envs_t],
-                                    latched_xy=opp_macro_radio_bus.latched_xy[slot_envs_t],
-                                    latched_alive=opp_macro_radio_bus.latched_alive[slot_envs_t],
-                                    latched_team=opp_macro_radio_bus.latched_team[slot_envs_t],
-                                    timer=opp_macro_radio_bus.timer[slot_envs_t],
-                                    has_prev=opp_macro_radio_bus.has_prev[slot_envs_t],
+                                    latched_emb=cur_slot_mbus.latched_emb[slot_envs_t],
+                                    latched_code=cur_slot_mbus.latched_code[slot_envs_t],
+                                    latched_xy=cur_slot_mbus.latched_xy[slot_envs_t],
+                                    latched_alive=cur_slot_mbus.latched_alive[slot_envs_t],
+                                    latched_team=cur_slot_mbus.latched_team[slot_envs_t],
+                                    timer=cur_slot_mbus.timer[slot_envs_t],
+                                    has_prev=cur_slot_mbus.has_prev[slot_envs_t],
                                 )
                                 oso_3d = oso_t.view(k_slot, team_size, SELF_OBS_DIM)
                                 opp_mr_xy = oso_3d[..., :2].float() * float(OBS_POS_SCALE)
@@ -18946,18 +19162,26 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                         .expand(k_slot, team_size, MATCH_BRIEF_DIM)
                                         .reshape(k_slot * team_size, MATCH_BRIEF_DIM)
                                     )
+                                _oso_in = oso_t[..., : int(slot_model.self_obs_dim)]
+                                _otk_in = otk_t[..., : int(slot_model.token_dim)]
+                                _orc_in = orc_t[..., : int(slot_model.rule_card_dim)]
+                                _onav_in = (
+                                    onav_t[..., : int(slot_model.nav_obs_dim)]
+                                    if onav_t is not None
+                                    else None
+                                )
                                 o_out = slot_model.act(
-                                    oso_t,
+                                    _oso_in,
                                     oro_t,
-                                    otk_t,
+                                    _otk_in,
                                     otm_t,
-                                    orc_t,
+                                    _orc_in,
                                     state=sub_opp_state,
                                     deterministic=False,
                                     return_beliefs=False,
                                     radio_prev_emb=opp_r_prev,
                                     radio_mask=opp_r_mask,
-                                    nav_obs=onav_t,
+                                    nav_obs=_onav_in,
                                     macro_radio_prev_emb=opp_mr_prev_emb,
                                     macro_radio_prev_code=opp_mr_prev_code,
                                     macro_radio_mask=opp_mr_mask,
@@ -18969,10 +19193,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     match_brief_base=_opp_mb_sub,
                                 )
                             new_sub_state = o_out["state"]
-                            _index_copy_agent_state_(opp_state, slot_streams_t, new_sub_state)
+                            _index_copy_agent_state_(cur_slot_state, slot_streams_t, new_sub_state)
                             if (
                                 slot_model.use_vq_radio
-                                and opp_radio_bus is not None
+                                and cur_slot_rbus is not None
                                 and sub_opp_bus is not None
                                 and "radio_z_q" in o_out
                                 and opp_xy is not None
@@ -18987,15 +19211,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_alive,
                                     opp_team,
                                 )
-                                opp_radio_bus.prev_emb[slot_envs_t] = adv_sub_bus.prev_emb.float()
-                                opp_radio_bus.prev_id[slot_envs_t] = adv_sub_bus.prev_id
-                                opp_radio_bus.prev_xy[slot_envs_t] = adv_sub_bus.prev_xy.float()
-                                opp_radio_bus.prev_alive[slot_envs_t] = adv_sub_bus.prev_alive
-                                opp_radio_bus.prev_team[slot_envs_t] = adv_sub_bus.prev_team
-                                opp_radio_bus.has_prev[slot_envs_t] = adv_sub_bus.has_prev
+                                cur_slot_rbus.prev_emb[slot_envs_t] = adv_sub_bus.prev_emb.float()
+                                cur_slot_rbus.prev_id[slot_envs_t] = adv_sub_bus.prev_id
+                                cur_slot_rbus.prev_xy[slot_envs_t] = adv_sub_bus.prev_xy.float()
+                                cur_slot_rbus.prev_alive[slot_envs_t] = adv_sub_bus.prev_alive
+                                cur_slot_rbus.prev_team[slot_envs_t] = adv_sub_bus.prev_team
+                                cur_slot_rbus.has_prev[slot_envs_t] = adv_sub_bus.has_prev
                             if (
                                 getattr(slot_model, "use_macro_radio", False)
-                                and opp_macro_radio_bus is not None
+                                and cur_slot_mbus is not None
                                 and sub_opp_mbus is not None
                                 and opp_mr_xy is not None
                                 and opp_mr_alive is not None
@@ -19016,13 +19240,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     opp_mr_team,
                                     interval=MACRO_RADIO_INTERVAL,
                                 )
-                                opp_macro_radio_bus.latched_emb[slot_envs_t] = adv_sub_mbus.latched_emb.float()
-                                opp_macro_radio_bus.latched_code[slot_envs_t] = adv_sub_mbus.latched_code
-                                opp_macro_radio_bus.latched_xy[slot_envs_t] = adv_sub_mbus.latched_xy.float()
-                                opp_macro_radio_bus.latched_alive[slot_envs_t] = adv_sub_mbus.latched_alive
-                                opp_macro_radio_bus.latched_team[slot_envs_t] = adv_sub_mbus.latched_team
-                                opp_macro_radio_bus.timer[slot_envs_t] = adv_sub_mbus.timer
-                                opp_macro_radio_bus.has_prev[slot_envs_t] = adv_sub_mbus.has_prev
+                                cur_slot_mbus.latched_emb[slot_envs_t] = adv_sub_mbus.latched_emb.float()
+                                cur_slot_mbus.latched_code[slot_envs_t] = adv_sub_mbus.latched_code
+                                cur_slot_mbus.latched_xy[slot_envs_t] = adv_sub_mbus.latched_xy.float()
+                                cur_slot_mbus.latched_alive[slot_envs_t] = adv_sub_mbus.latched_alive
+                                cur_slot_mbus.latched_team[slot_envs_t] = adv_sub_mbus.latched_team
+                                cur_slot_mbus.timer[slot_envs_t] = adv_sub_mbus.timer
+                                cur_slot_mbus.has_prev[slot_envs_t] = adv_sub_mbus.has_prev
                             o_acts_gpu = (
                                 torch.stack([o_out["sim_move_dir"], o_out["aim_delta"], o_out["stance_act"]], dim=-1)
                                 .to(torch.uint8)
@@ -19730,9 +19954,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     else:
                                         sid, sd = -1, None
                                     if sd is not None:
-                                        opp_models[SLOT_SNAP_0].load_state_dict(sd)
-                                        _invalidate_opp_bp_slot(SLOT_SNAP_0)
-                                        slot_snap_ids[SLOT_SNAP_0] = sid
+                                        _load_snap0_entry(sid, sd)
                                         snap_consec_renews = 0
                                         snap_loaded_update = update
                                     draining_snap = False
@@ -19747,9 +19969,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 env_opp_slot[still_active] == SLOT_SNAP_0
                             ):
                                 sid, sd = pfsp_pool.sample_snapshot()
-                                opp_models[SLOT_SNAP_0].load_state_dict(sd)
-                                _invalidate_opp_bp_slot(SLOT_SNAP_0)
-                                slot_snap_ids[SLOT_SNAP_0] = sid
+                                _load_snap0_entry(sid, sd)
                                 draining_snap = False
 
                     # Episode-atomic opponent reassignment (strictly on done; never assigns to a draining slot).
@@ -19934,6 +20154,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 if (
                                     opp_env_start <= r_idx < opp_env_end
                                     and int(env_opp_slot[r_idx]) != SLOT_SCRIPTED
+                                    and not (heterogeneous_pfsp_active and int(env_opp_slot[r_idx]) == SLOT_SNAP_0)
                                 ):
                                     opp_pfx = "r_" if r_idx < opp_blue_learner_end else "b_"
                                     if (opp_pfx + "h_phys") in r_snap:
@@ -19953,6 +20174,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 _copy_macro_radio_bus_(opp_macro_radio_bus, opp_macro_radio_bus.reset_where(opp_done_env_t))
                             else:
                                 opp_macro_radio_bus = opp_macro_radio_bus.reset_where(opp_done_env_t)
+                        if snap0_state is not None:
+                            snap0_state = snap0_state.reset_where(opp_done_t)
+                        if snap0_radio_bus is not None:
+                            snap0_radio_bus = snap0_radio_bus.reset_where(opp_done_env_t)
+                        if snap0_macro_radio_bus is not None:
+                            snap0_macro_radio_bus = snap0_macro_radio_bus.reset_where(opp_done_env_t)
                     if bot_pool is not None:
                         bot_pool.reset_envs(dones_bool)
                     elif has_single_envs:

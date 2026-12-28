@@ -31,8 +31,6 @@ from sim.contract import (
     VIS_C,
     VIS_H,
     VIS_NUM_PATCHES,
-    VIS_NUM_TOKENS,
-    VIS_PATCH_DIM,
     VIS_PATCH_SIZE,
     VIS_W,
 )

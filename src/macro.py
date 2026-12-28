@@ -3066,6 +3066,106 @@ class SpatialGridMemory(nn.Module):
         a_t, b_t = self._write_ab(h_t, self_obs, clock_ratio=clock_ratio, env_dims=env_dims)
         return a_t * h_mem_prev.float() + b_t
 
+    def step_write_cpu(
+        self,
+        h_t: torch.Tensor,
+        so_np: np.ndarray,
+        prev_sm: torch.Tensor,
+        bsz: int,
+        *,
+        clock_ratio: float = 1.0,
+        env_dims: Any = None,
+        c99_lib: Any = None,
+    ) -> torch.Tensor:
+        """Single-tick CPU spatial grid memory write (C99 scaled/unscaled or NumPy fallback)."""
+        import ctypes
+
+        g_sz = int(self.grid_size)
+        d_md = int(self.mem_dim)
+        rho_sm = float(clock_ratio)
+        prev_np = np.ascontiguousarray(
+            prev_sm.numpy() if prev_sm.dtype == torch.float32 else prev_sm.float().numpy(),
+            dtype=np.float32,
+        )
+        wn_out = np.ascontiguousarray(self.write_net(h_t).float().numpy(), dtype=np.float32)
+        d_logit_np = self.decay_logit.detach().float().numpy()
+        gamma_np = 1.0 / (1.0 + np.exp(-np.clip(d_logit_np, -80.0, 80.0)))
+        if rho_sm != 1.0:
+            gamma_np = np.power(gamma_np, np.float32(rho_sm))
+        gamma_np = np.ascontiguousarray(gamma_np, dtype=np.float32)
+        so_c = np.ascontiguousarray(so_np, dtype=np.float32)
+        dims_c = None
+        if env_dims is not None:
+            raw_dims = env_dims.detach().cpu().numpy() if hasattr(env_dims, "detach") else np.asarray(env_dims)
+            dims_arr = np.asarray(raw_dims, dtype=np.float32)
+            if dims_arr.ndim == 0:
+                dims_c = np.full((bsz,), float(dims_arr), dtype=np.float32)
+            elif dims_arr.ndim == 1 and dims_arr.shape[0] == 1:
+                dims_c = np.full((bsz,), float(dims_arr[0]), dtype=np.float32)
+            elif dims_arr.ndim == 1 and dims_arr.shape[0] == bsz:
+                dims_c = np.ascontiguousarray(dims_arr, dtype=np.float32)
+            else:
+                raise ValueError(f"env_dims must have shape ({bsz},) or scalar, got {dims_arr.shape}")
+            bad = ~(np.isfinite(dims_c) & (dims_c > np.float32(0.0)))
+            if bool(bad.any()):
+                dims_c = dims_c.copy()
+                dims_c[bad] = np.float32(64.0)
+        if c99_lib is not None:
+            if dims_c is not None and hasattr(c99_lib, "ts_spatial_mem_step_write_cpu_scaled"):
+                out_sm = np.empty_like(prev_np)
+                c99_lib.ts_spatial_mem_step_write_cpu_scaled(
+                    prev_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    wn_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    gamma_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    int(so_c.shape[1]),
+                    int(bsz),
+                    g_sz,
+                    d_md,
+                    rho_sm,
+                    out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    dims_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+                return torch.from_numpy(out_sm)
+            if dims_c is None and hasattr(c99_lib, "ts_spatial_mem_step_write_cpu"):
+                out_sm = np.empty_like(prev_np)
+                c99_lib.ts_spatial_mem_step_write_cpu(
+                    prev_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    wn_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    gamma_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    so_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    int(so_c.shape[1]),
+                    int(bsz),
+                    g_sz,
+                    d_md,
+                    rho_sm,
+                    out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+                return torch.from_numpy(out_sm)
+        g_logit = wn_out[:, :d_md]
+        v_raw = wn_out[:, d_md:]
+        g_t = (1.0 / (1.0 + np.exp(-np.clip(g_logit, -80.0, 80.0)))).astype(np.float32)
+        if rho_sm != 1.0:
+            g_t = (-np.expm1(np.float32(rho_sm) * np.log1p(-np.clip(g_t, 0.0, 1.0 - 1e-7)))).astype(
+                np.float32
+            )
+        v_t = np.tanh(v_raw).astype(np.float32)
+        if dims_c is not None:
+            scale_pg = np.float32(64.0 * g_sz)
+            ex = np.clip(np.floor((so_c[:, 0] * scale_pg) / dims_c).astype(np.int64), 0, g_sz - 1)
+            ey = np.clip(np.floor((so_c[:, 1] * scale_pg) / dims_c).astype(np.int64), 0, g_sz - 1)
+        else:
+            ex = np.clip(np.floor(so_c[:, 0] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+            ey = np.clip(np.floor(so_c[:, 1] * np.float32(g_sz)).astype(np.int64), 0, g_sz - 1)
+        c_t = ey * g_sz + ex
+        alive_np = so_c[:, 8] > np.float32(0.5)
+        out_sm = prev_np * gamma_np[None, None, :]
+        b_ar = np.arange(bsz, dtype=np.int64)
+        out_sm[b_ar, c_t, :] = (np.float32(1.0) - g_t) * prev_np[b_ar, c_t, :] + g_t * v_t
+        if not bool(alive_np.all()):
+            out_sm[~alive_np] = np.float32(0.0)
+        return torch.from_numpy(out_sm)
+
     def unroll_write(
         self,
         h_seq: torch.Tensor,
@@ -3450,9 +3550,16 @@ def compute_revisit_slip_write(
     pos_scale = float(OBS_POS_SCALE)
     vx = (so[..., 0] * pos_scale - pxy[..., 0]) * _REVISIT_TICK_HZ
     vy = (so[..., 1] * pos_scale - pxy[..., 1]) * _REVISIT_TICK_HZ
-    spd = torch.hypot(vx, vy)
-    valid_b = valid_b & torch.isfinite(vx) & torch.isfinite(vy) & torch.isfinite(spd)
     zeros = torch.zeros_like(was_moving)
+    # Guard non-finite velocity AND (0, 0) before hypot:
+    # d(hypot(0, 0))/dv = 0/0 = NaN for stationary agents if inputs require gradients.
+    v_ok = torch.isfinite(vx) & torch.isfinite(vy)
+    v_nz = (vx != 0.0) | (vy != 0.0)
+    vx_h = torch.where(v_ok & v_nz, vx, torch.ones_like(vx))
+    vy_h = torch.where(v_ok & v_nz, vy, zeros)
+    spd_raw = torch.hypot(vx_h, vy_h)
+    spd = torch.where(v_ok & v_nz, spd_raw, zeros)
+    valid_b = valid_b & v_ok & torch.isfinite(spd_raw)
     safe_spd = torch.where(valid_b, spd, zeros)
     raw_sm = (1.0 - safe_spd * (1.0 / _REVISIT_V_REF)).clamp(0.0, 1.0)
     valid_b = valid_b & (raw_sm > 0.0)

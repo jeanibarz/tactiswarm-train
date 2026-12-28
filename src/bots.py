@@ -63,6 +63,65 @@ from sim.contract import (
     ROLE_BREACHER,
     ROLE_SCOUT,
     ROLE_SMOKER,
+    SO_AIM_COS,
+    SO_AIM_SIN,
+    SO_ALIVE,
+    SO_ALLIES_ALIVE,
+    SO_AMMO_FRAC,
+    SO_ARMED_A,
+    SO_ARMED_B,
+    SO_ARMOR,
+    SO_BLIND,
+    SO_COVER,
+    SO_DEFUSE_PROG,
+    SO_DRAW_CD,
+    SO_ENEMIES_ALIVE,
+    SO_EVADE_CD,
+    SO_EVADE_TICKS,
+    SO_FIRE_CD,
+    SO_FUSE_NORM,
+    SO_GUN_READY,
+    SO_HAS_HELMET,
+    SO_HEALING,
+    SO_HP_FRAC,
+    SO_IN_SITE,
+    SO_IN_SMOKE,
+    SO_IS_KNIFE,
+    SO_IS_PISTOL,
+    SO_LAST_ACT,
+    SO_MED_POOL,
+    SO_NEARBY_DROP,
+    SO_PING_CD,
+    SO_PISTOL_AMMO_FRAC,
+    SO_PRIMARY_AMMO_FRAC,
+    SO_RELOAD_FRAC,
+    SO_ROLE_BREACHER,
+    SO_ROLE_SCOUT,
+    SO_ROLE_SMOKER,
+    SO_SHIELD_HP,
+    SO_SHIELD_UP,
+    SO_SITE_A_DX,
+    SO_SITE_A_DY,
+    SO_SITE_A_PROG,
+    SO_SITE_B_DX,
+    SO_SITE_B_DY,
+    SO_SITE_B_PROG,
+    SO_SMOKE_CD,
+    SO_SMOKE_CHARGES,
+    SO_SPREAD,
+    SO_STAMINA,
+    SO_SUPPRESSION,
+    SO_TEAM,
+    SO_TICK_NORM,
+    SO_UTIL_KIND,
+    SO_VAULTING,
+    SO_VX,
+    SO_VY,
+    SO_WEAPON_CARBINE,
+    SO_WEAPON_DMR,
+    SO_WEAPON_SHOTGUN,
+    SO_X,
+    SO_Y,
     TOK_ALLY,
     TOK_ENEMY_MEM,
     TOK_ENEMY_VIS,
@@ -76,70 +135,72 @@ from sim.contract import (
 # ---------------------------------------------------------------------------
 # Exact Observation Schema (bit-exact with sim/tactiswarm_core.c observe_env)
 # ---------------------------------------------------------------------------
-# self_obs[..., idx] (32 floats)
-OBS_X = 0               # a->x / 64.0
-OBS_Y = 1               # a->y / 64.0
-OBS_VX = 2              # a->vx * 0.1
-OBS_VY = 3              # a->vy * 0.1
-OBS_AIM_COS = 4         # cos(aim_rad)
-OBS_AIM_SIN = 5         # sin(aim_rad)
-OBS_HP = 6              # hp / max_hp
-OBS_STAMINA = 7         # 0..1
-OBS_ALIVE = 8           # 1.0 if alive else 0.0
-OBS_TEAM = 9            # 0.0=Blue(Attack), 1.0=Red(Defend)
-OBS_ROLE_BREACHER = 10  # one-hot role [10:13]
-OBS_ROLE_SMOKER = 11
-OBS_ROLE_SCOUT = 12
-OBS_SMOKES = 13         # smoke_charges * 0.5
-OBS_FIRE_CD = 14        # fire_cd / 6.0
-OBS_SMOKE_CD = 15       # smoke_cd * 0.1
-OBS_PING_CD = 16        # ping_cd * 0.05
-OBS_SITE_A_DX = 17      # (site_a_x - x) / 64.0
-OBS_SITE_A_DY = 18      # (site_a_y - y) / 64.0
-OBS_SITE_A_PROG = 19    # 0..1
-OBS_SITE_B_DX = 20      # (site_b_x - x) / 64.0
-OBS_SITE_B_DY = 21      # (site_b_y - y) / 64.0
-OBS_SITE_B_PROG = 22    # 0..1
-OBS_ARMED_A = 23        # 1.0 if armed_site == 1
-OBS_ARMED_B = 24        # 1.0 if armed_site == 2
-OBS_DEFUSE_PROG = 25    # 0..1
-OBS_FUSE = 26           # fuse_remaining / plant_fuse_ticks
-OBS_TIME = 27           # tick / max_ticks
-OBS_ALLY_ALIVE = 28     # ally_alive / team_size
-OBS_ENEMY_ALIVE = 29    # enemy_alive / team_size
-OBS_IN_SITE = 30        # +1.0 in Site A, -1.0 in Site B, 0.0 else
-OBS_LAST_ACT = 31       # last_act * 0.25
+# self_obs[..., idx] (aliases of canonical sim.contract.SO_* indices)
+OBS_X = SO_X                    # a->x / 64.0
+OBS_Y = SO_Y                    # a->y / 64.0
+OBS_VX = SO_VX                  # a->vx * 0.1
+OBS_VY = SO_VY                  # a->vy * 0.1
+OBS_AIM_COS = SO_AIM_COS        # cos(aim_rad)
+OBS_AIM_SIN = SO_AIM_SIN        # sin(aim_rad)
+OBS_HP = SO_HP_FRAC             # hp / max_hp
+OBS_STAMINA = SO_STAMINA        # 0..1
+OBS_ALIVE = SO_ALIVE            # 1.0 if alive else 0.0
+OBS_TEAM = SO_TEAM              # 0.0=C-core team 0 / Red (T-Attack), 1.0=C-core team 1 / Blue (CT-Defend)
+OBS_ROLE_BREACHER = SO_ROLE_BREACHER  # one-hot role [10:13]
+OBS_ROLE_SMOKER = SO_ROLE_SMOKER
+OBS_ROLE_SCOUT = SO_ROLE_SCOUT
+OBS_SMOKES = SO_SMOKE_CHARGES   # smoke_charges * 0.5
+OBS_FIRE_CD = SO_FIRE_CD        # fire_cd / 6.0
+OBS_SMOKE_CD = SO_SMOKE_CD      # smoke_cd * 0.1
+OBS_PING_CD = SO_PING_CD        # ping_cd * 0.05
+OBS_SITE_A_DX = SO_SITE_A_DX    # (site_a_x - x) / 64.0
+OBS_SITE_A_DY = SO_SITE_A_DY    # (site_a_y - y) / 64.0
+OBS_SITE_A_PROG = SO_SITE_A_PROG  # 0..1
+OBS_SITE_B_DX = SO_SITE_B_DX    # (site_b_x - x) / 64.0
+OBS_SITE_B_DY = SO_SITE_B_DY    # (site_b_y - y) / 64.0
+OBS_SITE_B_PROG = SO_SITE_B_PROG  # 0..1
+OBS_ARMED_A = SO_ARMED_A        # 1.0 if armed_site == 1
+OBS_ARMED_B = SO_ARMED_B        # 1.0 if armed_site == 2
+OBS_DEFUSE_PROG = SO_DEFUSE_PROG  # 0..1
+OBS_FUSE = SO_FUSE_NORM         # fuse_remaining / plant_fuse_ticks
+OBS_TIME = SO_TICK_NORM         # tick / max_ticks
+OBS_ALLY_ALIVE = SO_ALLIES_ALIVE  # ally_alive / team_size
+OBS_ENEMY_ALIVE = SO_ENEMIES_ALIVE  # enemy_alive / team_size
+OBS_IN_SITE = SO_IN_SITE        # +1.0 in Site A, -1.0 in Site B, 0.0 else
+OBS_LAST_ACT = SO_LAST_ACT      # last_act * 0.25
 # Cycle-1 firearm / dispersion & Cycle-2 suppression extensions (SELF_OBS_DIM >= 36)
-OBS_AMMO = 32           # ammo / max_ammo (0..1)
-OBS_RELOAD = 33         # reload_prog (0..1, >0 while auto-reloading)
-OBS_SPREAD = 34         # spread_rad normalized (0..1)
-OBS_SUPPRESSION = 35    # suppression level (0..1)
+OBS_AMMO = SO_AMMO_FRAC         # ammo / max_ammo (0..1)
+OBS_RELOAD = SO_RELOAD_FRAC     # reload_prog (0..1, >0 while auto-reloading)
+OBS_SPREAD = SO_SPREAD          # spread_rad normalized (0..1)
+OBS_SUPPRESSION = SO_SUPPRESSION  # suppression level (0..1)
 OBS_RESERVED_35 = OBS_SUPPRESSION  # backward-compat alias
 # Cycle-3 compound mechanics extensions (SELF_OBS_DIM >= 48)
-OBS_CROUCH = 36         # 1.0 if crouched else 0.0
-OBS_VAULT = 37          # 1.0 if vaulting else 0.0
-OBS_ARMOR = 38          # armor / max_armor (0..1)
-OBS_HELMET = 39         # 1.0 if has_helmet else 0.0
-OBS_BLIND = 40          # blind_ticks normalized (0..1, >0 when flash-blinded)
-OBS_MED_POOL = 41       # remaining buddy field-heal med_pool (0..1)
-OBS_HEALING = 42        # 1.0 if currently channeling buddy field-heal
-OBS_WEAPON_SHOTGUN = 43 # active weapon one-hot [43:46] (tracks scavenged weapons)
-OBS_WEAPON_CARBINE = 44
-OBS_WEAPON_DMR = 45
-OBS_UTIL_TYPE = 46      # utility type (+1.0=flashbang, 0.0=smoke, -1.0=HE grenade)
-OBS_NEARBY_DROP = 47    # 1.0 if standing over a scavengable weapon drop
+OBS_CROUCH = SO_COVER           # 1.0 if crouched else 0.0
+OBS_VAULT = SO_VAULTING         # 1.0 if vaulting else 0.0
+OBS_ARMOR = SO_ARMOR            # armor / max_armor (0..1)
+OBS_HELMET = SO_HAS_HELMET      # 1.0 if has_helmet else 0.0
+OBS_BLIND = SO_BLIND            # blind_ticks normalized (0..1, >0 when flash-blinded)
+OBS_MED_POOL = SO_MED_POOL      # remaining buddy field-heal med_pool (0..1)
+OBS_HEALING = SO_HEALING        # 1.0 if currently channeling buddy field-heal
+OBS_WEAPON_SHOTGUN = SO_WEAPON_SHOTGUN  # active weapon one-hot [43:46] (tracks scavenged weapons)
+OBS_WEAPON_CARBINE = SO_WEAPON_CARBINE
+OBS_WEAPON_DMR = SO_WEAPON_DMR
+OBS_UTIL_TYPE = SO_UTIL_KIND    # utility type (+1.0=flashbang, 0.0=smoke, -1.0=HE grenade)
+OBS_NEARBY_DROP = SO_NEARBY_DROP  # 1.0 if standing over a scavengable weapon drop
 # Cycle-5 ballistic shield extensions (SELF_OBS_DIM >= 50)
-OBS_SHIELD_HP = 48      # shield_hp / max_shield_hp (0..1)
-OBS_SHIELD_UP = 49      # 1.0 if ballistic shield is raised else 0.0
+OBS_SHIELD_HP = SO_SHIELD_HP    # shield_hp / max_shield_hp (0..1)
+OBS_SHIELD_UP = SO_SHIELD_UP    # 1.0 if ballistic shield is raised else 0.0
 # RFC #128 Slice C2b: ammo economy & CQB secondary/melee extensions (SELF_OBS_DIM >= 56)
-OBS_IS_PISTOL = 50      # 1.0 if sidearm pistol equipped else 0.0
-OBS_IS_KNIFE = 51       # 1.0 if dry knife equipped else 0.0
-OBS_PRIMARY_TOTAL = 52  # (primary_ammo + primary_reserve) / primary_initial_total (0..1)
-OBS_PISTOL_TOTAL = 53   # (pistol_ammo + pistol_reserve) / pistol_initial_total (0..1)
-OBS_DRAW_CD = 54        # draw_cd / 8.0 (0..1)
-OBS_IN_SMOKE = 55       # 1.0 if standing inside active smoke cloud else 0.0
+OBS_IS_PISTOL = SO_IS_PISTOL    # 1.0 if sidearm pistol equipped else 0.0
+OBS_IS_KNIFE = SO_IS_KNIFE      # 1.0 if dry knife equipped else 0.0
+OBS_PRIMARY_TOTAL = SO_PRIMARY_AMMO_FRAC  # (primary_ammo + primary_reserve) / primary_initial_total (0..1)
+OBS_PISTOL_TOTAL = SO_PISTOL_AMMO_FRAC  # (pistol_ammo + pistol_reserve) / pistol_initial_total (0..1)
+OBS_DRAW_CD = SO_DRAW_CD        # draw_cd / 8.0 (0..1)
+OBS_IN_SMOKE = SO_IN_SMOKE      # 1.0 if standing inside active smoke cloud else 0.0
 # RFC #188 dynamic movement extensions (SELF_OBS_DIM >= 62)
-OBS_EVADE_TICKS = 56    # evade_ticks / 12.0 (>0 during active maneuver)
+OBS_EVADE_TICKS = SO_EVADE_TICKS  # evade_ticks / 12.0 (>0 during active maneuver)
+OBS_EVADE_CD = SO_EVADE_CD      # evade_cd / 32.0
+OBS_GUN_READY = SO_GUN_READY    # gun_ready_cd / 8.0
 
 # Issue #119 Slice P0: vectorized posture action codes (stored in bot.last_postures)
 _PACT_KEEP = np.uint8(POSTURE_ACT_KEEP)
@@ -1949,10 +2010,6 @@ def _apply_he_dodge_action(
     return move_out, stance_out
 
 
-# RFC #188 M2 self_obs slots (zero unless RULE_DYNAMIC_MOVEMENT)
-OBS_EVADE_TICKS = 56
-OBS_EVADE_CD = 57
-OBS_GUN_READY = 58
 _DYN_EVADE_STAMINA = np.float32(0.25)
 
 
@@ -7150,8 +7207,8 @@ class TacticalFlankBot(ScriptedSquadBot):
         # RFC #188 M1: a weapon-ready lock (so[58] under TS_RULE_DYNAMIC_MOVEMENT: gun_ready_cd / 8, or the pending
         # sprint-out lock while sprinting) must never re-trigger a sprint while an enemy is visible, or the bot loops
         # sprint -> sprint_out -> sprint; a sprinting bot that sees an enemy therefore drops to a walk.
-        if ev_any and self_obs.shape[-1] > 58:
-            gun_locked = self_obs[..., 58] > _F0
+        if ev_any and self_obs.shape[-1] > OBS_GUN_READY:
+            gun_locked = self_obs[..., OBS_GUN_READY] > _F0
             if gun_locked.any():
                 want_sprint = want_sprint & (~(gun_locked & enemy_vis.found))
 

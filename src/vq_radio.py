@@ -39,6 +39,7 @@ from sim.contract import (
     SO_BLIND,
     SO_HEALING,
     SO_NEARBY_DROP,
+    SO_RELOAD_FRAC,
     SO_SHIELD_UP,
     SO_UTIL_KIND,
 )
@@ -451,7 +452,7 @@ def infer_grounding_targets(
     in_site_b = self_obs[..., 30] < -0.5
     last_act = self_obs[..., 31]
     ammo_norm = self_obs[..., 32]
-    reloading = self_obs[..., 33] > 0.05
+    reloading = self_obs[..., SO_RELOAD_FRAC] > 0.05
     suppressed = self_obs[..., 35] >= 0.40
     crouched = self_obs[..., 36] > 0.5
     vaulting = self_obs[..., 37] > 0.5

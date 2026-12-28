@@ -31,6 +31,13 @@ from sim.contract import (
     EV_FLASH_THROWN,
     EV_FRIENDLY_FIRE,
     EVD_HE,
+    GS_DEFUSE_PROG,
+    GS_FUSE_NORM,
+    GS_SITE_A_ARMED,
+    GS_SITE_B_ARMED,
+    GS_TEAM0_ALIVE_FRAC,
+    GS_TEAM1_ALIVE_FRAC,
+    GS_TEAM_SIZE_NORM,
     MAX_AGENTS,
 )
 
@@ -139,15 +146,8 @@ HE_CREDIT_PRESETS: dict[str, dict[str, float | int | bool]] = {
 #   global_state[8]  = (env->armed_site == 2u) ? 1.0f : 0.0f
 #   global_state[9]  = env->defuse_prog
 #   global_state[10] = fuse_norm (fuse_remaining / plant_fuse_ticks)
-#   global_state[11] = (float)blue_alive * inv_ts (Red T-Attack)
-#   global_state[12] = (float)red_alive * inv_ts  (Blue CT-Defend)
-_GS_SITE_A_ARMED: int = 7
-_GS_SITE_B_ARMED: int = 8
-_GS_DEFUSE_PROG: int = 9
-_GS_FUSE_NORM: int = 10
-_GS_BLUE_ALIVE_FRAC: int = 11
-_GS_RED_ALIVE_FRAC: int = 12
-_GS_TEAM_SIZE_NORM: int = 13
+#   global_state[11] = (float)blue_alive * inv_ts (C-core team 0 = Red T-Attack, attackers)
+#   global_state[12] = (float)red_alive * inv_ts  (C-core team 1 = Blue CT-Defend, defenders)
 
 
 class PostPlantRetakeBank:
@@ -331,9 +331,9 @@ class PostPlantRetakeBank:
         gs_n = np.asarray(gs_next)
         dones = np.asarray(dones_bool, dtype=bool)
         is_retake = np.asarray(env_is_retake, dtype=bool)
-        prev_armed = (gs_p[:, _GS_SITE_A_ARMED] > 0.5) | (gs_p[:, _GS_SITE_B_ARMED] > 0.5)
-        next_armed = (gs_n[:, _GS_SITE_A_ARMED] > 0.5) | (gs_n[:, _GS_SITE_B_ARMED] > 0.5)
-        red_alive_any = gs_n[:, _GS_RED_ALIVE_FRAC] > 0.0
+        prev_armed = (gs_p[:, GS_SITE_A_ARMED] > 0.5) | (gs_p[:, GS_SITE_B_ARMED] > 0.5)
+        next_armed = (gs_n[:, GS_SITE_A_ARMED] > 0.5) | (gs_n[:, GS_SITE_B_ARMED] > 0.5)
+        red_alive_any = gs_n[:, GS_TEAM1_ALIVE_FRAC] > 0.0
         base_eligible = (~prev_armed) & next_armed & (~dones) & (~is_retake) & red_alive_any
         return np.flatnonzero(base_eligible)
 
@@ -352,12 +352,12 @@ class PostPlantRetakeBank:
         gs_n = np.asarray(gs_next)
         dones = np.asarray(dones_bool, dtype=bool)
         is_retake = np.asarray(env_is_retake, dtype=bool)
-        prev_armed = (gs_p[:, _GS_SITE_A_ARMED] > 0.5) | (gs_p[:, _GS_SITE_B_ARMED] > 0.5)
-        next_armed = (gs_n[:, _GS_SITE_A_ARMED] > 0.5) | (gs_n[:, _GS_SITE_B_ARMED] > 0.5)
-        cleared_trans = (gs_p[:, _GS_BLUE_ALIVE_FRAC] > 0.0) & (gs_n[:, _GS_BLUE_ALIVE_FRAC] <= 0.0)
-        red_alive_any = gs_n[:, _GS_RED_ALIVE_FRAC] > 0.0
-        ample_fuse = gs_n[:, _GS_FUSE_NORM] >= float(min_fuse_norm)
-        low_defuse = gs_n[:, _GS_DEFUSE_PROG] < float(max_defuse_prog)
+        prev_armed = (gs_p[:, GS_SITE_A_ARMED] > 0.5) | (gs_p[:, GS_SITE_B_ARMED] > 0.5)
+        next_armed = (gs_n[:, GS_SITE_A_ARMED] > 0.5) | (gs_n[:, GS_SITE_B_ARMED] > 0.5)
+        cleared_trans = (gs_p[:, GS_TEAM0_ALIVE_FRAC] > 0.0) & (gs_n[:, GS_TEAM0_ALIVE_FRAC] <= 0.0)
+        red_alive_any = gs_n[:, GS_TEAM1_ALIVE_FRAC] > 0.0
+        ample_fuse = gs_n[:, GS_FUSE_NORM] >= float(min_fuse_norm)
+        low_defuse = gs_n[:, GS_DEFUSE_PROG] < float(max_defuse_prog)
         elig = prev_armed & next_armed & cleared_trans & red_alive_any & ample_fuse & low_defuse & (~dones) & (~is_retake)
         return np.flatnonzero(elig)
 
@@ -465,12 +465,13 @@ class PostPlantRetakeBank:
                 continue
             if use_winnable_filter:
                 ts_spec = int(getattr(spec, "team_size", 0) or 0)
-                if ts_spec <= 0 and gs_n.shape[1] > _GS_TEAM_SIZE_NORM:
-                    ts_spec = max(1, int(round(float(gs_n[e, _GS_TEAM_SIZE_NORM]) * 12.0)))
+                if ts_spec <= 0 and gs_n.shape[1] > GS_TEAM_SIZE_NORM:
+                    ts_spec = max(1, int(round(float(gs_n[e, GS_TEAM_SIZE_NORM]) * 12.0)))
                 if ts_spec <= 0:
                     ts_spec = 5
-                red_cnt = int(round(float(gs_n[e, _GS_RED_ALIVE_FRAC]) * ts_spec))
-                blue_cnt = int(round(float(gs_n[e, _GS_BLUE_ALIVE_FRAC]) * ts_spec))
+                # C-core team 1 (GS_TEAM1_ALIVE_FRAC, defuse defenders) vs team 0 (GS_TEAM0_ALIVE_FRAC, attackers).
+                red_cnt = int(round(float(gs_n[e, GS_TEAM1_ALIVE_FRAC]) * ts_spec))
+                blue_cnt = int(round(float(gs_n[e, GS_TEAM0_ALIVE_FRAC]) * ts_spec))
                 if red_cnt < self._min_red_alive:
                     self.total_rejected_unwinnable += 1
                     continue
@@ -479,7 +480,7 @@ class PostPlantRetakeBank:
                     continue
             state_bytes = np.array(env.get_env_state(e), dtype=np.uint8, copy=True)
             rr = float(spec.radio_range)
-            site_id = 2 if bool(gs_n[e, _GS_SITE_B_ARMED] > 0.5) else 1
+            site_id = 2 if bool(gs_n[e, GS_SITE_B_ARMED] > 0.5) else 1
             h_snap = hidden_snapshots.get(e) if hidden_snapshots is not None else None
             self._push(state_bytes, rr, armed_site=site_id, hidden_state=h_snap)
             self.total_harvested += 1
@@ -489,8 +490,8 @@ class PostPlantRetakeBank:
             spec = specs[e]
             if not allow_non_classic and (int(spec.rule_flags) & ~allowed_mask) != 0:
                 continue
-            is_a = bool(gs_n[e, _GS_SITE_A_ARMED] > 0.5)
-            is_b = bool(gs_n[e, _GS_SITE_B_ARMED] > 0.5)
+            is_a = bool(gs_n[e, GS_SITE_A_ARMED] > 0.5)
+            is_b = bool(gs_n[e, GS_SITE_B_ARMED] > 0.5)
             if not (is_a or is_b):
                 continue
             # Intentionally skip winnable_filter here: blue_alive == 0 guarantees red_cnt >= blue_cnt,

@@ -57,8 +57,8 @@ from sim.contract import (
     RULE_FINE_AIM,
     RULE_TACTICAL_REALISM,
 )
+from src.agent_capabilities import UNSUPPORTED_REPLAY_BANK_FLAGS
 from src.model import (
-    ACTION_OH_DIM,
     STANCE_MASK_FILL,
     TactiSwarmAgent,
     compute_move_mask,
@@ -67,7 +67,7 @@ from src.model import (
     masked_categorical_kl,
     tc_sigreg_loss,
 )
-from src.world_core import GameAdapter, MultiGameWorldModel, WorldCore
+from src.world_core import GameAdapter, MultiGameWorldModel
 
 DEFAULT_REPLAY_CHUNKS: int = 128
 DEFAULT_REPLAY_CHUNK_LEN: int = 128
@@ -566,23 +566,7 @@ class WorldReplayBank:
 # ---------------------------------------------------------------------------
 
 
-UNSUPPORTED_REPLAY_BANK_FLAGS: tuple[str, ...] = (
-    "use_slam_obs",
-    "use_vq_radio",
-    "use_static_map_obs",
-    "use_match_brief",
-    "use_proprio_slip",
-    "use_spatial_mem",
-    "use_revisit_mem",
-    "use_grid_prop",
-    "use_dynamic_map_planner",
-    "use_horizon_pyramid",
-    "use_macro_manager",
-    "use_macro_radio",
-    "use_aim_comp_move",
-    "use_voice_film",
-    "use_macro_counterfactual",
-)
+# Derived from src.agent_capabilities.UNSUPPORTED_REPLAY_BANK_FLAGS (imported above).
 
 
 def validate_replay_bank_agent_flags(agent: TactiSwarmAgent) -> None:

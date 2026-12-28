@@ -90,6 +90,7 @@ from sim.contract import (
 )
 from sim.env import TactiSwarmVecEnv
 from src.bots import ScriptedSquadBot, make_bot, world_to_ego_move_dir
+from src.agent_capabilities import BC_UNSUPPORTED_AGENT_FLAGS
 from src.model import (
     ACTION_OH_DIM,
     STATIC_BP_CHANNELS,
@@ -826,18 +827,7 @@ def load_bc_cache(
     return out_summary
 
 
-BC_UNSUPPORTED_AGENT_FLAGS: tuple[str, ...] = (
-    "use_slam_obs",
-    "use_spatial_mem",
-    "use_revisit_mem",
-    "use_grid_prop",
-    "use_proprio_slip",
-    "use_audio_stem",
-    "use_pixel_stem",
-    "use_macro_manager",
-    "use_macro_radio",
-    "use_vq_radio",
-)
+# Derived from src.agent_capabilities.BC_UNSUPPORTED_AGENT_FLAGS (imported above).
 
 
 def run_bc_warmstart(
@@ -2740,7 +2730,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             radio_anchor_embs.detach().cpu().to(torch.float32).contiguous().numpy().tobytes()
         ).hexdigest()[:16]
 
-    from src.eval_v2 import resolve_checkpoint_rule_flags
+    from src.rule_flags import resolve_checkpoint_rule_flags
 
     he_grenades_arg = bool(getattr(args, "he_grenades", True))
     raw_cli_or = int(args.rule_flags_or)

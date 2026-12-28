@@ -47,7 +47,7 @@
  * tactiswarm_core.c.
  * ============================================================================ */
 
-#include "tactiswarm_core.h"
+/* Included by sim/core_rng_mutators.inc after sim/tactiswarm_core.h. */
 #include <math.h>
 #include <string.h>
 
