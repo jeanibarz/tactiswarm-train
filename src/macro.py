@@ -5599,3 +5599,160 @@ class GridPropPlanner(nn.Module):
             return out_full.reshape(*lead, self.d_model)
         return out_run.reshape(*lead, self.d_model)
 
+
+# ---------------------------------------------------------------------------
+# Cycle 5 — Layer-2 Generic Hindsight Move-Conditioning + Layer-3 Labeler
+# ---------------------------------------------------------------------------
+
+def label_tactiswarm_achieved_options(
+    self_obs_tn: torch.Tensor,
+    done_tn: torch.Tensor,
+    *,
+    horizon: int = 32,
+    min_disp_m: float = 2.5,
+    site_gain_m: float = 3.0,
+    margin_m: float = 1.5,
+    fake_leg1_m: float = 1.5,
+    fake_leg2_m: float = 2.0,
+    pos_scale: float = float(OBS_POS_SCALE),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Layer-3 TactiSwarm hindsight labeler (pure known-map distances, zero waypoints).
+
+    Tags each alive trajectory step ``(t, n)`` with the macro option matching what the
+    agent actually achieved over ``[t, t + horizon]`` in the same episode:
+      - Blue: 0=EXEC_A, 1=EXEC_B, 2=SPLIT_A_MID, 3=SPLIT_B_MID, 4=FAKE_A_ROT_B,
+              5=FAKE_B_ROT_A, 6=DEFAULT_SPREAD, 7=POSTPLANT_HOLD
+      - Red:  0=SPLIT_HOLD, 1=STACK_A, 2=STACK_B, 3=PUSH_MID, 4=ROTATE_A,
+              5=ROTATE_B, 6=SYNC_RETAKE, 7=SAVE_HOLD
+    Returns ``(achieved_opt [T, N] long, valid [T, N] bool)``.
+    """
+    t_len, n_st = int(self_obs_tn.shape[0]), int(self_obs_tn.shape[1])
+    h = int(horizon)
+    dev = self_obs_tn.device
+    opt_out = torch.zeros((t_len, n_st), dtype=torch.long, device=dev)
+    val_out = torch.zeros((t_len, n_st), dtype=torch.bool, device=dev)
+    if h < 2 or t_len <= h or n_st == 0:
+        return opt_out, val_out
+
+    so_f = self_obs_tn.float()
+    d_b = done_tn.bool()
+    # Episode boundary prefix sum: same episode iff zero dones in [t, t+h-1]
+    d_cs = torch.cat(
+        (torch.zeros((1, n_st), dtype=torch.long, device=dev), d_b.long().cumsum(dim=0)),
+        dim=0,
+    )
+    t_end = t_len - h
+    same_ep = (d_cs[h:t_len] - d_cs[:t_end]) == 0
+
+    so_0 = so_f[:t_end]
+    so_1 = so_f[h:t_len]
+    h_mid = h // 2
+    so_m = so_f[h_mid : h_mid + t_end]
+
+    alive_ok = (so_0[..., 8] > 0.5) & (so_1[..., 8] > 0.5) & same_ep
+    x0, y0 = so_0[..., 0] * float(pos_scale), so_0[..., 1] * float(pos_scale)
+    x1, y1 = so_1[..., 0] * float(pos_scale), so_1[..., 1] * float(pos_scale)
+    disp = torch.hypot(x1 - x0, y1 - y0)
+
+    da0 = torch.hypot(so_0[..., 17], so_0[..., 18]) * float(pos_scale)
+    db0 = torch.hypot(so_0[..., 20], so_0[..., 21]) * float(pos_scale)
+    dam = torch.hypot(so_m[..., 17], so_m[..., 18]) * float(pos_scale)
+    dbm = torch.hypot(so_m[..., 20], so_m[..., 21]) * float(pos_scale)
+    da1 = torch.hypot(so_1[..., 17], so_1[..., 18]) * float(pos_scale)
+    db1 = torch.hypot(so_1[..., 20], so_1[..., 21]) * float(pos_scale)
+
+    dda = da1 - da0
+    ddb = db1 - db0
+    to_a = (dda <= -float(site_gain_m)) & (dda < (ddb - float(margin_m)))
+    to_b = (ddb <= -float(site_gain_m)) & (ddb < (dda - float(margin_m)))
+    hold = disp < float(min_disp_m)
+    armed = (so_0[..., 23] > 0.5) | (so_0[..., 24] > 0.5)
+    is_red = so_0[..., 9] > 0.5
+
+    d2_ab = db1 - dbm
+    d2_ba = da1 - dam
+    raw_fake_ab = ((dam - da0) < -float(fake_leg1_m)) & (d2_ab < -float(fake_leg2_m)) & (~hold) & (~armed)
+    raw_fake_ba = ((dbm - db0) < -float(fake_leg1_m)) & (d2_ba < -float(fake_leg2_m)) & (~hold) & (~armed)
+    # Explicit mutually exclusive tie-break: pick the stronger leg-2 drop (fake_ab wins exact ties).
+    fake_ab = raw_fake_ab & ((~raw_fake_ba) | (d2_ab <= d2_ba))
+    fake_ba = raw_fake_ba & (~fake_ab)
+
+    blue = torch.where(da1 < db1, torch.full_like(opt_out[:t_end], 2), torch.full_like(opt_out[:t_end], 3))
+    blue = torch.where(hold & (~armed), torch.full_like(blue, 6), blue)
+    blue = torch.where(hold & armed, torch.full_like(blue, 7), blue)
+    blue = torch.where(to_a, torch.zeros_like(blue), blue)
+    blue = torch.where(to_b, torch.ones_like(blue), blue)
+    blue = torch.where(fake_ab, torch.full_like(blue, 4), blue)
+    blue = torch.where(fake_ba, torch.full_like(blue, 5), blue)
+
+    red = torch.where(armed, torch.full_like(opt_out[:t_end], 6), torch.full_like(opt_out[:t_end], 3))
+    red = torch.where(hold & (~armed), torch.zeros_like(red), red)
+    red = torch.where(hold & armed, torch.full_like(red, 7), red)
+    red = torch.where(to_a & (da0 <= db0), torch.ones_like(red), red)
+    red = torch.where(to_a & (da0 > db0), torch.full_like(red, 4), red)
+    red = torch.where(to_b & (db0 <= da0), torch.full_like(red, 2), red)
+    red = torch.where(to_b & (db0 > da0), torch.full_like(red, 5), red)
+
+    opt_out[:t_end] = torch.where(is_red, red, blue)
+    val_out[:t_end] = alive_ok
+    return opt_out, val_out
+
+
+def compute_move_hindsight_bc_loss(
+    macro_move_film: nn.Linear,
+    move_head: nn.Linear,
+    opt_embed_fn: Any,
+    actor_feat: torch.Tensor,
+    achieved_opt: torch.Tensor,
+    is_red: torch.Tensor,
+    move_act: torch.Tensor,
+    move_mask: torch.Tensor | None,
+    valid: torch.Tensor,
+    *,
+    detach_feat: bool = True,
+    detach_move_head: bool = True,
+    detach_opt_embed: bool = True,
+    mask_fill: float = -1e9,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tier-2 game-agnostic zero-sync hindsight move-conditioning cross-entropy loss.
+
+    Conditions ONLY the move pathway via ``macro_move_film(opt_emb)``; detaching
+    ``actor_feat``, ``move_head``, and ``opt_emb`` guarantees zero gradient drift on
+    combat, aim, stance, flash, reload, ``option_embed``, or the unconditioned trunk.
+    Graph-break-free (no boolean indexing or ``.item()``) for ``torch.compile`` parity.
+    Note: targets the bare ``move_head`` pathway (callers must disallow or wrap
+    ``use_dir_move_head`` / ``use_aim_comp_move``).
+    """
+    v_mask = valid.bool()
+    n_cls = int(move_head.out_features)
+    act_idx = move_act.long().clamp(0, n_cls - 1)
+    if move_mask is not None:
+        m_b = move_mask.bool()
+        is_legal = torch.gather(m_b, -1, act_idx.unsqueeze(-1)).squeeze(-1)
+        v_mask = v_mask & is_legal
+    v_f = v_mask.to(dtype=torch.float32)
+    n_valid = v_f.sum()
+    denom = n_valid.clamp_min(1.0)
+
+    feat_in = actor_feat.detach() if detach_feat else actor_feat
+    opt_in = achieved_opt.long().clamp(0, MACRO_NUM_OPTIONS - 1)
+    opt_emb = opt_embed_fn(opt_in, is_red.bool())
+    if detach_opt_embed:
+        opt_emb = opt_emb.detach()
+    opt_emb = opt_emb.to(dtype=feat_in.dtype)
+    g, b = macro_move_film(opt_emb).chunk(2, dim=-1)
+    feat_m = feat_in * (1.0 + g.tanh()) + b
+    w_m = move_head.weight.detach() if detach_move_head else move_head.weight
+    b_m = (
+        (move_head.bias.detach() if detach_move_head else move_head.bias)
+        if move_head.bias is not None
+        else None
+    )
+    logits = F.linear(feat_m.to(dtype=w_m.dtype), w_m, b_m).float()
+    if move_mask is not None:
+        logits = logits.masked_fill(~move_mask.bool(), float(mask_fill))
+    ce = F.cross_entropy(logits.reshape(-1, n_cls), act_idx.reshape(-1), reduction="none").reshape(v_f.shape)
+    loss = (ce * v_f).sum() / denom
+    acc = (((logits.argmax(dim=-1) == act_idx).to(dtype=torch.float32)) * v_f).sum() / denom
+    return loss, acc.detach(), n_valid.detach()
+

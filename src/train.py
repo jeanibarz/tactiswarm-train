@@ -200,10 +200,12 @@ from src.macro import (
     compute_diayn_option_rewards,
     compute_macro_aux_loss,
     compute_macro_triggers,
+    compute_move_hindsight_bc_loss,
     compute_option_mi_advantages,
     compute_option_potential_torch,
     compute_option_shaping,
     compute_option_shaping_torch,
+    label_tactiswarm_achieved_options,
     step_tactiswarm_option_mi_tracker,
     update_option_prior_ema,
 )
@@ -7168,6 +7170,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Tier-2 game-agnostic zero-init residual option-FiLM gate after actor_trunk (requires --use-macro-manager)",
     )
     p.add_argument(
+        "--use-macro-move-film",
+        action="store_true",
+        help=(
+            "Tier-2 game-agnostic zero-init move-only option-FiLM gate inside _compute_move_logits "
+            "(leaves aim/stance/flash/reload mathematically invariant; requires --use-macro-manager)"
+        ),
+    )
+    p.add_argument(
+        "--macro-hindsight-bc-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Tier-2 game-agnostic hindsight-relabeled move-BC loss weight on macro_move_film "
+            "(detaches actor_feat and move_head; requires --use-macro-move-film; default: 0.0)"
+        ),
+    )
+    p.add_argument(
+        "--macro-hindsight-horizon",
+        type=int,
+        default=32,
+        help="Future horizon (ticks) for Layer-3 hindsight achieved-option labeling (must be < rollout-len; default: 32 = 1.28 s @ 25 Hz)",
+    )
+    p.add_argument(
         "--macro-option-mi-coef",
         type=float,
         default=0.0,
@@ -9768,6 +9793,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         spatial_mem_local_ring_arg = bool(getattr(args, "spatial_mem_local_ring", False))
         use_armed_ego_compass_arg = bool(getattr(args, "use_armed_ego_compass", False))
         use_macro_option_film_arg = bool(getattr(args, "use_macro_option_film", False))
+        use_macro_move_film_arg = bool(getattr(args, "use_macro_move_film", False))
+        macro_hindsight_bc_coef = float(getattr(args, "macro_hindsight_bc_coef", 0.0) or 0.0)
+        macro_hindsight_horizon = int(getattr(args, "macro_hindsight_horizon", 32))
+        if not math.isfinite(macro_hindsight_bc_coef) or macro_hindsight_bc_coef < 0.0:
+            raise ValueError(
+                f"--macro-hindsight-bc-coef must be finite and >= 0, got {macro_hindsight_bc_coef}"
+            )
+        if macro_hindsight_horizon < 2:
+            raise ValueError(
+                f"--macro-hindsight-horizon must be >= 2, got {macro_hindsight_horizon}"
+            )
         use_swm_sighting_mem_arg = bool(getattr(args, "use_swm_sighting_mem", False))
         macro_option_mi_coef = float(getattr(args, "macro_option_mi_coef", 0.0) or 0.0)
         macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
@@ -10114,6 +10150,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_macro_option_film": bool(
                         getattr(agent, "use_macro_option_film", False) or use_macro_option_film_arg
                     ),
+                    "use_macro_move_film": bool(
+                        getattr(agent, "use_macro_move_film", False) or use_macro_move_film_arg
+                    ),
                     "use_swm_sighting_mem": bool(
                         getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
                     ),
@@ -10297,6 +10336,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_macro_option_film_arg and not bool(getattr(agent, "use_macro_option_film", False)):
                     raise ValueError(
                         "--resume with --use-macro-option-film requires a checkpoint trained with use_macro_option_film=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_macro_move_film_arg and not bool(getattr(agent, "use_macro_move_film", False)):
+                    raise ValueError(
+                        "--resume with --use-macro-move-film requires a checkpoint trained with use_macro_move_film=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_swm_sighting_mem_arg and not bool(getattr(agent, "use_swm_sighting_mem", False)):
@@ -10587,6 +10631,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_macro_option_film": bool(
                         getattr(agent, "use_macro_option_film", False) or use_macro_option_film_arg
                     ),
+                    "use_macro_move_film": bool(
+                        getattr(agent, "use_macro_move_film", False) or use_macro_move_film_arg
+                    ),
                     "use_swm_sighting_mem": bool(
                         getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
                     ),
@@ -10771,6 +10818,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-macro-option-film requires a checkpoint trained with use_macro_option_film=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_macro_move_film_arg and not bool(getattr(agent, "use_macro_move_film", False)):
+                    raise ValueError(
+                        "--init-from with --use-macro-move-film requires a checkpoint trained with use_macro_move_film=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_swm_sighting_mem_arg and not bool(getattr(agent, "use_swm_sighting_mem", False)):
                     raise ValueError(
                         "--init-from with --use-swm-sighting-mem requires a checkpoint trained with use_swm_sighting_mem=True "
@@ -10938,6 +10990,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 spatial_mem_local_ring=spatial_mem_local_ring_arg,
                 use_armed_ego_compass=use_armed_ego_compass_arg,
                 use_macro_option_film=use_macro_option_film_arg,
+                use_macro_move_film=use_macro_move_film_arg,
                 use_armed_site_canon=use_armed_site_canon_arg,
                 use_armed_site_mask=use_armed_site_mask_arg,
                 use_grid_prop=use_grid_prop_arg,
@@ -11025,6 +11078,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         spatial_mem_local_ring_active = bool(getattr(agent, "spatial_mem_local_ring", False))
         use_armed_ego_compass_active = bool(getattr(agent, "use_armed_ego_compass", False))
         use_macro_option_film_active = bool(getattr(agent, "use_macro_option_film", False))
+        use_macro_move_film_active = bool(getattr(agent, "use_macro_move_film", False))
+        if macro_hindsight_bc_coef > 0.0 and not use_macro_move_film_active:
+            raise ValueError("--macro-hindsight-bc-coef > 0 requires --use-macro-move-film")
+        if macro_hindsight_bc_coef > 0.0 and macro_hindsight_horizon >= int(args.rollout_len):
+            raise ValueError(
+                f"--macro-hindsight-horizon ({macro_hindsight_horizon}) must be < --rollout-len "
+                f"({int(args.rollout_len)}) when --macro-hindsight-bc-coef > 0"
+            )
+        if macro_hindsight_bc_coef > 0.0 and (
+            bool(getattr(agent, "use_dir_move_head", False))
+            or bool(getattr(agent, "use_aim_comp_move", False))
+        ):
+            raise ValueError(
+                "--macro-hindsight-bc-coef > 0 currently supports bare move_head only "
+                "(incompatible with use_dir_move_head / use_aim_comp_move)"
+            )
+        use_hs_static = bool(macro_hindsight_bc_coef > 0.0 and use_macro_move_film_active)
+        macro_hindsight_bc_coef_f = float(macro_hindsight_bc_coef)
         if macro_option_mi_coef > 0.0 and not bool(getattr(agent, "use_macro_manager", False)):
             raise ValueError("--macro-option-mi-coef > 0 requires --use-macro-manager")
         if macro_option_rand_prob > 0.0 and not bool(getattr(agent, "use_macro_manager", False)):
@@ -11645,6 +11716,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_armed_ego_compass"] = bool(use_armed_ego_compass_active)
         save_config["use_armed_ego_compass_resolved"] = bool(use_armed_ego_compass_active)
         save_config["use_macro_option_film"] = bool(use_macro_option_film_active)
+        save_config["use_macro_move_film"] = bool(use_macro_move_film_active)
+        save_config["macro_hindsight_bc_coef"] = float(macro_hindsight_bc_coef)
+        save_config["macro_hindsight_horizon"] = int(macro_hindsight_horizon)
         save_config["use_swm_sighting_mem"] = bool(use_swm_sighting_mem_active)
         save_config["macro_option_mi_coef"] = float(macro_option_mi_coef)
         save_config["macro_option_mi_min_ticks"] = int(macro_option_mi_min_ticks)
@@ -12693,6 +12767,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             _mof_mod = getattr(agent, "macro_option_film", None)
             if _mof_mod is not None:
                 macro_embed_params.extend(list(_mof_mod.parameters()))
+            _mmf_mod = getattr(agent, "macro_move_film", None)
+            if _mmf_mod is not None:
+                macro_embed_params.extend(list(_mmf_mod.parameters()))
         macro_embed_ids = {id(p) for p in macro_embed_params}
         save_config["macro_embed_lr_mult_resolved"] = float(macro_embed_lr_mult) if macro_embed_ids else None
         save_config["unbrake_r4_aux_lr_resolved"] = bool(unbrake_r4_aux_lr_active)
@@ -12838,7 +12915,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if smdp_policy_ids and (n_opt_params != n_opt_unique or not smdp_policy_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("macro_manager.policy_net must sit in exactly one optimizer group")
         if macro_embed_ids and (n_opt_params != n_opt_unique or not macro_embed_ids <= {id(p) for g in opt_groups for p in g["params"]}):
-            raise RuntimeError("macro option_embed/macro_option_film must sit in exactly one optimizer group")
+            raise RuntimeError("macro option_embed/macro_option_film/macro_move_film must sit in exactly one optimizer group")
         optimizer = torch.optim.Adam(
             opt_groups,
             lr=args.lr,
@@ -15279,6 +15356,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_static_blueprint_sq: torch.Tensor | None = None,
                 mb_reload: torch.Tensor | None = None,
                 mb_reload_mask: torch.Tensor | None = None,
+                mb_hs_opt: torch.Tensor | None = None,
+                mb_hs_valid: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, ...]:
                 mb_b = mb_self.shape[1]
                 tb = t_len * mb_b
@@ -15588,6 +15667,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         and agent.reload_head is not None
                         and mb_reload is not None
                     )
+                    want_hs_mb = bool(
+                        use_hs_static
+                        and agent.macro_move_film is not None
+                        and agent.macro_manager is not None
+                        and mb_hs_opt is not None
+                        and mb_hs_valid is not None
+                    )
+                    need_af_mb = bool(want_reload_mb or want_hs_mb)
+                    actor_feat_mb: torch.Tensor | None = None
                     if use_callout_head_active and mb_callout is not None:
                         al_mb_res = agent.actor_logits(
                             h_seq,
@@ -15616,12 +15704,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             match_brief_base=mb_brief_s,
                             dynamic_map_plan=mb_dyn_plan_s,
                             aim_action=(mb_aim if use_aim_comp_move_active else None),
-                            _return_actor_feat=want_reload_mb,
+                            _return_actor_feat=need_af_mb,
                         )
-                        if want_reload_mb:
+                        if need_af_mb:
                             m_logits, a_logits, s_logits, c_logits, actor_feat_mb, _ = al_mb_res
-                            assert agent.reload_head is not None
-                            r_logits = agent.reload_head(actor_feat_mb)
+                            if want_reload_mb:
+                                assert agent.reload_head is not None
+                                r_logits = agent.reload_head(actor_feat_mb)
                         else:
                             m_logits, a_logits, s_logits, c_logits = al_mb_res
                     else:
@@ -15650,14 +15739,37 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             match_brief_base=mb_brief_s,
                             dynamic_map_plan=mb_dyn_plan_s,
                             aim_action=(mb_aim if use_aim_comp_move_active else None),
-                            _return_actor_feat=want_reload_mb,
+                            _return_actor_feat=need_af_mb,
                         )
-                        if want_reload_mb:
+                        if need_af_mb:
                             m_logits, a_logits, s_logits, actor_feat_mb, _ = al_mb_res
-                            assert agent.reload_head is not None
-                            r_logits = agent.reload_head(actor_feat_mb)
+                            if want_reload_mb:
+                                assert agent.reload_head is not None
+                                r_logits = agent.reload_head(actor_feat_mb)
                         else:
                             m_logits, a_logits, s_logits = al_mb_res
+
+                    hs_stats_vec = m_logits.new_zeros((3,), dtype=torch.float32)
+                    if want_hs_mb and actor_feat_mb is not None:
+                        assert agent.macro_move_film is not None and agent.macro_manager is not None
+                        assert mb_hs_opt is not None and mb_hs_valid is not None
+                        hs_loss, hs_acc, hs_n = compute_move_hindsight_bc_loss(
+                            agent.macro_move_film,
+                            agent.move_head,
+                            agent.macro_manager.embed_option,
+                            actor_feat_mb,
+                            mb_hs_opt,
+                            mb_self[..., 9] > 0.5,
+                            mb_move,
+                            mb_mm,
+                            mb_hs_valid & mb_alive,
+                            detach_feat=True,
+                            detach_move_head=True,
+                            detach_opt_embed=True,
+                        )
+                        hs_stats_vec = torch.stack((hs_loss.detach().float(), hs_acc.float(), hs_n.float()))
+                    else:
+                        hs_loss = m_logits.new_zeros(())
 
                     # Factored fp32 log-prob + per-head entropies (single log_softmax per head).
                     new_lp, ent_m, ent_a, ent_s = agent.factored_log_prob_and_head_entropies(
@@ -16112,6 +16224,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             + pyramid_aux_coef * pyramid_aux_loss
                             + macro_radio_coef * macro_radio_loss
                             + call_listener_coef_f * call_listener_loss
+                            + (macro_hindsight_bc_coef_f * hs_loss if use_hs_static else zero_f)
                             + (
                                 cur_util_bc_coef * util_bc_loss
                                 if (use_util_bc_static and cur_util_bc_coef is not None)
@@ -16180,6 +16293,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             sm_logits["terminal_win"],
                         ]
                     )
+                if use_hs_static:
+                    ret_items.append(hs_stats_vec)
                 if emit_jepa_inputs:
                     ret_items.extend([h_seq, z_phys_seq, z_opp_seq, spatial_mem_seq])
                 return tuple(ret_items)
@@ -21284,6 +21399,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
                 # Precompute epoch-invariant targets ONCE before ppo_epochs loop (chunked over squads to bound VRAM):
+                buf_hs_opt_u: torch.Tensor | None = None
+                buf_hs_valid_u: torch.Tensor | None = None
+                acc_hs_t: torch.Tensor | None = (
+                    torch.zeros(3, device=device, dtype=torch.float32) if use_hs_static else None
+                )
+                if use_hs_static:
+                    buf_hs_opt_u, buf_hs_valid_u = label_tactiswarm_achieved_options(
+                        buf_self[:t_len], buf_done[:t_len], horizon=macro_hindsight_horizon
+                    )
                 if ema_agent is not None and ema_chunk_fn is not None and kl_anchor_w > 0.0 and pg_scale > 0.0:
                     assert buf_ema_m is not None and buf_ema_a is not None and buf_ema_s is not None
                     if ema_compile_pending:
@@ -22215,6 +22339,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         ),
                         buf_reload[:, mb_idx_t] if (use_reload_head_active and buf_reload is not None) else None,
                         buf_reload_mask[:, mb_idx_t] if (use_reload_head_active and buf_reload_mask is not None) else None,
+                        buf_hs_opt_u[:, mb_idx_t] if (use_hs_static and buf_hs_opt_u is not None) else None,
+                        buf_hs_valid_u[:, mb_idx_t] if (use_hs_static and buf_hs_valid_u is not None) else None,
                     )
                     out_i = 0
                     loss = fwd_out[out_i]; out_i += 1
@@ -22235,6 +22361,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     else:
                         pyr_z_lat = None
                         pyr_sm_logits = None
+                    if use_hs_static and acc_hs_t is not None:
+                        _hs_v = fwd_out[out_i]; out_i += 1
+                        acc_hs_t[0].add_(_hs_v[0] * _hs_v[2])
+                        acc_hs_t[1].add_(_hs_v[1] * _hs_v[2])
+                        acc_hs_t[2].add_(_hs_v[2])
 
                     if (
                         use_pyr_outside_static
@@ -23338,6 +23469,25 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         record["macro_opt_emb_norm"] = round(float(_mf_emb.norm(dim=-1).mean().item()), 5)
                         record["macro_film_gamma_abs"] = round(float(_mf_g.tanh().abs().mean().item()), 5)
                         record["macro_film_beta_abs"] = round(float(_mf_b.abs().mean().item()), 5)
+                if (
+                    bool(getattr(agent, "use_macro_move_film", False))
+                    and getattr(agent, "macro_move_film", None) is not None
+                    and getattr(agent, "macro_manager", None) is not None
+                ):
+                    with torch.no_grad():
+                        _mmf_emb = agent.macro_manager.option_embed.weight.float()
+                        _mmf_out = _mmf_emb @ agent.macro_move_film.weight.float().T
+                        _mmf_g, _mmf_b = _mmf_out.chunk(2, dim=-1)
+                        if "macro_opt_emb_norm" not in record:
+                            record["macro_opt_emb_norm"] = round(float(_mmf_emb.norm(dim=-1).mean().item()), 5)
+                        record["macro_move_film_gamma_abs"] = round(float(_mmf_g.tanh().abs().mean().item()), 5)
+                        record["macro_move_film_beta_abs"] = round(float(_mmf_b.abs().mean().item()), 5)
+                if use_hs_static and acc_hs_t is not None:
+                    _hs_loss_s, _hs_acc_s, _hs_n_s = acc_hs_t.tolist()
+                    _hs_den = max(float(_hs_n_s), 1.0)
+                    record["macro_hs_loss"] = round(float(_hs_loss_s) / _hs_den, 5)
+                    record["macro_hs_acc"] = round(float(_hs_acc_s) / _hs_den, 4)
+                    record["macro_hs_n_valid"] = int(round(float(_hs_n_s)))
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
             if aim_stats_t is not None:

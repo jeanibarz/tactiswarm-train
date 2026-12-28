@@ -4658,6 +4658,7 @@ class TactiSwarmAgent(nn.Module):
         use_aim_comp_move: bool = False,
         use_reload_head: bool = False,
         use_macro_option_film: bool = False,
+        use_macro_move_film: bool = False,
     ) -> None:
         super().__init__()
         if str(static_map_pool_mode) not in VALID_STATIC_MAP_POOL_MODES:
@@ -4758,6 +4759,9 @@ class TactiSwarmAgent(nn.Module):
         self.use_macro_option_film = bool(use_macro_option_film)
         if self.use_macro_option_film and not self.use_macro_manager:
             raise ValueError("use_macro_option_film=True requires use_macro_manager=True")
+        self.use_macro_move_film = bool(use_macro_move_film)
+        if self.use_macro_move_film and not self.use_macro_manager:
+            raise ValueError("use_macro_move_film=True requires use_macro_manager=True")
         self.use_macro_radio = bool(use_macro_radio)
         self.use_world_core = bool(use_world_core)
         self.action_embed_dim = int(action_embed_dim)
@@ -5326,6 +5330,18 @@ class TactiSwarmAgent(nn.Module):
             nn.init.zeros_(self.macro_option_film.weight)
         else:
             self.macro_option_film = None
+
+        # Tier-2 game-agnostic zero-init move-only option-FiLM gate (--use-macro-move-film).
+        # Modulates ONLY feat_m inside _compute_move_logits so aim/stance/flash/reload heads are
+        # mathematically invariant to option conditioning.
+        if self.use_macro_move_film:
+            with torch.random.fork_rng(devices=[]):
+                self.macro_move_film: nn.Linear | None = nn.Linear(
+                    MACRO_OPTION_EMBED_DIM, 2 * d_model, bias=False
+                )
+            nn.init.zeros_(self.macro_move_film.weight)
+        else:
+            self.macro_move_film = None
 
         # 20. Known-Map Static Blueprint Encoder + MatchBrief MLP (KM-1, #1011, RFC draft).
         # Created strictly last and isolated with fork_rng so global RNG state matches paired
@@ -6073,7 +6089,12 @@ class TactiSwarmAgent(nn.Module):
     def _get_cpu_actor_plan(self) -> tuple[Any, ...] | None:
         """Cached version-checked CPU fp32 eval plan for ``actor_logits``."""
         d = self.__dict__
-        if d.get("training", True) or d.get("use_world_core", False) or d.get("use_macro_option_film", False):
+        if (
+            d.get("training", True)
+            or d.get("use_world_core", False)
+            or d.get("use_macro_option_film", False)
+            or d.get("use_macro_move_film", False)
+        ):
             return None
         nn_mod = torch.nn.modules.module
         if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
@@ -7056,9 +7077,13 @@ class TactiSwarmAgent(nn.Module):
         rule_card: torch.Tensor | None = None,
         raw_move_logits: bool = False,
         aim_action: torch.Tensor | None = None,
+        macro_option_emb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute ``move_logits`` from actor trunk ``feat`` (optionally conditioned on ``aim_action``)."""
         feat_m = feat
+        if self.use_macro_move_film and self.macro_move_film is not None and macro_option_emb is not None:
+            _mmf_g, _mmf_b = self.macro_move_film(macro_option_emb.to(dtype=feat_m.dtype)).chunk(2, dim=-1)
+            feat_m = feat_m * (1.0 + _mmf_g.tanh()) + _mmf_b
         need_acm = bool(
             self.use_aim_comp_move
             and self.aim_comp_move_proj is not None
@@ -7079,6 +7104,7 @@ class TactiSwarmAgent(nn.Module):
         nav_dir = nav_dir_base
         if (
             (need_acm or need_dmh)
+            and (not self.use_macro_move_film)
             and _km_native.LIB is not None
             and not self.__dict__.get("training", True)
             and not torch.is_grad_enabled()
@@ -7174,7 +7200,7 @@ class TactiSwarmAgent(nn.Module):
                 )
                 c_lin = torch._C._nn.linear
                 if aim_np is not None:
-                    feat_m = feat + c_lin(torch.from_numpy(acm_in_np), acm_proj.weight, acm_proj.bias)
+                    feat_m = feat_m + c_lin(torch.from_numpy(acm_in_np), acm_proj.weight, acm_proj.bias)
                 nav_dir = nav_dir_base if aim_np is None else torch.from_numpy(nav_rot_np)
                 move_logits = c_lin(feat_m, mh.weight, mh.bias)
                 used_cpu_fast = True
@@ -7196,7 +7222,7 @@ class TactiSwarmAgent(nn.Module):
                 )
                 if acm_in.dtype != feat.dtype:
                     acm_in = acm_in.to(dtype=feat.dtype)
-                feat_m = feat + acm_proj(acm_in)
+                feat_m = feat_m + acm_proj(acm_in)
                 nav_dir = rotate_nav_obs_for_aim_delta(
                     nav_dir_base, d_aim_eff, dir_offsets=getattr(self, "_acm_nav_offs", None)
                 )
@@ -7571,6 +7597,7 @@ class TactiSwarmAgent(nn.Module):
                             rule_card=rule_card,
                             raw_move_logits=raw_move_logits,
                             aim_action=aim_action,
+                            macro_option_emb=None,
                         )
                     else:
                         move_logits = c_lin(feat, mh_wb[0], mh_wb[1])
@@ -7821,6 +7848,7 @@ class TactiSwarmAgent(nn.Module):
                 rule_card=rule_card,
                 raw_move_logits=raw_move_logits,
                 aim_action=aim_action,
+                macro_option_emb=opt_emb,
             )
         stance_logits = self.stance_head(feat)
         if self.use_stance_mask and not raw_stance_logits:
@@ -9044,6 +9072,10 @@ class TactiSwarmAgent(nn.Module):
         if deterministic:
             aim = a_logits_f.argmax(dim=-1)
             if use_acm_step and acm_feat is not None:
+                _acm_opt_emb: torch.Tensor | None = None
+                if self.use_macro_move_film and self.macro_manager is not None and out.get("macro_option") is not None:
+                    _is_r_acm = self_obs[..., 9] > 0.5 if self_obs is not None else torch.zeros(acm_feat.shape[:-1], dtype=torch.bool, device=acm_feat.device)
+                    _acm_opt_emb = self.macro_manager.embed_option(out["macro_option"], _is_r_acm).to(dtype=acm_feat.dtype)
                 m_cond_raw = self._compute_move_logits(
                     acm_feat,
                     nav_obs=nav_obs,
@@ -9054,6 +9086,7 @@ class TactiSwarmAgent(nn.Module):
                     rule_card=rule_card,
                     raw_move_logits=(temperature != 1.0),
                     aim_action=aim,
+                    macro_option_emb=_acm_opt_emb,
                 )
                 m_logits_f = m_cond_raw if m_cond_raw.dtype == torch.float32 else m_cond_raw.float()
                 if temperature != 1.0:
@@ -9081,6 +9114,10 @@ class TactiSwarmAgent(nn.Module):
             if use_acm_step and acm_feat is not None:
                 q_a = torch.empty_like(a_logits_f).exponential_()
                 aim = (a_logits_f - q_a.clamp_min(1e-30).log()).argmax(dim=-1)
+                _acm_opt_emb_s: torch.Tensor | None = None
+                if self.use_macro_move_film and self.macro_manager is not None and out.get("macro_option") is not None:
+                    _is_r_acm_s = self_obs[..., 9] > 0.5 if self_obs is not None else torch.zeros(acm_feat.shape[:-1], dtype=torch.bool, device=acm_feat.device)
+                    _acm_opt_emb_s = self.macro_manager.embed_option(out["macro_option"], _is_r_acm_s).to(dtype=acm_feat.dtype)
                 m_cond_raw = self._compute_move_logits(
                     acm_feat,
                     nav_obs=nav_obs,
@@ -9091,6 +9128,7 @@ class TactiSwarmAgent(nn.Module):
                     rule_card=rule_card,
                     raw_move_logits=(temperature != 1.0),
                     aim_action=aim,
+                    macro_option_emb=_acm_opt_emb_s,
                 )
                 m_logits_f = m_cond_raw if m_cond_raw.dtype == torch.float32 else m_cond_raw.float()
                 if temperature != 1.0:
@@ -9841,6 +9879,7 @@ class TactiSwarmAgent(nn.Module):
             "macro_dim": self.macro_dim,
             "use_macro_manager": self.use_macro_manager,
             "use_macro_option_film": self.use_macro_option_film,
+            "use_macro_move_film": self.use_macro_move_film,
             "use_macro_radio": self.use_macro_radio,
             "use_world_core": self.use_world_core,
             "action_embed_dim": self.action_embed_dim,
@@ -10836,6 +10875,7 @@ def upgrade_agent_checkpoint(
         "use_aim_comp_move",
         "use_reload_head",
         "use_macro_option_film",
+        "use_macro_move_film",
         "use_swm_sighting_mem",
         "use_unit_bearing_enc",
         "armed_relative_nav",
@@ -11057,6 +11097,7 @@ def upgrade_agent_checkpoint(
         "use_aim_comp_move",
         "use_reload_head",
         "use_macro_option_film",
+        "use_macro_move_film",
         "use_swm_sighting_mem",
         "use_unit_bearing_enc",
         "armed_relative_nav",
@@ -11492,6 +11533,10 @@ def upgrade_agent_checkpoint(
             assert upgraded.macro_option_film is not None
             nn.init.zeros_(upgraded.macro_option_film.weight)
 
+        if not src_cfg["use_macro_move_film"] and dst_cfg["use_macro_move_film"]:
+            assert upgraded.macro_move_film is not None
+            nn.init.zeros_(upgraded.macro_move_film.weight)
+
         if not src_cfg["use_swm_sighting_mem"] and dst_cfg["use_swm_sighting_mem"]:
             if upgraded.spatial_wm is not None and upgraded.spatial_wm.occ_sighting_out is not None:
                 nn.init.zeros_(upgraded.spatial_wm.occ_sighting_out.weight)
@@ -11726,6 +11771,7 @@ def build_agent_from_payload(
         "use_aim_comp_move",
         "use_reload_head",
         "use_macro_option_film",
+        "use_macro_move_film",
         "use_swm_sighting_mem",
         "use_unit_bearing_enc",
         "num_stance_acts",
