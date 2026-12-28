@@ -235,6 +235,7 @@ from src.model import (
     load_checkpoint,
     masked_categorical_kl,
     spatial_wm_param_count,
+    step_entity_sighting_grid,
     team_map_planner_param_count,
 )
 from src.voice_to_weights import (
@@ -11904,6 +11905,15 @@ def _run_spatial_rollout(
             return np.concatenate((arr[blue_sl, :ts], arr[red_sl, ts:n_act]), axis=0)
 
         km_caches_sp: dict[int, StaticBlueprintCache] = {}
+        use_swm_sight_sp = bool(
+            track_occ and occ_head is not None and getattr(occ_head, "use_swm_sighting_mem", False)
+        )
+        swm_sight_carry_sp: torch.Tensor | None = (
+            torch.zeros((n_total * ts, 2, occ_grid_g, occ_grid_g), device=device, dtype=torch.float32)
+            if use_swm_sight_sp
+            else None
+        )
+        swm_sight_grid_sp: torch.Tensor | None = None
         unk_fov, unk_live_swept = _env_unknown_map_params(env) if (unknown_map and is_neural) else (100.0, True)
         loop_ticks = round_loop_ticks(specs)
         for t in range(loop_ticks):
@@ -12159,6 +12169,24 @@ def _run_spatial_rollout(
             # Update causal team-contact flag every tick (never skipped between stride ticks).
             if track_occ:
                 team_ever_seen_contact |= (has_vis_en_tr & pre_alive_tr).any(axis=1)
+            if use_swm_sight_sp and swm_sight_carry_sp is not None:
+                so_sg_t = torch.from_numpy(np.ascontiguousarray(pre_so_tr.reshape(n_total * ts, -1))).to(
+                    device=device, dtype=torch.float32
+                )
+                tk_sg_t = torch.from_numpy(
+                    np.ascontiguousarray(pre_tok_tr.reshape(n_total * ts, pre_tok_tr.shape[-2], pre_tok_tr.shape[-1]))
+                ).to(device=device, dtype=torch.float32)
+                tm_sg_t = torch.from_numpy(
+                    np.ascontiguousarray(pre_tm_tr.reshape(n_total * ts, pre_tm_tr.shape[-1]))
+                ).to(device=device, dtype=torch.float32)
+                swm_sight_carry_sp, swm_sight_grid_sp = step_entity_sighting_grid(
+                    swm_sight_carry_sp,
+                    so_sg_t,
+                    tk_sg_t,
+                    tm_sg_t,
+                    grid_size=occ_grid_g,
+                    env_dims=env_dims_swm_t,
+                )
 
             # (c) Occluded-only belief-ghost error & violations + R2 occupancy/LOS/h_t probes
             need_occ_now = bool(track_occ and (t % g_stride == 0))
@@ -12207,9 +12235,11 @@ def _run_spatial_rollout(
                             cell_static_feats=csf_exp,
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
+                            sighting_grid=swm_sight_grid_sp,
                             env_dims=env_dims_swm_t,
                             mem_dims=env_dims_swm_t,
                         )
+                        # Zero-context baseline intentionally omits sighting_grid to measure pure static prior.
                         occ_z_lg, _ = occ_head.predict_occupancy_logits(
                             torch.zeros_like(st_h),
                             torch.zeros_like(z_opp, dtype=st_h.dtype),
@@ -13716,6 +13746,18 @@ def eval_memory_wipe(
             def _extract_l(arr: np.ndarray) -> np.ndarray:
                 return np.concatenate((arr[blue_sl, :ts], arr[red_sl, ts:n_act]), axis=0)
 
+            use_swm_sight_mw = bool(
+                has_swm
+                and agent.spatial_wm is not None
+                and getattr(agent.spatial_wm, "use_swm_sighting_mem", False)
+            )
+            swm_sight_carry_mw: torch.Tensor | None = (
+                torch.zeros((n_total * ts, 2, occ_grid_g, occ_grid_g), device=device, dtype=torch.float32)
+                if use_swm_sight_mw
+                else None
+            )
+            swm_sight_grid_mw: torch.Tensor | None = None
+
             done = np.zeros(n_total, dtype=bool)
             winners = np.full(n_total, -1, dtype=np.int64)
             move = np.zeros((n_total, MAX_AGENTS), dtype=np.uint8)
@@ -13765,6 +13807,8 @@ def eval_memory_wipe(
                             l_agent_mask[blue_sl, :ts] = True
                             l_agent_mask[red_sl, ts:n_act] = True
                             env.wipe_slam_ledger(agent_mask=l_agent_mask)
+                        if swm_sight_carry_mw is not None:
+                            swm_sight_carry_mw.zero_()
                         if learner_pol.state is not None:
                             wipe_fields: dict[str, torch.Tensor] = {}
                             if use_smem and learner_pol.state.h_spatial_mem is not None:
@@ -13839,6 +13883,26 @@ def eval_memory_wipe(
 
                 pre_so_tr = _extract_l(obs.self_obs[:, :n_act])
                 pre_alive_tr = (pre_so_tr[..., 8] > 0.5) & live_e[:, None]
+                if use_swm_sight_mw and swm_sight_carry_mw is not None:
+                    pre_tok_mw = _extract_l(obs.tokens[:, :n_act])
+                    pre_tm_mw = _extract_l(obs.token_mask[:, :n_act])
+                    so_mw_t = torch.from_numpy(np.ascontiguousarray(pre_so_tr.reshape(n_total * ts, -1))).to(
+                        device=device, dtype=torch.float32
+                    )
+                    tk_mw_t = torch.from_numpy(
+                        np.ascontiguousarray(pre_tok_mw.reshape(n_total * ts, pre_tok_mw.shape[-2], pre_tok_mw.shape[-1]))
+                    ).to(device=device, dtype=torch.float32)
+                    tm_mw_t = torch.from_numpy(
+                        np.ascontiguousarray(pre_tm_mw.reshape(n_total * ts, pre_tm_mw.shape[-1]))
+                    ).to(device=device, dtype=torch.float32)
+                    swm_sight_carry_mw, swm_sight_grid_mw = step_entity_sighting_grid(
+                        swm_sight_carry_mw,
+                        so_mw_t,
+                        tk_mw_t,
+                        tm_mw_t,
+                        grid_size=occ_grid_g,
+                        env_dims=env_dims_swm_t,
+                    )
 
                 if has_swm and t >= t_wipe and ((t - t_wipe) % stride == 0):
                     assert learner_pol.state is not None and agent.spatial_wm is not None
@@ -13883,6 +13947,7 @@ def eval_memory_wipe(
                             cell_static_feats=csf_exp,
                             slam_obs=slam_occ_t,
                             spatial_mem=smem_occ_t,
+                            sighting_grid=swm_sight_grid_mw,
                             env_dims=env_dims_swm_t,
                             mem_dims=env_dims_swm_t,
                         )
@@ -13908,6 +13973,11 @@ def eval_memory_wipe(
                                 cell_static_feats=csf_exp,
                                 slam_obs=z_slam,
                                 spatial_mem=z_smem,
+                                sighting_grid=(
+                                    torch.zeros_like(swm_sight_grid_mw)
+                                    if swm_sight_grid_mw is not None
+                                    else None
+                                ),
                                 env_dims=env_dims_swm_t,
                                 mem_dims=env_dims_swm_t,
                             )
@@ -14464,6 +14534,7 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
             grid_size=getattr(cpu_agent, "spatial_wm_grid", 16),
             use_slam_obs=has_slam,
             use_spatial_mem=has_smem,
+            use_swm_sighting_mem=bool(getattr(cpu_agent, "use_swm_sighting_mem", False)),
         )
     # Independent closed-form parameter budgets for Phase 4 macro modules (d_model=128)
     has_mm = bool(getattr(cpu_agent, "use_macro_mingru", False))

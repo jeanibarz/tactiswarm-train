@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields as dataclass_fields, replace as dataclass_replace
 import math
+import warnings
 import os
 from pathlib import Path
 from typing import Any
@@ -2392,6 +2393,164 @@ def compute_static_cell_feats(
     return all14.permute(0, 2, 3, 1).reshape(*lead, n_cells, SPATIAL_WM_STATIC_FEAT_DIM)
 
 
+SWM_SIGHTING_GRID_CHANNELS: int = 5
+SWM_SIGHTING_DECAY_FAST: float = math.exp(-1.0 / 100.0)  # tau = 4 s at 25 Hz
+SWM_SIGHTING_DECAY_SLOW: float = math.exp(-1.0 / 400.0)  # tau = 16 s at 25 Hz
+
+
+def swm_sighting_param_count() -> int:
+    """Exact closed-form parameter count of ``SpatialWorldModelHead.occ_sighting_*`` D4-iso CNN."""
+    # _D4IsoConv2d(11, 24, 3) + 3 * _D4IsoConv2d(24, 24, 3) + Conv2d(24, 1, 1, bias=False)
+    return int((11 * 24 * 3 + 24) + 3 * (24 * 24 * 3 + 24) + 24)
+
+
+class _D4IsoConv2d(nn.Module):
+    """Exact D4-equivariant 3x3 dilated convolution via ``[center, edge, corner]`` weight tying."""
+
+    def __init__(self, in_ch: int, out_ch: int, *, dilation: int = 1) -> None:
+        super().__init__()
+        self.dilation = int(dilation)
+        self.padding = int(dilation)
+        self.weight_cec = nn.Parameter(torch.empty(out_ch, in_ch, 3))
+        self.bias = nn.Parameter(torch.zeros(out_ch))
+        nn.init.normal_(self.weight_cec, std=1.0 / math.sqrt(float(in_ch) * 9.0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        c, e, k = self.weight_cec[..., 0], self.weight_cec[..., 1], self.weight_cec[..., 2]
+        row0 = torch.stack([k, e, k], dim=-1)
+        row1 = torch.stack([e, c, e], dim=-1)
+        kernel = torch.stack([row0, row1, row0], dim=-2)
+        return F.conv2d(x, kernel, self.bias, padding=self.padding, dilation=self.dilation)
+
+
+def step_entity_sighting_grid(
+    prev_2ch: torch.Tensor,
+    self_obs: torch.Tensor,
+    tokens: torch.Tensor,
+    token_mask: torch.Tensor,
+    *,
+    grid_size: int = 16,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    decay_fast: float = SWM_SIGHTING_DECAY_FAST,
+    decay_slow: float = SWM_SIGHTING_DECAY_SLOW,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Advance strictly honest per-agent 2-timescale fading entity-sighting grid one tick.
+
+    Layer-1 adapter maps each agent's own ``(self_obs, tokens, token_mask)`` (zero privileged
+    state, zero cross-agent pooling even under comms blackout) onto ``G x G`` cells clipped to
+    ``[0, env_dim)^2`` inside ``[0, MAP_W)^2`` — matching ``build_team_dynamic_overlay_grid``
+    coordinates ``(ax + tok[6]*32, ay + tok[7]*32)``.
+
+    Returns:
+      - ``next_2ch``: ``(B, 2, G, G)`` updated fading state ``[seen_fast, seen_slow]`` (caller
+        zeros rows on ``done`` *after* reading ``grid_5ch`` so terminal ticks keep own sightings).
+      - ``grid_5ch``: ``(B, 5, G, G)`` ``[seen_fast, seen_slow, seen_vis_now, ally_now, heard_sound]``.
+    """
+    bsz = int(self_obs.shape[0])
+    g = int(grid_size)
+    dev = self_obs.device
+    so_f = self_obs.float()
+    tk_f = tokens.to(device=dev, dtype=torch.float32)
+    tm_f = token_mask.to(device=dev, dtype=torch.float32)
+    k_tok = int(tk_f.shape[1])
+    d_tok = int(tk_f.shape[2])
+    if bsz == 0 or k_tok == 0 or d_tok < 16 or int(so_f.shape[-1]) < 9:
+        z2 = torch.zeros((bsz, 2, g, g), device=dev, dtype=torch.float32)
+        z5 = torch.zeros((bsz, SWM_SIGHTING_GRID_CHANNELS, g, g), device=dev, dtype=torch.float32)
+        return z2, z5
+    dims_t = _normalize_env_dims_torch(env_dims, (bsz,), device=dev)
+    dim_m = (
+        torch.full((bsz,), float(OBS_POS_SCALE), device=dev, dtype=torch.float32)
+        if dims_t is None
+        else dims_t.reshape(bsz).to(dtype=torch.float32).clamp(1.0, float(MAP_W))
+    )
+    scale = (float(g) / float(MAP_W))
+    ax = so_f[:, 0:1] * float(OBS_POS_SCALE)
+    ay = so_f[:, 1:2] * float(OBS_POS_SCALE)
+    alive = so_f[:, 8:9] > 0.5
+    tx = ax + tk_f[:, :, 6] * 32.0
+    ty = ay + tk_f[:, :, 7] * 32.0
+    gx = torch.floor(tx * scale)
+    gy = torch.floor(ty * scale)
+    lim = dim_m.unsqueeze(1)
+    valid = (
+        (tm_f > 0.5)
+        & alive
+        & (tx >= 0.0)
+        & (tx < lim)
+        & (ty >= 0.0)
+        & (ty < lim)
+        & (gx >= 0.0)
+        & (gx < float(g))
+        & (gy >= 0.0)
+        & (gy < float(g))
+    )
+    fidx = gy.clamp(0.0, float(g - 1)).long() * g + gx.clamp(0.0, float(g - 1)).long()
+    z = torch.zeros_like(tx)
+    is_en_vis = valid & (tk_f[:, :, 1] > 0.5)
+    is_en_mem = valid & (tk_f[:, :, 2] > 0.5)
+    en_mem_fresh = (1.0 - tk_f[:, :, 15]).clamp(0.0, 1.0)
+    en_any = torch.where(is_en_vis, torch.ones_like(tx), torch.where(is_en_mem, en_mem_fresh, z))
+    en_vis = torch.where(is_en_vis, torch.ones_like(tx), z)
+    ally_v = torch.where(valid & (tk_f[:, :, 0] > 0.5), tk_f[:, :, 11].clamp(0.0, 1.0), z)
+    snd_v = torch.where(valid & (tk_f[:, :, 4] > 0.5), tk_f[:, :, 15].clamp(0.0, 1.0), z)
+    vals = torch.stack([en_any, en_vis, ally_v, snd_v], dim=1)  # (B, 4, K)
+    idx4 = fidx.unsqueeze(1).expand(bsz, 4, k_tok)
+    splat = torch.zeros((bsz, 4, g * g), device=dev, dtype=torch.float32)
+    splat = splat.scatter_reduce(2, idx4, vals, reduce="amax", include_self=True).reshape(bsz, 4, g, g)
+    prev_f = prev_2ch.to(device=dev, dtype=torch.float32)
+    hit_now = splat[:, 0:1]
+    seen_fast = torch.maximum(prev_f[:, 0:1] * float(decay_fast), hit_now)
+    seen_slow = torch.maximum(prev_f[:, 1:2] * float(decay_slow), hit_now)
+    next_2ch = torch.cat([seen_fast, seen_slow], dim=1)
+    grid_5ch = torch.cat([next_2ch, splat[:, 1:4]], dim=1)
+    return next_2ch, grid_5ch
+
+
+@torch.no_grad()
+def unroll_entity_sighting_grid(
+    init_2ch: torch.Tensor,
+    self_obs_seq: torch.Tensor,
+    tokens_seq: torch.Tensor,
+    token_mask_seq: torch.Tensor,
+    done_seq: torch.Tensor,
+    *,
+    grid_size: int = 16,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    return_seq: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Unroll ``step_entity_sighting_grid`` over ``(T, B, ...)`` with post-emit ``done`` resets.
+
+    Tick ``t`` keeps its own observations even when ``done_seq[t]`` is True, and the carry
+    entering tick ``t + 1`` (or the next rollout update) is zeroed cleanly.
+    """
+    t_len = int(self_obs_seq.shape[0])
+    bsz = int(self_obs_seq.shape[1])
+    g = int(grid_size)
+    dev = self_obs_seq.device
+    carry = init_2ch.to(device=dev, dtype=torch.float32)
+    seq_out = (
+        torch.empty((t_len, bsz, SWM_SIGHTING_GRID_CHANNELS, g, g), device=dev, dtype=torch.float32)
+        if return_seq
+        else None
+    )
+    ed_t = _normalize_env_dims_torch(env_dims, (t_len, bsz), device=dev) if env_dims is not None else None
+    for t in range(t_len):
+        nxt, grid_t = step_entity_sighting_grid(
+            carry,
+            self_obs_seq[t],
+            tokens_seq[t],
+            token_mask_seq[t],
+            grid_size=g,
+            env_dims=(ed_t[t] if ed_t is not None else None),
+        )
+        if seq_out is not None:
+            seq_out[t] = grid_t
+        keep = (~done_seq[t].to(device=dev, dtype=torch.bool)).float().view(bsz, 1, 1, 1)
+        carry = nxt * keep
+    return seq_out, carry
+
+
 def spatial_wm_param_count(
     d_model: int = 128,
     phys_dim: int = 32,
@@ -2400,6 +2559,7 @@ def spatial_wm_param_count(
     *,
     use_slam_obs: bool = False,
     use_spatial_mem: bool = False,
+    use_swm_sighting_mem: bool = False,
 ) -> int:
     """Exact closed-form parameter count of ``SpatialWorldModelHead``."""
     _ = int(grid_size)
@@ -2452,6 +2612,8 @@ def spatial_wm_param_count(
             + (4 * 1)
             + (40 * 32 + 32 + 32 * n_vis_out)
         )
+    if bool(use_swm_sighting_mem):
+        p_r4 += swm_sighting_param_count()
     return int(p_occ + p_ego + p_vis + p_r4)
 
 
@@ -2524,6 +2686,7 @@ class SpatialWorldModelHead(nn.Module):
         *,
         use_slam_obs: bool = False,
         use_spatial_mem: bool = False,
+        use_swm_sighting_mem: bool = False,
         occ_only: bool = False,
     ) -> None:
         super().__init__()
@@ -2538,6 +2701,7 @@ class SpatialWorldModelHead(nn.Module):
         self.n_vis_horizons = len(SPATIAL_WM_VIS_HORIZONS)
         self.use_slam_obs = bool(use_slam_obs)
         self.use_spatial_mem = bool(use_spatial_mem)
+        self.use_swm_sighting_mem = bool(use_swm_sighting_mem)
         self.occ_only = bool(occ_only)
 
         # 1. Strictly D4-Isotropic Multi-Scale Blueprint + Ego/Site Bilinear Spatial Query Occupancy Head
@@ -2665,6 +2829,24 @@ class SpatialWorldModelHead(nn.Module):
             self.occ_mem_bias = None
             self.occ_any_mem_res = None
             self.vis_mem_res = None
+
+        # 5. Tier-2 game-agnostic exact D4-equivariant fading entity-sighting dilated CNN residual
+        #    (strictly at end of __init__ so legacy RNG is bit-identical; Single-Zero on out).
+        if self.use_swm_sighting_mem:
+            self.occ_sighting_in: _D4IsoConv2d | None = _D4IsoConv2d(
+                6 + SWM_SIGHTING_GRID_CHANNELS, 24, dilation=1
+            )
+            self.occ_sighting_c1: _D4IsoConv2d | None = _D4IsoConv2d(24, 24, dilation=1)
+            self.occ_sighting_c2: _D4IsoConv2d | None = _D4IsoConv2d(24, 24, dilation=2)
+            self.occ_sighting_c3: _D4IsoConv2d | None = _D4IsoConv2d(24, 24, dilation=4)
+            self.occ_sighting_out: nn.Conv2d | None = nn.Conv2d(24, 1, kernel_size=1, bias=False)
+            nn.init.zeros_(self.occ_sighting_out.weight)
+        else:
+            self.occ_sighting_in = None
+            self.occ_sighting_c1 = None
+            self.occ_sighting_c2 = None
+            self.occ_sighting_c3 = None
+            self.occ_sighting_out = None
 
     def _extract_slam_occ_feats(
         self,
@@ -2933,6 +3115,7 @@ class SpatialWorldModelHead(nn.Module):
         *,
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
+        sighting_grid: torch.Tensor | None = None,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2982,6 +3165,39 @@ class SpatialWorldModelHead(nn.Module):
         )
         if bias_extra is not None:
             occ_logits = occ_logits + bias_extra
+        if (
+            self.use_swm_sighting_mem
+            and self.occ_sighting_in is not None
+            and self.occ_sighting_c1 is not None
+            and self.occ_sighting_c2 is not None
+            and self.occ_sighting_c3 is not None
+            and self.occ_sighting_out is not None
+            and sighting_grid is not None
+            and cell_static_feats is not None
+        ):
+            lead = occ_logits.shape[:-1]
+            bsz_s = int(math.prod(lead)) if lead else 1
+            g = self.grid_size
+            # Team-canonicalized static terrain (6 ch): [walk, cover, own_sp, en_sp, site_a, site_b]
+            csf_6 = cell_static_feats.reshape(bsz_s, self.num_cells, -1).to(
+                device=occ_logits.device, dtype=q_ctx.dtype
+            )
+            is_red_s = (so_in[..., 9] > 0.5).reshape(bsz_s, 1)
+            own_sp_s = torch.where(is_red_s, csf_6[..., 4], csf_6[..., 3])
+            en_sp_s = torch.where(is_red_s, csf_6[..., 3], csf_6[..., 4])
+            st_6 = torch.stack(
+                [csf_6[..., 0], csf_6[..., 2], own_sp_s, en_sp_s, csf_6[..., 5], csf_6[..., 6]],
+                dim=1,
+            ).reshape(bsz_s, 6, g, g)
+            sg_5 = sighting_grid.reshape(bsz_s, SWM_SIGHTING_GRID_CHANNELS, g, g).to(
+                device=occ_logits.device, dtype=q_ctx.dtype
+            )
+            x_s = F.silu(self.occ_sighting_in(torch.cat([st_6, sg_5], dim=1)))
+            x_s = x_s + F.silu(self.occ_sighting_c1(x_s))
+            x_s = x_s + F.silu(self.occ_sighting_c2(x_s))
+            x_s = x_s + F.silu(self.occ_sighting_c3(x_s))
+            occ_res_s = self.occ_sighting_out(x_s).reshape(*lead, self.num_cells)
+            occ_logits = occ_logits + occ_res_s
         return occ_logits, occ_any
 
     def predict_occupancy_probs(
@@ -2994,6 +3210,7 @@ class SpatialWorldModelHead(nn.Module):
         *,
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
+        sighting_grid: torch.Tensor | None = None,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3009,6 +3226,7 @@ class SpatialWorldModelHead(nn.Module):
             cell_static_feats=cell_static_feats,
             slam_obs=slam_obs,
             spatial_mem=spatial_mem,
+            sighting_grid=sighting_grid,
             env_dims=env_dims,
             mem_dims=mem_dims,
         )
@@ -4397,6 +4615,7 @@ class TactiSwarmAgent(nn.Module):
         audio_ears: int = AUDIO_EARS,
         use_spatial_wm: bool = False,
         spatial_wm_grid: int = 16,
+        use_swm_sighting_mem: bool = False,
         strip_belief_ghost: bool = False,
         ego_move_frame: bool = False,
         use_local_geo_skip: bool = False,
@@ -4552,6 +4771,9 @@ class TactiSwarmAgent(nn.Module):
         self.audio_ears = int(audio_ears)
         self.use_spatial_wm = bool(use_spatial_wm)
         self.spatial_wm_grid = int(spatial_wm_grid)
+        self.use_swm_sighting_mem = bool(use_swm_sighting_mem)
+        if self.use_swm_sighting_mem and not self.use_spatial_wm:
+            raise ValueError("use_swm_sighting_mem=True requires use_spatial_wm=True")
         self.strip_belief_ghost = bool(strip_belief_ghost)
         self.ego_move_frame = bool(ego_move_frame)
         self.use_local_geo_skip = bool(use_local_geo_skip)
@@ -4887,6 +5109,7 @@ class TactiSwarmAgent(nn.Module):
                 grid_size=self.spatial_wm_grid,
                 use_slam_obs=self.use_slam_obs,
                 use_spatial_mem=self.use_spatial_mem,
+                use_swm_sighting_mem=self.use_swm_sighting_mem,
             )
             if (self.use_spatial_wm and not self.strip_jepa_dyn)
             else None
@@ -7643,6 +7866,7 @@ class TactiSwarmAgent(nn.Module):
         solid_mask: torch.Tensor | None = None,
         slam_obs: torch.Tensor | None = None,
         spatial_mem: torch.Tensor | None = None,
+        sighting_grid: torch.Tensor | None = None,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
         map_w: float | int | None = None,
@@ -7656,6 +7880,13 @@ class TactiSwarmAgent(nn.Module):
         occ_head = belief_head if belief_head is not None else self.spatial_wm
         if occ_head is None:
             raise RuntimeError("predict_spatial_belief requires a spatial occupancy head")
+        if getattr(occ_head, "use_swm_sighting_mem", False) and sighting_grid is None:
+            warnings.warn(
+                "predict_spatial_belief called with use_swm_sighting_mem=True and sighting_grid=None; "
+                "occ_sighting_* residual is skipped (feed step_entity_sighting_grid for live parity).",
+                UserWarning,
+                stacklevel=2,
+            )
         eff_solid = solid_mask
         if map_w is not None or map_h is not None:
             mw = float(MAP_W if map_w is None else map_w)
@@ -7674,6 +7905,7 @@ class TactiSwarmAgent(nn.Module):
             cell_static_feats=cell_static_feats,
             slam_obs=slam_obs,
             spatial_mem=spatial_mem,
+            sighting_grid=sighting_grid,
             env_dims=env_dims,
             mem_dims=eff_mem_dims,
         )
@@ -9293,6 +9525,7 @@ class TactiSwarmAgent(nn.Module):
         ego_move_frame: bool | None = None,
         slam_obs_seq: torch.Tensor | None = None,
         spatial_mem_seq: torch.Tensor | None = None,
+        sighting_grid_seq: torch.Tensor | None = None,
         mem_grad_scale: float = 0.75,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
         mem_dims: torch.Tensor | np.ndarray | float | int | None = None,
@@ -9343,6 +9576,7 @@ class TactiSwarmAgent(nn.Module):
             cell_static_feats=cell_static_feats,
             slam_obs=slam_obs_seq,
             spatial_mem=mem_in,
+            sighting_grid=sighting_grid_seq,
             env_dims=env_dims,
             mem_dims=mem_dims,
         )
@@ -9539,6 +9773,7 @@ class TactiSwarmAgent(nn.Module):
             "grid_size": int(swm.grid_size),
             "use_slam_obs": bool(swm.use_slam_obs),
             "use_spatial_mem": bool(swm.use_spatial_mem),
+            "use_swm_sighting_mem": bool(swm.use_swm_sighting_mem),
         }
         return occ_cfg, occ_sd
 
@@ -9563,6 +9798,7 @@ class TactiSwarmAgent(nn.Module):
             }
         if strip_training_heads:
             cfg["use_spatial_wm"] = False
+            cfg["use_swm_sighting_mem"] = False
             sd = {k: v for k, v in sd.items() if not k.startswith("spatial_wm.")}
             if self.use_horizon_pyramid:
                 cfg["strip_pyramid_decoders"] = True
@@ -9618,6 +9854,7 @@ class TactiSwarmAgent(nn.Module):
             "audio_ears": self.audio_ears,
             "use_spatial_wm": self.use_spatial_wm,
             "spatial_wm_grid": self.spatial_wm_grid,
+            "use_swm_sighting_mem": self.use_swm_sighting_mem,
             "strip_belief_ghost": self.strip_belief_ghost,
             "ego_move_frame": self.ego_move_frame,
             "use_local_geo_skip": self.use_local_geo_skip,
@@ -10599,6 +10836,7 @@ def upgrade_agent_checkpoint(
         "use_aim_comp_move",
         "use_reload_head",
         "use_macro_option_film",
+        "use_swm_sighting_mem",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -10819,6 +11057,7 @@ def upgrade_agent_checkpoint(
         "use_aim_comp_move",
         "use_reload_head",
         "use_macro_option_film",
+        "use_swm_sighting_mem",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -11253,6 +11492,10 @@ def upgrade_agent_checkpoint(
             assert upgraded.macro_option_film is not None
             nn.init.zeros_(upgraded.macro_option_film.weight)
 
+        if not src_cfg["use_swm_sighting_mem"] and dst_cfg["use_swm_sighting_mem"]:
+            if upgraded.spatial_wm is not None and upgraded.spatial_wm.occ_sighting_out is not None:
+                nn.init.zeros_(upgraded.spatial_wm.occ_sighting_out.weight)
+
         if not src_cfg["use_grid_prop"] and dst_cfg["use_grid_prop"]:
             assert upgraded.grid_prop is not None
             nn.init.zeros_(upgraded.grid_prop.read_net[2].weight)
@@ -11483,6 +11726,7 @@ def build_agent_from_payload(
         "use_aim_comp_move",
         "use_reload_head",
         "use_macro_option_film",
+        "use_swm_sighting_mem",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
@@ -11738,6 +11982,7 @@ def build_belief_head_from_payload(
         grid_size=int(b_cfg.get("grid_size", 16)),
         use_slam_obs=bool(b_cfg.get("use_slam_obs", False)),
         use_spatial_mem=bool(b_cfg.get("use_spatial_mem", False)),
+        use_swm_sighting_mem=bool(b_cfg.get("use_swm_sighting_mem", False)),
         occ_only=True,
     ).to(device)
     head.load_state_dict(dict(b_sd), strict=True)

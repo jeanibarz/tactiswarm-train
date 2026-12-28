@@ -236,6 +236,7 @@ from src.model import (
     compute_stance_mask,
     encode_factored_action,
     extract_spatial_wm_targets,
+    unroll_entity_sighting_grid,
     load_checkpoint,
     masked_categorical_entropy,
     masked_categorical_kl,
@@ -332,6 +333,7 @@ JEPA_ONLY_PPO_INPUTS = frozenset(
         "mb_swm_see_k",
         "mb_swm_see_val",
         "mb_swm_cell_sf",
+        "mb_swm_sighting",
     }
 )
 
@@ -7726,6 +7728,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable Phase R2 training-only spatial world-model heads (masked occupancy belief, multi-step ego-motion/affordance, enemy-LOS; stripped at deploy -> 0 deployed params)",
     )
     p.add_argument(
+        "--use-swm-sighting-mem",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Add Tier-2 D4-equivariant fading entity-sighting dilated CNN residual to spatial_wm.occ_* (requires --use-spatial-wm; Single-Zero step-0 parity; stripped into occ sidecar at deploy)",
+    )
+    p.add_argument(
         "--spatial-wm-grid",
         type=int,
         choices=(8, 16),
@@ -9760,6 +9768,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         spatial_mem_local_ring_arg = bool(getattr(args, "spatial_mem_local_ring", False))
         use_armed_ego_compass_arg = bool(getattr(args, "use_armed_ego_compass", False))
         use_macro_option_film_arg = bool(getattr(args, "use_macro_option_film", False))
+        use_swm_sighting_mem_arg = bool(getattr(args, "use_swm_sighting_mem", False))
         macro_option_mi_coef = float(getattr(args, "macro_option_mi_coef", 0.0) or 0.0)
         macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
         macro_option_mi_lr = float(getattr(args, "macro_option_mi_lr", 1e-3))
@@ -10105,6 +10114,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_macro_option_film": bool(
                         getattr(agent, "use_macro_option_film", False) or use_macro_option_film_arg
                     ),
+                    "use_swm_sighting_mem": bool(
+                        getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
+                    ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
@@ -10285,6 +10297,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_macro_option_film_arg and not bool(getattr(agent, "use_macro_option_film", False)):
                     raise ValueError(
                         "--resume with --use-macro-option-film requires a checkpoint trained with use_macro_option_film=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_swm_sighting_mem_arg and not bool(getattr(agent, "use_swm_sighting_mem", False)):
+                    raise ValueError(
+                        "--resume with --use-swm-sighting-mem requires a checkpoint trained with use_swm_sighting_mem=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
@@ -10570,6 +10587,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_macro_option_film": bool(
                         getattr(agent, "use_macro_option_film", False) or use_macro_option_film_arg
                     ),
+                    "use_swm_sighting_mem": bool(
+                        getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
+                    ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
@@ -10751,6 +10771,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-macro-option-film requires a checkpoint trained with use_macro_option_film=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_swm_sighting_mem_arg and not bool(getattr(agent, "use_swm_sighting_mem", False)):
+                    raise ValueError(
+                        "--init-from with --use-swm-sighting-mem requires a checkpoint trained with use_swm_sighting_mem=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
                     raise ValueError(
                         "--init-from with --use-armed-site-canon requires a checkpoint trained with use_armed_site_canon=True "
@@ -10903,6 +10928,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 visual_refresh_stride=visual_refresh_stride_arg,
                 use_spatial_wm=use_spatial_wm_arg,
                 spatial_wm_grid=spatial_wm_grid_arg,
+                use_swm_sighting_mem=use_swm_sighting_mem_arg,
                 ego_move_frame=ego_move_frame_arg,
                 use_local_geo_skip=use_local_geo_skip_arg,
                 use_dir_move_head=use_dir_move_head_arg,
@@ -11046,6 +11072,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_multimodal_active = use_audio_stem_active or use_pixel_stem_active
         use_spatial_wm_active = bool(getattr(agent, "use_spatial_wm", False) and getattr(agent, "spatial_wm", None) is not None)
         spatial_wm_grid_active = int(getattr(agent, "spatial_wm_grid", spatial_wm_grid_arg))
+        use_swm_sighting_mem_active = bool(
+            getattr(agent, "use_swm_sighting_mem", False) and use_spatial_wm_active
+        )
+        if use_swm_sighting_mem_arg and not use_spatial_wm_active:
+            raise ValueError("--use-swm-sighting-mem requires --use-spatial-wm")
         if swm_dynamic_afford_arg and not (
             use_spatial_wm_active and bool(args.use_jepa) and getattr(agent, "use_jepa", True)
         ):
@@ -11614,6 +11645,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["use_armed_ego_compass"] = bool(use_armed_ego_compass_active)
         save_config["use_armed_ego_compass_resolved"] = bool(use_armed_ego_compass_active)
         save_config["use_macro_option_film"] = bool(use_macro_option_film_active)
+        save_config["use_swm_sighting_mem"] = bool(use_swm_sighting_mem_active)
         save_config["macro_option_mi_coef"] = float(macro_option_mi_coef)
         save_config["macro_option_mi_min_ticks"] = int(macro_option_mi_min_ticks)
         save_config["macro_option_mi_lr"] = float(macro_option_mi_lr)
@@ -12931,6 +12963,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pin_static_tiles_np: np.ndarray | None = (
             pin_static_tiles.numpy() if pin_static_tiles is not None else None
         )
+        swm_sighting_carry: torch.Tensor | None = (
+            torch.zeros(
+                (n_streams, 2, spatial_wm_grid_active, spatial_wm_grid_active),
+                dtype=torch.float32,
+                device=device,
+            )
+            if use_swm_sighting_mem_active
+            else None
+        )
+        swm_sighting_start: torch.Tensor | None = None
         need_live_tiles_rollout = bool(
             (use_spatial_wm_active and swm_dynamic_afford_arg) or aim_credit_coef > 0.0
         )
@@ -14984,6 +15026,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             mb_swm_see_val: torch.Tensor | None,
             mb_swm_cell_sf: torch.Tensor | None,
             mb_swm_env_dims: torch.Tensor | None,
+            mb_swm_sighting: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             """Mini-JEPA + TC-SIGReg + Belief Ghost + spatial-WM: ``(total, sigreg, belief, occ, ego, vis)``."""
             zero_f = h_seq.new_zeros((), dtype=torch.float32)
@@ -15045,6 +15088,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     h_grad_scale=swm_h_grad_scale_f,
                     slam_obs_seq=mb_slam_f,
                     spatial_mem_seq=spatial_mem_seq,
+                    sighting_grid_seq=mb_swm_sighting,
                     mem_grad_scale=swm_mem_grad_scale_f,
                     env_dims=mb_swm_env_dims,
                     mem_dims=mb_swm_env_dims,
@@ -15083,6 +15127,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             mb_swm_see_val: torch.Tensor | None,
             mb_swm_cell_sf: torch.Tensor | None,
             mb_swm_env_dims: torch.Tensor | None,
+            mb_swm_sighting: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             mb_slam_f = (
                 mb_slam_u8.to(torch.float32) * (1.0 / 255.0)
@@ -15114,6 +15159,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     mb_swm_see_val,
                     mb_swm_cell_sf,
                     mb_swm_env_dims,
+                    mb_swm_sighting,
                 )
 
         def _make_ppo_fwd_loss(run_jepa_flag: bool, *, emit_jepa_inputs: bool = False) -> Any:
@@ -15204,6 +15250,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mb_swm_see_val: torch.Tensor | None = None,
                 mb_swm_cell_sf: torch.Tensor | None = None,
                 mb_swm_env_dims: torch.Tensor | None = None,
+                mb_swm_sighting: torch.Tensor | None = None,
                 mb_init_critic_macro_ctx: torch.Tensor | None = None,
                 mb_slam_u8: torch.Tensor | None = None,
                 init_h_spatial_mem: torch.Tensor | None = None,
@@ -15878,6 +15925,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             mb_swm_see_val,
                             mb_swm_cell_sf,
                             mb_swm_env_dims,
+                            mb_swm_sighting,
                         )
                     else:
                         jepa_total = zero_f
@@ -17991,6 +18039,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             # ---- 1. Rollout Collection (GPU-resident buffers + pinned staging) ----
             if buf_cap is not None:
                 buf_cap.fill(-1)
+            if swm_sighting_carry is not None:
+                swm_sighting_start = swm_sighting_carry.clone()
             if need_flash_credit:
                 assert (
                     buf_fl_thrown is not None
@@ -21466,6 +21516,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             include_dynamic_agents=swm_dynamic_afford_arg,
                             live_tiles_env=buf_live_tiles_env,
                         )
+                if use_swm_sighting_mem_active and swm_sighting_carry is not None:
+                    # Advance every update (even skipped --jepa-every updates) so 16s decay stays exact.
+                    _, swm_sighting_carry = unroll_entity_sighting_grid(
+                        swm_sighting_carry,
+                        buf_self[:t_len],
+                        buf_tok[:t_len],
+                        buf_tmask[:t_len],
+                        buf_done[:t_len],
+                        grid_size=spatial_wm_grid_active,
+                        env_dims=(
+                            buf_swm_env_dims_env[:, stream_to_env_t]
+                            if buf_swm_env_dims_env is not None
+                            else None
+                        ),
+                        return_seq=False,
+                    )
 
                 buf_ground_tgt: torch.Tensor | None = None
                 buf_ground_mask: torch.Tensor | None = None
@@ -21968,6 +22034,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if buf_swm_env_dims_env is not None
                         else None
                     )
+                    mb_swm_sighting = (
+                        unroll_entity_sighting_grid(
+                            swm_sighting_start[mb_idx_t],
+                            buf_self[:t_len, mb_idx_t],
+                            buf_tok[:t_len, mb_idx_t],
+                            buf_tmask[:t_len, mb_idx_t],
+                            buf_done[:t_len, mb_idx_t],
+                            grid_size=spatial_wm_grid_active,
+                            env_dims=mb_swm_env_dims,
+                            return_seq=True,
+                        )[0]
+                        if (
+                            use_swm_sighting_mem_active
+                            and run_jepa_this_update
+                            and swm_sighting_start is not None
+                        )
+                        else None
+                    )
                     if buf_swm_tgts is not None:
                         mb_swm_occ_idx = buf_swm_tgts["occ_cell_idx"][:, mb_idx_t]
                         mb_swm_occ_mask = buf_swm_tgts["occ_enemy_mask"][:, mb_idx_t]
@@ -22078,6 +22162,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         mb_swm_see_val,
                         mb_swm_cell_sf,
                         mb_swm_env_dims,
+                        mb_swm_sighting,
                         mb_init_critic_macro_ctx,
                         mb_slam_u8,
                         init_h_spatial_mem,
