@@ -21920,6 +21920,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     cf_batch["fut_valid"].index_select(0, mb_idx),
                                     cf_batch["fut_site_maj"].index_select(0, mb_idx),
                                     cf_batch["fut_site_maj_valid"].index_select(0, mb_idx),
+                                    fut_opp_intent=(
+                                        cf_batch["fut_opp_intent"].index_select(0, mb_idx)
+                                        if "fut_opp_intent" in cf_batch
+                                        else None
+                                    ),
+                                    fut_opp_intent_valid=(
+                                        cf_batch["fut_opp_intent_valid"].index_select(0, mb_idx)
+                                        if "fut_opp_intent_valid" in cf_batch
+                                        else None
+                                    ),
                                     grad_scale=cf_grad_scale,
                                     macro_mingru=smdp_macro_mingru,
                                     h_det=(

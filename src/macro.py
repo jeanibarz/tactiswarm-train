@@ -1331,19 +1331,31 @@ class GPUEpisodeMacroBuffer:
             self.comp_cf_term_win_valid.index_copy_(0, safe_dest, twv_n.reshape(-1))
 
             # Derive realized role-aware enemy intent at each decision j from next-decision
-            # (or current if last) site majority & armed state. Emits 5 of the 7 INTENT_* classes
-            # {0=HOLD_SPLIT, 1=EXEC_A, 2=EXEC_B, 5=POST_PLANT_DEF (enemy Blue), 6=RETAKE (enemy Red)};
-            # window-level SPLIT_PUSH (3) and FAKE_OR_ROTATE (4) are supervised by Slice 2 decoders.
+            # (or current if last) site majority & armed state. Emits 6 of the 7 INTENT_* classes
+            # {0=HOLD_SPLIT, 1=EXEC_A, 2=EXEC_B, 4=FAKE_OR_ROTATE (A<->B flip), 5=POST_PLANT_DEF,
+            # 6=RETAKE}; combat-gated SPLIT_PUSH (3) remains supervised by Slice 2 decoders.
             row_2d = self._row_idx.unsqueeze(1).expand(n, m)
             nxt1 = (slot_idx + 1).clamp_max(m - 1)
             use_nxt = has_next
-            sm_fut = torch.where(use_nxt, self.act_cf_site_maj[row_2d, nxt1], self.act_cf_site_maj)
-            smv_fut = torch.where(use_nxt, self.act_cf_site_maj_valid[row_2d, nxt1], self.act_cf_site_maj_valid)
+            sm_cur = self.act_cf_site_maj
+            smv_cur = self.act_cf_site_maj_valid
+            sm_fut = torch.where(use_nxt, self.act_cf_site_maj[row_2d, nxt1], sm_cur)
+            smv_fut = torch.where(use_nxt, self.act_cf_site_maj_valid[row_2d, nxt1], smv_cur)
             arm_fut = torch.where(use_nxt, self.act_cf_armed[row_2d, nxt1], self.act_cf_armed)
+            flipped_ab = (
+                use_nxt
+                & smv_cur
+                & smv_fut
+                & (((sm_cur == 0) & (sm_fut == 1)) | ((sm_cur == 1) & (sm_fut == 0)))
+            )
             oi_site = torch.where(
-                sm_fut == 0,
-                torch.ones_like(sm_fut),
-                torch.where(sm_fut == 1, torch.full_like(sm_fut, 2), torch.zeros_like(sm_fut)),
+                flipped_ab,
+                torch.full_like(sm_fut, 4),  # INTENT_FAKE_OR_ROTATE
+                torch.where(
+                    sm_fut == 0,
+                    torch.ones_like(sm_fut),
+                    torch.where(sm_fut == 1, torch.full_like(sm_fut, 2), torch.zeros_like(sm_fut)),
+                ),
             )
             armed_cls = torch.where(
                 self.act_is_red,
@@ -1396,6 +1408,8 @@ class GPUEpisodeMacroBuffer:
         fut_val_list: list[torch.Tensor] = []
         fut_sm_list: list[torch.Tensor] = []
         fut_smv_list: list[torch.Tensor] = []
+        fut_oi_list: list[torch.Tensor] = []
+        fut_oiv_list: list[torch.Tensor] = []
         for k in range(1, r_steps + 1):
             ok = (pos + k < n_comp) & (rem >= k)
             nxt_idx = (idx + k) % self.completed_cap
@@ -1407,6 +1421,9 @@ class GPUEpisodeMacroBuffer:
             fs_k = self.comp_cf_site_maj.index_select(0, nxt_idx)
             fut_sm_list.append(torch.where(ok, fs_k, torch.zeros_like(fs_k)))
             fut_smv_list.append(ok & self.comp_cf_site_maj_valid.index_select(0, nxt_idx))
+            foi_k = self.comp_cf_opp_intent.index_select(0, nxt_idx)
+            fut_oi_list.append(torch.where(ok, foi_k, torch.zeros_like(foi_k)))
+            fut_oiv_list.append(ok & self.comp_cf_opp_intent_valid.index_select(0, nxt_idx))
         batch = {
             "cf_in": self.comp_cf_in.index_select(0, idx).to(dev),
             "is_red": self.comp_is_red.index_select(0, idx).to(dev),
@@ -1421,6 +1438,8 @@ class GPUEpisodeMacroBuffer:
             "fut_valid": torch.stack(fut_val_list, dim=1).to(dev),
             "fut_site_maj": torch.stack(fut_sm_list, dim=1).to(dev),
             "fut_site_maj_valid": torch.stack(fut_smv_list, dim=1).to(dev),
+            "fut_opp_intent": torch.stack(fut_oi_list, dim=1).to(dev),
+            "fut_opp_intent_valid": torch.stack(fut_oiv_list, dim=1).to(dev),
         }
         if self.macro_dim > 0 and self.comp_h_det is not None and self.comp_h_macro_prev is not None:
             batch["h_det"] = self.comp_h_det.index_select(0, idx).to(dev)

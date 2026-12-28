@@ -1495,7 +1495,7 @@ TS_HD static inline void ts_step_decode_and_actions(
                 env->stats.reloads_started++;
                 uint8_t exposed = ts_reload_is_exposed(env, a, n_agents);
                 emit_event(env, TS_EV_RELOAD_START, i, -1, exposed ? TS_EVF_EXPOSED : 0u);
-                emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, 3u, (uint8_t)i);
+                emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, TS_SOUND_RELOAD_CLICK, (uint8_t)i);
                 if (act.act_idx == 2u || act.act_idx == TS_ACT_MELEE || act.act_idx == TS_ACT_SWITCH_SIDEARM) {
                     act.act_idx = 0u;
                     exec_act[i] = 0u;
@@ -2173,7 +2173,7 @@ TS_HD static inline void ts_step_movement_and_heal(
                 ts_begin_reload(env, a, w);
                 if (a->reload_cd > 0u) {
                     env->stats.reloads_started++;
-                    emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, 3u, (uint8_t)i);
+                    emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, TS_SOUND_RELOAD_CLICK, (uint8_t)i);
                     uint8_t exposed = ts_reload_is_exposed(env, a, n_agents);
                     emit_event(env, TS_EV_RELOAD_START, i, -1, exposed ? TS_EVF_EXPOSED : 0u);
                 }

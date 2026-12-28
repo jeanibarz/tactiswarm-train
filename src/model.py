@@ -902,8 +902,9 @@ def compute_reload_ppo_terms(
     """Compute PPO 3-way reload log-prob, scaled entropy, and raw entropy.
 
     Masks out illegal bin 2 (``RELOAD``) wherever ``reload_mask`` is False, zeroes entropy bonus
-    on ``reload_mask == False`` ticks (where ``HOLD`` vs ``AUTO`` is a pure no-op since
-    ``ts_can_manual_reload`` is a superset of the idle auto-reload gate), and zeroes log-prob,
+    on pre-step ``reload_mask == False`` ticks (almost always a pure no-op between ``HOLD`` and
+    ``AUTO``; rare 1-tick exceptions exist when ``gun_ready_cd == 1`` / ``draw_cd == 1`` expires
+    in-step or under ``action_delay_ticks > 0``), and zeroes log-prob,
     entropy, and gradients on dead agents (``alive_mask == False``).
     """
     alive_f = alive_mask.to(device=reload_logits.device, dtype=torch.bool).to(dtype=torch.float32)
@@ -5134,7 +5135,7 @@ class TactiSwarmAgent(nn.Module):
 
         # Issue #1447: optional 3-way manual reload head ([0=AUTO, 1=HOLD, 2=RELOAD], 1:1 with TS_RELOAD_ACT_*).
         # Created strictly last inside fork_rng so legacy RNG order is bit-identical when False.
-        # Zero-init weights + bias [0, -4.0, -4.0] preserve AUTO=0 behavior at step 0 on upgrade.
+        # Zero-init weights + bias [0, DEFAULT_RELOAD_INIT_BIAS, DEFAULT_RELOAD_INIT_BIAS] (-7.0) preserve AUTO=0 behavior at step 0 on upgrade.
         if self.use_reload_head:
             with torch.random.fork_rng(devices=[]):
                 self.reload_head: nn.Linear | None = nn.Linear(d_model, 3)

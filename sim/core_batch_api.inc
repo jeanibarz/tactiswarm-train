@@ -686,7 +686,7 @@ void ts_request_manual_reload(TSEnv *env, int agent_idx) {
     a->shield_up = 0u;
     env->stats.reloads_started++;
     emit_event(env, TS_EV_RELOAD_START, agent_idx, -1, 0u);
-    emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, 3u, (uint8_t)agent_idx);
+    emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, TS_SOUND_RELOAD_CLICK, (uint8_t)agent_idx);
 }
 
 void ts_request_vault(TSEnv *env, int agent_idx) {

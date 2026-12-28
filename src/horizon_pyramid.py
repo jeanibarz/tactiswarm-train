@@ -3237,6 +3237,8 @@ class CounterfactualMacroDecoders(nn.Module):
         fut_site_maj: torch.Tensor,
         fut_site_maj_valid: torch.Tensor,
         *,
+        fut_opp_intent: torch.Tensor | None = None,
+        fut_opp_intent_valid: torch.Tensor | None = None,
         grad_scale: float = 0.25,
         macro_mingru: nn.Module | None = None,
         h_det: torch.Tensor | None = None,
@@ -3308,9 +3310,8 @@ class CounterfactualMacroDecoders(nn.Module):
         w_l, _ = _masked_bce(win_taken_logits, term_win, term_win_valid)
         _rec(1, "win_prob", w_l)
 
-        # 2. Opponent strategic intent posterior CE
+        # 2. Opponent strategic intent posterior CE (k=0 plus rolled-out k>=1 when supplied)
         oi_l, _ = _masked_ce(out["opp_intent_logits"], opp_intent, opp_intent_valid)
-        _rec(2, "opp_intent", oi_l)
 
         # 3-5. Autoregressive K-step abstract macro rollout consistency & semantic anti-collapse
         n_steps = min(planner.rollout_steps, int(fut_in.shape[1]))
@@ -3318,6 +3319,7 @@ class CounterfactualMacroDecoders(nn.Module):
         dyn_steps: list[torch.Tensor] = []
         sm_steps: list[torch.Tensor] = []
         fw_steps: list[torch.Tensor] = []
+        oi_fut_steps: list[torch.Tensor] = []
         for k in range(n_steps):
             fv_k = fut_valid[:, k].bool()
             if not bool(fv_k.any().item()):
@@ -3325,6 +3327,14 @@ class CounterfactualMacroDecoders(nn.Module):
             o_step = opt_idx if k == 0 else fut_opt[:, k - 1].long().clamp(0, planner.num_options - 1)
             o_opp_k = F.softmax(planner.opp_intent_head(z_pred).float(), dim=-1)
             z_pred = planner.transition_step(z_pred, o_step, o_opp_k, is_red)
+            if fut_opp_intent is not None and fut_opp_intent_valid is not None:
+                oi_k, _ = _masked_ce(
+                    planner.opp_intent_head(z_pred),
+                    fut_opp_intent[:, k],
+                    fv_k & fut_opp_intent_valid[:, k].bool(),
+                )
+                if oi_k is not None:
+                    oi_fut_steps.append(oi_k)
             with torch.no_grad():
                 z_tgt = planner.encode_state(fut_in[:, k]).detach().float()
             cos_err = 1.0 - F.cosine_similarity(z_pred.float(), z_tgt, dim=-1)
@@ -3346,6 +3356,14 @@ class CounterfactualMacroDecoders(nn.Module):
             if fw_l is not None:
                 fw_steps.append(fw_l)
 
+        oi_fut_mean = torch.stack(oi_fut_steps).mean() if oi_fut_steps else None
+        if oi_fut_mean is not None:
+            if return_metrics:
+                metrics["cf_fut_opp_intent_loss"] = float(oi_fut_mean.detach().item())
+            oi_combined = 0.5 * (oi_l + oi_fut_mean) if oi_l is not None else oi_fut_mean
+            _rec(2, "opp_intent", oi_combined)
+        else:
+            _rec(2, "opp_intent", oi_l)
         _rec(3, "latent_dyn", torch.stack(dyn_steps).mean() if dyn_steps else None)
         _rec(4, "fut_site_maj", torch.stack(sm_steps).mean() if sm_steps else None)
         _rec(5, "fut_win", torch.stack(fw_steps).mean() if fw_steps else None)
