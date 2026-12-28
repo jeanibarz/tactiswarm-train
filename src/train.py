@@ -7762,6 +7762,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Add Tier-2 D4-equivariant fading entity-sighting dilated CNN residual to spatial_wm.occ_* (requires --use-spatial-wm; Single-Zero step-0 parity; stripped into occ sidecar at deploy)",
     )
     p.add_argument(
+        "--swm-sighting-clear-fov",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply Honest-View clear-FOV negative-evidence erasing (with low-cover shadow & prone cap) inside --use-swm-sighting-mem (default: True; pass --no-swm-sighting-clear-fov for ablations)",
+    )
+    p.add_argument(
         "--use-swm-active-crop",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -9824,6 +9830,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"--macro-hindsight-horizon must be >= 2, got {macro_hindsight_horizon}"
             )
         use_swm_sighting_mem_arg = bool(getattr(args, "use_swm_sighting_mem", False))
+        swm_sighting_clear_fov_arg = bool(getattr(args, "swm_sighting_clear_fov", True))
         swm_active_crop_arg = bool(getattr(args, "use_swm_active_crop", False))
         macro_option_mi_coef = float(getattr(args, "macro_option_mi_coef", 0.0) or 0.0)
         macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
@@ -11185,6 +11192,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_swm_sighting_mem_active = bool(
             getattr(agent, "use_swm_sighting_mem", False) and use_spatial_wm_active
         )
+        if use_spatial_wm_active and getattr(agent, "spatial_wm", None) is not None:
+            agent.spatial_wm.swm_sighting_clear_fov = bool(swm_sighting_clear_fov_arg)
         swm_active_crop_active = bool(
             getattr(agent, "swm_active_crop", False) and use_spatial_wm_active
         )
@@ -11764,6 +11773,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["macro_hindsight_bc_coef"] = float(macro_hindsight_bc_coef)
         save_config["macro_hindsight_horizon"] = int(macro_hindsight_horizon)
         save_config["use_swm_sighting_mem"] = bool(use_swm_sighting_mem_active)
+        save_config["swm_sighting_clear_fov"] = bool(swm_sighting_clear_fov_arg)
         save_config["swm_active_crop"] = bool(swm_active_crop_active)
         save_config["swm_active_crop_resolved"] = bool(swm_active_crop_active)
         save_config["macro_option_mi_coef"] = float(macro_option_mi_coef)
@@ -21804,46 +21814,48 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if buf_swm_env_dims_env is not None
                         else None
                     )
-                    _solid_sg_seq: torch.Tensor | None = (
-                        compute_static_solid_grid_torch(
-                            buf_static_tiles_env[:t_len],
+                    _clear_fov_sg_seq: torch.Tensor | None = None
+                    if swm_sighting_clear_fov_arg:
+                        _solid_sg_seq: torch.Tensor | None = (
+                            compute_static_solid_grid_torch(
+                                buf_static_tiles_env[:t_len],
+                                grid_size=spatial_wm_grid_active,
+                                block_low_cover_clear=True,
+                                env_dims=_ed_sg_env,
+                                active_crop=swm_active_crop_active,
+                            )[:, stream_to_env_t]
+                            if buf_static_tiles_env is not None
+                            else None
+                        )
+                        _lc_dil_sg_seq: torch.Tensor | None = (
+                            compute_low_cover_dilated_torch(buf_static_tiles_env[:t_len])
+                            if buf_static_tiles_env is not None
+                            else None
+                        )
+                        _fov_sg_seq = (
+                            buf_swm_fov_vr_env[:t_len, stream_to_env_t, 0]
+                            if buf_swm_fov_vr_env is not None
+                            else 100.0
+                        )
+                        _vr_sg_seq = (
+                            buf_swm_fov_vr_env[:t_len, stream_to_env_t, 1]
+                            if buf_swm_fov_vr_env is not None
+                            else None
+                        )
+                        _clear_fov_sg_seq = compute_honest_clear_fov_mask_torch(
+                            buf_self[:t_len],
+                            buf_ray[:t_len],
+                            _solid_sg_seq,
                             grid_size=spatial_wm_grid_active,
-                            block_low_cover_clear=True,
-                            env_dims=_ed_sg_env,
+                            fov_deg=_fov_sg_seq,
+                            vision_range=_vr_sg_seq,
+                            low_cover_dil=_lc_dil_sg_seq,
+                            low_cover_env_idx=stream_to_env_t,
+                            apply_prone_conceal_cap=True,
+                            env_dims=_ed_sg_stream,
                             active_crop=swm_active_crop_active,
-                        )[:, stream_to_env_t]
-                        if buf_static_tiles_env is not None
-                        else None
-                    )
-                    _lc_dil_sg_seq: torch.Tensor | None = (
-                        compute_low_cover_dilated_torch(buf_static_tiles_env[:t_len])
-                        if buf_static_tiles_env is not None
-                        else None
-                    )
-                    _fov_sg_seq = (
-                        buf_swm_fov_vr_env[:t_len, stream_to_env_t, 0]
-                        if buf_swm_fov_vr_env is not None
-                        else 100.0
-                    )
-                    _vr_sg_seq = (
-                        buf_swm_fov_vr_env[:t_len, stream_to_env_t, 1]
-                        if buf_swm_fov_vr_env is not None
-                        else None
-                    )
-                    _clear_fov_sg_seq = compute_honest_clear_fov_mask_torch(
-                        buf_self[:t_len],
-                        buf_ray[:t_len],
-                        _solid_sg_seq,
-                        grid_size=spatial_wm_grid_active,
-                        fov_deg=_fov_sg_seq,
-                        vision_range=_vr_sg_seq,
-                        low_cover_dil=_lc_dil_sg_seq,
-                        low_cover_env_idx=stream_to_env_t,
-                        apply_prone_conceal_cap=True,
-                        env_dims=_ed_sg_stream,
-                        active_crop=swm_active_crop_active,
-                    )
-                    del _solid_sg_seq, _lc_dil_sg_seq
+                        )
+                        del _solid_sg_seq, _lc_dil_sg_seq
                     # Advance every update (even skipped --jepa-every updates) so 20s decay stays exact,
                     # and cache the sequence once per active JEPA update (fp16 on CUDA, <=2.5e-4 rounding;
                     # carry remains float32) instead of re-unrolling across every PPO epoch x minibatch.

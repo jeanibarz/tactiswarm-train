@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields as dataclass_fields, replace as dataclass_replace
+import hashlib
 import math
 import warnings
 import os
@@ -2626,6 +2627,199 @@ def unroll_entity_sighting_grid(
     return seq_out, carry
 
 
+class EntitySightingTracker:
+    """Shared Layer-1/Layer-2 per-team entity-sighting tracker for viewer & X-Ray parity.
+
+    Reuses ``compute_static_solid_grid_torch(block_low_cover_clear=True)``,
+    ``compute_low_cover_dilated_torch``, ``compute_honest_clear_fov_mask_torch(...,
+    apply_prone_conceal_cap=True)``, and ``step_entity_sighting_grid`` so live inference
+    and diagnostics match training/eval_v2 erasing and decay bit-for-bit.
+    """
+
+    def __init__(
+        self,
+        *,
+        grid_size: int = 16,
+        active_crop: bool = False,
+        clear_fov: bool = True,
+        decay_fast: float = SWM_SIGHTING_DECAY_FAST,
+        decay_slow: float = SWM_SIGHTING_DECAY_SLOW,
+    ) -> None:
+        self.grid_size = int(grid_size)
+        self.active_crop = bool(active_crop)
+        self.clear_fov = bool(clear_fov)
+        self.decay_fast = float(decay_fast)
+        self.decay_slow = float(decay_slow)
+        self._carry: torch.Tensor | None = None
+        self._last_grid: torch.Tensor | None = None
+        self._last_tick: int | None = None
+        self._warned_no_static: bool = False
+        self._static_cache_key: tuple[int, bool, tuple[int, ...], tuple[float, ...], bytes, str] | None = None
+        self._solid_mask: torch.Tensor | None = None
+        self._low_cover_dil: torch.Tensor | None = None
+
+    @property
+    def last_grid(self) -> torch.Tensor | None:
+        return self._last_grid
+
+    def reset(self) -> None:
+        self._carry = None
+        self._last_grid = None
+        self._last_tick = None
+
+    def _get_static_clear_masks(
+        self,
+        static_tiles: torch.Tensor | np.ndarray,
+        env_dims: torch.Tensor | np.ndarray | float | int | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        st_np = (
+            static_tiles.detach().cpu().numpy().astype(np.uint8, copy=False)
+            if isinstance(static_tiles, torch.Tensor)
+            else np.asarray(static_tiles, dtype=np.uint8)
+        )
+        if st_np.ndim == 2:
+            st_np = st_np[None, :, :]
+        ed_tuple: tuple[float, ...]
+        if env_dims is None:
+            ed_tuple = ()
+        elif isinstance(env_dims, (int, float)):
+            ed_tuple = (round(float(env_dims), 3),)
+        elif isinstance(env_dims, torch.Tensor):
+            ed_tuple = tuple(round(float(v), 3) for v in env_dims.detach().cpu().reshape(-1).tolist())
+        else:
+            ed_tuple = tuple(round(float(v), 3) for v in np.asarray(env_dims).reshape(-1).tolist())
+        digest = hashlib.blake2b(np.ascontiguousarray(st_np).tobytes(), digest_size=16).digest()
+        key = (
+            self.grid_size,
+            self.active_crop,
+            tuple(int(d) for d in st_np.shape),
+            ed_tuple,
+            digest,
+            str(device),
+        )
+        if self._static_cache_key == key and self._solid_mask is not None and self._low_cover_dil is not None:
+            return self._solid_mask, self._low_cover_dil
+        st_t = torch.from_numpy(np.ascontiguousarray(st_np)).to(device=device, dtype=torch.uint8)
+        ed_static: torch.Tensor | np.ndarray | float | int | None = env_dims
+        if int(st_t.shape[0]) == 1 and len(ed_tuple) > 1:
+            if len(set(ed_tuple)) != 1:
+                raise ValueError(
+                    f"Single-env static_tiles requires uniform env_dims, got {ed_tuple}"
+                )
+            ed_static = float(ed_tuple[0])
+        solid_m = compute_static_solid_grid_torch(
+            st_t,
+            grid_size=self.grid_size,
+            block_low_cover_clear=True,
+            env_dims=ed_static,
+            active_crop=self.active_crop,
+        )
+        lc_dil = compute_low_cover_dilated_torch(st_t)
+        self._static_cache_key = key
+        self._solid_mask = solid_m
+        self._low_cover_dil = lc_dil
+        return solid_m, lc_dil
+
+    @torch.no_grad()
+    def step(
+        self,
+        self_obs: torch.Tensor,
+        ray_obs: torch.Tensor | None,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        *,
+        static_tiles: torch.Tensor | np.ndarray | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        fov_deg: float | torch.Tensor = 100.0,
+        vision_range: float | torch.Tensor | None = None,
+        low_cover_env_idx: torch.Tensor | None = None,
+        done_mask: torch.Tensor | None = None,
+        tick: int | None = None,
+    ) -> torch.Tensor:
+        """Advance per-agent sighting grid one decision tick and return ``(B, 5, G, G)``.
+
+        Callers must invoke ``reset()`` across round boundaries; repeating the same ``tick``
+        is idempotent (guards duplicate calls on one tick without double-decaying).
+        """
+        bsz = int(self_obs.shape[0])
+        g = self.grid_size
+        dev = self_obs.device
+        if (
+            self._carry is None
+            or self._carry.shape != (bsz, 2, g, g)
+            or self._carry.device != dev
+            or (tick is not None and self._last_tick is not None and int(tick) < self._last_tick)
+        ):
+            self._carry = torch.zeros((bsz, 2, g, g), device=dev, dtype=torch.float32)
+            self._last_grid = None
+            self._last_tick = None
+        if tick is not None and self._last_tick is not None and int(tick) == self._last_tick and self._last_grid is not None:
+            return self._last_grid
+
+        cf_mask: torch.Tensor | None = None
+        if self.clear_fov and bsz > 0:
+            if static_tiles is None or ray_obs is None:
+                if not self._warned_no_static:
+                    warnings.warn(
+                        "EntitySightingTracker(clear_fov=True) called without static_tiles or ray_obs; "
+                        "skipping clear-FOV erasing.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    self._warned_no_static = True
+            else:
+                solid_m, lc_dil = self._get_static_clear_masks(static_tiles, env_dims, dev)
+                n_st = int(lc_dil.shape[0])
+                if low_cover_env_idx is None and n_st not in (1, bsz):
+                    raise ValueError(
+                        f"EntitySightingTracker static_tiles env dim {n_st} must be 1 or batch {bsz} "
+                        "when low_cover_env_idx is None"
+                    )
+                env_idx = (
+                    low_cover_env_idx
+                    if low_cover_env_idx is not None
+                    else (torch.zeros(bsz, device=dev, dtype=torch.long) if n_st == 1 else None)
+                )
+                solid_arg = (
+                    solid_m[0]
+                    if n_st == 1
+                    else (solid_m[low_cover_env_idx.to(device=dev, dtype=torch.long)] if low_cover_env_idx is not None else solid_m)
+                )
+                cf_mask = compute_honest_clear_fov_mask_torch(
+                    self_obs,
+                    ray_obs,
+                    solid_arg,
+                    grid_size=g,
+                    fov_deg=fov_deg,
+                    vision_range=vision_range,
+                    low_cover_dil=lc_dil,
+                    low_cover_env_idx=env_idx,
+                    apply_prone_conceal_cap=True,
+                    env_dims=env_dims,
+                    active_crop=self.active_crop,
+                )
+        nxt, grid_5ch = step_entity_sighting_grid(
+            self._carry,
+            self_obs,
+            tokens,
+            token_mask,
+            grid_size=g,
+            env_dims=env_dims,
+            decay_fast=self.decay_fast,
+            decay_slow=self.decay_slow,
+            clear_fov_mask=cf_mask,
+            active_crop=self.active_crop,
+        )
+        if done_mask is not None:
+            keep = (~done_mask.to(device=dev, dtype=torch.bool)).float().view(bsz, 1, 1, 1)
+            nxt = nxt * keep
+        self._carry = nxt
+        self._last_grid = grid_5ch
+        self._last_tick = int(tick) if tick is not None else None
+        return grid_5ch
+
+
 def spatial_wm_param_count(
     d_model: int = 128,
     phys_dim: int = 32,
@@ -2779,6 +2973,7 @@ class SpatialWorldModelHead(nn.Module):
         use_spatial_mem: bool = False,
         use_swm_sighting_mem: bool = False,
         swm_active_crop: bool = False,
+        swm_sighting_clear_fov: bool = True,
         occ_only: bool = False,
     ) -> None:
         super().__init__()
@@ -2795,6 +2990,7 @@ class SpatialWorldModelHead(nn.Module):
         self.use_spatial_mem = bool(use_spatial_mem)
         self.use_swm_sighting_mem = bool(use_swm_sighting_mem)
         self.swm_active_crop = bool(swm_active_crop)
+        self.swm_sighting_clear_fov = bool(swm_sighting_clear_fov)
         self.occ_only = bool(occ_only)
 
         # 1. Strictly D4-Isotropic Multi-Scale Blueprint + Ego/Site Bilinear Spatial Query Occupancy Head
@@ -10024,6 +10220,8 @@ class TactiSwarmAgent(nn.Module):
             "use_swm_sighting_mem": bool(swm.use_swm_sighting_mem),
             "swm_active_crop": bool(swm.swm_active_crop),
         }
+        if not bool(getattr(swm, "swm_sighting_clear_fov", True)):
+            occ_cfg["swm_sighting_clear_fov"] = False
         return occ_cfg, occ_sd
 
     def export_deployed_state_dict(
@@ -12086,7 +12284,12 @@ def build_critic_from_payload(
 def load_agent(path: str | Path, device: str | torch.device = "cpu") -> TactiSwarmAgent:
     """Load deployed ``TactiSwarmAgent`` with backward-compatible config defaults."""
     payload = torch.load(path, map_location=device, weights_only=False)
-    return build_agent_from_payload(payload, device=device)
+    agent = build_agent_from_payload(payload, device=device)
+    if getattr(agent, "spatial_wm", None) is not None:
+        tc_raw = payload.get("train_config")
+        if isinstance(tc_raw, Mapping) and "swm_sighting_clear_fov" in tc_raw:
+            agent.spatial_wm.swm_sighting_clear_fov = bool(tc_raw["swm_sighting_clear_fov"])
+    return agent
 
 
 def compute_belief_grid_oob_mask(
@@ -12311,6 +12514,7 @@ def compute_honest_clear_fov_mask_torch(
     vision_range: float | torch.Tensor | None = None,
     low_cover_dil: torch.Tensor | None = None,
     low_cover_env_idx: torch.Tensor | None = None,
+    low_cover_time_idx: torch.Tensor | None = None,
     apply_prone_conceal_cap: bool = False,
     env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     active_crop: bool = False,
@@ -12339,7 +12543,13 @@ def compute_honest_clear_fov_mask_torch(
         out = torch.zeros((t_len, bsz, n_cells), dtype=torch.bool, device=dev)
         if t_len == 0 or bsz == 0:
             return out
-        step = 1 if (low_cover_dil is not None) else max(1, int(t_chunk))
+        # Bound (tc * bsz, 112, 64) transient int32/fp32 VRAM while cutting 4D low_cover_dil loop count:
+        # B=640 -> tc=2 (~1.76x faster vs tc=1, +258 MB transient), B=320 -> tc=4.
+        step = (
+            max(1, min(int(t_chunk), max(1, 1280 // max(bsz, 1))))
+            if (low_cover_dil is not None)
+            else max(1, int(t_chunk))
+        )
         for t0 in range(0, t_len, step):
             t1 = min(t_len, t0 + step)
             tc = t1 - t0
@@ -12374,11 +12584,40 @@ def compute_honest_clear_fov_mask_torch(
                 )
             )
             lc_c: torch.Tensor | None = None
+            lc_e_c: torch.Tensor | None = low_cover_env_idx
+            lc_t_c: torch.Tensor | None = None
             if low_cover_dil is not None:
                 if low_cover_dil.ndim == 4:
-                    lc_c = low_cover_dil[t0]  # step == 1
+                    n_envs_lc_c = int(low_cover_dil.shape[1])
+                    if tc == 1:
+                        lc_c = low_cover_dil[t0]
+                    else:
+                        lc_c = low_cover_dil[t0:t1]
+                        lc_t_c = torch.arange(tc, device=dev, dtype=torch.int32).unsqueeze(1).expand(tc, bsz).reshape(tc * bsz)
+                        if low_cover_env_idx is not None:
+                            lc_e_c = low_cover_env_idx.to(device=dev, dtype=torch.int32).unsqueeze(0).expand(tc, bsz).reshape(tc * bsz)
+                        elif n_envs_lc_c == bsz:
+                            lc_e_c = torch.arange(bsz, device=dev, dtype=torch.int32).unsqueeze(0).expand(tc, bsz).reshape(tc * bsz)
+                        elif n_envs_lc_c == 1:
+                            lc_e_c = torch.zeros(tc * bsz, device=dev, dtype=torch.int32)
+                        else:
+                            raise ValueError(
+                                f"low_cover_dil env dim {n_envs_lc_c} != batch {bsz}; pass low_cover_env_idx"
+                            )
                 elif low_cover_dil.ndim == 3:
+                    n_envs_lc_c = int(low_cover_dil.shape[0])
                     lc_c = low_cover_dil
+                    if tc > 1:
+                        if low_cover_env_idx is not None:
+                            lc_e_c = low_cover_env_idx.to(device=dev, dtype=torch.int32).unsqueeze(0).expand(tc, bsz).reshape(tc * bsz)
+                        elif n_envs_lc_c == bsz:
+                            lc_e_c = torch.arange(bsz, device=dev, dtype=torch.int32).unsqueeze(0).expand(tc, bsz).reshape(tc * bsz)
+                        elif n_envs_lc_c == 1:
+                            lc_e_c = torch.zeros(tc * bsz, device=dev, dtype=torch.int32)
+                        else:
+                            raise ValueError(
+                                f"low_cover_dil env dim {n_envs_lc_c} != batch {bsz}; pass low_cover_env_idx"
+                            )
                 else:
                     raise ValueError(f"low_cover_dil must be 3D (E,H,W) or 4D (T,E,H,W), got {tuple(low_cover_dil.shape)}")
             ed_c: torch.Tensor | np.ndarray | float | int | None = None
@@ -12394,7 +12633,8 @@ def compute_honest_clear_fov_mask_torch(
                 fov_deg=fov_c,
                 vision_range=vr_c,
                 low_cover_dil=lc_c,
-                low_cover_env_idx=low_cover_env_idx,
+                low_cover_env_idx=lc_e_c,
+                low_cover_time_idx=lc_t_c,
                 apply_prone_conceal_cap=apply_prone_conceal_cap,
                 env_dims=ed_c,
                 active_crop=active_crop,
@@ -12489,22 +12729,30 @@ def compute_honest_clear_fov_mask_torch(
         prone_cap = torch.where(base_vr_t < float(DEFAULT_VISION_RANGE), 0.45 * eff_vr_obs, eff_vr)
         rd_min = torch.minimum(rd_min, prone_cap.unsqueeze(1))
     if low_cover_dil is not None:
-        if low_cover_dil.ndim != 3:
-            raise ValueError(f"low_cover_dil must be (E, H, W) for 2D self_obs, got {tuple(low_cover_dil.shape)}")
+        if low_cover_dil.ndim == 4:
+            if low_cover_time_idx is None:
+                raise ValueError("4D low_cover_dil requires low_cover_time_idx")
+            n_envs_lc = int(low_cover_dil.shape[1])
+            t_idx_lc = low_cover_time_idx.to(device=dev, dtype=torch.int32).reshape(bsz)
+        elif low_cover_dil.ndim == 3:
+            n_envs_lc = int(low_cover_dil.shape[0])
+            t_idx_lc = None
+        else:
+            raise ValueError(f"low_cover_dil must be (E, H, W) or (T, E, H, W) for 2D self_obs, got {tuple(low_cover_dil.shape)}")
         n_rays_lc = 112
         step_m = 2.0
         n_steps_lc = 64  # covers up to 128.0 m exact sentinel cap
         h_lc, w_lc = int(low_cover_dil.shape[-2]), int(low_cover_dil.shape[-1])
         lc_dev = low_cover_dil.to(device=dev, dtype=torch.bool)
         if low_cover_env_idx is not None:
-            e_idx = low_cover_env_idx.to(device=dev, dtype=torch.long).reshape(bsz)
-        elif int(lc_dev.shape[0]) == bsz:
-            e_idx = torch.arange(bsz, device=dev, dtype=torch.long)
-        elif int(lc_dev.shape[0]) == 1:
-            e_idx = torch.zeros(bsz, device=dev, dtype=torch.long)
+            e_idx = low_cover_env_idx.to(device=dev, dtype=torch.int32).reshape(bsz)
+        elif n_envs_lc == bsz:
+            e_idx = torch.arange(bsz, device=dev, dtype=torch.int32)
+        elif n_envs_lc == 1:
+            e_idx = torch.zeros(bsz, device=dev, dtype=torch.int32)
         else:
             raise ValueError(
-                f"low_cover_dil leading dim {lc_dev.shape[0]} != batch {bsz}; pass low_cover_env_idx"
+                f"low_cover_dil env dim {n_envs_lc} != batch {bsz}; pass low_cover_env_idx"
             )
         rel_lc = (
             torch.arange(n_rays_lc, device=dev, dtype=torch.float32) / float(n_rays_lc - 1) - 0.5
@@ -12526,9 +12774,14 @@ def compute_honest_clear_fov_mask_torch(
             else float(h_lc)
         )
         in_b = (sx_f >= 0.0) & (sx_f < lim_x_lc) & (sy_f >= 0.0) & (sy_f < lim_y_lc)
-        sx_i = sx_f.long().clamp(0, w_lc - 1)
-        sy_i = sy_f.long().clamp(0, h_lc - 1)
-        hits_lc = in_b & lc_dev[e_idx[:, None, None], sy_i, sx_i]
+        sx_i = sx_f.to(torch.int32).clamp(0, w_lc - 1)
+        sy_i = sy_f.to(torch.int32).clamp(0, h_lc - 1)
+        lc_hit = (
+            lc_dev[t_idx_lc[:, None, None], e_idx[:, None, None], sy_i, sx_i]
+            if t_idx_lc is not None
+            else lc_dev[e_idx[:, None, None], sy_i, sx_i]
+        )
+        hits_lc = in_b & lc_hit
         d_grid = torch.where(
             hits_lc,
             dk[None, None, :],
@@ -12615,11 +12868,16 @@ def build_belief_head_from_payload(
 ) -> SpatialWorldModelHead | None:
     """Return ``agent.spatial_wm`` if present, else construct an ``occ_only`` sidecar head from ``payload``."""
     if agent is not None and getattr(agent, "spatial_wm", None) is not None:
+        tc_swm = payload.get("train_config")
+        if isinstance(tc_swm, Mapping) and "swm_sighting_clear_fov" in tc_swm:
+            agent.spatial_wm.swm_sighting_clear_fov = bool(tc_swm["swm_sighting_clear_fov"])
         return agent.spatial_wm
     b_cfg = payload.get("belief_config")
     b_sd = payload.get("belief_state_dict")
     if not (isinstance(b_cfg, Mapping) and isinstance(b_sd, Mapping) and b_sd):
         return None
+    tc_raw = payload.get("train_config")
+    cf_default = bool(tc_raw.get("swm_sighting_clear_fov", True)) if isinstance(tc_raw, Mapping) else True
     head = SpatialWorldModelHead(
         d_model=int(b_cfg.get("d_model", getattr(agent, "d_model", 128))),
         phys_dim=int(b_cfg.get("phys_dim", getattr(agent, "phys_dim", 32))),
@@ -12629,6 +12887,7 @@ def build_belief_head_from_payload(
         use_spatial_mem=bool(b_cfg.get("use_spatial_mem", False)),
         use_swm_sighting_mem=bool(b_cfg.get("use_swm_sighting_mem", False)),
         swm_active_crop=bool(b_cfg.get("swm_active_crop", False)),
+        swm_sighting_clear_fov=bool(b_cfg.get("swm_sighting_clear_fov", cf_default)),
         occ_only=True,
     ).to(device)
     head.load_state_dict(dict(b_sd), strict=True)

@@ -12240,7 +12240,12 @@ def _run_spatial_rollout(
                     np.ascontiguousarray(pre_tm_tr.reshape(n_total * ts, pre_tm_tr.shape[-1]))
                 ).to(device=device, dtype=torch.float32)
                 cf_sg_sp_t: torch.Tensor | None = None
-                if pre_ray_tr is not None and swm_fov_sp_t is not None and swm_vr_sp_t is not None:
+                if (
+                    bool(getattr(occ_head, "swm_sighting_clear_fov", True))
+                    and pre_ray_tr is not None
+                    and swm_fov_sp_t is not None
+                    and swm_vr_sp_t is not None
+                ):
                     ro_sg_t = torch.from_numpy(
                         np.ascontiguousarray(
                             pre_ray_tr.reshape(n_total * ts, pre_ray_tr.shape[-2], pre_ray_tr.shape[-1])
@@ -14048,7 +14053,12 @@ def eval_memory_wipe(
                         np.ascontiguousarray(pre_tm_mw.reshape(n_total * ts, pre_tm_mw.shape[-1]))
                     ).to(device=device, dtype=torch.float32)
                     cf_sg_mw_t: torch.Tensor | None = None
-                    if obs.ray_obs is not None and swm_fov_mw_t is not None and swm_vr_mw_t is not None:
+                    if (
+                        bool(getattr(agent.spatial_wm, "swm_sighting_clear_fov", True))
+                        and obs.ray_obs is not None
+                        and swm_fov_mw_t is not None
+                        and swm_vr_mw_t is not None
+                    ):
                         pre_ray_mw = _extract_l(obs.ray_obs[:, :n_act])
                         ro_mw_t = torch.from_numpy(
                             np.ascontiguousarray(
