@@ -17530,9 +17530,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     0.0 if critic_only_warmup else min(co_cap_cur, callout_lr_mult * cur_lr)
                 )
             if idx_opt_reload >= 0:
-                optimizer.param_groups[idx_opt_reload]["lr"] = (
-                    0.0 if critic_only_warmup else min(1e-3, reload_lr_mult * cur_lr)
-                )
+                # KL-braked via agent_lr (zero during critic_only_warmup, respects kl_adaptive_lr & warmup ramps).
+                optimizer.param_groups[idx_opt_reload]["lr"] = min(1e-3, reload_lr_mult * agent_lr)
             ent_coef = cosine_anneal(frac, ent_coef_init, ent_coef_final)
             util_bc_coef_cur = (
                 0.0

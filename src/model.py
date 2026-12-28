@@ -205,7 +205,8 @@ MOVE_EGO_FLAG: int = int(getattr(_sim_contract, "MOVE_EGO_FLAG", 0x80))
 STANCE_MASK_FILL: float = -1e4
 CALLOUT_MASK_FILL: float = STANCE_MASK_FILL
 DEFAULT_CALLOUT_INIT_BIAS: float = -4.0
-DEFAULT_RELOAD_INIT_BIAS: float = -4.0
+# At 20 Hz, -4.0 fires spurious partial-mag reloads ~30%/s; -7.0 cuts init misfires to ~1.8%/s.
+DEFAULT_RELOAD_INIT_BIAS: float = -7.0
 
 
 def apply_reload_mask(reload_logits: torch.Tensor, reload_mask: torch.Tensor) -> torch.Tensor:
@@ -900,7 +901,9 @@ def compute_reload_ppo_terms(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute PPO 3-way reload log-prob, scaled entropy, and raw entropy.
 
-    Masks out illegal bin 2 (``RELOAD``) wherever ``reload_mask`` is False and zeroes log-prob,
+    Masks out illegal bin 2 (``RELOAD``) wherever ``reload_mask`` is False, zeroes entropy bonus
+    on ``reload_mask == False`` ticks (where ``HOLD`` vs ``AUTO`` is a pure no-op since
+    ``ts_can_manual_reload`` is a superset of the idle auto-reload gate), and zeroes log-prob,
     entropy, and gradients on dead agents (``alive_mask == False``).
     """
     alive_f = alive_mask.to(device=reload_logits.device, dtype=torch.bool).to(dtype=torch.float32)
@@ -908,7 +911,13 @@ def compute_reload_ppo_terms(
         reload_logits, reload_act, reload_mask=reload_mask
     )
     lp_r = lp_r * alive_f
-    ent_raw = ent_raw * alive_f
+    if reload_mask is not None:
+        rm_f = reload_mask.to(device=reload_logits.device, dtype=torch.bool).reshape(
+            reload_logits.shape[:-1]
+        ).to(dtype=torch.float32)
+        ent_raw = ent_raw * alive_f * rm_f
+    else:
+        ent_raw = ent_raw * alive_f
     return lp_r, ent_raw * float(ent_scale), ent_raw
 
 

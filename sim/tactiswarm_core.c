@@ -453,7 +453,7 @@ TS_HD static inline void ts_set_turn_slew(TSAgent *a, uint8_t v) {
 
 /* Shared sound self-filter & utility-kind helpers (single source across C99 & CUDA) */
 TS_HD static inline int ts_sound_is_self_filtered(uint8_t kind) {
-    return (kind == 0u || kind == TS_SOUND_CQB_RUSTLE ||
+    return (kind == 0u || kind == TS_SOUND_RELOAD_CLICK || kind == TS_SOUND_CQB_RUSTLE ||
             kind == TS_SOUND_MELEE || kind == TS_SOUND_WEAPON_DRAW); /* HE_WARN (11) & HE_BLAST (12) are NEVER self-filtered */
 }
 

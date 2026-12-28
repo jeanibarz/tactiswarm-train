@@ -303,6 +303,7 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_ACOUSTIC_STOP_SHORT       0.35f
 #define TS_ACOUSTIC_MIN_DIST         0.50f
 
+#define TS_SOUND_RELOAD_CLICK        3u  /* Reload click cue (sounds[16], ttl=10, radius=8.0m; self-filtered) */
 #define TS_SOUND_CQB_RUSTLE          8u  /* Physical enemy body-bump tactile cue (sounds[16], ttl=4, radius=2.20m) */
 #define TS_SOUND_MELEE               9u  /* Quick-Knife / melee slash sound cue (sounds[16], ttl=8, radius=5.0m) */
 #define TS_SOUND_WEAPON_DRAW         10u /* Weapon draw/holster sound cue (sounds[16], ttl=8, radius=6.0m) */
