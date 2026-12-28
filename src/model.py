@@ -11558,6 +11558,10 @@ def upgrade_agent_checkpoint(
     upgraded = TactiSwarmAgent(**dst_cfg).to(resolved_device)
     upgraded.env_dynamic_movement = getattr(src_agent, "env_dynamic_movement", None)
     upgraded.env_realism_rules = getattr(src_agent, "env_realism_rules", None)
+    if getattr(src_agent, "spatial_wm", None) is not None and getattr(upgraded, "spatial_wm", None) is not None:
+        upgraded.spatial_wm.swm_sighting_clear_fov = bool(
+            getattr(src_agent.spatial_wm, "swm_sighting_clear_fov", True)
+        )
     src_sd = src_agent.state_dict()
 
     spliced_weight_keys: set[str] = set()

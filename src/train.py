@@ -673,6 +673,22 @@ def kickstart_schedule(pg_steps: int, kickstart_kl: float, kickstart_steps: int)
     return float(kickstart_kl * max(0.0, 1.0 - float(max(0, pg_steps)) / float(kickstart_steps)))
 
 
+def _resolve_swm_sighting_clear_fov(
+    raw_arg: bool | None,
+    *,
+    is_resume: bool,
+    agent: Any,
+) -> bool:
+    """Resolve effective clear-FOV erasing flag: inherit checkpoint state on --resume when omitted."""
+    if raw_arg is not None:
+        return bool(raw_arg)
+    if is_resume:
+        swm = getattr(agent, "spatial_wm", None)
+        if swm is not None:
+            return bool(getattr(swm, "swm_sighting_clear_fov", True))
+    return True
+
+
 def teacher_distill_schedule(
     frac: float,
     coef: float,
@@ -7764,8 +7780,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--swm-sighting-clear-fov",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Apply Honest-View clear-FOV negative-evidence erasing (with low-cover shadow & prone cap) inside --use-swm-sighting-mem (default: True; pass --no-swm-sighting-clear-fov for ablations)",
+        default=None,
+        help="Apply Honest-View clear-FOV negative-evidence erasing (with low-cover shadow & prone cap) inside --use-swm-sighting-mem (default: True on fresh runs; inherits checkpoint value on --resume unless explicitly passed)",
     )
     p.add_argument(
         "--use-swm-active-crop",
@@ -7778,8 +7794,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help=(
-            "When != 1.0, moves spatial_wm.occ_sighting_* into its own eps=1e-8 optimizer group "
-            "(switches from aux group's eps=1e-5; also ramps 0.1->1.0 during in_resume_upgrade_warmup "
+            "When != 1.0, moves spatial_wm.occ_sighting_* into its own eps=1e-5 optimizer group "
+            "(matching aux group's eps=1e-5; also ramps 0.1->1.0 during in_resume_upgrade_warmup "
             "under kl_adaptive_lr/unbrake_r4_aux_lr_active) scaled from aux_lr (capped at 3e-3; default: 1.0)"
         ),
     )
@@ -9830,7 +9846,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"--macro-hindsight-horizon must be >= 2, got {macro_hindsight_horizon}"
             )
         use_swm_sighting_mem_arg = bool(getattr(args, "use_swm_sighting_mem", False))
-        swm_sighting_clear_fov_arg = bool(getattr(args, "swm_sighting_clear_fov", True))
+        swm_sighting_clear_fov_raw = getattr(args, "swm_sighting_clear_fov", None)
+        swm_sighting_clear_fov_arg = True if swm_sighting_clear_fov_raw is None else bool(swm_sighting_clear_fov_raw)
         swm_active_crop_arg = bool(getattr(args, "use_swm_active_crop", False))
         macro_option_mi_coef = float(getattr(args, "macro_option_mi_coef", 0.0) or 0.0)
         macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
@@ -11191,6 +11208,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         spatial_wm_grid_active = int(getattr(agent, "spatial_wm_grid", spatial_wm_grid_arg))
         use_swm_sighting_mem_active = bool(
             getattr(agent, "use_swm_sighting_mem", False) and use_spatial_wm_active
+        )
+        swm_sighting_clear_fov_arg = _resolve_swm_sighting_clear_fov(
+            swm_sighting_clear_fov_raw,
+            is_resume=bool(args.resume),
+            agent=agent,
         )
         if use_spatial_wm_active and getattr(agent, "spatial_wm", None) is not None:
             agent.spatial_wm.swm_sighting_clear_fov = bool(swm_sighting_clear_fov_arg)
@@ -12919,7 +12941,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if swm_sight_params:
             idx_opt_swm_sight = len(opt_groups)
             opt_groups.append(
-                {"params": swm_sight_params, "lr": min(3e-3, swm_sighting_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": swm_sight_params, "lr": min(3e-3, swm_sighting_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_pyr_to_actor = -1
         if pyr_to_actor_params:
