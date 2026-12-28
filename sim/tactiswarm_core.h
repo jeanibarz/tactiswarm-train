@@ -130,7 +130,7 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_NUM_RAYS         24
 #define TS_RAY_FEAT_DIM     2                       /* [dist_norm, hit_type_norm] */
 #define TS_MAX_TOKENS       32
-#define TS_TOKEN_DIM        24
+#define TS_TOKEN_DIM        25
 #define TS_RULE_CARD_DIM    16
 #define TS_GLOBAL_STATE_DIM 128
 #define TS_NUM_REW_COMPS    6                       /* Decomposed CTDE reward heads */

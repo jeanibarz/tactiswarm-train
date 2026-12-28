@@ -14924,7 +14924,7 @@ def _apply_comms_ablation_inplace(
         tk[:, lo:hi][is_k2] = 0.0
         tm[:, lo:hi][is_k2] = 0
     elif mode == "no_k3_status":
-        # Zero out K3 ally extras f16..f23 on ALLY tokens (slot 0)
+        # Zero out K3 ally status extras f16..f23 on ALLY tokens (slot 0); relative heading f14/f24 stay intact.
         is_ally = (tm[:, lo:hi] > 0) & (tk[:, lo:hi, :, 0] > 0.5)
         sub = tk[:, lo:hi]
         sub[..., 16:24] = np.where(is_ally[..., None], 0.0, sub[..., 16:24])

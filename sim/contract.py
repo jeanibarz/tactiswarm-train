@@ -119,7 +119,7 @@ SO_ARMED_ANY = 68
 NUM_RAYS = 24
 RAY_FEAT_DIM = 2
 MAX_TOKENS = 32
-TOKEN_DIM = 24
+TOKEN_DIM = 25
 # Token type indices mirroring TS_TOK_* in tactiswarm_core.h
 TOK_ALLY = 0
 TOK_ENEMY_VIS = 1

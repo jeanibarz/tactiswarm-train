@@ -24,7 +24,7 @@ static_assert(alignof(TSMutatorSpec) == 4, "CUDA TSMutatorSpec must keep natural
 static_assert(sizeof(TSAgent) == 352, "CUDA TSAgent must be exactly 352 bytes");
 static_assert(sizeof(TSDroppedWeapon) == 12, "CUDA TSDroppedWeapon must be exactly 12 bytes");
 static_assert(TS_SELF_OBS_DIM == 69, "CUDA TS_SELF_OBS_DIM must be 69");
-static_assert(TS_TOKEN_DIM == 24, "CUDA TS_TOKEN_DIM must be 24");
+static_assert(TS_TOKEN_DIM == 25, "CUDA TS_TOKEN_DIM must be 25");
 static_assert(TS_NAV_OBS_DIM == 32, "CUDA TS_NAV_OBS_DIM must be 32");
 static_assert(sizeof(TSCommsEvent) == 24, "CUDA TSCommsEvent must be exactly 24 bytes");
 static_assert(sizeof(TSCommsStats) == 128, "CUDA TSCommsStats must be exactly 128 bytes");
@@ -535,7 +535,9 @@ __device__ static void observe_env_block(
                     s_a_cos[j] * ca + s_a_sin[j] * sa, ally->suppression
                 );
                 if ((flags & TS_RULE_TEAM_COMMS) && tok_cnt > slot_idx) {
-                    ts_fill_k3_ally_extras(env, ally, &tok_base[slot_idx * TS_TOKEN_DIM]);
+                    float *ally_tok = &tok_base[slot_idx * TS_TOKEN_DIM];
+                    ts_fill_k3_ally_extras(env, ally, ally_tok);
+                    ts_fill_ally_heading_sin(ally_tok, s_a_cos[j], s_a_sin[j], ca, sa);
                 }
             } else if (!(flags & TS_RULE_COMMS_BLACKOUT)) {
                 float rdx_a = ally->radio_x - a->x;
@@ -569,7 +571,9 @@ __device__ static void observe_env_block(
                         0.0f, 0.0f, radio_f14, ally->suppression
                     );
                     if ((flags & TS_RULE_TEAM_COMMS) && tok_cnt > slot_idx) {
-                        ts_fill_k3_ally_extras(env, ally, &tok_base[slot_idx * TS_TOKEN_DIM]);
+                        float *ally_tok = &tok_base[slot_idx * TS_TOKEN_DIM];
+                        ts_fill_k3_ally_extras(env, ally, ally_tok);
+                        ts_fill_ally_heading_sin(ally_tok, s_a_cos[j], s_a_sin[j], ca, sa);
                     }
                 }
             }

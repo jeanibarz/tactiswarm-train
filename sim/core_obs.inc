@@ -191,6 +191,13 @@ TS_HD static inline void ts_fill_k3_ally_extras(const TSEnv *env, const TSAgent 
     tok[23] = (ally->role == TS_ROLE_SMOKER) ? 1.0f : 0.0f;
 }
 
+/* Issue #1448: signed sin(theta_ally - theta_self) in f24 on visible and radio ally tokens (under TS_RULE_TEAM_COMMS). */
+TS_HD static inline void ts_fill_ally_heading_sin(
+    float *tok, float ally_cos, float ally_sin, float self_cos, float self_sin
+) {
+    tok[24] = ally_sin * self_cos - ally_cos * self_sin;
+}
+
 /* Team Communication RFC v7 K2: ENEMY_MEM extra fields f12 (HP), f13 (source: 0=own, 1=teammate), f16 (speed). */
 TS_HD static inline void ts_fill_k2_mem_extras(const TSAgent *a, int k, float *tok) {
     tok[12] = (float)a->mem_enemy_hp_q8[k] * (1.0f / 255.0f);
@@ -815,7 +822,9 @@ static void observe_env(
                     a_cos[j] * ca + a_sin[j] * sa, ally->suppression
                 );
                 if ((flags & TS_RULE_TEAM_COMMS) && tok_cnt > slot_idx) {
-                    ts_fill_k3_ally_extras(env, ally, &tok_base[slot_idx * TS_TOKEN_DIM]);
+                    float *ally_tok = &tok_base[slot_idx * TS_TOKEN_DIM];
+                    ts_fill_k3_ally_extras(env, ally, ally_tok);
+                    ts_fill_ally_heading_sin(ally_tok, a_cos[j], a_sin[j], ca, sa);
                 }
             } else if (!(flags & TS_RULE_COMMS_BLACKOUT)) {
                 float rdx_a = ally->radio_x - a->x;
@@ -849,7 +858,9 @@ static void observe_env(
                         0.0f, 0.0f, radio_f14, ally->suppression
                     );
                     if ((flags & TS_RULE_TEAM_COMMS) && tok_cnt > slot_idx) {
-                        ts_fill_k3_ally_extras(env, ally, &tok_base[slot_idx * TS_TOKEN_DIM]);
+                        float *ally_tok = &tok_base[slot_idx * TS_TOKEN_DIM];
+                        ts_fill_k3_ally_extras(env, ally, ally_tok);
+                        ts_fill_ally_heading_sin(ally_tok, a_cos[j], a_sin[j], ca, sa);
                     }
                 }
             }
