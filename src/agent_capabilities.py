@@ -159,7 +159,7 @@ AGENT_FLAG_CAPABILITIES: tuple[AgentFlagCapability, ...] = (
         "use_reload_head",
         teacher=False,
         replay_bank=False,
-        note="Optional 3-way [AUTO, HOLD, RELOAD] head (#1447); act()/train.py PPO wired (#1452), run_eval_suite/eval_v2 pass-through pending (use --eval-every 0).",
+        note="Optional 3-way [AUTO, HOLD, RELOAD] head (#1447); act()/train.py PPO (#1453) + run_eval_suite + eval_v2 play_matchup/play_batched_matchups wired (#1452); diagnostic eval_v2 probes, viewer/server_controllers.py, and self-play opp seats remain AUTO-only.",
     ),
 )
 

@@ -4794,8 +4794,19 @@ class _EvalVecEnvAdapter:
             return self._env.reset(reset_mask=mask)
         return self._env.observe()
 
-    def step(self, move: Any, aim: Any, act: Any) -> tuple[BatchObs, np.ndarray, np.ndarray]:
-        return self._env.step(move, aim, act, auto_reset=False)
+    def compute_reload_mask(self) -> np.ndarray:
+        return self._env.compute_reload_mask()
+
+    def step(
+        self,
+        move: Any,
+        aim: Any,
+        act: Any,
+        *,
+        callouts: Any | None = None,
+        reloads: Any | None = None,
+    ) -> tuple[BatchObs, np.ndarray, np.ndarray]:
+        return self._env.step(move, aim, act, callouts=callouts, reloads=reloads, auto_reset=False)
 
     def get_stats(self, env_idx: int) -> Any:
         return self._env.get_stats(env_idx)
@@ -6295,10 +6306,14 @@ def run_eval_suite(
             ]
         )
 
+        eval_use_reload = bool(
+            getattr(agent, "use_reload_head", False) and getattr(agent, "reload_head", None) is not None
+        )
         use_compiled_runner = (
             _eval_runner is not None
             and _eval_runner.n_eval_envs == n_eval_envs
             and _eval_runner.team_size == team_size
+            and (not eval_use_reload)
         )
         learner: SquadPolicyWrapper | None = None
         if use_compiled_runner:
@@ -6354,6 +6369,9 @@ def run_eval_suite(
         move_full = np.zeros((n_eval_envs, MAX_AGENTS), dtype=np.uint8)
         aim_full = np.full((n_eval_envs, MAX_AGENTS), AIM_IDX_ZERO, dtype=np.uint8)
         act_full = np.zeros((n_eval_envs, MAX_AGENTS), dtype=np.uint8)
+        reload_full: np.ndarray | None = (
+            np.zeros((n_eval_envs, MAX_AGENTS), dtype=np.uint8) if eval_use_reload else None
+        )
 
         eval_radio_range_np = _env_radio_ranges(env)
         total_steps = 0
@@ -6419,18 +6437,26 @@ def run_eval_suite(
                     radio_range=eval_radio_range_np,
                     static_blueprint=eval_bp_ag,
                     match_brief_base=eval_mb_ag,
+                    reload_mask=(env.compute_reload_mask() if eval_use_reload else None),
                 )
+                lr_acts = getattr(learner, "last_reloads", None) if reload_full is not None else None
+                if reload_full is not None:
+                    reload_full.fill(0)
                 is_blue_act = learner_teams_np[active_envs] == 0
                 if is_blue_act.any():
                     b_envs = active_envs[is_blue_act]
                     move_full[b_envs, :team_size] = lm[is_blue_act]
                     aim_full[b_envs, :team_size] = la[is_blue_act]
                     act_full[b_envs, :team_size] = ls[is_blue_act]
+                    if reload_full is not None and lr_acts is not None:
+                        reload_full[b_envs, :team_size] = lr_acts[is_blue_act]
                 if (~is_blue_act).any():
                     r_envs = active_envs[~is_blue_act]
                     move_full[r_envs, team_size:n_active] = lm[~is_blue_act]
                     aim_full[r_envs, team_size:n_active] = la[~is_blue_act]
                     act_full[r_envs, team_size:n_active] = ls[~is_blue_act]
+                    if reload_full is not None and lr_acts is not None:
+                        reload_full[r_envs, team_size:n_active] = lr_acts[~is_blue_act]
 
             for bot, sl, opp_team in bot_buckets:
                 active = env_active[sl]
@@ -6454,7 +6480,10 @@ def run_eval_suite(
                     aim_full[active_global, o_lo:o_hi] = ba
                     act_full[active_global, o_lo:o_hi] = bs
 
-            next_obs, _rewards, dones = env.step(move_full, aim_full, act_full)
+            if reload_full is not None:
+                next_obs, _rewards, dones = env.step(move_full, aim_full, act_full, reloads=reload_full)
+            else:
+                next_obs, _rewards, dones = env.step(move_full, aim_full, act_full)
             dones_bool = np.asarray(dones, dtype=bool).reshape(n_eval_envs)
             ep_ticks[active_envs] += 1
             total_steps += 1
@@ -8059,7 +8088,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-reload-head",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Attach optional 3-way manual reload action head ([AUTO=0, HOLD=1, RELOAD=2], zero-init preserving AUTO at step 0)",
+        help="Attach optional 3-way manual reload action head ([AUTO=0, HOLD=1, RELOAD=2], zero-init weight, bias=[0,-4,-4])",
     )
     p.add_argument(
         "--reload-ent-scale",
@@ -10864,11 +10893,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_reload_head_active = bool(
             getattr(agent, "use_reload_head", False) and getattr(agent, "reload_head", None) is not None
         )
-        if use_reload_head_active and int(getattr(args, "eval_every", 0) or 0) > 0:
-            raise ValueError(
-                "--use-reload-head requires --eval-every 0 until run_eval_suite / eval_v2 "
-                "reload pass-through lands (see #1452)"
-            )
         use_voice_film_active = bool(agent.use_voice_film)
         ego_move_frame_active = bool(getattr(agent, "ego_move_frame", False))
         use_dir_move_head_active = bool(getattr(agent, "use_dir_move_head", False))
@@ -22272,6 +22296,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     and (not use_compile_blocked)
                     and (not use_static_map_obs_active)
                     and (not use_match_brief_active)
+                    and (not use_reload_head_active)
                     and eval_runner is None
                 ):
                     eps_per_bot_eval = max(2, int(args.eval_episodes) // 6)

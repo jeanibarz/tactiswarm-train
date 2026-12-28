@@ -11829,6 +11829,7 @@ class SquadPolicyWrapper:
         self.macro_radio_bus: MacroRadioBusState | None = None
         self.last_radio_codes: np.ndarray | None = None
         self.last_callouts: np.ndarray | None = None
+        self.last_reloads: np.ndarray | None = None
         # Opt-in: keep the agent's last raw forward output (``h_t``, ``z_team``, ...) so offline
         # probes can rebuild the training critic's inputs from the exact forward pass that chose
         # the actions. Off by default; never changes actions.
@@ -11890,6 +11891,9 @@ class SquadPolicyWrapper:
         pin_callout = torch.empty((cur_cap, team_size), dtype=torch.uint8, pin_memory=True)
         st["pin_callout"] = pin_callout
         st["pin_callout_np"] = pin_callout.numpy()
+        pin_reload = torch.empty((cur_cap, team_size), dtype=torch.uint8, pin_memory=True)
+        st["pin_reload"] = pin_reload
+        st["pin_reload_np"] = pin_reload.numpy()
         st["event"] = torch.cuda.Event()
         self._staging = st
         self._staging_key = key
@@ -11930,6 +11934,7 @@ class SquadPolicyWrapper:
             ]
         self.last_radio_codes = None
         self.last_callouts = None
+        self.last_reloads = None
 
     def reset_envs(self, done_mask: np.ndarray | torch.Tensor) -> None:
         if self.state is None or self.team_size <= 0:
@@ -11962,6 +11967,7 @@ class SquadPolicyWrapper:
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
         km_per_env: bool = False,
+        reload_mask: torch.Tensor | np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Launch neural forward pass (async H2D + GPU compute + D2H on CUDA); pair with ``finish_batch_async``.
 
@@ -12006,6 +12012,11 @@ class SquadPolicyWrapper:
                 self.last_callouts = (
                     np.empty((0, team_size), dtype=np.uint8)
                     if bool(getattr(self.agent, "use_callout_head", False))
+                    else None
+                )
+                self.last_reloads = (
+                    np.empty((0, team_size), dtype=np.uint8)
+                    if (bool(getattr(self.agent, "use_reload_head", False)) and getattr(self.agent, "reload_head", None) is not None)
                     else None
                 )
                 empty = np.empty((0, team_size), dtype=np.uint8)
@@ -12646,6 +12657,63 @@ class SquadPolicyWrapper:
         act_extra_kw: dict[str, Any] = {}
         if cm_t is not None:
             act_extra_kw["callout_mask"] = cm_t
+        if (
+            reload_mask is not None
+            and bool(getattr(self.agent, "use_reload_head", False))
+            and getattr(self.agent, "reload_head", None) is not None
+        ):
+            if isinstance(reload_mask, torch.Tensor):
+                env_idx_rm = (
+                    env_idx_t.to(device=reload_mask.device)
+                    if (is_subset and env_idx_t is not None)
+                    else None
+                )
+                if team_scalar is not None:
+                    start = 0 if team_scalar == 0 else team_size
+                    end = start + team_size
+                    rm_sel = (
+                        reload_mask[env_idx_rm, start:end]
+                        if env_idx_rm is not None
+                        else reload_mask[:, start:end]
+                    )
+                else:
+                    assert team_arr is not None
+                    rows_t = (
+                        env_idx_rm
+                        if env_idx_rm is not None
+                        else torch.arange(n_envs, device=reload_mask.device, dtype=torch.long)
+                    )
+                    t_t = torch.as_tensor(team_arr, device=reload_mask.device, dtype=torch.long)
+                    slot_off = torch.where(t_t == 0, 0, team_size)[:, None] + torch.arange(
+                        team_size, device=reload_mask.device, dtype=torch.long
+                    )[None, :]
+                    rm_sel = reload_mask[rows_t[:, None], slot_off]
+                act_extra_kw["reload_mask"] = rm_sel.to(device=self.device, dtype=torch.bool).reshape(
+                    k_envs * team_size
+                )
+            else:
+                rm_arr = np.asarray(reload_mask)
+                if team_scalar is not None:
+                    start = 0 if team_scalar == 0 else team_size
+                    end = start + team_size
+                    rm_np = (
+                        rm_arr[env_idx, start:end]
+                        if (is_subset and env_idx is not None)
+                        else rm_arr[:, start:end]
+                    )
+                else:
+                    assert team_arr is not None
+                    rows = env_idx if (is_subset and env_idx is not None) else np.arange(n_envs, dtype=np.int64)
+                    slot_off_np = (
+                        np.where(team_arr == 0, 0, team_size)[:, None]
+                        + np.arange(team_size, dtype=np.int64)[None, :]
+                    )
+                    rm_np = rm_arr[rows[:, None], slot_off_np]
+                act_extra_kw["reload_mask"] = (
+                    torch.from_numpy(np.ascontiguousarray(rm_np != 0))
+                    .to(device=self.device, dtype=torch.bool)
+                    .reshape(k_envs * team_size)
+                )
         need_ed = bool(
             getattr(self.agent, "use_slam_obs", False)
             or getattr(self.agent, "use_spatial_mem", False)
@@ -13055,6 +13123,9 @@ class SquadPolicyWrapper:
         callout_gpu: torch.Tensor | None = None
         if "callout_act" in out:
             callout_gpu = out["callout_act"].to(torch.uint8).reshape(k_envs, team_size)
+        reload_gpu: torch.Tensor | None = None
+        if "reload_act" in out:
+            reload_gpu = out["reload_act"].to(torch.uint8).reshape(k_envs, team_size)
 
         if staging is not None:
             staging["pin_acts"][:k_envs].copy_(acts_gpu, non_blocking=True)
@@ -13066,6 +13137,10 @@ class SquadPolicyWrapper:
             if callout_gpu is not None:
                 staging["pin_callout"][:k_envs].copy_(callout_gpu, non_blocking=True)
                 callout_view = staging["pin_callout_np"][:k_envs]
+            reload_view: np.ndarray | None = None
+            if reload_gpu is not None:
+                staging["pin_reload"][:k_envs].copy_(reload_gpu, non_blocking=True)
+                reload_view = staging["pin_reload_np"][:k_envs]
             ev = staging["event"]
             ev.record()
             self._pending_event = ev
@@ -13075,11 +13150,13 @@ class SquadPolicyWrapper:
                 "acts_view": staging["pin_acts_np"][:k_envs],
                 "radio_view": radio_view,
                 "callout_view": callout_view,
+                "reload_view": reload_view,
             }
 
         if tx_id_out is not None:
             self.last_radio_codes = tx_id_out.cpu().numpy()
         self.last_callouts = callout_gpu.cpu().numpy() if callout_gpu is not None else None
+        self.last_reloads = reload_gpu.cpu().numpy() if reload_gpu is not None else None
         acts = acts_gpu.cpu().numpy()
         return {"sync": True, "result": (acts[..., 0], acts[..., 1], acts[..., 2])}
 
@@ -13096,6 +13173,8 @@ class SquadPolicyWrapper:
             self.last_radio_codes = radio_view.copy()
         callout_view = pending.get("callout_view")
         self.last_callouts = callout_view.copy() if callout_view is not None else None
+        reload_view = pending.get("reload_view")
+        self.last_reloads = reload_view.copy() if reload_view is not None else None
         acts = pending["acts_view"].copy()
         return acts[..., 0], acts[..., 1], acts[..., 2]
 
@@ -13116,6 +13195,7 @@ class SquadPolicyWrapper:
         match_brief_base: torch.Tensor | None = None,
         match_brief: torch.Tensor | None = None,
         km_per_env: bool = False,
+        reload_mask: torch.Tensor | np.ndarray | None = None,
     ) -> Any:
         pending = self.act_batch_async(
             obs,
@@ -13130,6 +13210,7 @@ class SquadPolicyWrapper:
             match_brief_base=match_brief_base,
             match_brief=match_brief,
             km_per_env=km_per_env,
+            reload_mask=reload_mask,
         )
         m, a, s = self.finish_batch_async(pending)
         if not return_callout:
