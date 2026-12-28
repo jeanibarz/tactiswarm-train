@@ -237,6 +237,9 @@ from src.model import (
     compute_reload_ppo_terms,
     compute_stance_mask,
     encode_factored_action,
+    compute_honest_clear_fov_mask_torch,
+    compute_low_cover_dilated_torch,
+    compute_static_solid_grid_torch,
     extract_spatial_wm_targets,
     unroll_entity_sighting_grid,
     load_checkpoint,
@@ -7759,11 +7762,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Add Tier-2 D4-equivariant fading entity-sighting dilated CNN residual to spatial_wm.occ_* (requires --use-spatial-wm; Single-Zero step-0 parity; stripped into occ sidecar at deploy)",
     )
     p.add_argument(
+        "--swm-sighting-lr-mult",
+        type=float,
+        default=1.0,
+        help=(
+            "When != 1.0, moves spatial_wm.occ_sighting_* into its own eps=1e-8 optimizer group "
+            "(switches from aux group's eps=1e-5; also ramps 0.1->1.0 during in_resume_upgrade_warmup "
+            "under kl_adaptive_lr/unbrake_r4_aux_lr_active) scaled from aux_lr (capped at 3e-3; default: 1.0)"
+        ),
+    )
+    p.add_argument(
         "--spatial-wm-grid",
         type=int,
         choices=(8, 16),
         default=16,
-        help="Grid resolution G for SpatialWorldModelHead GxG occupancy belief (default: 16 -> 4m cells)",
+        help="Grid resolution G for SpatialWorldModelHead GxG occupancy belief (default: 16 -> 8m cells in 128m arena)",
     )
     p.add_argument("--occ-weight", type=float, default=0.35, help="Spatial WM occupancy belief loss weight")
     p.add_argument("--ego-weight", type=float, default=0.30, help="Spatial WM multi-step ego-motion + affordance loss weight")
@@ -12793,8 +12806,32 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             },
             {"params": [p for p in critic_params if id(p) not in arn_ids and id(p) not in hlg_ids], "lr": args.lr},
         ]
+        swm_sighting_lr_mult = float(getattr(args, "swm_sighting_lr_mult", 1.0))
+        if not math.isfinite(swm_sighting_lr_mult) or swm_sighting_lr_mult <= 0.0:
+            raise ValueError(
+                f"--swm-sighting-lr-mult must be finite and > 0, got {swm_sighting_lr_mult}"
+            )
+        _swm_mod = getattr(agent, "spatial_wm", None)
+        swm_sight_params: list[nn.Parameter] = []
+        if swm_sighting_lr_mult != 1.0 and _swm_mod is not None:
+            for _sm_attr in (
+                "occ_sighting_in",
+                "occ_sighting_c1",
+                "occ_sighting_c2",
+                "occ_sighting_c3",
+                "occ_sighting_out",
+            ):
+                _sm_m = getattr(_swm_mod, _sm_attr, None)
+                if _sm_m is not None:
+                    swm_sight_params.extend(list(_sm_m.parameters()))
+        swm_sight_ids = {id(p) for p in swm_sight_params}
+        save_config["swm_sighting_lr_mult_resolved"] = (
+            float(swm_sighting_lr_mult) if swm_sight_ids else None
+        )
         idx_opt_aux = -1
-        aux_group_params = [p for p in aux_opt_params if id(p) not in cf_opt_ids]
+        aux_group_params = [
+            p for p in aux_opt_params if id(p) not in cf_opt_ids and id(p) not in swm_sight_ids
+        ]
         has_aux_opt_group = len(aux_group_params) > 0
         if has_aux_opt_group:
             idx_opt_aux = len(opt_groups)
@@ -12834,6 +12871,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             idx_opt_macro_embed = len(opt_groups)
             opt_groups.append(
                 {"params": macro_embed_params, "lr": min(1e-3, macro_embed_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
+        idx_opt_swm_sight = -1
+        if swm_sight_params:
+            idx_opt_swm_sight = len(opt_groups)
+            opt_groups.append(
+                {"params": swm_sight_params, "lr": min(3e-3, swm_sighting_lr_mult * float(args.lr)), "eps": 1e-8}
             )
         idx_opt_pyr_to_actor = -1
         if pyr_to_actor_params:
@@ -12916,6 +12959,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("macro_manager.policy_net must sit in exactly one optimizer group")
         if macro_embed_ids and (n_opt_params != n_opt_unique or not macro_embed_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("macro option_embed/macro_option_film/macro_move_film must sit in exactly one optimizer group")
+        if swm_sight_ids and (n_opt_params != n_opt_unique or not swm_sight_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("spatial_wm.occ_sighting_* must sit in exactly one optimizer group")
         optimizer = torch.optim.Adam(
             opt_groups,
             lr=args.lr,
@@ -13049,7 +13094,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if use_swm_sighting_mem_active
             else None
         )
-        swm_sighting_start: torch.Tensor | None = None
+        buf_swm_fov_vr_env: torch.Tensor | None = (
+            torch.zeros((t_len, n_envs, 2), dtype=torch.float32, device=device)
+            if use_swm_sighting_mem_active
+            else None
+        )
+        cur_swm_fov_vr_env: torch.Tensor | None = (
+            torch.zeros((n_envs, 2), dtype=torch.float32, device=device)
+            if use_swm_sighting_mem_active
+            else None
+        )
+        pin_swm_fov_vr: torch.Tensor | None = (
+            torch.zeros((n_envs, 2), dtype=torch.float32, pin_memory=(device.type == "cuda"))
+            if use_swm_sighting_mem_active
+            else None
+        )
+        pin_swm_fov_vr_np: np.ndarray | None = (
+            pin_swm_fov_vr.numpy() if pin_swm_fov_vr is not None else None
+        )
         need_live_tiles_rollout = bool(
             (use_spatial_wm_active and swm_dynamic_afford_arg) or aim_credit_coef > 0.0
         )
@@ -17835,6 +17897,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 else:
                     aux_lr = agent_lr
                 optimizer.param_groups[idx_opt_aux]["lr"] = aux_lr
+            if idx_opt_swm_sight >= 0:
+                if critic_only_warmup:
+                    _swm_base = 0.0
+                elif kl_adaptive_lr or unbrake_r4_aux_lr_active:
+                    _swm_base = (
+                        cur_lr * (0.1 + 0.9 * ((update - warmup_u - 1) / 9.0))
+                        if in_resume_upgrade_warmup
+                        else cur_lr
+                    )
+                else:
+                    _swm_base = agent_lr
+                optimizer.param_groups[idx_opt_swm_sight]["lr"] = min(
+                    3e-3, swm_sighting_lr_mult * _swm_base
+                )
             phys_lr_val: float | None = None
             if idx_opt_phys >= 0 and phys_lr_floor_resolved is not None:
                 if critic_only_warmup:
@@ -18154,8 +18230,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             # ---- 1. Rollout Collection (GPU-resident buffers + pinned staging) ----
             if buf_cap is not None:
                 buf_cap.fill(-1)
-            if swm_sighting_carry is not None:
-                swm_sighting_start = swm_sighting_carry.clone()
             if need_flash_credit:
                 assert (
                     buf_fl_thrown is not None
@@ -18257,10 +18331,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     ),
                                 )
                                 cur_swm_env_dims_env.copy_(pin_swm_env_dims, non_blocking=False)
+                            if (
+                                buf_swm_fov_vr_env is not None
+                                and cur_swm_fov_vr_env is not None
+                                and pin_swm_fov_vr is not None
+                                and pin_swm_fov_vr_np is not None
+                            ):
+                                np.copyto(
+                                    pin_swm_fov_vr_np,
+                                    np.asarray(
+                                        [(float(s.fov_deg), _spec_vision_range(s)) for s in env._specs],
+                                        dtype=np.float32,
+                                    ),
+                                )
+                                cur_swm_fov_vr_env.copy_(pin_swm_fov_vr, non_blocking=False)
                             env_dims_dirty_rollout = False
                         buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
+                        if buf_swm_fov_vr_env is not None and cur_swm_fov_vr_env is not None:
+                            buf_swm_fov_vr_env[t].copy_(cur_swm_fov_vr_env)
                     if (
-                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active or use_static_map_obs_active)
+                        (
+                            (use_spatial_wm_active and run_jepa_this_update)
+                            or use_swm_sighting_mem_active
+                            or use_horizon_pyramid_active
+                            or use_static_map_obs_active
+                        )
                         and buf_static_tiles_env is not None
                         and cur_static_tiles_env is not None
                     ):
@@ -18353,10 +18448,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     ),
                                 )
                                 cur_swm_env_dims_env.copy_(pin_swm_env_dims, non_blocking=False)
+                            if (
+                                buf_swm_fov_vr_env is not None
+                                and cur_swm_fov_vr_env is not None
+                                and pin_swm_fov_vr is not None
+                                and pin_swm_fov_vr_np is not None
+                            ):
+                                np.copyto(
+                                    pin_swm_fov_vr_np,
+                                    np.asarray(
+                                        [(float(s.fov_deg), _spec_vision_range(s)) for s in env._specs],
+                                        dtype=np.float32,
+                                    ),
+                                )
+                                cur_swm_fov_vr_env.copy_(pin_swm_fov_vr, non_blocking=False)
                             env_dims_dirty_rollout = False
                         buf_swm_env_dims_env[t].copy_(cur_swm_env_dims_env)
+                        if buf_swm_fov_vr_env is not None and cur_swm_fov_vr_env is not None:
+                            buf_swm_fov_vr_env[t].copy_(cur_swm_fov_vr_env)
                     if (
-                        ((use_spatial_wm_active and run_jepa_this_update) or use_horizon_pyramid_active or use_static_map_obs_active)
+                        (
+                            (use_spatial_wm_active and run_jepa_this_update)
+                            or use_swm_sighting_mem_active
+                            or use_horizon_pyramid_active
+                            or use_static_map_obs_active
+                        )
                         and buf_static_tiles_env is not None
                         and cur_static_tiles_env is not None
                         and pin_static_tiles is not None
@@ -21640,9 +21756,55 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             include_dynamic_agents=swm_dynamic_afford_arg,
                             live_tiles_env=buf_live_tiles_env,
                         )
+                buf_swm_sighting_u: torch.Tensor | None = None
                 if use_swm_sighting_mem_active and swm_sighting_carry is not None:
-                    # Advance every update (even skipped --jepa-every updates) so 20s decay stays exact.
-                    _, swm_sighting_carry = unroll_entity_sighting_grid(
+                    # Strictly Honest-View clear-FOV erasing (never use buf_swm_tgts["clear_fov_mask"],
+                    # which masks out has_occ_cell using privileged enemy positions).
+                    # block_low_cover_clear=True + low_cover_dil shadow cast protects prone enemies
+                    # behind TILE_LOW_COVER (same-cell AND down-range shadow cells) as well as
+                    # prone viewers behind sandbags; apply_prone_conceal_cap matches 0.45*eff_vr.
+                    _solid_sg_seq: torch.Tensor | None = (
+                        compute_static_solid_grid_torch(
+                            buf_static_tiles_env[:t_len],
+                            grid_size=spatial_wm_grid_active,
+                            block_low_cover_clear=True,
+                        )[:, stream_to_env_t]
+                        if buf_static_tiles_env is not None
+                        else None
+                    )
+                    _lc_dil_sg_seq: torch.Tensor | None = (
+                        compute_low_cover_dilated_torch(buf_static_tiles_env[:t_len])
+                        if buf_static_tiles_env is not None
+                        else None
+                    )
+                    _fov_sg_seq = (
+                        buf_swm_fov_vr_env[:t_len, stream_to_env_t, 0]
+                        if buf_swm_fov_vr_env is not None
+                        else 100.0
+                    )
+                    _vr_sg_seq = (
+                        buf_swm_fov_vr_env[:t_len, stream_to_env_t, 1]
+                        if buf_swm_fov_vr_env is not None
+                        else None
+                    )
+                    _clear_fov_sg_seq = compute_honest_clear_fov_mask_torch(
+                        buf_self[:t_len],
+                        buf_ray[:t_len],
+                        _solid_sg_seq,
+                        grid_size=spatial_wm_grid_active,
+                        fov_deg=_fov_sg_seq,
+                        vision_range=_vr_sg_seq,
+                        low_cover_dil=_lc_dil_sg_seq,
+                        low_cover_env_idx=stream_to_env_t,
+                        apply_prone_conceal_cap=True,
+                    )
+                    del _solid_sg_seq, _lc_dil_sg_seq
+                    # Advance every update (even skipped --jepa-every updates) so 20s decay stays exact,
+                    # and cache the sequence once per active JEPA update (fp16 on CUDA, <=2.5e-4 rounding;
+                    # carry remains float32) instead of re-unrolling across every PPO epoch x minibatch.
+                    _want_sight_seq = bool(run_jepa_this_update)
+                    _sight_seq_dt = torch.float16 if (device.type == "cuda") else torch.float32
+                    buf_swm_sighting_u, swm_sighting_carry = unroll_entity_sighting_grid(
                         swm_sighting_carry,
                         buf_self[:t_len],
                         buf_tok[:t_len],
@@ -21654,8 +21816,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             if buf_swm_env_dims_env is not None
                             else None
                         ),
-                        return_seq=False,
+                        clear_fov_seq=_clear_fov_sg_seq,
+                        return_seq=_want_sight_seq,
+                        seq_dtype=_sight_seq_dt,
                     )
+                    del _clear_fov_sg_seq
 
                 buf_ground_tgt: torch.Tensor | None = None
                 buf_ground_mask: torch.Tensor | None = None
@@ -22159,21 +22324,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         else None
                     )
                     mb_swm_sighting = (
-                        unroll_entity_sighting_grid(
-                            swm_sighting_start[mb_idx_t],
-                            buf_self[:t_len, mb_idx_t],
-                            buf_tok[:t_len, mb_idx_t],
-                            buf_tmask[:t_len, mb_idx_t],
-                            buf_done[:t_len, mb_idx_t],
-                            grid_size=spatial_wm_grid_active,
-                            env_dims=mb_swm_env_dims,
-                            return_seq=True,
-                        )[0]
-                        if (
-                            use_swm_sighting_mem_active
-                            and run_jepa_this_update
-                            and swm_sighting_start is not None
-                        )
+                        buf_swm_sighting_u[:, mb_idx_t]
+                        if (buf_swm_sighting_u is not None and run_jepa_this_update)
                         else None
                     )
                     if buf_swm_tgts is not None:
@@ -22454,6 +22606,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         acc_gn.add_(gn_vec)
 
             phase_timer.mark("post_ppo_aux_replay")
+            buf_swm_sighting_u = None
             if macro_aux_ring is not None and buf_h_det is not None and buf_h_macro_in is not None:
                 macro_aux_ring.push_chunk(
                     buf_h_det,

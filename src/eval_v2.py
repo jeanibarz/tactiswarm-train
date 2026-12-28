@@ -226,6 +226,9 @@ from src.model import (
     armed_relative_nav_features,
     classify_belief_ghost_source,
     compute_belief_grid_oob_mask,
+    compute_honest_clear_fov_mask_torch,
+    compute_low_cover_dilated_torch,
+    compute_static_solid_grid_torch,
     compute_stance_mask,
     compute_static_cell_feats,
     directional_move_head_param_count,
@@ -11913,6 +11916,42 @@ def _run_spatial_rollout(
             if use_swm_sight_sp
             else None
         )
+        swm_fov_sp_t: torch.Tensor | None = (
+            torch.from_numpy(
+                np.repeat(np.asarray([float(s.fov_deg) for s in specs], dtype=np.float32), ts)
+            ).to(device=device)
+            if use_swm_sight_sp
+            else None
+        )
+        swm_vr_sp_t: torch.Tensor | None = (
+            torch.from_numpy(
+                np.repeat(np.asarray([_spec_vision_range(s) for s in specs], dtype=np.float32), ts)
+            ).to(device=device)
+            if use_swm_sight_sp
+            else None
+        )
+        solid_sg_sp_t: torch.Tensor | None = (
+            compute_static_solid_grid_torch(
+                torch.from_numpy(static_tiles_all).to(device=device),
+                grid_size=occ_grid_g,
+                block_low_cover_clear=True,
+            )
+            .unsqueeze(1)
+            .expand(n_total, ts, occ_n_cells)
+            .reshape(n_total * ts, occ_n_cells)
+            if (use_swm_sight_sp and static_tiles_all is not None)
+            else None
+        )
+        lc_dil_sp_t: torch.Tensor | None = (
+            compute_low_cover_dilated_torch(torch.from_numpy(static_tiles_all).to(device=device))
+            if (use_swm_sight_sp and static_tiles_all is not None)
+            else None
+        )
+        lc_env_sp_t: torch.Tensor | None = (
+            torch.repeat_interleave(torch.arange(n_total, device=device, dtype=torch.long), ts)
+            if use_swm_sight_sp
+            else None
+        )
         swm_sight_grid_sp: torch.Tensor | None = None
         unk_fov, unk_live_swept = _env_unknown_map_params(env) if (unknown_map and is_neural) else (100.0, True)
         loop_ticks = round_loop_ticks(specs)
@@ -12179,6 +12218,24 @@ def _run_spatial_rollout(
                 tm_sg_t = torch.from_numpy(
                     np.ascontiguousarray(pre_tm_tr.reshape(n_total * ts, pre_tm_tr.shape[-1]))
                 ).to(device=device, dtype=torch.float32)
+                cf_sg_sp_t: torch.Tensor | None = None
+                if pre_ray_tr is not None and swm_fov_sp_t is not None and swm_vr_sp_t is not None:
+                    ro_sg_t = torch.from_numpy(
+                        np.ascontiguousarray(
+                            pre_ray_tr.reshape(n_total * ts, pre_ray_tr.shape[-2], pre_ray_tr.shape[-1])
+                        )
+                    ).to(device=device, dtype=torch.float32)
+                    cf_sg_sp_t = compute_honest_clear_fov_mask_torch(
+                        so_sg_t,
+                        ro_sg_t,
+                        solid_sg_sp_t,
+                        grid_size=occ_grid_g,
+                        fov_deg=swm_fov_sp_t,
+                        vision_range=swm_vr_sp_t,
+                        low_cover_dil=lc_dil_sp_t,
+                        low_cover_env_idx=lc_env_sp_t,
+                        apply_prone_conceal_cap=True,
+                    )
                 swm_sight_carry_sp, swm_sight_grid_sp = step_entity_sighting_grid(
                     swm_sight_carry_sp,
                     so_sg_t,
@@ -12186,6 +12243,7 @@ def _run_spatial_rollout(
                     tm_sg_t,
                     grid_size=occ_grid_g,
                     env_dims=env_dims_swm_t,
+                    clear_fov_mask=cf_sg_sp_t,
                 )
 
             # (c) Occluded-only belief-ghost error & violations + R2 occupancy/LOS/h_t probes
@@ -13756,6 +13814,42 @@ def eval_memory_wipe(
                 if use_swm_sight_mw
                 else None
             )
+            swm_fov_mw_t: torch.Tensor | None = (
+                torch.from_numpy(
+                    np.repeat(np.asarray([float(s.fov_deg) for s in specs], dtype=np.float32), ts)
+                ).to(device=device)
+                if use_swm_sight_mw
+                else None
+            )
+            swm_vr_mw_t: torch.Tensor | None = (
+                torch.from_numpy(
+                    np.repeat(np.asarray([_spec_vision_range(s) for s in specs], dtype=np.float32), ts)
+                ).to(device=device)
+                if use_swm_sight_mw
+                else None
+            )
+            solid_sg_mw_t: torch.Tensor | None = (
+                compute_static_solid_grid_torch(
+                    torch.from_numpy(static_tiles_all).to(device=device),
+                    grid_size=occ_grid_g,
+                    block_low_cover_clear=True,
+                )
+                .unsqueeze(1)
+                .expand(n_total, ts, occ_n_cells)
+                .reshape(n_total * ts, occ_n_cells)
+                if (use_swm_sight_mw and has_swm)
+                else None
+            )
+            lc_dil_mw_t: torch.Tensor | None = (
+                compute_low_cover_dilated_torch(torch.from_numpy(static_tiles_all).to(device=device))
+                if (use_swm_sight_mw and has_swm)
+                else None
+            )
+            lc_env_mw_t: torch.Tensor | None = (
+                torch.repeat_interleave(torch.arange(n_total, device=device, dtype=torch.long), ts)
+                if use_swm_sight_mw
+                else None
+            )
             swm_sight_grid_mw: torch.Tensor | None = None
 
             done = np.zeros(n_total, dtype=bool)
@@ -13895,6 +13989,25 @@ def eval_memory_wipe(
                     tm_mw_t = torch.from_numpy(
                         np.ascontiguousarray(pre_tm_mw.reshape(n_total * ts, pre_tm_mw.shape[-1]))
                     ).to(device=device, dtype=torch.float32)
+                    cf_sg_mw_t: torch.Tensor | None = None
+                    if obs.ray_obs is not None and swm_fov_mw_t is not None and swm_vr_mw_t is not None:
+                        pre_ray_mw = _extract_l(obs.ray_obs[:, :n_act])
+                        ro_mw_t = torch.from_numpy(
+                            np.ascontiguousarray(
+                                pre_ray_mw.reshape(n_total * ts, pre_ray_mw.shape[-2], pre_ray_mw.shape[-1])
+                            )
+                        ).to(device=device, dtype=torch.float32)
+                        cf_sg_mw_t = compute_honest_clear_fov_mask_torch(
+                            so_mw_t,
+                            ro_mw_t,
+                            solid_sg_mw_t,
+                            grid_size=occ_grid_g,
+                            fov_deg=swm_fov_mw_t,
+                            vision_range=swm_vr_mw_t,
+                            low_cover_dil=lc_dil_mw_t,
+                            low_cover_env_idx=lc_env_mw_t,
+                            apply_prone_conceal_cap=True,
+                        )
                     swm_sight_carry_mw, swm_sight_grid_mw = step_entity_sighting_grid(
                         swm_sight_carry_mw,
                         so_mw_t,
@@ -13902,6 +14015,7 @@ def eval_memory_wipe(
                         tm_mw_t,
                         grid_size=occ_grid_g,
                         env_dims=env_dims_swm_t,
+                        clear_fov_mask=cf_sg_mw_t,
                     )
 
                 if has_swm and t >= t_wipe and ((t - t_wipe) % stride == 0):

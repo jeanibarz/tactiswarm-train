@@ -2433,6 +2433,7 @@ def step_entity_sighting_grid(
     env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     decay_fast: float = SWM_SIGHTING_DECAY_FAST,
     decay_slow: float = SWM_SIGHTING_DECAY_SLOW,
+    clear_fov_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Advance strictly honest per-agent 2-timescale fading entity-sighting grid one tick.
 
@@ -2440,6 +2441,10 @@ def step_entity_sighting_grid(
     state, zero cross-agent pooling even under comms blackout) onto ``G x G`` cells clipped to
     ``[0, env_dim)^2`` inside ``[0, MAP_W)^2`` — matching ``build_team_dynamic_overlay_grid``
     coordinates ``(ax + tok[6]*32, ay + tok[7]*32)``.
+
+    When ``clear_fov_mask`` (``(B, G*G)`` or ``(B, G, G)`` bool, True = clearly visible empty cell)
+    is supplied, ``seen_fast`` / ``seen_slow`` are cleared on cells currently inside clear FOV
+    that contain **no** currently visible enemy token (strictly D4-equivariant negative evidence).
 
     Returns:
       - ``next_2ch``: ``(B, 2, G, G)`` updated fading state ``[seen_fast, seen_slow]`` (caller
@@ -2502,6 +2507,11 @@ def step_entity_sighting_grid(
     hit_now = splat[:, 0:1]
     seen_fast = torch.maximum(prev_f[:, 0:1] * float(decay_fast), hit_now)
     seen_slow = torch.maximum(prev_f[:, 1:2] * float(decay_slow), hit_now)
+    if clear_fov_mask is not None:
+        cf_b = clear_fov_mask.to(device=dev, dtype=torch.bool).reshape(bsz, 1, g, g)
+        erase = cf_b & (splat[:, 1:2] <= 0.5)
+        seen_fast = seen_fast.masked_fill(erase, 0.0)
+        seen_slow = seen_slow.masked_fill(erase, 0.0)
     next_2ch = torch.cat([seen_fast, seen_slow], dim=1)
     grid_5ch = torch.cat([next_2ch, splat[:, 1:4]], dim=1)
     return next_2ch, grid_5ch
@@ -2517,7 +2527,9 @@ def unroll_entity_sighting_grid(
     *,
     grid_size: int = 16,
     env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    clear_fov_seq: torch.Tensor | None = None,
     return_seq: bool = True,
+    seq_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """Unroll ``step_entity_sighting_grid`` over ``(T, B, ...)`` with post-emit ``done`` resets.
 
@@ -2529,8 +2541,9 @@ def unroll_entity_sighting_grid(
     g = int(grid_size)
     dev = self_obs_seq.device
     carry = init_2ch.to(device=dev, dtype=torch.float32)
+    out_dt = torch.float32 if seq_dtype is None else seq_dtype
     seq_out = (
-        torch.empty((t_len, bsz, SWM_SIGHTING_GRID_CHANNELS, g, g), device=dev, dtype=torch.float32)
+        torch.empty((t_len, bsz, SWM_SIGHTING_GRID_CHANNELS, g, g), device=dev, dtype=out_dt)
         if return_seq
         else None
     )
@@ -2543,9 +2556,10 @@ def unroll_entity_sighting_grid(
             token_mask_seq[t],
             grid_size=g,
             env_dims=(ed_t[t] if ed_t is not None else None),
+            clear_fov_mask=(clear_fov_seq[t] if clear_fov_seq is not None else None),
         )
         if seq_out is not None:
-            seq_out[t] = grid_t
+            seq_out[t] = grid_t if grid_t.dtype == out_dt else grid_t.to(dtype=out_dt)
         keep = (~done_seq[t].to(device=dev, dtype=torch.bool)).float().view(bsz, 1, 1, 1)
         carry = nxt * keep
     return seq_out, carry
@@ -11962,6 +11976,310 @@ def compute_honest_clear_fov_mask_np(
         else:
             raise ValueError(
                 f"solid_mask must have shape ({n_cells},) or ({bsz}, {n_cells}), got {sm.shape}"
+            )
+    return clr
+
+
+@torch.no_grad()
+def compute_static_solid_grid_torch(
+    static_tiles: torch.Tensor,
+    grid_size: int = 16,
+    *,
+    block_low_cover_clear: bool = False,
+) -> torch.Tensor:
+    """Pool ``static_tiles`` ``(..., H, W)`` uint8 into ``(..., G*G)`` bool blocked cells.
+
+    Strictly static pre-breach terrain (zero privileged state). By default returns cells where
+    every tile is ``TILE_WALL | TILE_THIN_COVER``. When ``block_low_cover_clear=True``, also
+    blocks any cell containing a ``TILE_LOW_COVER`` tile (same-cell protection; pair with
+    ``low_cover_dil`` on ``compute_honest_clear_fov_mask_torch`` for full down-range low-cover
+    shadow protection, since ``ray_obs`` passes through low cover while enemy LOS checks
+    ``low_cover_occludes_z`` against prone silhouettes).
+    """
+    g = int(grid_size)
+    if static_tiles.ndim < 2:
+        raise ValueError(f"static_tiles must have at least 2 dims (..., H, W), got {tuple(static_tiles.shape)}")
+    lead = static_tiles.shape[:-2]
+    h_map, w_map = int(static_tiles.shape[-2]), int(static_tiles.shape[-1])
+    if h_map % g != 0 or w_map % g != 0:
+        raise ValueError(f"static_tiles spatial dims {(h_map, w_map)} must be divisible by grid_size={g}")
+    ch, cw = h_map // g, w_map // g
+    perm_idx = (*range(len(lead)), len(lead), len(lead) + 2, len(lead) + 1, len(lead) + 3)
+    perm_solid = (static_tiles == TILE_WALL) | (static_tiles == TILE_THIN_COVER)
+    solid_g = (
+        perm_solid.view(*lead, g, ch, g, cw)
+        .permute(*perm_idx)
+        .reshape(*lead, g * g, ch * cw)
+        .all(dim=-1)
+    )
+    if block_low_cover_clear:
+        has_lc_g = (
+            (static_tiles == TILE_LOW_COVER)
+            .view(*lead, g, ch, g, cw)
+            .permute(*perm_idx)
+            .reshape(*lead, g * g, ch * cw)
+            .any(dim=-1)
+        )
+        return solid_g | has_lc_g
+    return solid_g
+
+
+@torch.no_grad()
+def compute_low_cover_dilated_torch(static_tiles: torch.Tensor, *, t_chunk: int = 8) -> torch.Tensor:
+    """Return 3x3-dilated bool ``TILE_LOW_COVER`` mask of shape ``(..., H, W)`` (zero privileged state).
+
+    Chunked along the leading axis for 4D ``(T, E, H, W)`` inputs to bound transient float32 VRAM.
+    Pair with ``compute_honest_clear_fov_mask_torch``'s 112-ray x 64-step (2.0 m) shadow cast:
+    guarantees no 1 m x 1 m tile is skipped even on a 45-deg corner graze out to ~52 m at 100 deg
+    FOV (~44 m for 120 deg scout, ~39 m for 135 deg randomized scout; rare grazing misses remain
+    possible beyond that range, and the march caps cleanly at 128.0 m).
+    """
+    lead = static_tiles.shape[:-2]
+    h_map, w_map = int(static_tiles.shape[-2]), int(static_tiles.shape[-1])
+    if static_tiles.ndim == 4:
+        t_len, n_envs = int(lead[0]), int(lead[1])
+        out = torch.zeros((t_len, n_envs, h_map, w_map), dtype=torch.bool, device=static_tiles.device)
+        step = max(1, int(t_chunk))
+        for t0 in range(0, t_len, step):
+            t1 = min(t_len, t0 + step)
+            lc_c = (static_tiles[t0:t1] == TILE_LOW_COVER).to(dtype=torch.float32).reshape(-1, 1, h_map, w_map)
+            out[t0:t1] = (F.max_pool2d(lc_c, kernel_size=3, stride=1, padding=1) > 0.5).reshape(
+                t1 - t0, n_envs, h_map, w_map
+            )
+        return out
+    lc_f = (static_tiles == TILE_LOW_COVER).to(dtype=torch.float32).reshape(-1, 1, h_map, w_map)
+    return (F.max_pool2d(lc_f, kernel_size=3, stride=1, padding=1) > 0.5).reshape(*lead, h_map, w_map)
+
+
+@torch.no_grad()
+def compute_honest_clear_fov_mask_torch(
+    self_obs: torch.Tensor,
+    ray_obs: torch.Tensor,
+    solid_mask: torch.Tensor | None = None,
+    *,
+    grid_size: int = 16,
+    fov_deg: float | torch.Tensor = 100.0,
+    vision_range: float | torch.Tensor | None = None,
+    low_cover_dil: torch.Tensor | None = None,
+    low_cover_env_idx: torch.Tensor | None = None,
+    apply_prone_conceal_cap: bool = False,
+    t_chunk: int = 8,
+) -> torch.Tensor:
+    """Strict Honest-View PyTorch mirror of ``compute_honest_clear_fov_mask_np`` (zero privileged state).
+
+    Accepts ``(B, D)`` / ``(B, R, F)`` or ``(T, B, D)`` / ``(T, B, R, F)`` tensors (chunking along
+    ``T`` to bound peak VRAM). Returns ``(B, G*G)`` or ``(T, B, G*G)`` bool mask where all 5
+    interior cell points (center + 4 quadrant centers) lie cleanly inside the agent's own ray cone.
+
+    When ``low_cover_dil`` (from ``compute_low_cover_dilated_torch``, shape ``(E, H, W)`` or
+    ``(T, E, H, W)`` with optional ``low_cover_env_idx`` ``(B,)``) is supplied, runs a single
+    vectorized 112-ray x 64-step (2.0 m) low-cover shadow cast so down-range cells hidden behind
+    low cover (e.g., prone enemy behind a sandbag in an adjacent cell, or prone viewer behind
+    low cover) are never marked clear for erasing. When ``apply_prone_conceal_cap=True`` and
+    ``vision_range < DEFAULT_VISION_RANGE``, also caps clear erasing to
+    ``0.45 * min(eff_vr, max(ray_dist_m))`` to stay conservative under slew blur and match
+    ``ts_target_spot_range`` prone concealment.
+    """
+    g = int(grid_size)
+    n_cells = g * g
+    dev = self_obs.device
+    if self_obs.ndim == 3:
+        t_len, bsz, _ = self_obs.shape
+        out = torch.zeros((t_len, bsz, n_cells), dtype=torch.bool, device=dev)
+        if t_len == 0 or bsz == 0:
+            return out
+        step = 1 if (low_cover_dil is not None) else max(1, int(t_chunk))
+        for t0 in range(0, t_len, step):
+            t1 = min(t_len, t0 + step)
+            tc = t1 - t0
+            sm_c: torch.Tensor | None = None
+            if solid_mask is not None:
+                if solid_mask.ndim == 1:
+                    sm_c = solid_mask
+                elif solid_mask.ndim == 2 and solid_mask.shape == (g, g):
+                    sm_c = solid_mask.reshape(n_cells)
+                elif solid_mask.ndim == 2:
+                    sm_c = solid_mask.unsqueeze(0).expand(tc, -1, -1).reshape(tc * bsz, -1)
+                elif solid_mask.ndim == 3:
+                    sm_c = solid_mask[t0:t1].reshape(tc * bsz, -1)
+                else:
+                    raise ValueError(f"solid_mask must be 1D/2D/3D, got {tuple(solid_mask.shape)}")
+            fov_c: float | torch.Tensor = (
+                fov_deg[t0:t1].reshape(tc * bsz)
+                if (isinstance(fov_deg, torch.Tensor) and fov_deg.ndim == 2)
+                else (
+                    fov_deg.unsqueeze(0).expand(tc, -1).reshape(tc * bsz)
+                    if (isinstance(fov_deg, torch.Tensor) and fov_deg.ndim == 1)
+                    else fov_deg
+                )
+            )
+            vr_c: float | torch.Tensor | None = (
+                vision_range[t0:t1].reshape(tc * bsz)
+                if (isinstance(vision_range, torch.Tensor) and vision_range.ndim == 2)
+                else (
+                    vision_range.unsqueeze(0).expand(tc, -1).reshape(tc * bsz)
+                    if (isinstance(vision_range, torch.Tensor) and vision_range.ndim == 1)
+                    else vision_range
+                )
+            )
+            lc_c: torch.Tensor | None = None
+            if low_cover_dil is not None:
+                if low_cover_dil.ndim == 4:
+                    lc_c = low_cover_dil[t0]  # step == 1
+                elif low_cover_dil.ndim == 3:
+                    lc_c = low_cover_dil
+                else:
+                    raise ValueError(f"low_cover_dil must be 3D (E,H,W) or 4D (T,E,H,W), got {tuple(low_cover_dil.shape)}")
+            out[t0:t1] = compute_honest_clear_fov_mask_torch(
+                self_obs[t0:t1].reshape(tc * bsz, self_obs.shape[-1]),
+                ray_obs[t0:t1].reshape(tc * bsz, ray_obs.shape[-2], ray_obs.shape[-1]),
+                sm_c,
+                grid_size=g,
+                fov_deg=fov_c,
+                vision_range=vr_c,
+                low_cover_dil=lc_c,
+                low_cover_env_idx=low_cover_env_idx,
+                apply_prone_conceal_cap=apply_prone_conceal_cap,
+            ).reshape(tc, bsz, n_cells)
+        return out
+
+    so = self_obs.to(device=dev, dtype=torch.float32)
+    ro = ray_obs.to(device=dev, dtype=torch.float32)
+    if so.ndim == 1:
+        so = so.unsqueeze(0)
+        ro = ro.unsqueeze(0)
+    bsz = int(so.shape[0])
+    if bsz == 0 or ro.ndim != 3 or int(ro.shape[1]) == 0 or int(ro.shape[2]) == 0:
+        return torch.zeros((bsz, n_cells), dtype=torch.bool, device=dev)
+
+    cell_m = float(MAP_W) / float(g)
+    g_base = torch.arange(g, device=dev, dtype=torch.float32)
+    gy_b, gx_b = torch.meshgrid(g_base, g_base, indexing="ij")
+    gx_f = gx_b.reshape(-1)
+    gy_f = gy_b.reshape(-1)
+    offs = ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))
+    pts_x = torch.cat([(gx_f + ox) * cell_m for ox, _ in offs], dim=0)  # (5*C,)
+    pts_y = torch.cat([(gy_f + oy) * cell_m for _, oy in offs], dim=0)
+
+    ego_x = so[:, 0] * float(OBS_POS_SCALE)
+    ego_y = so[:, 1] * float(OBS_POS_SCALE)
+    ca = so[:, 4]
+    sa = so[:, 5]
+    is_scout = (
+        (so[:, 12] > 0.5).to(dtype=torch.float32)
+        if so.shape[-1] > 12
+        else torch.zeros(bsz, device=dev, dtype=torch.float32)
+    )
+    if isinstance(fov_deg, torch.Tensor):
+        fov_t = fov_deg.to(device=dev, dtype=torch.float32).reshape(-1)
+        if fov_t.numel() == 1:
+            fov_t = fov_t.expand(bsz)
+        elif fov_t.shape[0] != bsz:
+            raise ValueError(f"fov_deg tensor must have 1 or {bsz} elements, got {tuple(fov_deg.shape)}")
+        base_fov_t = torch.where(fov_t > 1.0, fov_t, torch.full_like(fov_t, 100.0))
+    else:
+        bf_s = float(fov_deg) if float(fov_deg) > 1.0 else 100.0
+        base_fov_t = torch.full((bsz,), bf_s, device=dev, dtype=torch.float32)
+    eff_fov_rad = (base_fov_t + 20.0 * is_scout).clamp(10.0, 360.0) * (math.pi / 180.0)
+
+    is_blind = (
+        (so[:, 40] > 0.0) if so.shape[-1] > 40 else torch.zeros(bsz, device=dev, dtype=torch.bool)
+    )
+    if vision_range is None:
+        base_vr_t = torch.full((bsz,), float(SPATIAL_WM_VISION_RANGE), device=dev, dtype=torch.float32)
+    elif isinstance(vision_range, torch.Tensor):
+        vr_t = vision_range.to(device=dev, dtype=torch.float32).reshape(-1)
+        if vr_t.numel() == 1:
+            base_vr_t = vr_t.expand(bsz)
+        elif vr_t.shape[0] == bsz:
+            base_vr_t = vr_t
+        else:
+            raise ValueError(
+                f"vision_range tensor must have 1 or {bsz} elements, got {tuple(vision_range.shape)}"
+            )
+    else:
+        base_vr_t = torch.full((bsz,), float(vision_range), device=dev, dtype=torch.float32)
+    eff_vr = torch.where(is_blind, torch.full_like(base_vr_t, 3.0), base_vr_t)
+
+    dx = pts_x.unsqueeze(0) - ego_x.unsqueeze(1)
+    dy = pts_y.unsqueeze(0) - ego_y.unsqueeze(1)
+    dist = torch.hypot(dx, dy)
+    fwd = dx * ca.unsqueeze(1) + dy * sa.unsqueeze(1)
+    lat = -dx * sa.unsqueeze(1) + dy * ca.unsqueeze(1)
+    ang = torch.atan2(lat, fwd)
+    n_rays = int(ro.shape[1])
+    u = (ang / eff_fov_rad.unsqueeze(1) + 0.5) * float(n_rays - 1)
+    u_lo = torch.floor(u).long().clamp(0, n_rays - 1)
+    u_hi = torch.ceil(u).long().clamp(0, n_rays - 1)
+    ray_dist_m = ro[:, :, 0] * eff_vr.unsqueeze(1)
+    rd_min = torch.minimum(torch.gather(ray_dist_m, 1, u_lo), torch.gather(ray_dist_m, 1, u_hi))
+    if apply_prone_conceal_cap:
+        eff_vr_obs = torch.minimum(eff_vr, ray_dist_m.max(dim=1).values)
+        prone_cap = torch.where(base_vr_t < float(DEFAULT_VISION_RANGE), 0.45 * eff_vr_obs, eff_vr)
+        rd_min = torch.minimum(rd_min, prone_cap.unsqueeze(1))
+    if low_cover_dil is not None:
+        if low_cover_dil.ndim != 3:
+            raise ValueError(f"low_cover_dil must be (E, H, W) for 2D self_obs, got {tuple(low_cover_dil.shape)}")
+        n_rays_lc = 112
+        step_m = 2.0
+        n_steps_lc = 64  # covers up to 128.0 m exact sentinel cap
+        h_lc, w_lc = int(low_cover_dil.shape[-2]), int(low_cover_dil.shape[-1])
+        lc_dev = low_cover_dil.to(device=dev, dtype=torch.bool)
+        if low_cover_env_idx is not None:
+            e_idx = low_cover_env_idx.to(device=dev, dtype=torch.long).reshape(bsz)
+        elif int(lc_dev.shape[0]) == bsz:
+            e_idx = torch.arange(bsz, device=dev, dtype=torch.long)
+        elif int(lc_dev.shape[0]) == 1:
+            e_idx = torch.zeros(bsz, device=dev, dtype=torch.long)
+        else:
+            raise ValueError(
+                f"low_cover_dil leading dim {lc_dev.shape[0]} != batch {bsz}; pass low_cover_env_idx"
+            )
+        rel_lc = (
+            torch.arange(n_rays_lc, device=dev, dtype=torch.float32) / float(n_rays_lc - 1) - 0.5
+        ).unsqueeze(0) * eff_fov_rad.unsqueeze(1)
+        cr_lc, sr_lc = torch.cos(rel_lc), torch.sin(rel_lc)
+        ux_lc = ca.unsqueeze(1) * cr_lc - sa.unsqueeze(1) * sr_lc
+        uy_lc = sa.unsqueeze(1) * cr_lc + ca.unsqueeze(1) * sr_lc
+        dk = torch.arange(1, n_steps_lc + 1, device=dev, dtype=torch.float32) * step_m
+        sx_f = ego_x[:, None, None] + ux_lc[:, :, None] * dk[None, None, :]
+        sy_f = ego_y[:, None, None] + uy_lc[:, :, None] * dk[None, None, :]
+        in_b = (sx_f >= 0.0) & (sx_f < float(w_lc)) & (sy_f >= 0.0) & (sy_f < float(h_lc))
+        sx_i = sx_f.long().clamp(0, w_lc - 1)
+        sy_i = sy_f.long().clamp(0, h_lc - 1)
+        hits_lc = in_b & lc_dev[e_idx[:, None, None], sy_i, sx_i]
+        d_grid = torch.where(
+            hits_lc,
+            dk[None, None, :],
+            torch.full_like(hits_lc, float(n_steps_lc) * step_m + step_m, dtype=torch.float32),
+        )
+        d_lc_ray = (d_grid.min(dim=-1).values - step_m).clamp_min(0.0)
+        u_lc = (ang / eff_fov_rad.unsqueeze(1) + 0.5) * float(n_rays_lc - 1)
+        u_lc_lo = torch.floor(u_lc).long().clamp(0, n_rays_lc - 1)
+        u_lc_hi = torch.ceil(u_lc).long().clamp(0, n_rays_lc - 1)
+        d_lc_min = torch.minimum(torch.gather(d_lc_ray, 1, u_lc_lo), torch.gather(d_lc_ray, 1, u_lc_hi))
+        rd_min = torch.minimum(rd_min, d_lc_min)
+    pt_clear = (
+        (fwd > 0.0)
+        & (u >= 0.5)
+        & (u <= float(n_rays - 1) - 0.5)
+        & ((dist + 0.35) < rd_min)
+        & (~is_blind.unsqueeze(1))
+    )
+    clr = pt_clear.reshape(bsz, 5, n_cells).all(dim=1)
+    if solid_mask is not None:
+        sm = solid_mask.to(device=dev, dtype=torch.bool)
+        if sm.ndim == 2 and sm.shape == (g, g):
+            sm = sm.reshape(n_cells)
+        elif sm.ndim == 3 and sm.shape == (bsz, g, g):
+            sm = sm.reshape(bsz, n_cells)
+        if sm.ndim == 1 and sm.shape[0] == n_cells:
+            clr = clr & (~sm.unsqueeze(0))
+        elif sm.ndim == 2 and sm.shape == (bsz, n_cells):
+            clr = clr & (~sm)
+        else:
+            raise ValueError(
+                f"solid_mask must have shape ({n_cells},) or ({bsz}, {n_cells}), got {tuple(solid_mask.shape)}"
             )
     return clr
 
