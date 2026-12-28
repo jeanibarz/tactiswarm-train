@@ -7841,6 +7841,7 @@ class TactiSwarmAgent(nn.Module):
         team_size: int | None = None,
         deterministic_macro: bool = False,
         macro_temperature: float = 1.0,
+        macro_option_rand_prob: float = 0.0,
         skip_macro_radio_tx: bool = False,
         extra_stems: Mapping[str, torch.Tensor] | None = None,
         visual_tokens: torch.Tensor | None = None,
@@ -8171,6 +8172,7 @@ class TactiSwarmAgent(nn.Module):
         macro_logp: torch.Tensor | None = None
         macro_triggered: torch.Tensor | None = None
         macro_switched: torch.Tensor | None = None
+        macro_is_rand: torch.Tensor | None = None
         macro_cap_feat: torch.Tensor | None = None
         cf_cap_in: torch.Tensor | None = None
         cf_cap_out: dict[str, torch.Tensor] | None = None
@@ -8326,6 +8328,21 @@ class TactiSwarmAgent(nn.Module):
                         )
                         # Only count a switch after t == 0 (t == 0 is initial selection, not a mid-episode switch)
                         macro_switched = macro_switched & has_prev_env
+                        if macro_option_rand_prob > 0.0:
+                            # Caller-gated (defaults to 0.0; train.py runs rollouts with agent.eval()).
+                            rand_hit = trig_env & (
+                                torch.rand(trig_env.shape, device=trig_env.device) < float(macro_option_rand_prob)
+                            )
+                            rand_opt = torch.randint(
+                                0,
+                                self.macro_manager.num_options,
+                                opt_env.shape,
+                                device=opt_env.device,
+                                dtype=opt_env.dtype,
+                            )
+                            opt_env = torch.where(rand_hit, rand_opt, opt_env)
+                            macro_switched = (opt_env != prev_opt_env) & trig_env & has_prev_env
+                            macro_is_rand = rand_hit
                         active_opt = opt_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz)
                         next_timer_env = torch.where(
                             trig_env,
@@ -8339,6 +8356,8 @@ class TactiSwarmAgent(nn.Module):
                         next_state.macro_prev_alive = cur_alive_env.unsqueeze(1).expand(e_sz, ts).reshape(bsz).detach()
                     else:
                         # Eager CPU fast path (39/40 non-decision ticks): hold latched option with zero manager forward!
+                        if macro_option_rand_prob > 0.0:
+                            macro_is_rand = torch.zeros_like(trig_env)
                         if (
                             st.macro_option is not None
                             and st.macro_timer is not None
@@ -8573,6 +8592,8 @@ class TactiSwarmAgent(nn.Module):
             out["macro_triggered"] = macro_triggered
         if macro_switched is not None:
             out["macro_switched"] = macro_switched
+        if macro_is_rand is not None:
+            out["macro_is_rand"] = macro_is_rand
         if macro_cap_feat is not None:
             out["macro_feat"] = macro_cap_feat
         if self.use_macro_radio and self.macro_radio is not None:
@@ -8619,6 +8640,7 @@ class TactiSwarmAgent(nn.Module):
         radio_vec: torch.Tensor | None = None,
         nav_obs: torch.Tensor | None = None,
         temperature: float = 1.0,
+        macro_option_rand_prob: float = 0.0,
         macro_option: torch.Tensor | None = None,
         macro_radio_vec: torch.Tensor | None = None,
         macro_radio_prev_emb: torch.Tensor | None = None,
@@ -8704,6 +8726,7 @@ class TactiSwarmAgent(nn.Module):
             team_size=team_size,
             deterministic_macro=deterministic,
             macro_temperature=temperature,
+            macro_option_rand_prob=macro_option_rand_prob,
             skip_macro_radio_tx=skip_macro_radio_tx,
             extra_stems=extra_stems,
             visual_tokens=visual_tokens,

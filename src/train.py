@@ -7193,6 +7193,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--macro-option-rand-prob",
+        type=float,
+        default=0.0,
+        help=(
+            "Training-only uniform option exploration probability on each macro trigger (o perp s). "
+            "When > 0, coach PPO skips randomized triggers and DIAYN trains strictly on randomized "
+            "option windows to eliminate reverse-causation (state -> option) shortcuts (default: 0.0)"
+        ),
+    )
+    p.add_argument(
         "--unbrake-r4-aux-lr",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -9754,6 +9764,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
         macro_option_mi_lr = float(getattr(args, "macro_option_mi_lr", 1e-3))
         macro_embed_lr_mult = float(getattr(args, "macro_embed_lr_mult", 1.0))
+        macro_option_rand_prob = float(getattr(args, "macro_option_rand_prob", 0.0) or 0.0)
         if not math.isfinite(macro_option_mi_coef) or macro_option_mi_coef < 0.0:
             raise ValueError(f"--macro-option-mi-coef must be finite and >= 0, got {macro_option_mi_coef}")
         if macro_option_mi_min_ticks < 1:
@@ -9762,6 +9773,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"--macro-option-mi-lr must be finite and > 0, got {macro_option_mi_lr}")
         if not math.isfinite(macro_embed_lr_mult) or macro_embed_lr_mult <= 0.0:
             raise ValueError(f"--macro-embed-lr-mult must be finite and > 0, got {macro_embed_lr_mult}")
+        if not math.isfinite(macro_option_rand_prob) or not (0.0 <= macro_option_rand_prob <= 1.0):
+            raise ValueError(
+                f"--macro-option-rand-prob must be finite and in [0, 1], got {macro_option_rand_prob}"
+            )
         use_armed_site_canon_arg = bool(getattr(args, "use_armed_site_canon", False))
         use_armed_site_mask_arg = bool(getattr(args, "use_armed_site_mask", False))
         use_grid_prop_arg = bool(getattr(args, "use_grid_prop", False))
@@ -10986,6 +11001,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_macro_option_film_active = bool(getattr(agent, "use_macro_option_film", False))
         if macro_option_mi_coef > 0.0 and not bool(getattr(agent, "use_macro_manager", False)):
             raise ValueError("--macro-option-mi-coef > 0 requires --use-macro-manager")
+        if macro_option_rand_prob > 0.0 and not bool(getattr(agent, "use_macro_manager", False)):
+            raise ValueError("--macro-option-rand-prob > 0 requires --use-macro-manager")
         use_armed_site_canon_active = bool(getattr(agent, "use_armed_site_canon", False))
         use_armed_site_mask_active = bool(getattr(agent, "use_armed_site_mask", False))
         use_grid_prop_active = bool(getattr(agent, "use_grid_prop", False))
@@ -11601,6 +11618,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["macro_option_mi_min_ticks"] = int(macro_option_mi_min_ticks)
         save_config["macro_option_mi_lr"] = float(macro_option_mi_lr)
         save_config["macro_embed_lr_mult"] = float(macro_embed_lr_mult)
+        save_config["macro_option_rand_prob"] = float(macro_option_rand_prob)
         save_config["use_armed_site_canon"] = bool(use_armed_site_canon_active)
         save_config["use_armed_site_canon_resolved"] = bool(use_armed_site_canon_active)
         save_config["use_armed_site_mask"] = bool(use_armed_site_mask_active)
@@ -13201,6 +13219,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         buf_mi_valid: torch.Tensor | None = (
             torch.zeros((t_len, n_squads), dtype=torch.bool, device=device) if mi_active else None
         )
+        buf_mi_is_rand: torch.Tensor | None = (
+            torch.zeros((t_len, n_squads), dtype=torch.bool, device=device)
+            if (mi_active and macro_option_rand_prob > 0.0)
+            else None
+        )
+        mi_is_rand_sq_t: torch.Tensor | None = (
+            torch.zeros((n_squads,), dtype=torch.bool, device=device)
+            if (mi_active and macro_option_rand_prob > 0.0)
+            else None
+        )
         buf_mi_sw: torch.Tensor | None = (
             torch.zeros((t_len, n_squads), dtype=torch.bool, device=device) if mi_active else None
         )
@@ -14699,6 +14727,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     radio_prev_emb=bus.prev_emb if bus is not None else None,
                     radio_mask=radio_mask,
                     nav_obs=nav_t if use_nav_obs_active else None,
+                    macro_option_rand_prob=macro_option_rand_prob,
                     macro_radio_prev_emb=mbus.latched_emb if mbus is not None else None,
                     macro_radio_prev_code=mbus.latched_code if mbus is not None else None,
                     macro_radio_mask=macro_radio_mask,
@@ -14830,6 +14859,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         out["macro_feat"].float(),
                     ]
                 )
+                if macro_option_rand_prob > 0.0:
+                    res.append(
+                        out.get(
+                            "macro_is_rand",
+                            torch.zeros_like(out["macro_triggered"], dtype=torch.bool),
+                        ).bool()
+                    )
                 if use_macro_cf_active:
                     res.append(out["cf_in"].float())
             if use_macro_radio_active:
@@ -18368,6 +18404,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 cur_macro_opt_sq_t: torch.Tensor | None = None
                 cur_macro_trig_t: torch.Tensor | None = None
                 cur_macro_sw_t: torch.Tensor | None = None
+                cur_macro_is_rand_t: torch.Tensor | None = None
                 cur_macro_lp_t: torch.Tensor | None = None
                 cur_macro_feat_t: torch.Tensor | None = None
                 cur_cf_in_t: torch.Tensor | None = None
@@ -18519,6 +18556,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             cur_macro_trig_t = step_out[s_i].clone(); s_i += 1
                             cur_macro_sw_t = step_out[s_i].clone(); s_i += 1
                             cur_macro_feat_t = step_out[s_i].clone(); s_i += 1
+                            if macro_option_rand_prob > 0.0:
+                                cur_macro_is_rand_t = step_out[s_i].clone(); s_i += 1
                             if use_macro_cf_active:
                                 cur_cf_in_t = step_out[s_i].clone(); s_i += 1
                             if buf_macro_opt is not None:
@@ -18716,6 +18755,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 radio_prev_emb=radio_prev_emb,
                                 radio_mask=radio_mask,
                                 nav_obs=buf_nav[t] if (use_nav_obs_active and buf_nav is not None) else None,
+                                macro_option_rand_prob=macro_option_rand_prob,
                                 macro_radio_prev_emb=macro_radio_prev_emb,
                                 macro_radio_prev_code=macro_radio_prev_code,
                                 macro_radio_mask=macro_radio_mask,
@@ -18803,6 +18843,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     if "macro_switched" in out
                                     else torch.zeros((n_squads,), dtype=torch.bool, device=device)
                                 )
+                                if macro_option_rand_prob > 0.0:
+                                    cur_macro_is_rand_t = (
+                                        out["macro_is_rand"].bool()
+                                        if "macro_is_rand" in out
+                                        else torch.zeros((n_squads,), dtype=torch.bool, device=device)
+                                    )
                                 cur_macro_lp_t = out.get("macro_log_prob")
                                 cur_macro_feat_t = out.get("macro_feat")
                                 cur_cf_in_t = out.get("cf_in") if use_macro_cf_active else None
@@ -19031,6 +19077,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 cf_sm_t = torch.where(ca_cf > cb_cf, torch.zeros_like(cf_sm_t), cf_sm_t)
                                 cf_sm_t = torch.where(cb_cf > ca_cf, torch.ones_like(cf_sm_t), cf_sm_t)
                                 cf_arm_t = arm_prev_t > 0
+                            # Always pass full cur_macro_trig_t so randomized triggers close the prior
+                            # decision slot cleanly (exact dt, fut_in, fut_opt for CF planner); mark
+                            # is_rand so coach PPO/entropy/KL excludes uniform coin-flip decisions.
                             gpu_macro_buffer.record_decisions_gpu(
                                 cur_macro_trig_t,
                                 cur_macro_feat_t,
@@ -19038,6 +19087,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 cur_macro_lp_t,
                                 smdp_ep_tick,
                                 is_red=squad_is_red_t,
+                                is_rand=(
+                                    cur_macro_is_rand_t
+                                    if (macro_option_rand_prob > 0.0 and cur_macro_is_rand_t is not None)
+                                    else None
+                                ),
                                 switched=cur_macro_sw_t,
                                 value_baseline=v_task_sq,
                                 h_det=cap_h_det,
@@ -20129,6 +20183,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     if cur_macro_sw_t is not None
                                     else torch.zeros_like(mi_init_sq_t)
                                 )
+                                if (
+                                    buf_mi_is_rand is not None
+                                    and mi_is_rand_sq_t is not None
+                                    and cur_macro_trig_t is not None
+                                    and cur_macro_is_rand_t is not None
+                                ):
+                                    # Force a fresh MI window boundary on every random hit AND every
+                                    # random -> non-random exit even when drawn option == prev_opt_env
+                                    # (prevents policy anchor leak, backward MI leak, & anti-correlation).
+                                    sw_mi = sw_mi | (
+                                        cur_macro_trig_t.bool()
+                                        & (cur_macro_is_rand_t.bool() | mi_is_rand_sq_t)
+                                    )
                                 (
                                     mi_feat_t,
                                     mi_valid_t,
@@ -20162,6 +20229,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 buf_mi_sw[t] = sw_mi
                                 buf_mi_done[t] = done_smdp_t.bool()
                                 buf_mi_valid[t] = mi_valid_t
+                                if buf_mi_is_rand is not None and mi_is_rand_sq_t is not None:
+                                    if cur_macro_trig_t is not None and cur_macro_is_rand_t is not None:
+                                        mi_is_rand_sq_t = torch.where(
+                                            cur_macro_trig_t.bool(),
+                                            cur_macro_is_rand_t.bool(),
+                                            mi_is_rand_sq_t,
+                                        )
+                                    buf_mi_is_rand[t] = mi_is_rand_sq_t
+                                    mi_is_rand_sq_t = torch.where(
+                                        done_smdp_t.bool(),
+                                        torch.zeros_like(mi_is_rand_sq_t),
+                                        mi_is_rand_sq_t,
+                                    )
 
                             if eff_macro_shape_coef > 0.0:
                                 assert scratch_next_self is not None and scratch_next_gs_env is not None
@@ -21024,6 +21104,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 mi_stats_u = (
                     {
                         "macro_mi_n_valid": 0,
+                        "macro_mi_rand_frac": None,
                         "macro_mi_disc_acc": None,
                         "macro_mi_disc_loss": None,
                         "macro_mi_reward_mean": None,
@@ -21048,8 +21129,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     and mi_prior_ema is not None
                 ):
                     mi_is_red_b = squad_is_red_t.unsqueeze(0).expand(t_len, n_squads)
-                    mi_valid_flat = buf_mi_valid.reshape(-1)
+                    mi_eff_valid = (
+                        (buf_mi_valid & buf_mi_is_rand)
+                        if (buf_mi_is_rand is not None)
+                        else buf_mi_valid
+                    )
+                    mi_valid_flat = mi_eff_valid.reshape(-1)
                     mi_n_valid = int(mi_valid_flat.sum().item())
+                    mi_n_raw = int(buf_mi_valid.sum().item()) if buf_mi_is_rand is not None else mi_n_valid
+                    mi_rand_frac = (
+                        float(mi_n_valid) / float(mi_n_raw)
+                        if (buf_mi_is_rand is not None and mi_n_raw > 0)
+                        else (0.0 if buf_mi_is_rand is not None else 1.0)
+                    )
+                    if mi_stats_u is not None:
+                        mi_stats_u["macro_mi_n_valid"] = mi_n_valid
+                        mi_stats_u["macro_mi_rand_frac"] = round(mi_rand_frac, 4)
                     if mi_n_valid >= 4:
                         mi_f_v = buf_mi_feat.reshape(-1, MACRO_MI_SUMMARY_DIM)[mi_valid_flat]
                         mi_o_v = buf_mi_opt.reshape(-1)[mi_valid_flat]
@@ -21059,7 +21154,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             mi_rew_raw = compute_diayn_option_rewards(
                                 mi_logits_all, buf_mi_opt, mi_is_red_b, mi_prior_ema
                             )
-                            mi_rew_sq = torch.where(buf_mi_valid, mi_rew_raw, torch.zeros_like(mi_rew_raw))
+                            mi_rew_sq = torch.where(mi_eff_valid, mi_rew_raw, torch.zeros_like(mi_rew_raw))
                             # Causal backward discounted return-to-go per option window, zero-mean per side.
                             mi_adv_st = compute_option_mi_advantages(
                                 mi_rew_sq,
@@ -21099,6 +21194,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             mi_disc_opt.step()
                         mi_stats_u = {
                             "macro_mi_n_valid": mi_n_valid,
+                            "macro_mi_rand_frac": round(mi_rand_frac, 4),
                             "macro_mi_disc_acc": round(mi_acc_pre, 4),
                             "macro_mi_disc_loss": round(mi_loss_pre, 4),
                             "macro_mi_reward_mean": round(float(mi_rew_v.mean().item()), 5),
@@ -22215,17 +22311,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         }
                         # Match single-epoch early-return: keep <4 decisions buffered until next update.
                     else:
+                        smdp_ring_idx = (
+                            gpu_macro_buffer.comp_write_ptr
+                            - n_smdp
+                            + torch.arange(n_smdp, dtype=torch.long, device=gpu_macro_buffer.device)
+                        ) % gpu_macro_buffer.completed_cap
+                        pol_idx_local = torch.nonzero(
+                            ~gpu_macro_buffer.comp_is_rand.index_select(0, smdp_ring_idx),
+                            as_tuple=False,
+                        ).squeeze(-1).to(device)
+                        n_pol_smdp = int(pol_idx_local.numel())
                         n_smdp_mb = (
                             1
-                            if n_smdp < 32
-                            else min(8, max(1, math.ceil(n_smdp / smdp_minibatch_size)), n_smdp // 16)
+                            if n_pol_smdp < 32
+                            else min(8, max(1, math.ceil(n_pol_smdp / smdp_minibatch_size)), n_pol_smdp // 16)
                         )
                         smdp_steps_taken = 0
                         smdp_seen = 0.0
                         smdp_wsum: dict[str, float] = {}
                         last_ep_kl = 0.0
                         for _smdp_ep in range(smdp_epochs_active):
-                            smdp_perm = torch.randperm(n_smdp, device=device)
+                            smdp_perm = pol_idx_local.index_select(
+                                0, torch.randperm(n_pol_smdp, device=device)
+                            )
                             ep_kl_wsum = 0.0
                             ep_kl_seen = 0.0
                             for mb_idx in torch.tensor_split(smdp_perm, n_smdp_mb):
@@ -22249,6 +22357,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     use_ppo_clip=True,
                                     clear=False,
                                 )
+                                mb_pol_n = float(mb_stats["n_macro_steps"])
+                                if mb_pol_n <= 0.0:
+                                    continue
                                 smdp_total = pg_scale_t * float(smdp_ppo_coef_active) * mb_loss
                                 optimizer.zero_grad(set_to_none=True)
                                 if scaler.is_enabled():
@@ -22262,9 +22373,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     clip_disjoint_grad_norms_(clip_groups, args.max_grad_norm)
                                     optimizer.step()
                                 smdp_steps_taken += 1
-                                smdp_seen += float(mb_n)
-                                ep_kl_seen += float(mb_n)
-                                ep_kl_wsum += float(mb_stats["macro_approx_kl"]) * float(mb_n)
+                                smdp_seen += mb_pol_n
+                                ep_kl_seen += mb_pol_n
+                                ep_kl_wsum += float(mb_stats["macro_approx_kl"]) * mb_pol_n
                                 for sk in (
                                     "macro_ent",
                                     "macro_pg_loss",
@@ -22272,13 +22383,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     "macro_eff_regions",
                                     "macro_active_regions",
                                 ):
-                                    smdp_wsum[sk] = smdp_wsum.get(sk, 0.0) + float(mb_stats[sk]) * float(mb_n)
+                                    smdp_wsum[sk] = smdp_wsum.get(sk, 0.0) + float(mb_stats[sk]) * mb_pol_n
                             last_ep_kl = ep_kl_wsum / max(ep_kl_seen, 1.0)
                             if last_ep_kl > 0.05:
                                 break
                         denom_s = max(smdp_seen, 1.0)
                         smdp_stats = {
-                            "n_macro_steps": float(n_smdp),
+                            "n_macro_steps": float(n_pol_smdp),
                             "macro_ent": smdp_wsum.get("macro_ent", 0.0) / denom_s,
                             "macro_pg_loss": smdp_wsum.get("macro_pg_loss", 0.0) / denom_s,
                             "macro_marg_ent": smdp_wsum.get("macro_marg_ent", 0.0) / denom_s,
@@ -22290,7 +22401,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         }
                         if not run_cf_aux:
                             gpu_macro_buffer.clear_completed()
-                if run_cf_aux and smdp_stats["n_macro_steps"] > 0.0:
+                if run_cf_aux and int(gpu_macro_buffer.comp_count.item()) >= 2:
                     cf_batch = gpu_macro_buffer.sample_counterfactual_batch(device, clear=True)
                     if cf_batch is not None and agent.macro_cf_decoders is not None and agent.macro_cf_planner is not None:
                         n_cf = int(cf_batch["cf_in"].shape[0])
@@ -23130,6 +23241,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     }
                 if mi_stats_u is not None:
                     record.update(mi_stats_u)
+                if (
+                    bool(getattr(agent, "use_macro_option_film", False))
+                    and getattr(agent, "macro_option_film", None) is not None
+                    and getattr(agent, "macro_manager", None) is not None
+                ):
+                    with torch.no_grad():
+                        _mf_emb = agent.macro_manager.option_embed.weight.float()
+                        _mf_out = _mf_emb @ agent.macro_option_film.weight.float().T
+                        _mf_g, _mf_b = _mf_out.chunk(2, dim=-1)
+                        record["macro_opt_emb_norm"] = round(float(_mf_emb.norm(dim=-1).mean().item()), 5)
+                        record["macro_film_gamma_abs"] = round(float(_mf_g.tanh().abs().mean().item()), 5)
+                        record["macro_film_beta_abs"] = round(float(_mf_b.abs().mean().item()), 5)
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
             if aim_stats_t is not None:

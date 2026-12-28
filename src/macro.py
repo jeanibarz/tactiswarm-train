@@ -1007,6 +1007,7 @@ class GPUEpisodeMacroBuffer:
         )
         self.act_action = torch.zeros((n, m), dtype=torch.long, device=self.device)
         self.act_is_red = torch.zeros((n, m), dtype=torch.bool, device=self.device)
+        self.act_is_rand = torch.zeros((n, m), dtype=torch.bool, device=self.device)
         self.act_valid_mask = torch.ones((n, m, a), dtype=torch.bool, device=self.device)
         self.act_old_logp = torch.zeros((n, m), dtype=torch.float32, device=self.device)
         self.act_value_base = torch.zeros((n, m), dtype=torch.float32, device=self.device)
@@ -1030,6 +1031,7 @@ class GPUEpisodeMacroBuffer:
         )
         self.comp_action = torch.zeros((k_cap,), dtype=torch.long, device=self.device)
         self.comp_is_red = torch.zeros((k_cap,), dtype=torch.bool, device=self.device)
+        self.comp_is_rand = torch.zeros((k_cap,), dtype=torch.bool, device=self.device)
         self.comp_valid_mask = torch.ones((k_cap, a), dtype=torch.bool, device=self.device)
         self.comp_old_logp = torch.zeros((k_cap,), dtype=torch.float32, device=self.device)
         self.comp_value_base = torch.zeros((k_cap,), dtype=torch.float32, device=self.device)
@@ -1095,6 +1097,7 @@ class GPUEpisodeMacroBuffer:
         tick: torch.Tensor | int,
         *,
         is_red: torch.Tensor | None = None,
+        is_rand: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         switched: torch.Tensor | None = None,
         value_baseline: torch.Tensor | None = None,
@@ -1145,6 +1148,12 @@ class GPUEpisodeMacroBuffer:
         if is_red is not None:
             ir_b = is_red.detach().to(device=self.device, dtype=torch.bool).reshape(n)
             self.act_is_red[row_idx, slot] = torch.where(cw1, ir_b, self.act_is_red[row_idx, slot])
+        if is_rand is not None:
+            irand_b = is_rand.detach().to(device=self.device, dtype=torch.bool).reshape(n)
+            self.act_is_rand[row_idx, slot] = torch.where(cw1, irand_b, self.act_is_rand[row_idx, slot])
+        else:
+            zeros_ir = torch.zeros((n,), dtype=torch.bool, device=self.device)
+            self.act_is_rand[row_idx, slot] = torch.where(cw1, zeros_ir, self.act_is_rand[row_idx, slot])
         if valid_mask is not None:
             vm_b = valid_mask.detach().to(device=self.device, dtype=torch.bool).reshape(n, self.num_actions)
             self.act_valid_mask[row_idx, slot] = torch.where(cw2, vm_b, self.act_valid_mask[row_idx, slot])
@@ -1294,6 +1303,7 @@ class GPUEpisodeMacroBuffer:
         self.comp_feat.index_copy_(0, safe_dest, self.act_feat.reshape(-1, self.feat_dim))
         self.comp_action.index_copy_(0, safe_dest, self.act_action.reshape(-1))
         self.comp_is_red.index_copy_(0, safe_dest, self.act_is_red.reshape(-1))
+        self.comp_is_rand.index_copy_(0, safe_dest, self.act_is_rand.reshape(-1))
         self.comp_valid_mask.index_copy_(0, safe_dest, self.act_valid_mask.reshape(-1, self.num_actions))
         self.comp_old_logp.index_copy_(0, safe_dest, self.act_old_logp.reshape(-1))
         self.comp_value_base.index_copy_(0, safe_dest, self.act_value_base.reshape(-1))
@@ -1466,11 +1476,17 @@ class GPUEpisodeMacroBuffer:
         ) % self.completed_cap
         val_base = self.comp_value_base.index_select(0, idx).to(dev)
         rets = self.comp_return.index_select(0, idx).to(dev)
+        is_pol = (~self.comp_is_rand.index_select(0, idx)).to(dev)
+        n_pol = int(is_pol.sum().item())
+        if n_pol < max(2, int(min_batch_size)):
+            return n_comp, None, 0.0
         raw_adv = rets - val_base
-        adv_std = raw_adv.std(unbiased=False)
+        raw_pol = raw_adv[is_pol]
+        adv_mean = raw_pol.mean()
+        adv_std = raw_pol.std(unbiased=False)
         adv = torch.where(
-            adv_std > 1e-4,
-            (raw_adv - raw_adv.mean()) / adv_std.clamp_min(1e-4),
+            is_pol & (adv_std > 1e-4),
+            (raw_adv - adv_mean) / adv_std.clamp_min(1e-4),
             torch.zeros_like(raw_adv),
         )
         return n_comp, adv, float(adv_std.detach().item())
@@ -1531,6 +1547,30 @@ class GPUEpisodeMacroBuffer:
         else:
             sel_local = None
             idx_sel = idx
+
+        # Exclude uniform exploration (o perp s) decisions from coach PPO/entropy/KL updates
+        # while keeping them in the completed ring so CF transitions (dt, fut_in, fut_opt) stay exact.
+        is_pol_sel = ~self.comp_is_rand.index_select(0, idx_sel)
+        if not bool(is_pol_sel.all().item()):
+            if int(is_pol_sel.sum().item()) < min_bsz:
+                if clear and indices is None:
+                    self.clear_completed()
+                return torch.zeros((), device=dev), {
+                    "n_macro_steps": 0.0,
+                    "macro_ent": 0.0,
+                    "macro_pg_loss": 0.0,
+                    "macro_marg_ent": 0.0,
+                    "macro_eff_regions": 0.0,
+                    "macro_active_regions": 0.0,
+                    "macro_adv_std": 0.0,
+                    "macro_approx_kl": 0.0,
+                }
+            idx_sel = idx_sel[is_pol_sel]
+            sel_local = (
+                sel_local[is_pol_sel]
+                if sel_local is not None
+                else torch.nonzero(is_pol_sel, as_tuple=False).squeeze(-1)
+            )
 
         feats = self.comp_feat.index_select(0, idx_sel).to(dev)
         actions = self.comp_action.index_select(0, idx_sel).to(dev)
