@@ -3013,7 +3013,8 @@ class CounterfactualMacroPlanner(nn.Module):
         all 8 candidate team options in parallel (never rolling ``jepa_dyn`` open-loop).
       - Evaluates all 8 option return distributions ``Q^M_dist(s, o)`` in ONE pure-Linear
         GEMM (``q_dist_gemm``) plus a zero-init rollout refinement residual (``q_roll_head``)
-        and one pure-Linear win-probability GEMM (``win_gemm``), zero ``Conv2d``.
+        and one pure-Linear win-probability GEMM (``win_gemm``) plus a zero-init rollout
+        refinement residual (``win_roll_head``), zero ``Conv2d``.
       - Creates zero-init ``to_macro`` residual logit adapter ONLY when ``use_to_macro=True``
         so no dead weights are ever instantiated when live SMDP gradients are absent.
     """
@@ -3087,6 +3088,9 @@ class CounterfactualMacroPlanner(nn.Module):
         nn.init.zeros_(self.q_roll_head.weight)
         nn.init.zeros_(self.q_roll_head.bias)
         self.win_gemm = _ortho_linear(self.planner_dim, self.num_options, std=0.01)
+        self.win_roll_head = nn.Linear(self.planner_dim, 1, bias=True)
+        nn.init.zeros_(self.win_roll_head.weight)
+        nn.init.zeros_(self.win_roll_head.bias)
 
         # Side-specific zero-init logit residual into MacroManager ONLY when live SMDP trains it.
         if self.use_to_macro:
@@ -3175,7 +3179,8 @@ class CounterfactualMacroPlanner(nn.Module):
         q_probs, q_ent = _norm_entropy_cat(q_logits.float())
         q_exp = (q_probs * self.q_bin_centers.float()).sum(dim=-1)
 
-        win_logits = self.win_gemm(z_m0)
+        win_roll = self.win_roll_head(z_m_final).squeeze(-1)
+        win_logits = self.win_gemm(z_m0) + win_roll
         win_probs, win_ent = _norm_entropy_bin(win_logits.float())
 
         q_scale = max(abs(self.q_vmin), abs(self.q_vmax), 1.0)
@@ -3436,7 +3441,7 @@ def macro_cf_planner_param_count(
     state_enc = h * (in_d + p + 1) + 3 * p
     opp_head = n_i * (p + 1)
     transition = (2 * k + n_i) * e + 2 * p * (p + 2 * e + 2)
-    q_and_win = (k * qb + qb + k) * (p + 1)
+    q_and_win = (k * qb + qb + k + 1) * (p + 1)
     to_macro = (3 * k) * (2 * k) if use_to_macro else 0
     return state_enc + opp_head + transition + q_and_win + to_macro
 

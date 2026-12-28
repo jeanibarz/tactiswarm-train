@@ -992,28 +992,15 @@ TS_HD TS_NOINLINE static void ts_step_dyn_maneuvers(
     }
 }
 
-TS_HD static void step_env(
+/* step_env Phase 1 (1, 1b, 1c): timed-entity decay, suppression/blindness, two-pass canisters.
+ * TS_HD static inline preserves step_env()'s outlined CUDA frame & zero-spill register allocation. */
+TS_HD static inline void ts_step_decay_and_canisters(
     TSEnv *env,
-    const uint8_t *move_dirs,
-    const uint8_t *aim_deltas,
-    const uint8_t *stance_acts,
-    const uint8_t *callouts,
-    const uint8_t *postures,
-    float *env_rew
+    float *env_rew,
+    int n_agents,
+    uint32_t flags,
+    float map_dim_f
 ) {
-    memset(env_rew, 0, sizeof(float) * TS_MAX_AGENTS * TS_NUM_REW_COMPS);
-    env->tracer_count = 0u;
-    env->map_dirty = 0u;
-    env->event_count = 0u;
-    env->event_overflow = 0u;
-    if (env->done) return;
-
-    const int n_agents = (int)env->n_agents;
-    const int ts = (int)env->spec.team_size;
-    const uint32_t flags = env->spec.rule_flags;
-    const int map_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
-    const float map_dim_f = (float)map_dim;
-
     /* 1. Decay timed entities (smokes + B3 0.5s billowing bloom, sounds, pings, popped flashes) */
     const int realism_s1 = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
     const uint16_t sm_init_ttl = (uint16_t)(env->spec.smoke_duration_s * TS_POLICY_HZ);
@@ -1108,7 +1095,34 @@ TS_HD static void step_env(
             fl->ttl--;
         }
     }
+}
 
+/* step_env Phase 2 (2a, 2b Pass 1 & Pass 2): site pre-check, action decode, firearms/utility & melee. */
+TS_HD static inline void ts_step_decode_and_actions(
+    TSEnv *env,
+    const uint8_t *move_dirs,
+    const uint8_t *aim_deltas,
+    const uint8_t *stance_acts,
+    const uint8_t *postures,
+    float *env_rew,
+    int n_agents,
+    int ts,
+    uint32_t flags,
+    float map_dim_f,
+    uint8_t *exec_move,
+    uint8_t *exec_act,
+    uint8_t *is_sprinting,
+    uint8_t *tagged_active,
+    float *dir_speed_mult,
+    float *exec_daim,
+    float *exec_mdx,
+    float *exec_mdy,
+    uint32_t *out_fired_mask,
+    uint32_t *out_meleed_mask,
+    uint32_t *out_focus_cut_hi_mask
+) {
+    uint32_t fired_mask = 0u;
+    uint32_t meleed_mask = 0u;
     /* 2a. Pre-compute site occupancy so channeling_site drops Breacher shield before movement & combat */
     int pre_blue_in_a = 0, pre_red_in_a = 0;
     int pre_blue_in_b = 0, pre_red_in_b = 0;
@@ -1130,14 +1144,6 @@ TS_HD static void step_env(
     }
 
     /* Decode actions symmetrically, update aim/crouch/vault/shield/sprint-breach BEFORE firing */
-    uint8_t exec_move[TS_MAX_AGENTS];
-    uint8_t exec_act[TS_MAX_AGENTS];
-    uint8_t is_sprinting[TS_MAX_AGENTS];
-    uint8_t tagged_active[TS_MAX_AGENTS];
-    float dir_speed_mult[TS_MAX_AGENTS];
-    float exec_daim[TS_MAX_AGENTS];
-    float exec_mdx[TS_MAX_AGENTS];
-    float exec_mdy[TS_MAX_AGENTS];
     const int realism = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
     const int ammo_cqb = (flags & TS_RULE_AMMO_CQB) != 0u;
     /* RFC #188: TS_RULE_DYNAMIC_MOVEMENT also enables B2 tagging and the B8 suppressed turn clamp on its own. */
@@ -1524,7 +1530,6 @@ TS_HD static void step_env(
     }
 
     /* 2b. Discrete actions — Pass 1: 2=fire (firearms), 3=util, 4=ping, 6=switch_sidearm */
-    uint32_t fired_mask = 0u;
     TSHitPunchBuf punch_buf;
     for (int i = 0; i < TS_MAX_AGENTS; ++i) {
         punch_buf.punch_rad[i] = 0.0f;
@@ -1779,11 +1784,39 @@ TS_HD static void step_env(
     }
 
     /* 2b. Discrete actions — Pass 2: Two-Phase Symmetric Melee Pass (Quick-Knife & Knife FIRE) */
-    uint32_t meleed_mask = 0u;
     if (ammo_cqb) {
         meleed_mask = ts_step_melee_pass(env, exec_act, env_rew);
     }
+    uint32_t focus_cut_hi_mask = 0u;
+    for (int i = 0; i < n_agents; ++i) {
+        if (punch_buf.focus_cut[i] >= 2u) focus_cut_hi_mask |= (1u << (uint32_t)i);
+    }
+    *out_fired_mask = fired_mask;
+    *out_meleed_mask = meleed_mask;
+    *out_focus_cut_hi_mask = focus_cut_hi_mask;
+}
 
+/* step_env Phase 3 (3, 3b): 60 Hz 3-substep movement, grenade flight, dyn maneuvers & medic heal. */
+TS_HD static inline void ts_step_movement_and_heal(
+    TSEnv *env,
+    float *env_rew,
+    int n_agents,
+    uint32_t flags,
+    int map_dim,
+    const uint8_t *exec_move,
+    const uint8_t *exec_act,
+    const uint8_t *is_sprinting,
+    const uint8_t *tagged_active,
+    const float *dir_speed_mult,
+    const float *exec_mdx,
+    const float *exec_mdy,
+    uint32_t fired_mask,
+    uint32_t meleed_mask,
+    uint32_t focus_cut_hi_mask
+) {
+    const int realism = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
+    const int ammo_cqb = (flags & TS_RULE_AMMO_CQB) != 0u;
+    const int dyn_move = (flags & TS_RULE_DYNAMIC_MOVEMENT) != 0u;
     /* 3. Movement & flashbang flight physics at 60 Hz (3 substeps per 20 Hz tick) */
     const float blend = clampf(18.0f * fmaxf(0.1f, env->spec.friction) * TS_DT_SUB, 0.02f, 1.0f);
     const int smooth_nav = ((flags & TS_RULE_SMOOTH_NAV) != 0u) ? 1 : 0;
@@ -2075,7 +2108,7 @@ TS_HD static void step_env(
         int fired = (fired_mask & (1u << (uint32_t)i)) != 0u;
         int meleed = (meleed_mask & (1u << (uint32_t)i)) != 0u;
         if (a->reload_cd == 0u) {
-            if (!fired && punch_buf.focus_cut[i] < 2u && a->draw_cd == 0u && a->idle_no_fire_ticks < 0xFFFFu) a->idle_no_fire_ticks++;
+            if (!fired && ((focus_cut_hi_mask & (1u << (uint32_t)i)) == 0u) && a->draw_cd == 0u && a->idle_no_fire_ticks < 0xFFFFu) a->idle_no_fire_ticks++;
             int can_auto_reload = !(ammo_cqb && (a->weapon == TS_WEAPON_KNIFE || a->draw_cd > 0u ||
                                                  ts_active_reserve(a) == 0u || meleed));
             if (can_auto_reload && !(dyn_move && ts_dyn_gun_locked(a)) &&
@@ -2153,7 +2186,21 @@ TS_HD static void step_env(
             }
         }
     }
+}
 
+/* step_env Phases 4 & 5 (4a, 4b, 4c, 5): radio ring, enemy memory, smoke blocks, sites, voice net & round end. */
+TS_HD static inline void ts_step_radio_memory_and_sites(
+    TSEnv *env,
+    const uint8_t *callouts,
+    float *env_rew,
+    int n_agents,
+    int ts,
+    uint32_t flags,
+    const uint8_t *exec_act,
+    const uint8_t *is_sprinting,
+    const float *exec_daim
+) {
+    const int realism = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
     /* 4. Update delayed ally radio ring buffer & honest-view enemy memory + K2 contact sharing + smoke LOS blocks */
     const int team_comms = (flags & TS_RULE_TEAM_COMMS) != 0u;
     const uint16_t mem_max_age = realism ? (uint16_t)TS_MEM_MAX_AGE_REALISM : (uint16_t)TS_MEM_MAX_AGE;
@@ -2605,3 +2652,59 @@ TS_HD static void step_env(
     ts_resolve_round_end(env, env_rew, blue_alive, red_alive, flags);
 }
 
+TS_HD static void step_env(
+    TSEnv *env,
+    const uint8_t *move_dirs,
+    const uint8_t *aim_deltas,
+    const uint8_t *stance_acts,
+    const uint8_t *callouts,
+    const uint8_t *postures,
+    float *env_rew
+) {
+    memset(env_rew, 0, sizeof(float) * TS_MAX_AGENTS * TS_NUM_REW_COMPS);
+    env->tracer_count = 0u;
+    env->map_dirty = 0u;
+    env->event_count = 0u;
+    env->event_overflow = 0u;
+    if (env->done) return;
+
+    const int n_agents = (int)env->n_agents;
+    const int ts = (int)env->spec.team_size;
+    const uint32_t flags = env->spec.rule_flags;
+    const int map_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+    const float map_dim_f = (float)map_dim;
+
+    ts_step_decay_and_canisters(env, env_rew, n_agents, flags, map_dim_f);
+
+    uint8_t exec_move[TS_MAX_AGENTS];
+    uint8_t exec_act[TS_MAX_AGENTS];
+    uint8_t is_sprinting[TS_MAX_AGENTS];
+    uint8_t tagged_active[TS_MAX_AGENTS];
+    float dir_speed_mult[TS_MAX_AGENTS];
+    float exec_daim[TS_MAX_AGENTS];
+    float exec_mdx[TS_MAX_AGENTS];
+    float exec_mdy[TS_MAX_AGENTS];
+    uint32_t fired_mask = 0u;
+    uint32_t meleed_mask = 0u;
+    uint32_t focus_cut_hi_mask = 0u;
+
+    ts_step_decode_and_actions(
+        env, move_dirs, aim_deltas, stance_acts, postures, env_rew,
+        n_agents, ts, flags, map_dim_f,
+        exec_move, exec_act, is_sprinting, tagged_active,
+        dir_speed_mult, exec_daim, exec_mdx, exec_mdy,
+        &fired_mask, &meleed_mask, &focus_cut_hi_mask
+    );
+
+    ts_step_movement_and_heal(
+        env, env_rew, n_agents, flags, map_dim,
+        exec_move, exec_act, is_sprinting, tagged_active,
+        dir_speed_mult, exec_mdx, exec_mdy,
+        fired_mask, meleed_mask, focus_cut_hi_mask
+    );
+
+    ts_step_radio_memory_and_sites(
+        env, callouts, env_rew, n_agents, ts, flags,
+        exec_act, is_sprinting, exec_daim
+    );
+}

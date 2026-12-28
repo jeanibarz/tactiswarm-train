@@ -11296,6 +11296,23 @@ def build_agent_from_payload(
             for k, v in state_dict.items()
             if not k.startswith(("subgoal_manager.", "subgoal_compass_skip."))
         }
+    # Legacy checkpoints saved before win_roll_head lack these two zero-init residual tensors;
+    # synthesize exact zeros so existing checkpoints load bit-identically while keeping strict=True
+    # for every other parameter.
+    if isinstance(state_dict, Mapping) and agent.macro_cf_planner is not None:
+        win_roll_keys = (
+            "macro_cf_planner.win_roll_head.weight",
+            "macro_cf_planner.win_roll_head.bias",
+        )
+        missing_wr = [k for k in win_roll_keys if k not in state_dict]
+        if missing_wr:
+            state_dict = dict(state_dict)
+            if "macro_cf_planner.win_roll_head.weight" not in state_dict:
+                w = agent.macro_cf_planner.win_roll_head.weight
+                state_dict["macro_cf_planner.win_roll_head.weight"] = torch.zeros_like(w)
+            if "macro_cf_planner.win_roll_head.bias" not in state_dict:
+                b = agent.macro_cf_planner.win_roll_head.bias
+                state_dict["macro_cf_planner.win_roll_head.bias"] = torch.zeros_like(b)
     agent.load_state_dict(state_dict, strict=True)
     agent.eval()
     return agent

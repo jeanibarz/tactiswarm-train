@@ -92,12 +92,11 @@ TS_HD TS_NOINLINE static void apply_smooth_nav_corner_slide_dim(
     float best_side = 0.0f;
     float l1x = cur_x, l1y = cur_y;
     float l2x = cur_x, l2y = cur_y;
-    const float lat_steps[2] = { 0.65f, 0.40f }; /* cumulative: 0.65m, 1.05m */
 #ifdef __CUDACC__
     #pragma unroll 1
 #endif
     for (int p = 0; p < 2; ++p) {
-        float step_lat = lat_steps[p];
+        float step_lat = (p == 0) ? 0.65f : 0.40f; /* cumulative: 0.65m, 1.05m */
         float dvx = 0.0f, dvy = 0.0f;
 
         /* Wall-safe incremental lateral step before probing +0.30m forward */

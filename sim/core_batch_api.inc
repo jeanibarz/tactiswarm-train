@@ -1229,26 +1229,16 @@ static void compute_single_site_bfs_with_q(
         if (dy2 > r2) continue;
         int row = y * TS_MAP_W;
         for (int x = 1; x < dim - 1; ++x) {
-            float cx = (float)x + 0.5f;
-            float dx = cx - site_x;
-            if (dx * dx + dy2 <= r2) {
+            if (ts_bfs_cell_in_site_seed(tiles, x, y, site_x, site_y, r2)) {
                 int idx = row + x;
-                if (!tile_blocks_bfs_doors_open(tiles[idx])) {
-                    out_dist[idx] = 0u;
-                    bfs_q[qt++] = (uint16_t)idx;
-                }
+                out_dist[idx] = 0u;
+                bfs_q[qt++] = (uint16_t)idx;
             }
         }
     }
 
     if (qt == 0) {
-        int sx = (int)floorf(site_x);
-        int sy = (int)floorf(site_y);
-        if (sx < 1) sx = 1;
-        if (sx > dim - 2) sx = dim - 2;
-        if (sy < 1) sy = 1;
-        if (sy > dim - 2) sy = dim - 2;
-        int idx = sy * TS_MAP_W + sx;
+        int idx = ts_bfs_fallback_seed_idx(dim, site_x, site_y);
         out_dist[idx] = 0u;
         bfs_q[qt++] = (uint16_t)idx;
     }
@@ -1267,8 +1257,7 @@ static void compute_single_site_bfs_with_q(
             if (nx < 1 || nx >= dim - 1 || ny < 1 || ny >= dim - 1) continue;
             int nidx = ny * TS_MAP_W + nx;
             if (out_dist[nidx] != TS_BFS_UNREACHABLE) continue;
-            if (tile_blocks_bfs_doors_open(tiles[nidx])) continue;
-            if (smooth_nav && bfs_edge_pinched_idx(tiles, cur, nidx, nx - cx)) continue;
+            if (!ts_bfs_can_step_cardinal(tiles, cur, nidx, nx - cx, smooth_nav)) continue;
             out_dist[nidx] = nd;
             bfs_q[qt++] = (uint16_t)nidx;
         }
@@ -1281,16 +1270,9 @@ static void compute_single_site_bfs_with_q(
             for (int x = 1; x < dim - 1; ++x) {
                 int idx = row + x;
                 if (tiles[idx] != TS_TILE_LOW_COVER) continue;
-                uint8_t min_n = TS_BFS_UNREACHABLE;
-                const int nidxs[4] = { idx + 1, idx - 1, idx + TS_MAP_W, idx - TS_MAP_W };
-                for (int k = 0; k < 4; ++k) {
-                    int nidx = nidxs[k];
-                    if (tiles[nidx] == TS_TILE_LOW_COVER) continue;
-                    uint8_t nd = out_dist[nidx];
-                    if (nd < min_n) min_n = nd;
-                }
-                if (min_n < TS_BFS_UNREACHABLE) {
-                    out_dist[idx] = (min_n < 254u) ? (uint8_t)(min_n + 1u) : 254u;
+                uint8_t nd = ts_bfs_low_cover_neighbor_dist(tiles, out_dist, idx);
+                if (nd < TS_BFS_UNREACHABLE) {
+                    out_dist[idx] = nd;
                 }
             }
         }

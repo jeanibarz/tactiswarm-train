@@ -215,29 +215,424 @@ TS_HD static inline void ts_fill_k6_nav_obs(const TSEnv *env, const TSAgent *a, 
         ? clampf((float)a->site_know_age[1] * (1.0f / 200.0f), 0.0f, 1.0f) : 0.0f;
 }
 
-/* Team Communication RFC v7 Slice K5: shared host/device speaker-held-state callout mask builder.
+/* Per-agent callout mask row (shared by C99 compute_callout_mask_env and CUDA
+ * k_batch_compute_callout_mask, which keeps 1 thread per (env, agent) slot to avoid
+ * nvcc 12.8 UR loop-counter UISETP issues; see tactiswarm_core.cu). */
+TS_HD static inline void ts_fill_callout_mask_row(
+    const TSEnv *env,
+    int agent_idx,
+    uint8_t *row                   /* [TS_NUM_CALLOUT_ACTS] */
+) {
+    row[TS_CALLOUT_SILENT] = 1u;
+    const int comms_on = ((env->spec.rule_flags & TS_RULE_TEAM_COMMS) != 0u);
+    const int n_agents = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
+    if (!comms_on || agent_idx < 0 || agent_idx >= n_agents || !env->agents[agent_idx].alive) {
+        for (int c = 1; c < TS_NUM_CALLOUT_ACTS; ++c) {
+            row[c] = 0u;
+        }
+        return;
+    }
+    for (int c = 1; c < TS_NUM_CALLOUT_ACTS; ++c) {
+        row[c] = (uint8_t)ts_comms_build_call_candidate(
+            env, agent_idx, (uint8_t)c, NULL, NULL, NULL, NULL, NULL, NULL
+        );
+    }
+}
+
+/* Per-agent self_obs[0..68] builder shared by C99 observe_env and CUDA observe_env_block.
+ * Caller MUST pre-zero so[0..TS_SELF_OBS_DIM-1] (role and weapon one-hots write only the active index). */
+TS_HD static inline void ts_fill_self_obs_agent(
+    const TSEnv *env,
+    const uint8_t *tiles,
+    int agent_idx,
+    const TSAgent *a,
+    float ca,
+    float sa,
+    int lean_side,
+    int blue_alive,
+    int red_alive,
+    float inv_map,
+    float inv_ts,
+    float inv_max_ticks,
+    float fuse_norm,
+    float ra2,
+    float rb2,
+    float *so                      /* [TS_SELF_OBS_DIM], pre-zeroed */
+) {
+    const uint32_t flags = env->spec.rule_flags;
+    so[0] = a->x * inv_map;
+    so[1] = a->y * inv_map;
+    so[2] = a->vx * 0.1f;
+    so[3] = a->vy * 0.1f;
+    so[4] = ca;
+    so[5] = sa;
+    so[6] = a->hp / fmaxf(1.0f, a->max_hp);
+    so[7] = a->stamina;
+    so[8] = 1.0f;
+    so[9] = (float)a->team;
+    if (a->role < 3u) so[10 + a->role] = 1.0f;
+    const TSWeaponSpec *w = &WEAPONS[a->weapon < TS_NUM_WEAPONS ? a->weapon : 0u];
+    so[13] = (float)a->smoke_charges * 0.5f;
+    so[14] = (float)a->fire_cd / fmaxf(1.0f, (float)w->fire_cd);
+    so[15] = fminf(1.0f, (float)a->smoke_cd * 0.1f);
+    so[16] = fminf(1.0f, (float)a->ping_cd * 0.05f);
+    so[17] = (env->site_a_x - a->x) * inv_map;
+    so[18] = (env->site_a_y - a->y) * inv_map;
+    so[19] = env->site_a_prog;
+    so[20] = (env->site_b_x - a->x) * inv_map;
+    so[21] = (env->site_b_y - a->y) * inv_map;
+    so[22] = env->site_b_prog;
+    so[23] = (env->armed_site == 1u) ? 1.0f : 0.0f;
+    so[24] = (env->armed_site == 2u) ? 1.0f : 0.0f;
+    so[25] = env->defuse_prog;
+    so[26] = fuse_norm;
+    so[27] = (float)env->tick * inv_max_ticks;
+    so[28] = (float)((a->team == 0u) ? blue_alive : red_alive) * inv_ts;
+    so[29] = (float)((a->team == 0u) ? red_alive : blue_alive) * inv_ts;
+
+    float dxa = a->x - env->site_a_x, dya = a->y - env->site_a_y;
+    float dxb = a->x - env->site_b_x, dyb = a->y - env->site_b_y;
+    so[30] = (dxa * dxa + dya * dya <= ra2) ? 1.0f : ((dxb * dxb + dyb * dyb <= rb2) ? -1.0f : 0.0f);
+    so[31] = (float)a->last_act * 0.25f;
+    so[32] = (a->max_ammo > 0u) ? ((float)a->ammo / (float)a->max_ammo) : 0.0f;
+    so[33] = (a->max_reload > 0u) ? ((float)a->reload_cd / (float)a->max_reload) : 0.0f;
+    so[34] = fminf(1.0f, a->spread_rad / TS_SPREAD_OBS_MAX);
+    so[35] = a->suppression;
+    /* Cycle-3 self observation slots [36..47] (M8 tri-state cover/lean in so[36]) */
+    so[36] = compute_cover_obs(env, tiles, a, lean_side);
+    so[37] = (a->vault_ticks > 0u) ? 1.0f : 0.0f;
+    so[38] = a->armor * (1.0f / 60.0f);
+    so[39] = a->has_helmet ? 1.0f : 0.0f;
+    so[40] = (float)a->blind_ticks * (1.0f / (float)TS_BLIND_TICKS);
+    so[41] = a->med_pool * (1.0f / TS_MED_POOL_INIT);
+    so[42] = (a->healing_target >= 0) ? 1.0f : 0.0f;
+    uint8_t obs_w = ((flags & TS_RULE_AMMO_CQB) != 0u) ? a->primary_weapon : a->weapon;
+    if (obs_w < 3u) so[43 + obs_w] = 1.0f;
+    so[46] = ts_util_kind_obs(ts_agent_util_kind(a->role, flags));
+    float nearby_drop = 0.0f;
+    if (env->has_active_drops) {
+        const float pick_r2 = TS_DROP_PICKUP_RANGE * TS_DROP_PICKUP_RANGE;
+        for (int d = 0; d < TS_MAX_DROPS; ++d) {
+            const TSDroppedWeapon *dw = &env->drops[d];
+            if (!dw->active || (dw->ammo == 0u && dw->reserve_ammo == 0u)) continue;
+            float ddx = dw->x - a->x;
+            float ddy = dw->y - a->y;
+            if (ddx * ddx + ddy * ddy <= pick_r2) {
+                nearby_drop = 1.0f;
+                break;
+            }
+        }
+    }
+    so[47] = nearby_drop;
+    /* Cycle-5 Breacher ballistic shield observation slots [48..49] */
+    so[48] = (a->max_shield_hp > 0.0f) ? (a->shield_hp / a->max_shield_hp) : 0.0f;
+    so[49] = a->shield_up ? 1.0f : 0.0f;
+    /* Slice C2b self observation slots [50..55] (zero when TS_RULE_AMMO_CQB is off) */
+    ts_fill_cqb_self_obs(env, a, so);
+    ts_fill_dyn_self_obs(env, a, so);
+    ts_fill_comms_self_obs(env, agent_idx, a, so);
+}
+
+/* Privileged CTDE global state [0..127] builder shared by C99 observe_env and CUDA observe_env_block.
+ * Caller MUST pre-zero global_state[0..TS_GLOBAL_STATE_DIM-1]. */
+TS_HD static inline void ts_fill_global_state(
+    const TSEnv *env,
+    int n_agents,
+    int ts,
+    int blue_alive,
+    int red_alive,
+    int n_act_smokes,
+    float inv_map,
+    float inv_ts,
+    float inv_max_ticks,
+    float fuse_norm,
+    float *global_state            /* [TS_GLOBAL_STATE_DIM], pre-zeroed */
+) {
+    global_state[0]  = (float)env->tick * inv_max_ticks;
+    global_state[1]  = env->site_a_x * inv_map;
+    global_state[2]  = env->site_a_y * inv_map;
+    global_state[3]  = env->site_a_prog;
+    global_state[4]  = env->site_b_x * inv_map;
+    global_state[5]  = env->site_b_y * inv_map;
+    global_state[6]  = env->site_b_prog;
+    global_state[7]  = (env->armed_site == 1u) ? 1.0f : 0.0f;
+    global_state[8]  = (env->armed_site == 2u) ? 1.0f : 0.0f;
+    global_state[9]  = env->defuse_prog;
+    global_state[10] = fuse_norm;
+    global_state[11] = (float)blue_alive * inv_ts;
+    global_state[12] = (float)red_alive * inv_ts;
+    global_state[13] = (float)ts * (1.0f / (float)TS_MAX_PER_TEAM);
+    global_state[14] = (float)n_act_smokes * (1.0f / (float)TS_MAX_SMOKES);
+    global_state[15] = (float)env->tracer_count * (1.0f / (float)TS_MAX_TRACERS);
+
+    for (int i = 0; i < n_agents; ++i) {
+        const TSAgent *a = &env->agents[i];
+        int off = 16 + i * 4;
+        global_state[off + 0] = a->x * inv_map;
+        global_state[off + 1] = a->y * inv_map;
+        global_state[off + 2] = a->alive ? (a->hp / fmaxf(1.0f, a->max_hp)) : 0.0f;
+        global_state[off + 3] = a->alive ? ((a->team == 0u) ? 1.0f : -1.0f) : 0.0f;
+    }
+
+    fill_rule_card(&env->spec, &global_state[112], 1);
+}
+
+typedef struct TSObsRayHit {
+    float best_d;
+    float hit_type;
+} TSObsRayHit;
+
+/* Shared tile + smoke ray trace for observation rays; returns by value to avoid pointer out-param spills. */
+TS_HD static inline TSObsRayHit ts_trace_obs_ray_env(
+    const TSEnv *env,
+    const uint8_t *tiles,
+    const int *act_smokes,
+    int n_act_smokes,
+    float eye_x,
+    float eye_y,
+    float rdx,
+    float rdy,
+    float eff_vr
+) {
+    uint8_t ht = TS_TILE_EMPTY;
+    float best_d = raycast_tiles(tiles, eye_x, eye_y, rdx, rdy, eff_vr, &ht, NULL, NULL);
+    float hit_type = (ht == TS_TILE_WALL) ? 0.2f
+                   : ((ht == TS_TILE_THIN_COVER) ? 0.4f
+                   : ((ht == TS_TILE_DOOR) ? 0.5f : 0.0f));
+
+    if ((env->spec.rule_flags & TS_RULE_SMOKE_CQB_LOS) != 0u) {
+        if (n_act_smokes > 0) {
+            float ts_hit = ts_ray_smoke_cutoff_list(
+                env, act_smokes, n_act_smokes, eye_x, eye_y, rdx, rdy,
+                best_d, TS_SMOKE_CQB_VIS_RANGE, 0, NULL
+            );
+            if (ts_hit >= 0.0f &&
+                (ts_hit < best_d || (ts_hit <= best_d + 1e-5f && ht == TS_TILE_EMPTY))) {
+                best_d = ts_hit;
+                hit_type = 0.6f;
+            }
+        }
+    } else {
+        for (int si = 0; si < n_act_smokes; ++si) {
+            const TSSmoke *sm = &env->smokes[act_smokes[si]];
+            float ts_hit = ray_circle_intersect(eye_x, eye_y, rdx, rdy, sm->x, sm->y, sm->radius, best_d, 1);
+            if (ts_hit >= 0.0f && ts_hit < best_d) {
+                best_d = ts_hit;
+                hit_type = 0.6f;
+            }
+        }
+    }
+    TSObsRayHit res;
+    res.best_d = best_d;
+    res.hit_type = hit_type;
+    return res;
+}
+
+/* Shared inner entity-token helpers (#1096 P1b). Outer n_alive / ts / n_act_* loops stay in
+ * observe_env and observe_env_block so CUDA preserves __shared__ addressing & uniform registers. */
+TS_HD static inline int ts_obs_ally_visible(
+    const TSEnv *env,
+    const uint8_t *tiles,
+    const TSAgent *a,
+    const TSAgent *ally,
+    float eye_x,
+    float eye_y,
+    float ally_ex,
+    float ally_ey,
+    float ca,
+    float sa,
+    float chf,
+    float eff_vr2
+) {
+    float dx = ally_ex - eye_x;
+    float dy = ally_ey - eye_y;
+    float d2 = dx * dx + dy * dy;
+    if (d2 > eff_vr2) return 0;
+    if (d2 < 1e-6f) return 1;
+    float inv_d = 1.0f / sqrtf(d2);
+    if ((ca * dx + sa * dy) * inv_d < chf) return 0;
+    return has_los_tiles_z(env, tiles, eye_x, eye_y, ts_agent_sight_z(a),
+                           ally_ex, ally_ey, ts_agent_sight_z(ally), NULL, NULL);
+}
+
+TS_HD static inline int ts_obs_enemy_visible(
+    const TSEnv *env,
+    const uint8_t *tiles,
+    const TSAgent *a,
+    const TSAgent *en,
+    float eye_x,
+    float eye_y,
+    float en_ex,
+    float en_ey,
+    float ca,
+    float sa,
+    float chf,
+    float eff_vr,
+    uint32_t flags
+) {
+    if (!en->alive) return 0;
+    float dx = en_ex - eye_x;
+    float dy = en_ey - eye_y;
+    float d2 = dx * dx + dy * dy;
+    const float spot_vr = ts_target_spot_range(env, a, en, eff_vr);
+    if (d2 > spot_vr * spot_vr) return 0;
+    if (d2 < 1e-6f) return 1;
+    float inv_d = 1.0f / sqrtf(d2);
+    if ((ca * dx + sa * dy) * inv_d < chf) return 0;
+    int sm_blk = 0;
+    int vis = has_los_tiles_z(env, tiles, eye_x, eye_y, ts_agent_sight_z(a),
+                              en_ex, en_ey, ts_agent_sight_z(en), &sm_blk, NULL);
+    if (!vis && (flags & TS_RULE_TACTICAL_REALISM) &&
+        sm_blk && ts_get_muzzle_reveal(en) > 0u) {
+        vis = 1;
+    }
+    if (!vis && ts_prone_muzzle_flash_visible(
+            env, tiles, a, en, eye_x, eye_y, en_ex, en_ey)) {
+        vis = 1;
+    }
+    return vis;
+}
+
+TS_HD static inline void ts_obs_push_he_warn_if_heard(
+    const uint8_t *tiles,
+    uint32_t flags,
+    const TSAgent *a,
+    const TSFlash *fl,
+    float ca,
+    float sa,
+    float warn_r,
+    float *tok_base,
+    uint8_t *msk_base,
+    int *tok_cnt
+) {
+    if (!fl->active || fl->popped || fl->_pad != TS_CANISTER_HE) return;
+    if (fl->ttl > TS_HE_WARN_TICKS && fl->bounces >= 2u) return;
+    float eff_r = 0.0f;
+    if (ts_acoustic_hear_check(
+            tiles, flags, a->x, a->y, fl->x, fl->y,
+            (uint8_t)TS_SOUND_HE_WARN, warn_r, &eff_r, NULL)) {
+        push_token(
+            tok_base, msk_base, tok_cnt, TS_TOK_SOUND,
+            a->x, a->y, ca, sa, fl->x, fl->y,
+            eff_r * (1.0f / 30.0f),
+            fl->vx * 0.1f, fl->vy * 0.1f,
+            (float)TS_SOUND_HE_WARN * 0.5f,
+            (float)fl->ttl / (float)TS_HE_FUSE_TICKS
+        );
+    }
+}
+
+TS_HD static inline void ts_obs_push_enemy_mem_if_valid(
+    const TSAgent *a,
+    int k,
+    float ca,
+    float sa,
+    uint16_t obs_mem_max,
+    int blinded,
+    float blind_r2,
+    int with_k2_extras,
+    float *tok_base,
+    uint8_t *msk_base,
+    int *tok_cnt
+) {
+    if (a->mem_enemy_age[k] >= obs_mem_max) return;
+    if (blinded) {
+        float mdx = a->mem_enemy_x[k] - a->x;
+        float mdy = a->mem_enemy_y[k] - a->y;
+        if (mdx * mdx + mdy * mdy > blind_r2) return;
+    }
+    int slot_idx = *tok_cnt;
+    push_token(
+        tok_base, msk_base, tok_cnt, TS_TOK_ENEMY_MEM,
+        a->x, a->y, ca, sa, a->mem_enemy_x[k], a->mem_enemy_y[k],
+        0.5f, 0.0f, 0.0f, 0.0f,
+        (float)a->mem_enemy_age[k] / (float)obs_mem_max
+    );
+    if (with_k2_extras && *tok_cnt > slot_idx) {
+        ts_fill_k2_mem_extras(a, k, &tok_base[slot_idx * TS_TOKEN_DIM]);
+    }
+}
+
+TS_HD static inline void ts_obs_push_smoke_if_near(
+    const TSAgent *a,
+    const TSSmoke *sm,
+    float ca,
+    float sa,
+    float eff_vr,
+    float sm_max_ttl,
+    float *tok_base,
+    uint8_t *msk_base,
+    int *tok_cnt
+) {
+    float dx = sm->x - a->x;
+    float dy = sm->y - a->y;
+    float lim = eff_vr + sm->radius;
+    if (dx * dx + dy * dy <= lim * lim) {
+        push_token(
+            tok_base, msk_base, tok_cnt, TS_TOK_SMOKE,
+            a->x, a->y, ca, sa, sm->x, sm->y,
+            sm->radius * 0.1f, 0.0f, 0.0f,
+            (float)sm->ttl / sm_max_ttl,
+            (sm->team == a->team) ? 1.0f : -1.0f
+        );
+    }
+}
+
+TS_HD static inline void ts_obs_push_ping_if_team(
+    const TSAgent *a,
+    const TSPing *pg,
+    float ca,
+    float sa,
+    float *tok_base,
+    uint8_t *msk_base,
+    int *tok_cnt
+) {
+    if (pg->team != a->team) return;
+    push_token(
+        tok_base, msk_base, tok_cnt, TS_TOK_PING,
+        a->x, a->y, ca, sa, pg->x, pg->y,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        (float)pg->ttl * (1.0f / 80.0f)
+    );
+}
+
+TS_HD static inline void ts_obs_push_sound_if_heard(
+    const uint8_t *tiles,
+    uint32_t flags,
+    const TSAgent *a,
+    const TSSound *sn,
+    float hear_r,
+    float ca,
+    float sa,
+    float *tok_base,
+    uint8_t *msk_base,
+    int *tok_cnt
+) {
+    float eff_r = 0.0f;
+    if (ts_acoustic_hear_check(
+            tiles, flags, a->x, a->y, sn->x, sn->y,
+            sn->kind, hear_r, &eff_r, NULL)) {
+        push_token(
+            tok_base, msk_base, tok_cnt, TS_TOK_SOUND,
+            a->x, a->y, ca, sa, sn->x, sn->y,
+            eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
+            (float)sn->kind * 0.5f,
+            (float)sn->ttl * (1.0f / 16.0f)
+        );
+    }
+}
+
+/* Team Communication RFC v7 Slice K5: callout mask builder called only from C99
+ * (keeps an outer agent loop; CUDA calls ts_fill_callout_mask_row directly from its
+ * 1-thread-per-(env, agent) kernel to avoid nvcc 12.8 UR loop-counter UISETP regressions).
  * When TS_RULE_TEAM_COMMS is off (or agent is dead/inactive), emits all-silent [1, 0, ..., 0]. */
 TS_HD static void compute_callout_mask_env(
     const TSEnv *env,
     uint8_t *out_callout_mask      /* [TS_MAX_AGENTS, TS_NUM_CALLOUT_ACTS] */
 ) {
     if (!out_callout_mask) return;
-    const int comms_on = ((env->spec.rule_flags & TS_RULE_TEAM_COMMS) != 0u);
-    const int n_agents = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
     for (int i = 0; i < TS_MAX_AGENTS; ++i) {
-        uint8_t *row = &out_callout_mask[(size_t)i * TS_NUM_CALLOUT_ACTS];
-        row[TS_CALLOUT_SILENT] = 1u;
-        if (!comms_on || i >= n_agents || !env->agents[i].alive) {
-            for (int c = 1; c < TS_NUM_CALLOUT_ACTS; ++c) {
-                row[c] = 0u;
-            }
-            continue;
-        }
-        for (int c = 1; c < TS_NUM_CALLOUT_ACTS; ++c) {
-            row[c] = (uint8_t)ts_comms_build_call_candidate(
-                env, i, (uint8_t)c, NULL, NULL, NULL, NULL, NULL, NULL
-            );
-        }
+        ts_fill_callout_mask_row(env, i, &out_callout_mask[(size_t)i * TS_NUM_CALLOUT_ACTS]);
     }
 }
 
@@ -324,77 +719,10 @@ static void observe_env(
         float ca = a_cos[i];
         float sa = a_sin[i];
 
-        so[0] = a->x * inv_map;
-        so[1] = a->y * inv_map;
-        so[2] = a->vx * 0.1f;
-        so[3] = a->vy * 0.1f;
-        so[4] = ca;
-        so[5] = sa;
-        so[6] = a->hp / fmaxf(1.0f, a->max_hp);
-        so[7] = a->stamina;
-        so[8] = 1.0f;
-        so[9] = (float)a->team;
-        if (a->role < 3u) so[10 + a->role] = 1.0f;
-        const TSWeaponSpec *w = &WEAPONS[a->weapon < TS_NUM_WEAPONS ? a->weapon : 0u];
-        so[13] = (float)a->smoke_charges * 0.5f;
-        so[14] = (float)a->fire_cd / fmaxf(1.0f, (float)w->fire_cd);
-        so[15] = fminf(1.0f, (float)a->smoke_cd * 0.1f);
-        so[16] = fminf(1.0f, (float)a->ping_cd * 0.05f);
-        so[17] = (env->site_a_x - a->x) * inv_map;
-        so[18] = (env->site_a_y - a->y) * inv_map;
-        so[19] = env->site_a_prog;
-        so[20] = (env->site_b_x - a->x) * inv_map;
-        so[21] = (env->site_b_y - a->y) * inv_map;
-        so[22] = env->site_b_prog;
-        so[23] = (env->armed_site == 1u) ? 1.0f : 0.0f;
-        so[24] = (env->armed_site == 2u) ? 1.0f : 0.0f;
-        so[25] = env->defuse_prog;
-        so[26] = fuse_norm;
-        so[27] = (float)env->tick * inv_max_ticks;
-        so[28] = (float)((a->team == 0u) ? blue_alive : red_alive) * inv_ts;
-        so[29] = (float)((a->team == 0u) ? red_alive : blue_alive) * inv_ts;
-
-        float dxa = a->x - env->site_a_x, dya = a->y - env->site_a_y;
-        float dxb = a->x - env->site_b_x, dyb = a->y - env->site_b_y;
-        so[30] = (dxa * dxa + dya * dya <= ra2) ? 1.0f : ((dxb * dxb + dyb * dyb <= rb2) ? -1.0f : 0.0f);
-        so[31] = (float)a->last_act * 0.25f;
-        so[32] = (a->max_ammo > 0u) ? ((float)a->ammo / (float)a->max_ammo) : 0.0f;
-        so[33] = (a->max_reload > 0u) ? ((float)a->reload_cd / (float)a->max_reload) : 0.0f;
-        so[34] = fminf(1.0f, a->spread_rad / TS_SPREAD_OBS_MAX);
-        so[35] = a->suppression;
-        /* Cycle-3 self observation slots [36..47] (M8 tri-state cover/lean in so[36]) */
-        so[36] = compute_cover_obs(env, env->tiles, a, a_lean[i]);
-        so[37] = (a->vault_ticks > 0u) ? 1.0f : 0.0f;
-        so[38] = a->armor * (1.0f / 60.0f);
-        so[39] = a->has_helmet ? 1.0f : 0.0f;
-        so[40] = (float)a->blind_ticks * (1.0f / (float)TS_BLIND_TICKS);
-        so[41] = a->med_pool * (1.0f / TS_MED_POOL_INIT);
-        so[42] = (a->healing_target >= 0) ? 1.0f : 0.0f;
-        uint8_t obs_w = ((flags & TS_RULE_AMMO_CQB) != 0u) ? a->primary_weapon : a->weapon;
-        if (obs_w < 3u) so[43 + obs_w] = 1.0f;
-        so[46] = ts_util_kind_obs(ts_agent_util_kind(a->role, flags));
-        float nearby_drop = 0.0f;
-        if (env->has_active_drops) {
-            const float pick_r2 = TS_DROP_PICKUP_RANGE * TS_DROP_PICKUP_RANGE;
-            for (int d = 0; d < TS_MAX_DROPS; ++d) {
-                const TSDroppedWeapon *dw = &env->drops[d];
-                if (!dw->active || (dw->ammo == 0u && dw->reserve_ammo == 0u)) continue;
-                float ddx = dw->x - a->x;
-                float ddy = dw->y - a->y;
-                if (ddx * ddx + ddy * ddy <= pick_r2) {
-                    nearby_drop = 1.0f;
-                    break;
-                }
-            }
-        }
-        so[47] = nearby_drop;
-        /* Cycle-5 Breacher ballistic shield observation slots [48..49] */
-        so[48] = (a->max_shield_hp > 0.0f) ? (a->shield_hp / a->max_shield_hp) : 0.0f;
-        so[49] = a->shield_up ? 1.0f : 0.0f;
-        /* Slice C2b self observation slots [50..55] (zero when TS_RULE_AMMO_CQB is off) */
-        ts_fill_cqb_self_obs(env, a, so);
-        ts_fill_dyn_self_obs(env, a, so);
-        ts_fill_comms_self_obs(env, i, a, so);
+        ts_fill_self_obs_agent(
+            env, env->tiles, i, a, ca, sa, a_lean[i], blue_alive, red_alive,
+            inv_map, inv_ts, inv_max_ticks, fuse_norm, ra2, rb2, so
+        );
 
         /* Shared effective vision range (M2 slew blur + blindness clamp to 3.0 m) */
         const int blinded = (a->blind_ticks > 0u);
@@ -435,34 +763,11 @@ static void observe_env(
         float *ro = &ray_obs[i * TS_NUM_RAYS * TS_RAY_FEAT_DIM];
 
         for (int r = 0; r < TS_NUM_RAYS; ++r) {
-            uint8_t ht = TS_TILE_EMPTY;
-            float best_d = raycast_tiles(env->tiles, eye_x, eye_y, rdx, rdy, eff_vr, &ht, NULL, NULL);
-            float hit_type = (ht == TS_TILE_WALL) ? 0.2f
-                           : ((ht == TS_TILE_THIN_COVER) ? 0.4f
-                           : ((ht == TS_TILE_DOOR) ? 0.5f : 0.0f));
-
-            if ((env->spec.rule_flags & TS_RULE_SMOKE_CQB_LOS) != 0u) {
-                if (n_act_smokes > 0) {
-                    float ts_hit = ts_ray_smoke_cutoff_list(
-                        env, act_smokes, n_act_smokes, eye_x, eye_y, rdx, rdy,
-                        best_d, TS_SMOKE_CQB_VIS_RANGE, 0, NULL
-                    );
-                    if (ts_hit >= 0.0f &&
-                        (ts_hit < best_d || (ts_hit <= best_d + 1e-5f && ht == TS_TILE_EMPTY))) {
-                        best_d = ts_hit;
-                        hit_type = 0.6f;
-                    }
-                }
-            } else {
-                for (int si = 0; si < n_act_smokes; ++si) {
-                    const TSSmoke *sm = &env->smokes[act_smokes[si]];
-                    float ts_hit = ray_circle_intersect(eye_x, eye_y, rdx, rdy, sm->x, sm->y, sm->radius, best_d, 1);
-                    if (ts_hit >= 0.0f && ts_hit < best_d) {
-                        best_d = ts_hit;
-                        hit_type = 0.6f;
-                    }
-                }
-            }
+            TSObsRayHit rhit = ts_trace_obs_ray_env(
+                env, env->tiles, act_smokes, n_act_smokes, eye_x, eye_y, rdx, rdy, eff_vr
+            );
+            float best_d = rhit.best_d;
+            float hit_type = rhit.hit_type;
 
             for (int ci = 0; ci < n_cand_agents; ++ci) {
                 int j = cand_agents[ci];
@@ -496,21 +801,9 @@ static void observe_env(
             const TSAgent *ally = &env->agents[j];
             if (ally->team != a->team) continue;
 
-            int visible = 0;
-            float dx = a_eye_x[j] - eye_x;
-            float dy = a_eye_y[j] - eye_y;
-            float d2 = dx * dx + dy * dy;
-            if (d2 <= eff_vr2) {
-                if (d2 < 1e-6f) {
-                    visible = 1;
-                } else {
-                    float inv_d = 1.0f / sqrtf(d2);
-                    if ((ca * dx + sa * dy) * inv_d >= a_chf[i]) {
-                        visible = has_los_z(env, eye_x, eye_y, ts_agent_sight_z(a),
-                                            a_eye_x[j], a_eye_y[j], ts_agent_sight_z(ally), NULL, NULL);
-                    }
-                }
-            }
+            int visible = ts_obs_ally_visible(
+                env, env->tiles, a, ally, eye_x, eye_y, a_eye_x[j], a_eye_y[j], ca, sa, a_chf[i], eff_vr2
+            );
 
             if (visible) {
                 int slot_idx = tok_cnt;
@@ -584,22 +877,9 @@ static void observe_env(
             if (flags & TS_RULE_HE_GRENADES) {
                 const float warn_r = TS_HE_WARN_RADIUS * env->spec.sound_range_mult;
                 for (int f = 0; f < TS_MAX_FLASHES; ++f) {
-                    const TSFlash *fl = &env->flashes[f];
-                    if (!fl->active || fl->popped || fl->_pad != TS_CANISTER_HE) continue;
-                    if (fl->ttl > TS_HE_WARN_TICKS && fl->bounces >= 2u) continue;
-                    float eff_r = 0.0f;
-                    if (ts_acoustic_hear_check(
-                            env->tiles, flags, a->x, a->y, fl->x, fl->y,
-                            (uint8_t)TS_SOUND_HE_WARN, warn_r, &eff_r, NULL)) {
-                        push_token(
-                            tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                            a->x, a->y, ca, sa, fl->x, fl->y,
-                            eff_r * (1.0f / 30.0f),
-                            fl->vx * 0.1f, fl->vy * 0.1f,
-                            (float)TS_SOUND_HE_WARN * 0.5f,
-                            (float)fl->ttl / (float)TS_HE_FUSE_TICKS
-                        );
-                    }
+                    ts_obs_push_he_warn_if_heard(
+                        env->tiles, flags, a, &env->flashes[f], ca, sa, warn_r, tok_base, msk_base, &tok_cnt
+                    );
                 }
             }
 
@@ -607,33 +887,9 @@ static void observe_env(
             for (int k = 0; k < ts; ++k) {
                 int j = enemy_base + k;
                 const TSAgent *en = &env->agents[j];
-                int visible = 0;
-                if (en->alive) {
-                    float dx = a_eye_x[j] - eye_x;
-                    float dy = a_eye_y[j] - eye_y;
-                    float d2 = dx * dx + dy * dy;
-                    const float spot_vr = ts_target_spot_range(env, a, en, eff_vr);
-                    if (d2 <= spot_vr * spot_vr) {
-                        if (d2 < 1e-6f) {
-                            visible = 1;
-                        } else {
-                            float inv_d = 1.0f / sqrtf(d2);
-                            if ((ca * dx + sa * dy) * inv_d >= a_chf[i]) {
-                                int sm_blk = 0;
-                                visible = has_los_z(env, eye_x, eye_y, ts_agent_sight_z(a),
-                                                    a_eye_x[j], a_eye_y[j], ts_agent_sight_z(en), &sm_blk, NULL);
-                                if (!visible && (flags & TS_RULE_TACTICAL_REALISM) &&
-                                    sm_blk && ts_get_muzzle_reveal(en) > 0u) {
-                                    visible = 1;
-                                }
-                                if (!visible && ts_prone_muzzle_flash_visible(
-                                        env, env->tiles, a, en, eye_x, eye_y, a_eye_x[j], a_eye_y[j])) {
-                                    visible = 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                int visible = ts_obs_enemy_visible(
+                    env, env->tiles, a, en, eye_x, eye_y, a_eye_x[j], a_eye_y[j], ca, sa, a_chf[i], eff_vr, flags
+                );
                 if (visible) {
                     vis_k_mask |= (uint16_t)(1u << (uint32_t)k);
                     push_token(
@@ -661,58 +917,26 @@ static void observe_env(
             /* 5. Own enemy memory (src == 0) */
             for (int k = 0; k < ts; ++k) {
                 if ((vis_k_mask & (1u << (uint32_t)k)) != 0u) continue;
-                if (a->mem_enemy_age[k] >= obs_mem_max) continue;
                 if (((a->mem_enemy_src_mask >> (uint32_t)k) & 1u) != 0u) continue;
-                if (blinded) {
-                    float mdx = a->mem_enemy_x[k] - a->x;
-                    float mdy = a->mem_enemy_y[k] - a->y;
-                    if (mdx * mdx + mdy * mdy > blind_r2) continue;
-                }
-                int slot_idx = tok_cnt;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_ENEMY_MEM,
-                    a->x, a->y, ca, sa, a->mem_enemy_x[k], a->mem_enemy_y[k],
-                    0.5f, 0.0f, 0.0f, 0.0f,
-                    (float)a->mem_enemy_age[k] / (float)obs_mem_max
+                ts_obs_push_enemy_mem_if_valid(
+                    a, k, ca, sa, obs_mem_max, blinded, blind_r2, 1, tok_base, msk_base, &tok_cnt
                 );
-                if (tok_cnt > slot_idx) ts_fill_k2_mem_extras(a, k, &tok_base[slot_idx * TS_TOKEN_DIM]);
             }
 
             /* 6. Teammate shared enemy memory (src == 1) */
             for (int k = 0; k < ts; ++k) {
                 if ((vis_k_mask & (1u << (uint32_t)k)) != 0u) continue;
-                if (a->mem_enemy_age[k] >= obs_mem_max) continue;
                 if (((a->mem_enemy_src_mask >> (uint32_t)k) & 1u) == 0u) continue;
-                if (blinded) {
-                    float mdx = a->mem_enemy_x[k] - a->x;
-                    float mdy = a->mem_enemy_y[k] - a->y;
-                    if (mdx * mdx + mdy * mdy > blind_r2) continue;
-                }
-                int slot_idx = tok_cnt;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_ENEMY_MEM,
-                    a->x, a->y, ca, sa, a->mem_enemy_x[k], a->mem_enemy_y[k],
-                    0.5f, 0.0f, 0.0f, 0.0f,
-                    (float)a->mem_enemy_age[k] / (float)obs_mem_max
+                ts_obs_push_enemy_mem_if_valid(
+                    a, k, ca, sa, obs_mem_max, blinded, blind_r2, 1, tok_base, msk_base, &tok_cnt
                 );
-                if (tok_cnt > slot_idx) ts_fill_k2_mem_extras(a, k, &tok_base[slot_idx * TS_TOKEN_DIM]);
             }
 
             /* 7. Nearby active smokes */
             for (int si = 0; si < n_act_smokes; ++si) {
-                const TSSmoke *sm = &env->smokes[act_smokes[si]];
-                float dx = sm->x - a->x;
-                float dy = sm->y - a->y;
-                float lim = eff_vr + sm->radius;
-                if (dx * dx + dy * dy <= lim * lim) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SMOKE,
-                        a->x, a->y, ca, sa, sm->x, sm->y,
-                        sm->radius * 0.1f, 0.0f, 0.0f,
-                        (float)sm->ttl / sm_max_ttl,
-                        (sm->team == a->team) ? 1.0f : -1.0f
-                    );
-                }
+                ts_obs_push_smoke_if_near(
+                    a, &env->smokes[act_smokes[si]], ca, sa, eff_vr, sm_max_ttl, tok_base, msk_base, &tok_cnt
+                );
             }
 
             /* 8. Other received calls (3..5) */
@@ -722,97 +946,39 @@ static void observe_env(
 
             /* 9. Team pings (f11 = 1.0f) */
             for (int pi = 0; pi < n_act_pings; ++pi) {
-                const TSPing *pg = &env->pings[act_pings[pi]];
-                if (pg->team != a->team) continue;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_PING,
-                    a->x, a->y, ca, sa, pg->x, pg->y,
-                    1.0f, 0.0f, 0.0f, 0.0f,
-                    (float)pg->ttl * (1.0f / 80.0f)
-                );
+                ts_obs_push_ping_if_team(a, &env->pings[act_pings[pi]], ca, sa, tok_base, msk_base, &tok_cnt);
             }
 
             /* 10. Heard sound rings (bomb beep, voice sounds, regular sounds with 0.7x traffic dulling) */
             if (env->bomb_beep_sound.active) {
-                const TSSound *bs = &env->bomb_beep_sound;
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        env->tiles, flags, a->x, a->y, bs->x, bs->y,
-                        bs->kind, bs->radius, &eff_r, NULL)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, bs->x, bs->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)bs->kind * 0.5f,
-                        (float)bs->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    env->tiles, flags, a, &env->bomb_beep_sound, env->bomb_beep_sound.radius,
+                    ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
             for (int tm = 0; tm < 2; ++tm) {
                 const TSSound *vs = &env->comms.voice_sounds[tm];
                 if (!vs->active || vs->owner == (uint8_t)i) continue;
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        env->tiles, flags, a->x, a->y, vs->x, vs->y,
-                        vs->kind, vs->radius, &eff_r, NULL)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, vs->x, vs->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)vs->kind * 0.5f,
-                        (float)vs->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    env->tiles, flags, a, vs, vs->radius, ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
             for (int si = 0; si < n_act_sounds && tok_cnt < TS_MAX_TOKENS; ++si) {
                 const TSSound *sn = &env->sounds[act_sounds[si]];
                 if (ts_sound_is_self_filtered(sn->kind) && sn->owner == (uint8_t)i) continue;
                 float hr = ts_agent_hear_radius(env, i, sn->kind, sn->radius);
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        env->tiles, flags, a->x, a->y, sn->x, sn->y,
-                        sn->kind, hr, &eff_r, NULL)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, sn->x, sn->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)sn->kind * 0.5f,
-                        (float)sn->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    env->tiles, flags, a, sn, hr, ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
         } else {
             /* Legacy exact emission order when TS_RULE_TEAM_COMMS is OFF */
             for (int k = 0; k < ts; ++k) {
                 int j = enemy_base + k;
                 const TSAgent *en = &env->agents[j];
-                int visible = 0;
-                if (en->alive) {
-                    float dx = a_eye_x[j] - eye_x;
-                    float dy = a_eye_y[j] - eye_y;
-                    float d2 = dx * dx + dy * dy;
-                    const float spot_vr = ts_target_spot_range(env, a, en, eff_vr);
-                    if (d2 <= spot_vr * spot_vr) {
-                        if (d2 < 1e-6f) {
-                            visible = 1;
-                        } else {
-                            float inv_d = 1.0f / sqrtf(d2);
-                            if ((ca * dx + sa * dy) * inv_d >= a_chf[i]) {
-                                int sm_blk = 0;
-                                visible = has_los_z(env, eye_x, eye_y, ts_agent_sight_z(a),
-                                                    a_eye_x[j], a_eye_y[j], ts_agent_sight_z(en), &sm_blk, NULL);
-                                if (!visible && (flags & TS_RULE_TACTICAL_REALISM) &&
-                                    sm_blk && ts_get_muzzle_reveal(en) > 0u) {
-                                    visible = 1;
-                                }
-                                if (!visible && ts_prone_muzzle_flash_visible(
-                                        env, env->tiles, a, en, eye_x, eye_y, a_eye_x[j], a_eye_y[j])) {
-                                    visible = 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                int visible = ts_obs_enemy_visible(
+                    env, env->tiles, a, en, eye_x, eye_y, a_eye_x[j], a_eye_y[j], ca, sa, a_chf[i], eff_vr, flags
+                );
 
                 if (visible) {
                     push_token(
@@ -822,17 +988,9 @@ static void observe_env(
                         en->vx * 0.1f, en->vy * 0.1f,
                         a_cos[j] * ca + a_sin[j] * sa, en->suppression
                     );
-                } else if (a->mem_enemy_age[k] < obs_mem_max) {
-                    if (blinded) {
-                        float mdx = a->mem_enemy_x[k] - a->x;
-                        float mdy = a->mem_enemy_y[k] - a->y;
-                        if (mdx * mdx + mdy * mdy > blind_r2) continue;
-                    }
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_ENEMY_MEM,
-                        a->x, a->y, ca, sa, a->mem_enemy_x[k], a->mem_enemy_y[k],
-                        0.5f, 0.0f, 0.0f, 0.0f,
-                        (float)a->mem_enemy_age[k] / (float)obs_mem_max
+                } else {
+                    ts_obs_push_enemy_mem_if_valid(
+                        a, k, ca, sa, obs_mem_max, blinded, blind_r2, 0, tok_base, msk_base, &tok_cnt
                     );
                 }
             }
@@ -840,99 +998,37 @@ static void observe_env(
             if (flags & TS_RULE_HE_GRENADES) {
                 const float warn_r = TS_HE_WARN_RADIUS * env->spec.sound_range_mult;
                 for (int f = 0; f < TS_MAX_FLASHES; ++f) {
-                    const TSFlash *fl = &env->flashes[f];
-                    if (!fl->active || fl->popped || fl->_pad != TS_CANISTER_HE) continue;
-                    if (fl->ttl > TS_HE_WARN_TICKS && fl->bounces >= 2u) continue;
-                    float eff_r = 0.0f;
-                    if (ts_acoustic_hear_check(
-                            env->tiles, flags, a->x, a->y, fl->x, fl->y,
-                            (uint8_t)TS_SOUND_HE_WARN, warn_r, &eff_r, NULL)) {
-                        push_token(
-                            tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                            a->x, a->y, ca, sa, fl->x, fl->y,
-                            eff_r * (1.0f / 30.0f),
-                            fl->vx * 0.1f, fl->vy * 0.1f,
-                            (float)TS_SOUND_HE_WARN * 0.5f,
-                            (float)fl->ttl / (float)TS_HE_FUSE_TICKS
-                        );
-                    }
+                    ts_obs_push_he_warn_if_heard(
+                        env->tiles, flags, a, &env->flashes[f], ca, sa, warn_r, tok_base, msk_base, &tok_cnt
+                    );
                 }
             }
 
             for (int si = 0; si < n_act_smokes; ++si) {
-                const TSSmoke *sm = &env->smokes[act_smokes[si]];
-                float dx = sm->x - a->x;
-                float dy = sm->y - a->y;
-                float lim = eff_vr + sm->radius;
-                if (dx * dx + dy * dy <= lim * lim) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SMOKE,
-                        a->x, a->y, ca, sa, sm->x, sm->y,
-                        sm->radius * 0.1f, 0.0f, 0.0f,
-                        (float)sm->ttl / sm_max_ttl,
-                        (sm->team == a->team) ? 1.0f : -1.0f
-                    );
-                }
+                ts_obs_push_smoke_if_near(
+                    a, &env->smokes[act_smokes[si]], ca, sa, eff_vr, sm_max_ttl, tok_base, msk_base, &tok_cnt
+                );
             }
 
             for (int si = 0; si < n_act_sounds && tok_cnt < TS_MAX_TOKENS; ++si) {
                 const TSSound *sn = &env->sounds[act_sounds[si]];
                 if (ts_sound_is_self_filtered(sn->kind) && sn->owner == (uint8_t)i) continue;
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        env->tiles, flags, a->x, a->y, sn->x, sn->y,
-                        sn->kind, sn->radius, &eff_r, NULL)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, sn->x, sn->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)sn->kind * 0.5f,
-                        (float)sn->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    env->tiles, flags, a, sn, sn->radius, ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
 
             for (int pi = 0; pi < n_act_pings; ++pi) {
-                const TSPing *pg = &env->pings[act_pings[pi]];
-                if (pg->team != a->team) continue;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_PING,
-                    a->x, a->y, ca, sa, pg->x, pg->y,
-                    1.0f, 0.0f, 0.0f, 0.0f,
-                    (float)pg->ttl * (1.0f / 80.0f)
-                );
+                ts_obs_push_ping_if_team(a, &env->pings[act_pings[pi]], ca, sa, tok_base, msk_base, &tok_cnt);
             }
         }
     }
 
     /* Privileged CTDE global state (128 floats: 16 match + 96 agents + 16 true rule card) */
-    global_state[0]  = (float)env->tick * inv_max_ticks;
-    global_state[1]  = env->site_a_x * inv_map;
-    global_state[2]  = env->site_a_y * inv_map;
-    global_state[3]  = env->site_a_prog;
-    global_state[4]  = env->site_b_x * inv_map;
-    global_state[5]  = env->site_b_y * inv_map;
-    global_state[6]  = env->site_b_prog;
-    global_state[7]  = (env->armed_site == 1u) ? 1.0f : 0.0f;
-    global_state[8]  = (env->armed_site == 2u) ? 1.0f : 0.0f;
-    global_state[9]  = env->defuse_prog;
-    global_state[10] = fuse_norm;
-    global_state[11] = (float)blue_alive * inv_ts;
-    global_state[12] = (float)red_alive * inv_ts;
-    global_state[13] = (float)ts * (1.0f / (float)TS_MAX_PER_TEAM);
-    global_state[14] = (float)n_act_smokes * (1.0f / (float)TS_MAX_SMOKES);
-    global_state[15] = (float)env->tracer_count * (1.0f / (float)TS_MAX_TRACERS);
-
-    for (int i = 0; i < n_agents; ++i) {
-        const TSAgent *a = &env->agents[i];
-        int off = 16 + i * 4;
-        global_state[off + 0] = a->x * inv_map;
-        global_state[off + 1] = a->y * inv_map;
-        global_state[off + 2] = a->alive ? (a->hp / fmaxf(1.0f, a->max_hp)) : 0.0f;
-        global_state[off + 3] = a->alive ? ((a->team == 0u) ? 1.0f : -1.0f) : 0.0f;
-    }
-
-    fill_rule_card(&env->spec, &global_state[112], 1);
+    ts_fill_global_state(
+        env, n_agents, ts, blue_alive, red_alive, n_act_smokes,
+        inv_map, inv_ts, inv_max_ticks, fuse_norm, global_state
+    );
 }
 
 #endif /* !TS_CUDA_CORE_ONLY */

@@ -15626,6 +15626,13 @@ def evaluate_checkpoint(
     skip_aux_diagnostics: bool = False,
 ) -> dict[str, Any]:
     _assert_no_human_cont_aim(rule_flags_or)
+    if seed_scheme not in ("legacy", "pair_hash_v1"):
+        raise ValueError(f"unsupported seed_scheme {seed_scheme!r} (expected 'legacy' or 'pair_hash_v1')")
+    if seed_scheme == "pair_hash_v1" and any(s in sections for s in ("mask", "radio_ablation")):
+        raise ValueError(
+            "sections 'mask' and 'radio_ablation' do not yet forward seed_scheme='pair_hash_v1'; "
+            "run them with --seed-scheme legacy to preserve paired-seed comparability"
+        )
     if int(spatial_ghost_stride) < 1:
         raise ValueError(f"spatial_ghost_stride must be >= 1, got {spatial_ghost_stride}")
     dev = torch.device("cuda" if (device == "auto" and torch.cuda.is_available()) else ("cpu" if device == "auto" else device))
@@ -15662,13 +15669,6 @@ def evaluate_checkpoint(
     agent.env_dynamic_movement = bool(resolved_rule_flags & int(RULE_DYNAMIC_MOVEMENT))
     agent.env_realism_rules = bool(resolved_rule_flags & int(RULE_TACTICAL_REALISM))
     _assert_no_human_cont_aim(rule_flags_or)
-    if seed_scheme not in ("legacy", "pair_hash_v1"):
-        raise ValueError(f"unsupported seed_scheme {seed_scheme!r} (expected 'legacy' or 'pair_hash_v1')")
-    if seed_scheme == "pair_hash_v1" and any(s in sections for s in ("mask", "radio_ablation")):
-        raise ValueError(
-            "sections 'mask' and 'radio_ablation' do not yet forward seed_scheme='pair_hash_v1'; "
-            "run them with --seed-scheme legacy to preserve paired-seed comparability"
-        )
     bots_tuple = tuple(bots)
     report: dict[str, Any] = {
         "checkpoint": str(ckpt),

@@ -1,6 +1,7 @@
 /* Included by sim/tactiswarm_core.c — do not compile standalone. */
 
-TS_HD static void spawn_canister(
+/* TS_NOINLINE keeps the canister slot-priority scan out of step_env; empty on C99. */
+TS_HD TS_NOINLINE static void spawn_canister(
     TSEnv *env, float x, float y, float vx, float vy,
     uint8_t team, uint8_t owner, uint8_t kind, uint16_t fuse_ticks
 ) {
@@ -12,6 +13,9 @@ TS_HD static void spawn_canister(
         uint16_t non_he_min_ttl = 0xFFFFu;
         int he_slot = -1;
         uint16_t he_min_ttl = 0xFFFFu;
+#ifdef __CUDACC__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < TS_MAX_FLASHES; ++i) {
             if (!env->flashes[i].active) {
                 slot = i;
@@ -39,6 +43,9 @@ TS_HD static void spawn_canister(
         }
     } else {
         uint16_t min_ttl = 0xFFFFu;
+#ifdef __CUDACC__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < TS_MAX_FLASHES; ++i) {
             if (!env->flashes[i].active) {
                 slot = i;
@@ -404,8 +411,9 @@ TS_HD static inline int segment_crosses_low_cover(
 /* Deterministic ejection of a stopped or detonating HE grenade resting inside a LOW_COVER cell:
  * snaps 0.05 m outside the barrier onto an open (!tile_blocks_move) neighbor, preferring the
  * incoming (-prev_vx, -prev_vy) side when moving, falling back to nearest 4-cardinal then
- * 8-diagonal neighbor so wall-tucked LOW_COVER corners always resolve cleanly. */
-TS_HD static void eject_from_low_cover(
+ * 8-diagonal neighbor so wall-tucked LOW_COVER corners always resolve cleanly.
+ * TS_NOINLINE keeps the rare fallback loops out of step_env and detonate_he; empty on C99. */
+TS_HD TS_NOINLINE static void eject_from_low_cover(
     const uint8_t *tiles,
     float *x,
     float *y,
@@ -434,6 +442,9 @@ TS_HD static void eject_from_low_cover(
     float best_near_d2 = 1e30f;
     float best_near_x = px, best_near_y = py;
 
+#ifdef __CUDACC__
+    #pragma unroll 1
+#endif
     for (int k = 0; k < 4; ++k) {
         int nx = cx + CDX[k];
         int ny = cy + CDY[k];
@@ -482,6 +493,9 @@ TS_HD static void eject_from_low_cover(
     /* 8-neighbor diagonal fallback for wall-tucked LOW_COVER corners */
     TS_LOCAL_CONST int DDX[4] = { -1, 1, -1, 1 };
     TS_LOCAL_CONST int DDY[4] = { -1, -1, 1, 1 };
+#ifdef __CUDACC__
+    #pragma unroll 1
+#endif
     for (int k = 0; k < 4; ++k) {
         int nx = cx + DDX[k];
         int ny = cy + DDY[k];
@@ -524,8 +538,17 @@ TS_HD static void eject_from_low_cover(
     }
 
     /* Final radius-2..3 safety fallback for dense custom LOW_COVER clusters */
+#ifdef __CUDACC__
+    #pragma unroll 1
+#endif
     for (int rad = 2; rad <= 3; ++rad) {
+#ifdef __CUDACC__
+        #pragma unroll 1
+#endif
         for (int dy = -rad; dy <= rad; ++dy) {
+#ifdef __CUDACC__
+            #pragma unroll 1
+#endif
             for (int dx = -rad; dx <= rad; ++dx) {
                 if (dx > -rad && dx < rad && dy > -rad && dy < rad) continue;
                 int nx = cx + dx;

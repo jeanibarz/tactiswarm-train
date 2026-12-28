@@ -51,6 +51,8 @@
 
 _Static_assert(TS_TOKEN_DIM >= TS_TOK_DIM_MIN, "TS_TOKEN_DIM must satisfy TS_TOK_DIM_MIN");
 _Static_assert(TS_MAX_TOKENS <= TS_BOTQ_MAX_TOK, "TS_MAX_TOKENS must fit TS_BOTQ_MAX_TOK");
+_Static_assert(TS_BOTQ_TYPE_MAX == TS_TOK_PING, "TS_BOTQ_TYPE_MAX must match TS_TOK_PING");
+_Static_assert(TS_BOTQ_THREAT_SOUND == TS_BOTQ_TYPE_MAX + 1, "TS_BOTQ_THREAT_SOUND must follow token types");
 
 static const float F_POS_SCALE = 32.0f;
 static const float F_INF_D2 = 1e12f;

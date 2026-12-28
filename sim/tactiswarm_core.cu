@@ -279,22 +279,7 @@ __global__ void k_batch_compute_callout_mask(
     if (idx >= total || out_callout_mask == nullptr) return;
     int e = idx / TS_MAX_AGENTS;
     int i = idx % TS_MAX_AGENTS;
-    const TSEnv *env = &envs[e];
-    uint8_t *row = &out_callout_mask[(size_t)idx * TS_NUM_CALLOUT_ACTS];
-    row[TS_CALLOUT_SILENT] = 1u;
-    const int comms_on = ((env->spec.rule_flags & TS_RULE_TEAM_COMMS) != 0u);
-    const int n_agents = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
-    if (!comms_on || i >= n_agents || !env->agents[i].alive) {
-        for (int c = 1; c < TS_NUM_CALLOUT_ACTS; ++c) {
-            row[c] = 0u;
-        }
-        return;
-    }
-    for (int c = 1; c < TS_NUM_CALLOUT_ACTS; ++c) {
-        row[c] = (uint8_t)ts_comms_build_call_candidate(
-            env, i, (uint8_t)c, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
-        );
-    }
+    ts_fill_callout_mask_row(&envs[e], i, &out_callout_mask[(size_t)idx * TS_NUM_CALLOUT_ACTS]);
 }
 
 /* Block-parallel observation kernel: 1 block of 256 threads per environment.
@@ -432,74 +417,10 @@ __device__ static void observe_env_block(
         const float ca = s_a_cos[i];
         const float sa = s_a_sin[i];
 
-        so[0] = a->x * inv_map;
-        so[1] = a->y * inv_map;
-        so[2] = a->vx * 0.1f;
-        so[3] = a->vy * 0.1f;
-        so[4] = ca;
-        so[5] = sa;
-        so[6] = a->hp / fmaxf(1.0f, a->max_hp);
-        so[7] = a->stamina;
-        so[8] = 1.0f;
-        so[9] = (float)a->team;
-        if (a->role < 3u) so[10 + a->role] = 1.0f;
-        const TSWeaponSpec *w = &WEAPONS[a->weapon < TS_NUM_WEAPONS ? a->weapon : 0u];
-        so[13] = (float)a->smoke_charges * 0.5f;
-        so[14] = (float)a->fire_cd / fmaxf(1.0f, (float)w->fire_cd);
-        so[15] = fminf(1.0f, (float)a->smoke_cd * 0.1f);
-        so[16] = fminf(1.0f, (float)a->ping_cd * 0.05f);
-        so[17] = (env->site_a_x - a->x) * inv_map;
-        so[18] = (env->site_a_y - a->y) * inv_map;
-        so[19] = env->site_a_prog;
-        so[20] = (env->site_b_x - a->x) * inv_map;
-        so[21] = (env->site_b_y - a->y) * inv_map;
-        so[22] = env->site_b_prog;
-        so[23] = (env->armed_site == 1u) ? 1.0f : 0.0f;
-        so[24] = (env->armed_site == 2u) ? 1.0f : 0.0f;
-        so[25] = env->defuse_prog;
-        so[26] = fuse_norm;
-        so[27] = (float)env->tick * inv_max_ticks;
-        so[28] = (float)((a->team == 0u) ? blue_alive : red_alive) * inv_ts;
-        so[29] = (float)((a->team == 0u) ? red_alive : blue_alive) * inv_ts;
-
-        float dxa = a->x - env->site_a_x, dya = a->y - env->site_a_y;
-        float dxb = a->x - env->site_b_x, dyb = a->y - env->site_b_y;
-        so[30] = (dxa * dxa + dya * dya <= ra2) ? 1.0f : ((dxb * dxb + dyb * dyb <= rb2) ? -1.0f : 0.0f);
-        so[31] = (float)a->last_act * 0.25f;
-        so[32] = (a->max_ammo > 0u) ? ((float)a->ammo / (float)a->max_ammo) : 0.0f;
-        so[33] = (a->max_reload > 0u) ? ((float)a->reload_cd / (float)a->max_reload) : 0.0f;
-        so[34] = fminf(1.0f, a->spread_rad / TS_SPREAD_OBS_MAX);
-        so[35] = a->suppression;
-        so[36] = compute_cover_obs(env, s_tiles, a, s_lean[i]);
-        so[37] = (a->vault_ticks > 0u) ? 1.0f : 0.0f;
-        so[38] = a->armor * (1.0f / 60.0f);
-        so[39] = a->has_helmet ? 1.0f : 0.0f;
-        so[40] = (float)a->blind_ticks * (1.0f / (float)TS_BLIND_TICKS);
-        so[41] = a->med_pool * (1.0f / TS_MED_POOL_INIT);
-        so[42] = (a->healing_target >= 0) ? 1.0f : 0.0f;
-        uint8_t obs_w = ((flags & TS_RULE_AMMO_CQB) != 0u) ? a->primary_weapon : a->weapon;
-        if (obs_w < 3u) so[43 + obs_w] = 1.0f;
-        so[46] = ts_util_kind_obs(ts_agent_util_kind(a->role, flags));
-        float nearby_drop = 0.0f;
-        if (env->has_active_drops) {
-            const float pick_r2 = TS_DROP_PICKUP_RANGE * TS_DROP_PICKUP_RANGE;
-            for (int d = 0; d < TS_MAX_DROPS; ++d) {
-                const TSDroppedWeapon *dw = &env->drops[d];
-                if (!dw->active || (dw->ammo == 0u && dw->reserve_ammo == 0u)) continue;
-                float ddx = dw->x - a->x;
-                float ddy = dw->y - a->y;
-                if (ddx * ddx + ddy * ddy <= pick_r2) {
-                    nearby_drop = 1.0f;
-                    break;
-                }
-            }
-        }
-        so[47] = nearby_drop;
-        so[48] = (a->max_shield_hp > 0.0f) ? (a->shield_hp / a->max_shield_hp) : 0.0f;
-        so[49] = a->shield_up ? 1.0f : 0.0f;
-        ts_fill_cqb_self_obs(env, a, so);
-        ts_fill_dyn_self_obs(env, a, so);
-        ts_fill_comms_self_obs(env, i, a, so);
+        ts_fill_self_obs_agent(
+            env, s_tiles, i, a, ca, sa, s_lean[i], blue_alive, red_alive,
+            inv_map, inv_ts, inv_max_ticks, fuse_norm, ra2, rb2, so
+        );
 
         /* Precompute exact rotation-recurrence ray directions matching C99 observe_env */
         float fov_deg = env->spec.fov_deg + ROLE_FOV_BONUS[a->role < 3 ? a->role : 0];
@@ -521,32 +442,10 @@ __device__ static void observe_env_block(
         }
     } else if (tid == 32) {
         /* Write privileged CTDE global_state concurrently with self_obs */
-        global_state[0]  = (float)env->tick * inv_max_ticks;
-        global_state[1]  = env->site_a_x * inv_map;
-        global_state[2]  = env->site_a_y * inv_map;
-        global_state[3]  = env->site_a_prog;
-        global_state[4]  = env->site_b_x * inv_map;
-        global_state[5]  = env->site_b_y * inv_map;
-        global_state[6]  = env->site_b_prog;
-        global_state[7]  = (env->armed_site == 1u) ? 1.0f : 0.0f;
-        global_state[8]  = (env->armed_site == 2u) ? 1.0f : 0.0f;
-        global_state[9]  = env->defuse_prog;
-        global_state[10] = fuse_norm;
-        global_state[11] = (float)blue_alive * inv_ts;
-        global_state[12] = (float)red_alive * inv_ts;
-        global_state[13] = (float)ts * (1.0f / (float)TS_MAX_PER_TEAM);
-        global_state[14] = (float)n_act_smokes * (1.0f / (float)TS_MAX_SMOKES);
-        global_state[15] = (float)env->tracer_count * (1.0f / (float)TS_MAX_TRACERS);
-
-        for (int i = 0; i < n_agents; ++i) {
-            const TSAgent *a = &env->agents[i];
-            int off = 16 + i * 4;
-            global_state[off + 0] = a->x * inv_map;
-            global_state[off + 1] = a->y * inv_map;
-            global_state[off + 2] = a->alive ? (a->hp / fmaxf(1.0f, a->max_hp)) : 0.0f;
-            global_state[off + 3] = a->alive ? ((a->team == 0u) ? 1.0f : -1.0f) : 0.0f;
-        }
-        fill_rule_card(&env->spec, &global_state[112], 1);
+        ts_fill_global_state(
+            env, n_agents, ts, blue_alive, red_alive, n_act_smokes,
+            inv_map, inv_ts, inv_max_ticks, fuse_norm, global_state
+        );
     }
 
     __syncthreads();
@@ -564,34 +463,11 @@ __device__ static void observe_env_block(
         const float rdx = s_rdx[idx];
         const float rdy = s_rdy[idx];
 
-        uint8_t ht = TS_TILE_EMPTY;
-        float best_d = raycast_tiles(s_tiles, eye_x, eye_y, rdx, rdy, eff_vr, &ht, nullptr, nullptr);
-        float hit_type = (ht == TS_TILE_WALL) ? 0.2f
-                       : ((ht == TS_TILE_THIN_COVER) ? 0.4f
-                       : ((ht == TS_TILE_DOOR) ? 0.5f : 0.0f));
-
-        if ((env->spec.rule_flags & TS_RULE_SMOKE_CQB_LOS) != 0u) {
-            if (n_act_smokes > 0) {
-                float ts_hit = ts_ray_smoke_cutoff_list(
-                    env, s_act_smokes, n_act_smokes, eye_x, eye_y, rdx, rdy,
-                    best_d, TS_SMOKE_CQB_VIS_RANGE, 0, nullptr
-                );
-                if (ts_hit >= 0.0f &&
-                    (ts_hit < best_d || (ts_hit <= best_d + 1e-5f && ht == TS_TILE_EMPTY))) {
-                    best_d = ts_hit;
-                    hit_type = 0.6f;
-                }
-            }
-        } else {
-            for (int si = 0; si < n_act_smokes; ++si) {
-                const TSSmoke *sm = &env->smokes[s_act_smokes[si]];
-                float ts_hit = ray_circle_intersect(eye_x, eye_y, rdx, rdy, sm->x, sm->y, sm->radius, best_d, 1);
-                if (ts_hit >= 0.0f && ts_hit < best_d) {
-                    best_d = ts_hit;
-                    hit_type = 0.6f;
-                }
-            }
-        }
+        TSObsRayHit rhit = ts_trace_obs_ray_env(
+            env, s_tiles, s_act_smokes, n_act_smokes, eye_x, eye_y, rdx, rdy, eff_vr
+        );
+        float best_d = rhit.best_d;
+        float hit_type = rhit.hit_type;
 
         for (int aj = 0; aj < n_alive; ++aj) {
             int j = s_alive_ids[aj];
@@ -645,21 +521,9 @@ __device__ static void observe_env_block(
             const TSAgent *ally = &env->agents[j];
             if (ally->team != a->team) continue;
 
-            int visible = 0;
-            float dx = s_eye_x[j] - eye_x;
-            float dy = s_eye_y[j] - eye_y;
-            float d2 = dx * dx + dy * dy;
-            if (d2 <= eff_vr2) {
-                if (d2 < 1e-6f) {
-                    visible = 1;
-                } else {
-                    float inv_d = 1.0f / sqrtf(d2);
-                    if ((ca * dx + sa * dy) * inv_d >= s_a_chf[i]) {
-                        visible = has_los_tiles_z(env, s_tiles, eye_x, eye_y, ts_agent_sight_z(a),
-                                                  s_eye_x[j], s_eye_y[j], ts_agent_sight_z(ally), nullptr, nullptr);
-                    }
-                }
-            }
+            int visible = ts_obs_ally_visible(
+                env, s_tiles, a, ally, eye_x, eye_y, s_eye_x[j], s_eye_y[j], ca, sa, s_a_chf[i], eff_vr2
+            );
 
             if (visible) {
                 int slot_idx = tok_cnt;
@@ -723,22 +587,9 @@ __device__ static void observe_env_block(
             if (flags & TS_RULE_HE_GRENADES) {
                 const float warn_r = TS_HE_WARN_RADIUS * env->spec.sound_range_mult;
                 for (int f = 0; f < TS_MAX_FLASHES; ++f) {
-                    const TSFlash *fl = &env->flashes[f];
-                    if (!fl->active || fl->popped || fl->_pad != TS_CANISTER_HE) continue;
-                    if (fl->ttl > TS_HE_WARN_TICKS && fl->bounces >= 2u) continue;
-                    float eff_r = 0.0f;
-                    if (ts_acoustic_hear_check(
-                            s_tiles, flags, a->x, a->y, fl->x, fl->y,
-                            (uint8_t)TS_SOUND_HE_WARN, warn_r, &eff_r, nullptr)) {
-                        push_token(
-                            tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                            a->x, a->y, ca, sa, fl->x, fl->y,
-                            eff_r * (1.0f / 30.0f),
-                            fl->vx * 0.1f, fl->vy * 0.1f,
-                            (float)TS_SOUND_HE_WARN * 0.5f,
-                            (float)fl->ttl / (float)TS_HE_FUSE_TICKS
-                        );
-                    }
+                    ts_obs_push_he_warn_if_heard(
+                        s_tiles, flags, a, &env->flashes[f], ca, sa, warn_r, tok_base, msk_base, &tok_cnt
+                    );
                 }
             }
 
@@ -746,33 +597,9 @@ __device__ static void observe_env_block(
             for (int k = 0; k < ts; ++k) {
                 int j = enemy_base + k;
                 const TSAgent *en = &env->agents[j];
-                int visible = 0;
-                if (en->alive) {
-                    float dx = s_eye_x[j] - eye_x;
-                    float dy = s_eye_y[j] - eye_y;
-                    float d2 = dx * dx + dy * dy;
-                    const float spot_vr = ts_target_spot_range(env, a, en, eff_vr);
-                    if (d2 <= spot_vr * spot_vr) {
-                        if (d2 < 1e-6f) {
-                            visible = 1;
-                        } else {
-                            float inv_d = 1.0f / sqrtf(d2);
-                            if ((ca * dx + sa * dy) * inv_d >= s_a_chf[i]) {
-                                int sm_blk = 0;
-                                visible = has_los_tiles_z(env, s_tiles, eye_x, eye_y, ts_agent_sight_z(a),
-                                                          s_eye_x[j], s_eye_y[j], ts_agent_sight_z(en), &sm_blk, nullptr);
-                                if (!visible && (flags & TS_RULE_TACTICAL_REALISM) &&
-                                    sm_blk && ts_get_muzzle_reveal(en) > 0u) {
-                                    visible = 1;
-                                }
-                                if (!visible && ts_prone_muzzle_flash_visible(
-                                        env, s_tiles, a, en, eye_x, eye_y, s_eye_x[j], s_eye_y[j])) {
-                                    visible = 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                int visible = ts_obs_enemy_visible(
+                    env, s_tiles, a, en, eye_x, eye_y, s_eye_x[j], s_eye_y[j], ca, sa, s_a_chf[i], eff_vr, flags
+                );
                 if (visible) {
                     vis_k_mask |= (uint16_t)(1u << (uint32_t)k);
                     push_token(
@@ -800,58 +627,26 @@ __device__ static void observe_env_block(
             /* 5. Own enemy memory (src == 0) */
             for (int k = 0; k < ts; ++k) {
                 if ((vis_k_mask & (1u << (uint32_t)k)) != 0u) continue;
-                if (a->mem_enemy_age[k] >= obs_mem_max) continue;
                 if (((a->mem_enemy_src_mask >> (uint32_t)k) & 1u) != 0u) continue;
-                if (blinded) {
-                    float mdx = a->mem_enemy_x[k] - a->x;
-                    float mdy = a->mem_enemy_y[k] - a->y;
-                    if (mdx * mdx + mdy * mdy > blind_r2) continue;
-                }
-                int slot_idx = tok_cnt;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_ENEMY_MEM,
-                    a->x, a->y, ca, sa, a->mem_enemy_x[k], a->mem_enemy_y[k],
-                    0.5f, 0.0f, 0.0f, 0.0f,
-                    (float)a->mem_enemy_age[k] / (float)obs_mem_max
+                ts_obs_push_enemy_mem_if_valid(
+                    a, k, ca, sa, obs_mem_max, blinded, blind_r2, 1, tok_base, msk_base, &tok_cnt
                 );
-                if (tok_cnt > slot_idx) ts_fill_k2_mem_extras(a, k, &tok_base[slot_idx * TS_TOKEN_DIM]);
             }
 
             /* 6. Teammate shared enemy memory (src == 1) */
             for (int k = 0; k < ts; ++k) {
                 if ((vis_k_mask & (1u << (uint32_t)k)) != 0u) continue;
-                if (a->mem_enemy_age[k] >= obs_mem_max) continue;
                 if (((a->mem_enemy_src_mask >> (uint32_t)k) & 1u) == 0u) continue;
-                if (blinded) {
-                    float mdx = a->mem_enemy_x[k] - a->x;
-                    float mdy = a->mem_enemy_y[k] - a->y;
-                    if (mdx * mdx + mdy * mdy > blind_r2) continue;
-                }
-                int slot_idx = tok_cnt;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_ENEMY_MEM,
-                    a->x, a->y, ca, sa, a->mem_enemy_x[k], a->mem_enemy_y[k],
-                    0.5f, 0.0f, 0.0f, 0.0f,
-                    (float)a->mem_enemy_age[k] / (float)obs_mem_max
+                ts_obs_push_enemy_mem_if_valid(
+                    a, k, ca, sa, obs_mem_max, blinded, blind_r2, 1, tok_base, msk_base, &tok_cnt
                 );
-                if (tok_cnt > slot_idx) ts_fill_k2_mem_extras(a, k, &tok_base[slot_idx * TS_TOKEN_DIM]);
             }
 
             /* 7. Nearby active smokes */
             for (int si = 0; si < n_act_smokes; ++si) {
-                const TSSmoke *sm = &env->smokes[s_act_smokes[si]];
-                float dx = sm->x - a->x;
-                float dy = sm->y - a->y;
-                float lim = eff_vr + sm->radius;
-                if (dx * dx + dy * dy <= lim * lim) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SMOKE,
-                        a->x, a->y, ca, sa, sm->x, sm->y,
-                        sm->radius * 0.1f, 0.0f, 0.0f,
-                        (float)sm->ttl / sm_max_ttl,
-                        (sm->team == a->team) ? 1.0f : -1.0f
-                    );
-                }
+                ts_obs_push_smoke_if_near(
+                    a, &env->smokes[s_act_smokes[si]], ca, sa, eff_vr, sm_max_ttl, tok_base, msk_base, &tok_cnt
+                );
             }
 
             /* 8. Other received calls (3..5) */
@@ -861,97 +656,39 @@ __device__ static void observe_env_block(
 
             /* 9. Team pings (f11 = 1.0f) */
             for (int pi = 0; pi < n_act_pings; ++pi) {
-                const TSPing *pg = &env->pings[s_act_pings[pi]];
-                if (pg->team != a->team) continue;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_PING,
-                    a->x, a->y, ca, sa, pg->x, pg->y,
-                    1.0f, 0.0f, 0.0f, 0.0f,
-                    (float)pg->ttl * (1.0f / 80.0f)
-                );
+                ts_obs_push_ping_if_team(a, &env->pings[s_act_pings[pi]], ca, sa, tok_base, msk_base, &tok_cnt);
             }
 
             /* 10. Heard sound rings (bomb beep, voice sounds, regular sounds with 0.7x traffic dulling) */
             if (env->bomb_beep_sound.active) {
-                const TSSound *bs = &env->bomb_beep_sound;
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        s_tiles, flags, a->x, a->y, bs->x, bs->y,
-                        bs->kind, bs->radius, &eff_r, nullptr)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, bs->x, bs->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)bs->kind * 0.5f,
-                        (float)bs->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    s_tiles, flags, a, &env->bomb_beep_sound, env->bomb_beep_sound.radius,
+                    ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
             for (int tm = 0; tm < 2; ++tm) {
                 const TSSound *vs = &env->comms.voice_sounds[tm];
                 if (!vs->active || vs->owner == (uint8_t)i) continue;
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        s_tiles, flags, a->x, a->y, vs->x, vs->y,
-                        vs->kind, vs->radius, &eff_r, nullptr)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, vs->x, vs->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)vs->kind * 0.5f,
-                        (float)vs->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    s_tiles, flags, a, vs, vs->radius, ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
             for (int si = 0; si < n_act_sounds && tok_cnt < TS_MAX_TOKENS; ++si) {
                 const TSSound *sn = &env->sounds[s_act_sounds[si]];
                 if (ts_sound_is_self_filtered(sn->kind) && sn->owner == (uint8_t)i) continue;
                 float hr = ts_agent_hear_radius(env, i, sn->kind, sn->radius);
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        s_tiles, flags, a->x, a->y, sn->x, sn->y,
-                        sn->kind, hr, &eff_r, nullptr)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, sn->x, sn->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)sn->kind * 0.5f,
-                        (float)sn->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    s_tiles, flags, a, sn, hr, ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
         } else {
             /* Legacy token order when TS_RULE_TEAM_COMMS is off (bit-identical to pre-comms engine) */
             for (int k = 0; k < ts; ++k) {
                 int j = enemy_base + k;
                 const TSAgent *en = &env->agents[j];
-                int visible = 0;
-                if (en->alive) {
-                    float dx = s_eye_x[j] - eye_x;
-                    float dy = s_eye_y[j] - eye_y;
-                    float d2 = dx * dx + dy * dy;
-                    const float spot_vr = ts_target_spot_range(env, a, en, eff_vr);
-                    if (d2 <= spot_vr * spot_vr) {
-                        if (d2 < 1e-6f) {
-                            visible = 1;
-                        } else {
-                            float inv_d = 1.0f / sqrtf(d2);
-                            if ((ca * dx + sa * dy) * inv_d >= s_a_chf[i]) {
-                                int sm_blk = 0;
-                                visible = has_los_tiles_z(env, s_tiles, eye_x, eye_y, ts_agent_sight_z(a),
-                                                          s_eye_x[j], s_eye_y[j], ts_agent_sight_z(en), &sm_blk, nullptr);
-                                if (!visible && (flags & TS_RULE_TACTICAL_REALISM) &&
-                                    sm_blk && ts_get_muzzle_reveal(en) > 0u) {
-                                    visible = 1;
-                                }
-                                if (!visible && ts_prone_muzzle_flash_visible(
-                                        env, s_tiles, a, en, eye_x, eye_y, s_eye_x[j], s_eye_y[j])) {
-                                    visible = 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                int visible = ts_obs_enemy_visible(
+                    env, s_tiles, a, en, eye_x, eye_y, s_eye_x[j], s_eye_y[j], ca, sa, s_a_chf[i], eff_vr, flags
+                );
 
                 if (visible) {
                     push_token(
@@ -961,17 +698,9 @@ __device__ static void observe_env_block(
                         en->vx * 0.1f, en->vy * 0.1f,
                         s_a_cos[j] * ca + s_a_sin[j] * sa, en->suppression
                     );
-                } else if (a->mem_enemy_age[k] < obs_mem_max) {
-                    if (blinded) {
-                        float mdx = a->mem_enemy_x[k] - a->x;
-                        float mdy = a->mem_enemy_y[k] - a->y;
-                        if (mdx * mdx + mdy * mdy > blind_r2) continue;
-                    }
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_ENEMY_MEM,
-                        a->x, a->y, ca, sa, a->mem_enemy_x[k], a->mem_enemy_y[k],
-                        0.5f, 0.0f, 0.0f, 0.0f,
-                        (float)a->mem_enemy_age[k] / (float)obs_mem_max
+                } else {
+                    ts_obs_push_enemy_mem_if_valid(
+                        a, k, ca, sa, obs_mem_max, blinded, blind_r2, 0, tok_base, msk_base, &tok_cnt
                     );
                 }
             }
@@ -979,67 +708,28 @@ __device__ static void observe_env_block(
             if (flags & TS_RULE_HE_GRENADES) {
                 const float warn_r = TS_HE_WARN_RADIUS * env->spec.sound_range_mult;
                 for (int f = 0; f < TS_MAX_FLASHES; ++f) {
-                    const TSFlash *fl = &env->flashes[f];
-                    if (!fl->active || fl->popped || fl->_pad != TS_CANISTER_HE) continue;
-                    if (fl->ttl > TS_HE_WARN_TICKS && fl->bounces >= 2u) continue;
-                    float eff_r = 0.0f;
-                    if (ts_acoustic_hear_check(
-                            s_tiles, flags, a->x, a->y, fl->x, fl->y,
-                            (uint8_t)TS_SOUND_HE_WARN, warn_r, &eff_r, nullptr)) {
-                        push_token(
-                            tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                            a->x, a->y, ca, sa, fl->x, fl->y,
-                            eff_r * (1.0f / 30.0f),
-                            fl->vx * 0.1f, fl->vy * 0.1f,
-                            (float)TS_SOUND_HE_WARN * 0.5f,
-                            (float)fl->ttl / (float)TS_HE_FUSE_TICKS
-                        );
-                    }
+                    ts_obs_push_he_warn_if_heard(
+                        s_tiles, flags, a, &env->flashes[f], ca, sa, warn_r, tok_base, msk_base, &tok_cnt
+                    );
                 }
             }
 
             for (int si = 0; si < n_act_smokes; ++si) {
-                const TSSmoke *sm = &env->smokes[s_act_smokes[si]];
-                float dx = sm->x - a->x;
-                float dy = sm->y - a->y;
-                float lim = eff_vr + sm->radius;
-                if (dx * dx + dy * dy <= lim * lim) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SMOKE,
-                        a->x, a->y, ca, sa, sm->x, sm->y,
-                        sm->radius * 0.1f, 0.0f, 0.0f,
-                        (float)sm->ttl / sm_max_ttl,
-                        (sm->team == a->team) ? 1.0f : -1.0f
-                    );
-                }
+                ts_obs_push_smoke_if_near(
+                    a, &env->smokes[s_act_smokes[si]], ca, sa, eff_vr, sm_max_ttl, tok_base, msk_base, &tok_cnt
+                );
             }
 
             for (int si = 0; si < n_act_sounds && tok_cnt < TS_MAX_TOKENS; ++si) {
                 const TSSound *sn = &env->sounds[s_act_sounds[si]];
                 if (ts_sound_is_self_filtered(sn->kind) && sn->owner == (uint8_t)i) continue;
-                float eff_r = 0.0f;
-                if (ts_acoustic_hear_check(
-                        s_tiles, flags, a->x, a->y, sn->x, sn->y,
-                        sn->kind, sn->radius, &eff_r, nullptr)) {
-                    push_token(
-                        tok_base, msk_base, &tok_cnt, TS_TOK_SOUND,
-                        a->x, a->y, ca, sa, sn->x, sn->y,
-                        eff_r * (1.0f / 30.0f), 0.0f, 0.0f,
-                        (float)sn->kind * 0.5f,
-                        (float)sn->ttl * (1.0f / 16.0f)
-                    );
-                }
+                ts_obs_push_sound_if_heard(
+                    s_tiles, flags, a, sn, sn->radius, ca, sa, tok_base, msk_base, &tok_cnt
+                );
             }
 
             for (int pi = 0; pi < n_act_pings; ++pi) {
-                const TSPing *pg = &env->pings[s_act_pings[pi]];
-                if (pg->team != a->team) continue;
-                push_token(
-                    tok_base, msk_base, &tok_cnt, TS_TOK_PING,
-                    a->x, a->y, ca, sa, pg->x, pg->y,
-                    1.0f, 0.0f, 0.0f, 0.0f,
-                    (float)pg->ttl * (1.0f / 80.0f)
-                );
+                ts_obs_push_ping_if_team(a, &env->pings[s_act_pings[pi]], ca, sa, tok_base, msk_base, &tok_cnt);
             }
         }
     }
@@ -1103,53 +793,43 @@ __device__ static void compute_single_site_bfs_block(
     float site_r,
     int smooth_nav,
     uint8_t *s_dist,
-    int *s_changed,
     uint8_t *out_dist
 ) {
     const int tid = threadIdx.x;
     const float r2 = site_r * site_r;
     const int max_idx = dim * TS_MAP_W;
 
-    /* 1. Initialize s_dist to 255 and seed walkable cells inside site_r at distance 0 */
-    if (tid == 0) *s_changed = 0;
-    __syncthreads();
+    /* 1. Initialize s_dist to 255 and seed walkable cells inside site_r at distance 0.
+     * __syncthreads_or() replaces the shared s_changed flag (which raced when tid==0 reset
+     * it before warps 1..3 read the prior wave's value) with a race-free block reduction. */
+    int local_seeded = 0;
     for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
         uint8_t d = TS_BFS_UNREACHABLE;
         if (idx < max_idx) {
             int x = idx & (TS_MAP_W - 1);
             int y = idx >> 7;
             if (x >= 1 && x < dim - 1 && y >= 1 && y < dim - 1) {
-                float dx = ((float)x + 0.5f) - site_x;
-                float dy = ((float)y + 0.5f) - site_y;
-                if (dx * dx + dy * dy <= r2 && !tile_blocks_bfs_doors_open(s_tiles[idx])) {
+                if (ts_bfs_cell_in_site_seed(s_tiles, x, y, site_x, site_y, r2)) {
                     d = 0u;
-                    atomicExch(s_changed, 1);
+                    local_seeded = 1;
                 }
             }
         }
         s_dist[idx] = d;
     }
-    __syncthreads();
+    const int any_seeded = __syncthreads_or(local_seeded);
 
     /* Fallback if no walkable cell fell inside site_r (mirrors C99 compute_single_site_bfs_with_q) */
-    if (*s_changed == 0) {
+    if (!any_seeded) {
         if (tid == 0) {
-            int sx = (int)floorf(site_x);
-            int sy = (int)floorf(site_y);
-            if (sx < 1) sx = 1;
-            if (sx > dim - 2) sx = dim - 2;
-            if (sy < 1) sy = 1;
-            if (sy > dim - 2) sy = dim - 2;
-            s_dist[sy * TS_MAP_W + sx] = 0u;
+            s_dist[ts_bfs_fallback_seed_idx(dim, site_x, site_y)] = 0u;
         }
         __syncthreads();
     }
 
     /* 2. Level-synchronous wave expansion across 128 threads in shared memory */
+    int wave_changed = 0;
     for (uint32_t level = 0u; level < 254u; ++level) {
-        if (tid == 0) *s_changed = 0;
-        __syncthreads();
-
         const uint8_t cur_d = (uint8_t)level;
         const uint8_t nxt_d = (uint8_t)(level + 1u);
         int local_changed = 0;
@@ -1160,29 +840,24 @@ __device__ static void compute_single_site_bfs_block(
             int y = idx >> 7;
             if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
             if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-            if ((s_dist[idx + 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
-                (s_dist[idx - 1] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
-                (s_dist[idx + TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
-                (s_dist[idx - TS_MAP_W] == cur_d && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
+            if ((s_dist[idx + 1] == cur_d && ts_bfs_can_step_cardinal(s_tiles, idx + 1, idx, -1, smooth_nav)) ||
+                (s_dist[idx - 1] == cur_d && ts_bfs_can_step_cardinal(s_tiles, idx - 1, idx, 1, smooth_nav)) ||
+                (s_dist[idx + TS_MAP_W] == cur_d && ts_bfs_can_step_cardinal(s_tiles, idx + TS_MAP_W, idx, 0, smooth_nav)) ||
+                (s_dist[idx - TS_MAP_W] == cur_d && ts_bfs_can_step_cardinal(s_tiles, idx - TS_MAP_W, idx, 0, smooth_nav))) {
                 s_dist[idx] = nxt_d;
                 local_changed = 1;
             }
         }
-        if (local_changed) {
-            atomicExch(s_changed, 1);
-        }
-        __syncthreads();
-        if (*s_changed == 0) break;
+        wave_changed = __syncthreads_or(local_changed);
+        if (!wave_changed) break;
     }
 
     /* If any frontier remained at level 254, saturate remaining reachable interior cells to 254.
      * Two-phase register-buffered expansion (128 cells/thread -> 4 x 32-bit masks) avoids shared-memory
      * read/write races and handles arbitrary maze path lengths up to TS_MAP_CELLS. */
-    if (*s_changed != 0) {
+    if (wave_changed) {
         constexpr int MASK_WORDS = (TS_MAP_CELLS / 128) / 32;
         for (int pass = 0; pass < TS_MAP_CELLS; ++pass) {
-            if (tid == 0) *s_changed = 0;
-            __syncthreads();
             uint32_t mark_mask[MASK_WORDS];
             #pragma unroll 1
             for (int w = 0; w < MASK_WORDS; ++w) mark_mask[w] = 0u;
@@ -1197,10 +872,10 @@ __device__ static void compute_single_site_bfs_block(
                     int y = idx >> 7;
                     if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
                     if (tile_blocks_bfs_doors_open(s_tiles[idx])) continue;
-                    if ((s_dist[idx + 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + 1, 1))) ||
-                        (s_dist[idx - 1] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - 1, -1))) ||
-                        (s_dist[idx + TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx + TS_MAP_W, 0))) ||
-                        (s_dist[idx - TS_MAP_W] == 254u && (!smooth_nav || !bfs_edge_pinched_idx(s_tiles, idx, idx - TS_MAP_W, 0)))) {
+                    if ((s_dist[idx + 1] == 254u && ts_bfs_can_step_cardinal(s_tiles, idx + 1, idx, -1, smooth_nav)) ||
+                        (s_dist[idx - 1] == 254u && ts_bfs_can_step_cardinal(s_tiles, idx - 1, idx, 1, smooth_nav)) ||
+                        (s_dist[idx + TS_MAP_W] == 254u && ts_bfs_can_step_cardinal(s_tiles, idx + TS_MAP_W, idx, 0, smooth_nav)) ||
+                        (s_dist[idx - TS_MAP_W] == 254u && ts_bfs_can_step_cardinal(s_tiles, idx - TS_MAP_W, idx, 0, smooth_nav))) {
                         mark_mask[w] |= (1u << bit);
                     }
                 }
@@ -1219,9 +894,7 @@ __device__ static void compute_single_site_bfs_block(
                     }
                 }
             }
-            if (any) atomicExch(s_changed, 1);
-            __syncthreads();
-            if (*s_changed == 0) break;
+            if (!__syncthreads_or(any)) break;
         }
     }
 
@@ -1232,16 +905,9 @@ __device__ static void compute_single_site_bfs_block(
             int x = idx & (TS_MAP_W - 1);
             int y = idx >> 7;
             if (x < 1 || x >= dim - 1 || y < 1 || y >= dim - 1) continue;
-            uint8_t min_n = TS_BFS_UNREACHABLE;
-            const int nidxs[4] = { idx + 1, idx - 1, idx + TS_MAP_W, idx - TS_MAP_W };
-            for (int k = 0; k < 4; ++k) {
-                int nidx = nidxs[k];
-                if (s_tiles[nidx] == TS_TILE_LOW_COVER) continue;
-                uint8_t nd = s_dist[nidx];
-                if (nd < min_n) min_n = nd;
-            }
-            if (min_n < TS_BFS_UNREACHABLE) {
-                s_dist[idx] = (min_n < 254u) ? (uint8_t)(min_n + 1u) : 254u;
+            uint8_t nd = ts_bfs_low_cover_neighbor_dist(s_tiles, s_dist, idx);
+            if (nd < TS_BFS_UNREACHABLE) {
+                s_dist[idx] = nd;
             }
         }
         __syncthreads();
@@ -1270,7 +936,6 @@ __global__ void k_batch_update_nav_cache(
 ) {
     __shared__ alignas(16) uint8_t s_tiles[TS_MAP_CELLS];
     __shared__ alignas(16) uint8_t s_dist[TS_MAP_CELLS];
-    __shared__ int s_changed;
     __shared__ float s_site_params[6];
     const int tid = threadIdx.x;
 
@@ -1344,8 +1009,8 @@ __global__ void k_batch_update_nav_cache(
             if (out_site_bfs != nullptr && (do_bfs || do_static)) {
                 uint8_t *da = &out_site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
                 uint8_t *db = da + TS_MAP_CELLS;
-                compute_single_site_bfs_block(s_tiles, e_dim, s_site_params[0], s_site_params[1], s_site_params[2], smooth_nav, s_dist, &s_changed, da);
-                compute_single_site_bfs_block(s_tiles, e_dim, s_site_params[3], s_site_params[4], s_site_params[5], smooth_nav, s_dist, &s_changed, db);
+                compute_single_site_bfs_block(s_tiles, e_dim, s_site_params[0], s_site_params[1], s_site_params[2], smooth_nav, s_dist, da);
+                compute_single_site_bfs_block(s_tiles, e_dim, s_site_params[3], s_site_params[4], s_site_params[5], smooth_nav, s_dist, db);
             }
             if (tid == 0) {
                 if (static_dirty != nullptr) {
@@ -1364,8 +1029,8 @@ __global__ void k_batch_update_nav_cache(
             __syncthreads();
             uint8_t *da = &out_site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
             uint8_t *db = da + TS_MAP_CELLS;
-            compute_single_site_bfs_block(s_tiles, e_dim, env->site_a_x, env->site_a_y, env->site_a_r, smooth_nav, s_dist, &s_changed, da);
-            compute_single_site_bfs_block(s_tiles, e_dim, env->site_b_x, env->site_b_y, env->site_b_r, smooth_nav, s_dist, &s_changed, db);
+            compute_single_site_bfs_block(s_tiles, e_dim, env->site_a_x, env->site_a_y, env->site_a_r, smooth_nav, s_dist, da);
+            compute_single_site_bfs_block(s_tiles, e_dim, env->site_b_x, env->site_b_y, env->site_b_r, smooth_nav, s_dist, db);
             if (tid == 0 && bfs_dirty != nullptr) bfs_dirty[e] = 0u;
             __syncthreads();
         }

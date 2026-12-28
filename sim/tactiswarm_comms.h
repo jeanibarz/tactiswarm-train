@@ -608,7 +608,8 @@ TS_HD TS_NOINLINE static int ts_comms_build_call_candidate(
             if (a->smoke_charges == 0u) return 0;
             ts_comms_aim_ray(env, i, ca, sa, chf, &ax, &ay);
             payload = ts_agent_util_kind(a->role, flags);
-            words = 2u;
+            /* 1 word -> 4 + 5*1 = 9 ticks air time (13t total incl. 4t key-up wait, down from 18t = 0.90 s). */
+            words = 1u;
             priority = 1u;
             expiry = (uint16_t)TS_VOICE_EXPIRY_ALERT;
             break;

@@ -96,6 +96,59 @@ TS_HD static inline int bfs_edge_pinched_idx(
     return blk_w && blk_e;
 }
 
+/* Shared C99/CUDA geodesic BFS inner predicates (#1096 P2). */
+TS_HD static inline int ts_bfs_cell_in_site_seed(
+    const uint8_t *tiles, int x, int y, float site_x, float site_y, float r2
+) {
+    float dx = ((float)x + 0.5f) - site_x;
+    float dy = ((float)y + 0.5f) - site_y;
+    return (dx * dx + dy * dy <= r2) && !tile_blocks_bfs_doors_open(tiles[y * TS_MAP_W + x]);
+}
+
+TS_HD static inline int ts_bfs_fallback_seed_idx(int dim, float site_x, float site_y) {
+    int sx = (int)floorf(site_x);
+    int sy = (int)floorf(site_y);
+    if (sx < 1) sx = 1;
+    if (sx > dim - 2) sx = dim - 2;
+    if (sy < 1) sy = 1;
+    if (sy > dim - 2) sy = dim - 2;
+    return sy * TS_MAP_W + sx;
+}
+
+/* Cardinal BFS step guard: checks walkability of to_idx + smooth_nav pinch check.
+ * Callers must guarantee both from_idx and to_idx are strictly interior
+ * (1 <= x, y <= dim - 2 <= TS_MAP_W - 2) so +/-1 and +/-TS_MAP_W stay in bounds.
+ * On CUDA pull-style calls, from_idx is guaranteed interior indirectly because border
+ * cells remain 255 and s_dist[nbr] == level (<= 254) runs before this helper — do not
+ * reorder the && operands. Because bfs_edge_pinched_idx() is symmetric in its cell pair
+ * and checks only dx != 0, CUDA (neighbor -> cur) matches C99 (cur -> neighbor). */
+TS_HD static inline int ts_bfs_can_step_cardinal(
+    const uint8_t *tiles, int from_idx, int to_idx, int dx, int smooth_nav
+) {
+    if (tile_blocks_bfs_doors_open(tiles[to_idx])) return 0;
+    if (smooth_nav && bfs_edge_pinched_idx(tiles, from_idx, to_idx, dx)) return 0;
+    return 1;
+}
+
+/* Post-BFS interior LOW_COVER 4-neighbor minimum-plus-one distance (caller guards !smooth_nav,
+ * tiles[idx] == TS_TILE_LOW_COVER, and 1 <= x, y < dim - 1). */
+TS_HD static inline uint8_t ts_bfs_low_cover_neighbor_dist(
+    const uint8_t *tiles, const uint8_t *dist, int idx
+) {
+    uint8_t min_n = TS_BFS_UNREACHABLE;
+    const int nidxs[4] = { idx + 1, idx - 1, idx + TS_MAP_W, idx - TS_MAP_W };
+    for (int k = 0; k < 4; ++k) {
+        int nidx = nidxs[k];
+        if (tiles[nidx] == TS_TILE_LOW_COVER) continue;
+        uint8_t nd = dist[nidx];
+        if (nd < min_n) min_n = nd;
+    }
+    if (min_n < TS_BFS_UNREACHABLE) {
+        return (min_n < 254u) ? (uint8_t)(min_n + 1u) : 254u;
+    }
+    return TS_BFS_UNREACHABLE;
+}
+
 /* ============================================================================
  * Mutator Defaults & Presets
  * ============================================================================ */
