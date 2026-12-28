@@ -7190,7 +7190,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--macro-hindsight-horizon",
         type=int,
         default=32,
-        help="Future horizon (ticks) for Layer-3 hindsight achieved-option labeling (must be < rollout-len; default: 32 = 1.28 s @ 25 Hz)",
+        help="Future horizon (ticks) for Layer-3 hindsight achieved-option labeling (must be < rollout-len; default: 32 = 1.60 s @ 20 Hz)",
     )
     p.add_argument(
         "--macro-option-mi-coef",
@@ -21641,7 +21641,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             live_tiles_env=buf_live_tiles_env,
                         )
                 if use_swm_sighting_mem_active and swm_sighting_carry is not None:
-                    # Advance every update (even skipped --jepa-every updates) so 16s decay stays exact.
+                    # Advance every update (even skipped --jepa-every updates) so 20s decay stays exact.
                     _, swm_sighting_carry = unroll_entity_sighting_grid(
                         swm_sighting_carry,
                         buf_self[:t_len],
@@ -23487,7 +23487,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     _hs_den = max(float(_hs_n_s), 1.0)
                     record["macro_hs_loss"] = round(float(_hs_loss_s) / _hs_den, 5)
                     record["macro_hs_acc"] = round(float(_hs_acc_s) / _hs_den, 4)
-                    record["macro_hs_n_valid"] = int(round(float(_hs_n_s)))
+                    record["macro_hs_n_valid"] = int(round(float(_hs_n_s) / max(1, int(args.ppo_epochs))))
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
             if aim_stats_t is not None:
@@ -23644,7 +23644,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         final_ckpt_meta = {**preserved_voice_meta, **last_summary} if preserved_voice_meta else last_summary
         latest_path = run_dir / "latest.pt"
         best_path = run_dir / "best.pt"
-        if not latest_path.exists():
+        if (not latest_path.exists()) or (latest_saved_step != global_step):
             save_checkpoint(
                 latest_path,
                 agent=agent,

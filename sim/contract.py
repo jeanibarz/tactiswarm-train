@@ -130,8 +130,9 @@ TOK_PING = 5
 RULE_CARD_DIM = 16
 GLOBAL_STATE_DIM = 128
 # Canonical global_state slot indices (0..GLOBAL_STATE_DIM-1); mirrors sim/core_obs.inc.
-# Team numbering follows C-core team IDs: team 0 = Red (T-Attack, attackers) and
-# team 1 = Blue (CT-Defend, defenders).
+# Team numbering follows C-core team IDs: team 0 = engine/internal blue (displayed Red,
+# T-Attack; arms) and team 1 = engine/internal red (displayed Blue, CT-Defend; defuses);
+# see TEAM NAMING in sim/tactiswarm_core.c and sim/core_obs.inc:162,297-298.
 GS_TICK_NORM = 0
 GS_SITE_A_X = 1
 GS_SITE_A_Y = 2

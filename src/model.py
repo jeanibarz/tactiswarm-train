@@ -2394,8 +2394,8 @@ def compute_static_cell_feats(
 
 
 SWM_SIGHTING_GRID_CHANNELS: int = 5
-SWM_SIGHTING_DECAY_FAST: float = math.exp(-1.0 / 100.0)  # tau = 4 s at 25 Hz
-SWM_SIGHTING_DECAY_SLOW: float = math.exp(-1.0 / 400.0)  # tau = 16 s at 25 Hz
+SWM_SIGHTING_DECAY_FAST: float = math.exp(-1.0 / 100.0)  # tau = 5.0 s at POLICY_HZ = 20 Hz
+SWM_SIGHTING_DECAY_SLOW: float = math.exp(-1.0 / 400.0)  # tau = 20.0 s at POLICY_HZ = 20 Hz
 
 
 def swm_sighting_param_count() -> int:
