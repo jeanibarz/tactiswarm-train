@@ -11235,16 +11235,20 @@ def _norm_pos_to_grid_xy(
     x_norm: np.ndarray | float,
     y_norm: np.ndarray | float,
     grid_size: int,
+    *,
+    env_dim: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Map ``OBS_POS_SCALE``-normalized coords onto a ``MAP_W x MAP_H`` grid of size ``grid_size``."""
+    """Map ``OBS_POS_SCALE``-normalized coords onto a ``G x G`` grid (cropped to ``env_dim`` if set)."""
     g = int(grid_size)
+    span_w = float(env_dim) if env_dim is not None else float(MAP_W)
+    span_h = float(env_dim) if env_dim is not None else float(MAP_H)
     gx = np.clip(
-        np.floor(np.asarray(x_norm, dtype=np.float64) * (float(OBS_POS_SCALE) / float(MAP_W)) * float(g)).astype(np.int64),
+        np.floor(np.asarray(x_norm, dtype=np.float64) * (float(OBS_POS_SCALE) / span_w) * float(g)).astype(np.int64),
         0,
         g - 1,
     )
     gy = np.clip(
-        np.floor(np.asarray(y_norm, dtype=np.float64) * (float(OBS_POS_SCALE) / float(MAP_H)) * float(g)).astype(np.int64),
+        np.floor(np.asarray(y_norm, dtype=np.float64) * (float(OBS_POS_SCALE) / span_h) * float(g)).astype(np.int64),
         0,
         g - 1,
     )
@@ -11265,10 +11269,12 @@ def _compute_cell_clear_fov_mask_np(
     *,
     obs_sight_z: float = _SIGHT_Z_STAND,
     smoke_cqb_los: bool = False,
+    env_dim: float | None = None,
 ) -> np.ndarray:
     """Return ``(G*G,)`` bool mask where non-solid cell's ALL walkable 1x1 tile centers are clear-FOV."""
     g = int(grid_size)
-    cell_t = MAP_W // g
+    span_m = int(round(float(env_dim))) if env_dim is not None else MAP_W
+    cell_t = max(1, span_m // g)
     out = np.zeros(g * g, dtype=bool)
     max_r = eff_vr + float(cell_t) * 1.42
     max_r2 = max_r * max_r
@@ -11692,12 +11698,14 @@ def _run_spatial_rollout(
 
         # R2 Occupancy belief & visibility probe accumulators (when spatial_wm or occ sidecar present)
         occ_grid_g = int(getattr(occ_head, "grid_size", getattr(learner_or_name, "spatial_wm_grid", 16))) if track_occ else 16
+        swm_active_crop_sp = bool(track_occ and occ_head is not None and getattr(occ_head, "swm_active_crop", False))
         occ_n_cells = occ_grid_g * occ_grid_g
         occ_cell_m = float(MAP_W) / float(occ_grid_g)
         occ_cx = (np.arange(occ_grid_g, dtype=np.float64) + 0.5) * occ_cell_m
         occ_cy = (np.arange(occ_grid_g, dtype=np.float64) + 0.5) * occ_cell_m
         occ_gy_g, occ_gx_g = np.meshgrid(occ_cy, occ_cx, indexing="ij")
         occ_cell_xy = np.stack([occ_gx_g.reshape(-1), occ_gy_g.reshape(-1)], axis=-1)  # (C, 2)
+        occ_cell_xy_by_ep: list[np.ndarray] = []
         solid_g_all: np.ndarray | None = None
         cell_sf_t: torch.Tensor | None = None
         env_dims_env_np: np.ndarray | None = None
@@ -11710,19 +11718,28 @@ def _run_spatial_rollout(
             env_dims_swm_t = torch.from_numpy(np.repeat(env_dims_env_np, ts)).to(
                 device=device, dtype=torch.float32
             )
+        if track_occ and env_dims_env_np is not None:
+            for e_i in range(n_total):
+                if swm_active_crop_sp:
+                    cm_i = float(env_dims_env_np[e_i]) / float(occ_grid_g)
+                    cx_i = (np.arange(occ_grid_g, dtype=np.float64) + 0.5) * cm_i
+                    gy_i, gx_i = np.meshgrid(cx_i, cx_i, indexing="ij")
+                    occ_cell_xy_by_ep.append(np.stack([gx_i.reshape(-1), gy_i.reshape(-1)], axis=-1))
+                else:
+                    occ_cell_xy_by_ep.append(occ_cell_xy)
         if track_occ and static_tiles_all is not None:
-            ct_g = MAP_W // occ_grid_g
-            ps_all = (static_tiles_all == TILE_WALL) | (static_tiles_all == TILE_THIN_COVER)
-            solid_g_all = (
-                ps_all.reshape(n_total, occ_grid_g, ct_g, occ_grid_g, ct_g)
-                .transpose(0, 1, 3, 2, 4)
-                .reshape(n_total, occ_n_cells, ct_g * ct_g)
-                .all(axis=-1)
+            solid_g_t = compute_static_solid_grid_torch(
+                torch.from_numpy(static_tiles_all).to(device=device),
+                grid_size=occ_grid_g,
+                env_dims=env_dims_env_np,
+                active_crop=swm_active_crop_sp,
             )
-            solid_g_t = torch.from_numpy(solid_g_all).to(device=device)
+            solid_g_all = solid_g_t.cpu().numpy()
             cell_sf_t = compute_static_cell_feats(
                 torch.from_numpy(static_tiles_all).to(device=device),
                 grid_size=occ_grid_g,
+                env_dims=env_dims_env_np,
+                active_crop=swm_active_crop_sp,
             )  # (n_total, C, 14)
         else:
             solid_g_t = None
@@ -11764,7 +11781,9 @@ def _run_spatial_rollout(
             for e_i in range(n_total):
                 dw_i = float(env_dims_env_np[e_i])
                 occ_oob_by_ep.append(
-                    compute_belief_grid_oob_mask(occ_grid_g, dw_i, dw_i).cpu().numpy()
+                    compute_belief_grid_oob_mask(
+                        occ_grid_g, dw_i, dw_i, active_crop=swm_active_crop_sp
+                    ).cpu().numpy()
                 )
         occ_loeo_side_tot: dict[tuple[int, int], np.ndarray] = {}
         occ_loeo_side_n: dict[tuple[int, int], float] = {}
@@ -11935,6 +11954,8 @@ def _run_spatial_rollout(
                 torch.from_numpy(static_tiles_all).to(device=device),
                 grid_size=occ_grid_g,
                 block_low_cover_clear=True,
+                env_dims=env_dims_env_np,
+                active_crop=swm_active_crop_sp,
             )
             .unsqueeze(1)
             .expand(n_total, ts, occ_n_cells)
@@ -12235,6 +12256,8 @@ def _run_spatial_rollout(
                         low_cover_dil=lc_dil_sp_t,
                         low_cover_env_idx=lc_env_sp_t,
                         apply_prone_conceal_cap=True,
+                        env_dims=env_dims_swm_t,
+                        active_crop=swm_active_crop_sp,
                     )
                 swm_sight_carry_sp, swm_sight_grid_sp = step_entity_sighting_grid(
                     swm_sight_carry_sp,
@@ -12244,6 +12267,7 @@ def _run_spatial_rollout(
                     grid_size=occ_grid_g,
                     env_dims=env_dims_swm_t,
                     clear_fov_mask=cf_sg_sp_t,
+                    active_crop=swm_active_crop_sp,
                 )
 
             # (c) Occluded-only belief-ghost error & violations + R2 occupancy/LOS/h_t probes
@@ -12303,6 +12327,8 @@ def _run_spatial_rollout(
                             torch.zeros_like(z_opp, dtype=st_h.dtype),
                             self_obs=so_occ_t,
                             cell_static_feats=csf_exp,
+                            env_dims=env_dims_swm_t,
+                            mem_dims=env_dims_swm_t,
                         )
                         occ_lg_f = occ_lg.float()
                         occ_p_unm_t = F.softmax(occ_lg_f, dim=-1)
@@ -12314,8 +12340,18 @@ def _run_spatial_rollout(
                         ego_xy_t = torch.from_numpy(
                             np.ascontiguousarray(pre_so_tr[..., 0:2].reshape(n_total * ts, 2))
                         ).to(device=occ_p_msk_t.device, dtype=torch.float32)
+                        occ_min_dist = (
+                            (1.5 * env_dims_swm_t / float(occ_grid_g))
+                            if (swm_active_crop_sp and env_dims_swm_t is not None)
+                            else (1.5 * occ_cell_m)
+                        )
                         occ_topk_t = occ_head.extract_top_k_ghosts(
-                            occ_p_msk_t, ego_xy_t, k=3, min_dist_m=1.5 * occ_cell_m, any_prob=occ_any_p_t
+                            occ_p_msk_t,
+                            ego_xy_t,
+                            k=3,
+                            min_dist_m=occ_min_dist,
+                            any_prob=occ_any_p_t,
+                            env_dims=env_dims_swm_t,
                         )
                         if not occ_is_only:
                             vis_lg_t = occ_head.predict_visibility_logits(
@@ -12499,6 +12535,7 @@ def _run_spatial_rollout(
                                 grid_size=occ_grid_g,
                                 obs_sight_z=ego_sight_z,
                                 smoke_cqb_los=smoke_cqb_e,
+                                env_dim=(dw_e if swm_active_crop_sp else None),
                             )
                             occ_imp_samples += 1
                             occ_unm_solid_sum += float(p_u[solid_e].sum())
@@ -12613,7 +12650,10 @@ def _run_spatial_rollout(
                             # Strictly occluded NLL + O(1) LOEO counts + decayed ENEMY_MEM prior
                             if occ_idxs.size > 0:
                                 occ_ex, occ_ey = _norm_pos_to_grid_xy(
-                                    en_xy_norm[occ_idxs, 0], en_xy_norm[occ_idxs, 1], occ_grid_g
+                                    en_xy_norm[occ_idxs, 0],
+                                    en_xy_norm[occ_idxs, 1],
+                                    occ_grid_g,
+                                    env_dim=(dw_e if swm_active_crop_sp else None),
                                 )
                                 occ_cells = occ_ey * occ_grid_g + occ_ex
                                 q_vec = np.zeros(occ_n_cells, dtype=np.float64)
@@ -12668,7 +12708,8 @@ def _run_spatial_rollout(
                                         age_f = min(1.0, max(0.0, float(mrow[15])))
                                         t_sec = age_f * age_max_s
                                         sig2 = 2.5 * 2.5 + (2.5 * t_sec) ** 2
-                                        d2_c = (occ_cell_xy[:, 0] - mx_w) ** 2 + (occ_cell_xy[:, 1] - my_w) ** 2
+                                        occ_cell_xy_e = occ_cell_xy_by_ep[e_i] if e_i < len(occ_cell_xy_by_ep) else occ_cell_xy
+                                        d2_c = (occ_cell_xy_e[:, 0] - mx_w) ** 2 + (occ_cell_xy_e[:, 1] - my_w) ** 2
                                         kern = np.exp(-0.5 * d2_c / sig2) * w_walk
                                         ks = float(kern.sum())
                                         if ks > 1e-12:
@@ -12705,7 +12746,8 @@ def _run_spatial_rollout(
                                 occ_rec_top1_err.append(min_d1)
                                 occ_rec_hit12.append(1.0 if min_d1 <= 12.0 else 0.0)
                                 occ_rec_peak_mass.append(float(occ_topk_np[e_i, a_i, 0, 2]))
-                                val_xy = occ_cell_xy[~solid_e]
+                                occ_cell_xy_e = occ_cell_xy_by_ep[e_i] if e_i < len(occ_cell_xy_by_ep) else occ_cell_xy
+                                val_xy = occ_cell_xy_e[~solid_e]
                                 if val_xy.shape[0] > 0:
                                     du_all = np.hypot(
                                         val_xy[:, None, 0] - occ_w_xy[None, :, 0],
@@ -12721,7 +12763,10 @@ def _run_spatial_rollout(
                                 own_vec = np.zeros(occ_n_cells, dtype=np.float64)
                                 if bool(own_al.any()):
                                     ox_c, oy_c = _norm_pos_to_grid_xy(
-                                        own_xy_n[own_al, 0], own_xy_n[own_al, 1], occ_grid_g
+                                        own_xy_n[own_al, 0],
+                                        own_xy_n[own_al, 1],
+                                        occ_grid_g,
+                                        env_dim=(dw_e if swm_active_crop_sp else None),
                                     )
                                     own_vec[oy_c * occ_grid_g + ox_c] = 1.0
                                 vm_e = ~solid_e
@@ -13472,7 +13517,13 @@ def _run_spatial_rollout(
                 "impossible_mass_static_masked": round(msk_fov_m, 6),
                 "clear_fov_cell_frac": round(fov_frac_m, 6),
                 "clear_fov_density_ratio": round(cf_density_ratio, 4) if cf_density_ratio is not None else None,
-                "topk_min_dist_m": round(1.5 * occ_cell_m, 2),
+                "topk_min_dist_m": round(
+                    float((1.5 * env_dims_env_np / float(occ_grid_g)).mean())
+                    if (swm_active_crop_sp and env_dims_env_np is not None)
+                    else (1.5 * occ_cell_m),
+                    2,
+                ),
+                "swm_active_crop": bool(swm_active_crop_sp),
                 "occ_metrics_version": 2,
                 "h_norm_mean": round(float(h_norm_arr.mean()), 4) if n_occ_rec > 0 else None,
                 "topk_err_m": round(float(top1_arr.mean()), 4) if n_occ_rec > 0 else None,
@@ -13773,6 +13824,11 @@ def eval_memory_wipe(
             env_smoke_active_v, env_turn_bloom_v, env_shield_raise_cd_v = _env_los_truth_views(env, n_total, n_act)
 
             occ_grid_g = int(getattr(agent, "spatial_wm_grid", 16)) if has_swm else 16
+            swm_active_crop_mw = bool(
+                has_swm
+                and agent.spatial_wm is not None
+                and getattr(agent.spatial_wm, "swm_active_crop", False)
+            )
             occ_n_cells = occ_grid_g * occ_grid_g
             solid_g_all: np.ndarray | None = None
             cell_sf_t: torch.Tensor | None = None
@@ -13788,17 +13844,17 @@ def eval_memory_wipe(
                 )
             if has_swm:
                 static_tiles_all = env.ensure_static_nav_cache()[0].copy()
-                ct_g = MAP_W // occ_grid_g
-                ps_all = (static_tiles_all == TILE_WALL) | (static_tiles_all == TILE_THIN_COVER)
-                solid_g_all = (
-                    ps_all.reshape(n_total, occ_grid_g, ct_g, occ_grid_g, ct_g)
-                    .transpose(0, 1, 3, 2, 4)
-                    .reshape(n_total, occ_n_cells, ct_g * ct_g)
-                    .all(axis=-1)
-                )
+                solid_g_all = compute_static_solid_grid_torch(
+                    torch.from_numpy(static_tiles_all).to(device=device),
+                    grid_size=occ_grid_g,
+                    env_dims=env_dims_env_np,
+                    active_crop=swm_active_crop_mw,
+                ).cpu().numpy()
                 cell_sf_t = compute_static_cell_feats(
                     torch.from_numpy(static_tiles_all).to(device=device),
                     grid_size=occ_grid_g,
+                    env_dims=env_dims_env_np,
+                    active_crop=swm_active_crop_mw,
                 )
 
             def _extract_l(arr: np.ndarray) -> np.ndarray:
@@ -13833,6 +13889,8 @@ def eval_memory_wipe(
                     torch.from_numpy(static_tiles_all).to(device=device),
                     grid_size=occ_grid_g,
                     block_low_cover_clear=True,
+                    env_dims=env_dims_env_np,
+                    active_crop=swm_active_crop_mw,
                 )
                 .unsqueeze(1)
                 .expand(n_total, ts, occ_n_cells)
@@ -14007,6 +14065,8 @@ def eval_memory_wipe(
                             low_cover_dil=lc_dil_mw_t,
                             low_cover_env_idx=lc_env_mw_t,
                             apply_prone_conceal_cap=True,
+                            env_dims=env_dims_swm_t,
+                            active_crop=swm_active_crop_mw,
                         )
                     swm_sight_carry_mw, swm_sight_grid_mw = step_entity_sighting_grid(
                         swm_sight_carry_mw,
@@ -14016,6 +14076,7 @@ def eval_memory_wipe(
                         grid_size=occ_grid_g,
                         env_dims=env_dims_swm_t,
                         clear_fov_mask=cf_sg_mw_t,
+                        active_crop=swm_active_crop_mw,
                     )
 
                 if has_swm and t >= t_wipe and ((t - t_wipe) % stride == 0):
@@ -14191,6 +14252,7 @@ def eval_memory_wipe(
                                 grid_size=occ_grid_g,
                                 obs_sight_z=ego_sight_z,
                                 smoke_cqb_los=smoke_cqb_e,
+                                env_dim=(float(env_dims_env_np[e_i]) if (swm_active_crop_mw and env_dims_env_np is not None) else None),
                             )
                             post_cfov_sum += float(p_u[cf_mask_g].sum())
                             post_cfov_cnt += 1
@@ -14254,7 +14316,10 @@ def eval_memory_wipe(
                             occ_idxs = np.flatnonzero(en_alive & (~is_vis_en))
                             if occ_idxs.size > 0:
                                 occ_ex, occ_ey = _norm_pos_to_grid_xy(
-                                    en_xy_norm[occ_idxs, 0], en_xy_norm[occ_idxs, 1], occ_grid_g
+                                    en_xy_norm[occ_idxs, 0],
+                                    en_xy_norm[occ_idxs, 1],
+                                    occ_grid_g,
+                                    env_dim=(float(env_dims_env_np[e_i]) if (swm_active_crop_mw and env_dims_env_np is not None) else None),
                                 )
                                 occ_cells = occ_ey * occ_grid_g + occ_ex
                                 nll_val = float(-np.log(np.maximum(p_u[occ_cells], 1e-12)).mean())

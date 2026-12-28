@@ -7762,6 +7762,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Add Tier-2 D4-equivariant fading entity-sighting dilated CNN residual to spatial_wm.occ_* (requires --use-spatial-wm; Single-Zero step-0 parity; stripped into occ sidecar at deploy)",
     )
     p.add_argument(
+        "--use-swm-active-crop",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Crop SpatialWorldModelHead GxG occupancy/sighting grids to active [0, env_dim)^2 instead of padded [0, MAP_W)^2 (64m -> 4m cells, 0%% dead padding; 128m intact; requires --use-spatial-wm)",
+    )
+    p.add_argument(
         "--swm-sighting-lr-mult",
         type=float,
         default=1.0,
@@ -9818,6 +9824,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"--macro-hindsight-horizon must be >= 2, got {macro_hindsight_horizon}"
             )
         use_swm_sighting_mem_arg = bool(getattr(args, "use_swm_sighting_mem", False))
+        swm_active_crop_arg = bool(getattr(args, "use_swm_active_crop", False))
         macro_option_mi_coef = float(getattr(args, "macro_option_mi_coef", 0.0) or 0.0)
         macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
         macro_option_mi_lr = float(getattr(args, "macro_option_mi_lr", 1e-3))
@@ -10169,6 +10176,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_swm_sighting_mem": bool(
                         getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
                     ),
+                    "swm_active_crop": bool(
+                        getattr(agent, "swm_active_crop", False) or swm_active_crop_arg
+                    ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
@@ -10360,6 +10370,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     raise ValueError(
                         "--resume with --use-swm-sighting-mem requires a checkpoint trained with use_swm_sighting_mem=True "
                         "(or pass --allow-arch-upgrade)"
+                    )
+                if swm_active_crop_arg != bool(getattr(agent, "swm_active_crop", False)) and bool(
+                    getattr(agent, "use_spatial_wm", False)
+                ):
+                    raise ValueError(
+                        "--resume cannot flip --use-swm-active-crop on a checkpoint with existing SpatialWorldModelHead weights"
                     )
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
                     raise ValueError(
@@ -10650,6 +10666,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_swm_sighting_mem": bool(
                         getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
                     ),
+                    "swm_active_crop": bool(
+                        getattr(agent, "swm_active_crop", False) or swm_active_crop_arg
+                    ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
@@ -10841,6 +10860,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-swm-sighting-mem requires a checkpoint trained with use_swm_sighting_mem=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if swm_active_crop_arg != bool(getattr(agent, "swm_active_crop", False)) and bool(
+                    getattr(agent, "use_spatial_wm", False)
+                ):
+                    raise ValueError(
+                        "--init-from cannot flip --use-swm-active-crop on a checkpoint with existing SpatialWorldModelHead weights"
+                    )
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
                     raise ValueError(
                         "--init-from with --use-armed-site-canon requires a checkpoint trained with use_armed_site_canon=True "
@@ -10994,6 +11019,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 use_spatial_wm=use_spatial_wm_arg,
                 spatial_wm_grid=spatial_wm_grid_arg,
                 use_swm_sighting_mem=use_swm_sighting_mem_arg,
+                swm_active_crop=swm_active_crop_arg,
                 ego_move_frame=ego_move_frame_arg,
                 use_local_geo_skip=use_local_geo_skip_arg,
                 use_dir_move_head=use_dir_move_head_arg,
@@ -11159,8 +11185,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_swm_sighting_mem_active = bool(
             getattr(agent, "use_swm_sighting_mem", False) and use_spatial_wm_active
         )
+        swm_active_crop_active = bool(
+            getattr(agent, "swm_active_crop", False) and use_spatial_wm_active
+        )
         if use_swm_sighting_mem_arg and not use_spatial_wm_active:
             raise ValueError("--use-swm-sighting-mem requires --use-spatial-wm")
+        if swm_active_crop_arg and not use_spatial_wm_active:
+            raise ValueError("--use-swm-active-crop requires --use-spatial-wm")
         if swm_dynamic_afford_arg and not (
             use_spatial_wm_active and bool(args.use_jepa) and getattr(agent, "use_jepa", True)
         ):
@@ -11733,6 +11764,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["macro_hindsight_bc_coef"] = float(macro_hindsight_bc_coef)
         save_config["macro_hindsight_horizon"] = int(macro_hindsight_horizon)
         save_config["use_swm_sighting_mem"] = bool(use_swm_sighting_mem_active)
+        save_config["swm_active_crop"] = bool(swm_active_crop_active)
+        save_config["swm_active_crop_resolved"] = bool(swm_active_crop_active)
         save_config["macro_option_mi_coef"] = float(macro_option_mi_coef)
         save_config["macro_option_mi_min_ticks"] = int(macro_option_mi_min_ticks)
         save_config["macro_option_mi_lr"] = float(macro_option_mi_lr)
@@ -21755,6 +21788,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             grid_size=spatial_wm_grid_active,
                             include_dynamic_agents=swm_dynamic_afford_arg,
                             live_tiles_env=buf_live_tiles_env,
+                            env_dims=(buf_swm_env_dims_env[:t_len] if buf_swm_env_dims_env is not None else None),
+                            active_crop=swm_active_crop_active,
                         )
                 buf_swm_sighting_u: torch.Tensor | None = None
                 if use_swm_sighting_mem_active and swm_sighting_carry is not None:
@@ -21763,11 +21798,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     # block_low_cover_clear=True + low_cover_dil shadow cast protects prone enemies
                     # behind TILE_LOW_COVER (same-cell AND down-range shadow cells) as well as
                     # prone viewers behind sandbags; apply_prone_conceal_cap matches 0.45*eff_vr.
+                    _ed_sg_env = buf_swm_env_dims_env[:t_len] if buf_swm_env_dims_env is not None else None
+                    _ed_sg_stream = (
+                        buf_swm_env_dims_env[:t_len, stream_to_env_t]
+                        if buf_swm_env_dims_env is not None
+                        else None
+                    )
                     _solid_sg_seq: torch.Tensor | None = (
                         compute_static_solid_grid_torch(
                             buf_static_tiles_env[:t_len],
                             grid_size=spatial_wm_grid_active,
                             block_low_cover_clear=True,
+                            env_dims=_ed_sg_env,
+                            active_crop=swm_active_crop_active,
                         )[:, stream_to_env_t]
                         if buf_static_tiles_env is not None
                         else None
@@ -21797,6 +21840,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         low_cover_dil=_lc_dil_sg_seq,
                         low_cover_env_idx=stream_to_env_t,
                         apply_prone_conceal_cap=True,
+                        env_dims=_ed_sg_stream,
+                        active_crop=swm_active_crop_active,
                     )
                     del _solid_sg_seq, _lc_dil_sg_seq
                     # Advance every update (even skipped --jepa-every updates) so 20s decay stays exact,
@@ -21811,14 +21856,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         buf_tmask[:t_len],
                         buf_done[:t_len],
                         grid_size=spatial_wm_grid_active,
-                        env_dims=(
-                            buf_swm_env_dims_env[:, stream_to_env_t]
-                            if buf_swm_env_dims_env is not None
-                            else None
-                        ),
+                        env_dims=_ed_sg_stream,
                         clear_fov_seq=_clear_fov_sg_seq,
                         return_seq=_want_sight_seq,
                         seq_dtype=_sight_seq_dt,
+                        active_crop=swm_active_crop_active,
                     )
                     del _clear_fov_sg_seq
 

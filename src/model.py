@@ -2338,9 +2338,44 @@ class StaticBlueprintCache:
         return torch.stack(out_list, dim=0)
 
 
+def _resolve_active_crop_dims(
+    env_dims: torch.Tensor | np.ndarray | float | int | None,
+    lead: tuple[int, ...],
+    grid_size: int,
+    h_sz: int,
+    w_sz: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Resolve per-sample integer active crop edge lengths divisible by ``grid_size``."""
+    g = int(grid_size)
+    flat_n = int(math.prod(lead)) if lead else 1
+    dims_t = _normalize_env_dims_torch(env_dims, lead, device=device)
+    if dims_t is None:
+        dim_i = torch.full((flat_n,), int(OBS_POS_SCALE), dtype=torch.long, device=device)
+    else:
+        dim_f = dims_t.reshape(flat_n).to(device=device, dtype=torch.float32)
+        if not bool(torch.isfinite(dim_f).all()):
+            raise ValueError("active_crop env_dims must be finite")
+        dim_r = torch.round(dim_f)
+        if bool((dim_f - dim_r).abs().max().item() > 1e-3):
+            raise ValueError(f"active_crop env_dims must be integer tile counts, got {dim_f.unique().tolist()}")
+        dim_i = dim_r.long()
+    max_dim = min(int(h_sz), int(w_sz))
+    for d in dim_i.unique().tolist():
+        di = int(d)
+        if di < g or di > max_dim or (di % g) != 0:
+            raise ValueError(
+                f"active_crop env_dim={di} must lie in [{g}, {max_dim}] and be divisible by grid_size={g}"
+            )
+    return dim_i
+
+
 def compute_static_cell_feats(
     static_tiles: torch.Tensor,
     grid_size: int = 16,
+    *,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    active_crop: bool = False,
 ) -> torch.Tensor:
     """Compute 14 strictly D4-equivariant Honest-View static blueprint features per ``G x G`` cell.
 
@@ -2349,18 +2384,39 @@ def compute_static_cell_feats(
       - 7 raw cell fractions: ``[walk, open, cover, spawn_blue, spawn_red, site_a, site_b]``
       - 4 isotropic 3x3 avg-pooled context features: ``[walk_3, cover_3, spawn_blue_3, spawn_red_3]``
       - 3 isotropic 7x7 macro context features: ``[walk_7, spawn_blue_7, spawn_red_7]``
+
+    When ``active_crop=True``, crops each sample to ``[0, env_dim)^2`` (default ``OBS_POS_SCALE``
+    = 64 m) before pooling to ``G x G`` so 64 m maps become exact 4 m grids with 0% dead padding
+    while 96/112/128 m maps stay intact (zero padding bleed into ``p3``/``p7``).
     """
     lead = static_tiles.shape[:-2]
     h_sz = int(static_tiles.shape[-2])
     w_sz = int(static_tiles.shape[-1])
     g = int(grid_size)
-    ct_h = h_sz // g
-    ct_w = w_sz // g
     n_cells = g * g
     flat_n = 1
     for d in lead:
         flat_n *= int(d)
     st = static_tiles.reshape(flat_n, h_sz, w_sz)
+    if active_crop:
+        if flat_n == 0:
+            return torch.zeros((*lead, n_cells, SPATIAL_WM_STATIC_FEAT_DIM), dtype=torch.float32, device=st.device)
+        dim_i = _resolve_active_crop_dims(env_dims, lead, g, h_sz, w_sz, st.device)
+        uniq_dims = dim_i.unique().tolist()
+        if len(uniq_dims) == 1:
+            di = int(uniq_dims[0])
+            return compute_static_cell_feats(st[:, :di, :di], grid_size=g).reshape(
+                *lead, n_cells, SPATIAL_WM_STATIC_FEAT_DIM
+            )
+        out = torch.empty((flat_n, n_cells, SPATIAL_WM_STATIC_FEAT_DIM), dtype=torch.float32, device=st.device)
+        for d in uniq_dims:
+            di = int(d)
+            mask = dim_i == di
+            out[mask] = compute_static_cell_feats(st[mask, :di, :di], grid_size=g)
+        return out.reshape(*lead, n_cells, SPATIAL_WM_STATIC_FEAT_DIM)
+
+    ct_h = h_sz // g
+    ct_w = w_sz // g
     perm_solid = (st == TILE_WALL) | (st == TILE_THIN_COVER)
     move_blk = perm_solid | (st == TILE_LOW_COVER) | (st == TILE_DOOR)
     cover_t = (st == TILE_THIN_COVER) | (st == TILE_LOW_COVER) | (st == TILE_DOOR)
@@ -2434,13 +2490,16 @@ def step_entity_sighting_grid(
     decay_fast: float = SWM_SIGHTING_DECAY_FAST,
     decay_slow: float = SWM_SIGHTING_DECAY_SLOW,
     clear_fov_mask: torch.Tensor | None = None,
+    active_crop: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Advance strictly honest per-agent 2-timescale fading entity-sighting grid one tick.
 
-    Layer-1 adapter maps each agent's own ``(self_obs, tokens, token_mask)`` (zero privileged
-    state, zero cross-agent pooling even under comms blackout) onto ``G x G`` cells clipped to
-    ``[0, env_dim)^2`` inside ``[0, MAP_W)^2`` — matching ``build_team_dynamic_overlay_grid``
-    coordinates ``(ax + tok[6]*32, ay + tok[7]*32)``.
+    Layer-1 -> Layer-2 boundary: token coordinate splatting maps each agent's own
+    ``(self_obs, tokens, token_mask)`` (zero privileged state, zero cross-agent pooling even under
+    comms blackout) onto ``G x G`` cells clipped to ``[0, env_dim)^2``; ``prev_2ch`` fading decay
+    and erasing from the generic boolean ``clear_fov_mask`` are pure Layer-2 game-agnostic state
+    updates. When ``active_crop=True``, spans ``[0, env_dim)^2`` (default ``OBS_POS_SCALE`` = 64 m)
+    instead of padded ``[0, MAP_W)^2`` — matching ``build_team_dynamic_overlay_grid``'s active crop.
 
     When ``clear_fov_mask`` (``(B, G*G)`` or ``(B, G, G)`` bool, True = clearly visible empty cell)
     is supplied, ``seen_fast`` / ``seen_slow`` are cleared on cells currently inside clear FOV
@@ -2469,7 +2528,7 @@ def step_entity_sighting_grid(
         if dims_t is None
         else dims_t.reshape(bsz).to(dtype=torch.float32).clamp(1.0, float(MAP_W))
     )
-    scale = (float(g) / float(MAP_W))
+    scale = (float(g) / dim_m.unsqueeze(1)) if active_crop else (float(g) / float(MAP_W))
     ax = so_f[:, 0:1] * float(OBS_POS_SCALE)
     ay = so_f[:, 1:2] * float(OBS_POS_SCALE)
     alive = so_f[:, 8:9] > 0.5
@@ -2530,6 +2589,7 @@ def unroll_entity_sighting_grid(
     clear_fov_seq: torch.Tensor | None = None,
     return_seq: bool = True,
     seq_dtype: torch.dtype | None = None,
+    active_crop: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """Unroll ``step_entity_sighting_grid`` over ``(T, B, ...)`` with post-emit ``done`` resets.
 
@@ -2557,6 +2617,7 @@ def unroll_entity_sighting_grid(
             grid_size=g,
             env_dims=(ed_t[t] if ed_t is not None else None),
             clear_fov_mask=(clear_fov_seq[t] if clear_fov_seq is not None else None),
+            active_crop=active_crop,
         )
         if seq_out is not None:
             seq_out[t] = grid_t if grid_t.dtype == out_dt else grid_t.to(dtype=out_dt)
@@ -2635,15 +2696,20 @@ def _build_axis_overlap_weights(
     src_size: int,
     dst_size: int,
     dim_m: torch.Tensor,
-    world_size: float,
+    world_size: float | torch.Tensor,
 ) -> torch.Tensor:
     """Exact area-overlap matrix ``(N, dst_size, src_size)`` mapping ``[0, dim_m)`` to ``[0, world_size)``."""
     dev = dim_m.device
     d = dim_m.view(-1, 1, 1)
+    ws = (
+        world_size.to(device=dev, dtype=torch.float32).view(-1, 1, 1)
+        if isinstance(world_size, torch.Tensor)
+        else float(world_size)
+    )
     s_idx = torch.arange(src_size, device=dev, dtype=torch.float32).view(1, 1, src_size)
     g_idx = torch.arange(dst_size, device=dev, dtype=torch.float32).view(1, dst_size, 1)
     src_cell = d / float(src_size)
-    dst_cell = float(world_size) / float(dst_size)
+    dst_cell = ws / float(dst_size)
     a = s_idx * src_cell
     b = a + src_cell
     u = g_idx * dst_cell
@@ -2657,10 +2723,15 @@ def _resample_grid_to_world(
     env_dims: torch.Tensor | np.ndarray | float | int | None,
     lead: tuple[int, ...],
     dst_size: int,
+    *,
+    active_crop: bool = False,
+    dst_world_dims: torch.Tensor | np.ndarray | float | int | None = None,
 ) -> torch.Tensor:
-    """Area-average ``grid_nchw (N, C, S, S)`` over ``[0, dim)`` into ``(N, C, dst_size, dst_size)`` over ``[0, MAP_W) x [0, MAP_H)``.
+    """Area-average ``grid_nchw (N, C, S, S)`` over ``[0, dim)`` into ``(N, C, dst_size, dst_size)``.
 
-    Zero-pads strictly outside ``[0, dim)``; defaults ``env_dims=None`` to ``OBS_POS_SCALE`` (64 m).
+    Maps onto ``[0, MAP_W) x [0, MAP_H)`` (zero-padding outside ``[0, dim)``) when
+    ``active_crop=False``, or onto ``[0, dst_dim)^2`` (defaulting ``dst_dim`` to ``dim``) when
+    ``active_crop=True``. Defaults ``env_dims=None`` to ``OBS_POS_SCALE`` (64 m).
     """
     bsz, _, src_h, src_w = grid_nchw.shape
     dims_t = _normalize_env_dims_torch(env_dims, lead, device=grid_nchw.device)
@@ -2668,12 +2739,18 @@ def _resample_grid_to_world(
         dim_m = torch.full((bsz,), float(OBS_POS_SCALE), device=grid_nchw.device, dtype=torch.float32)
     else:
         dim_m = dims_t.reshape(bsz)
-    wx = _build_axis_overlap_weights(src_w, dst_size, dim_m, float(MAP_W))
-    wy = (
-        wx
-        if (src_h == src_w and MAP_H == MAP_W)
-        else _build_axis_overlap_weights(src_h, dst_size, dim_m, float(MAP_H))
-    )
+    if active_crop:
+        dst_t = _normalize_env_dims_torch(dst_world_dims, lead, device=grid_nchw.device) if dst_world_dims is not None else None
+        dst_m = dim_m if dst_t is None else dst_t.reshape(bsz)
+        wx = _build_axis_overlap_weights(src_w, dst_size, dim_m, dst_m)
+        wy = wx if src_h == src_w else _build_axis_overlap_weights(src_h, dst_size, dim_m, dst_m)
+    else:
+        wx = _build_axis_overlap_weights(src_w, dst_size, dim_m, float(MAP_W))
+        wy = (
+            wx
+            if (src_h == src_w and MAP_H == MAP_W)
+            else _build_axis_overlap_weights(src_h, dst_size, dim_m, float(MAP_H))
+        )
     x_f = grid_nchw.float()
     return torch.matmul(wy.unsqueeze(1), torch.matmul(x_f, wx.transpose(-1, -2).unsqueeze(1)))
 
@@ -2701,6 +2778,7 @@ class SpatialWorldModelHead(nn.Module):
         use_slam_obs: bool = False,
         use_spatial_mem: bool = False,
         use_swm_sighting_mem: bool = False,
+        swm_active_crop: bool = False,
         occ_only: bool = False,
     ) -> None:
         super().__init__()
@@ -2716,6 +2794,7 @@ class SpatialWorldModelHead(nn.Module):
         self.use_slam_obs = bool(use_slam_obs)
         self.use_spatial_mem = bool(use_spatial_mem)
         self.use_swm_sighting_mem = bool(use_swm_sighting_mem)
+        self.swm_active_crop = bool(swm_active_crop)
         self.occ_only = bool(occ_only)
 
         # 1. Strictly D4-Isotropic Multi-Scale Blueprint + Ego/Site Bilinear Spatial Query Occupancy Head
@@ -2846,6 +2925,7 @@ class SpatialWorldModelHead(nn.Module):
 
         # 5. Tier-2 game-agnostic exact D4-equivariant fading entity-sighting dilated CNN residual
         #    (strictly at end of __init__ so legacy RNG is bit-identical; Single-Zero on out).
+        #    Layer-2 invariant: receives generic (static_6ch, sighting_5ch) on GxG; zero sandbag/gun rules.
         if self.use_swm_sighting_mem:
             self.occ_sighting_in: _D4IsoConv2d | None = _D4IsoConv2d(
                 6 + SWM_SIGHTING_GRID_CHANNELS, 24, dilation=1
@@ -2877,7 +2957,9 @@ class SpatialWorldModelHead(nn.Module):
         lead = slam_obs.shape[:-3]
         bsz = int(math.prod(lead)) if lead else 1
         slam_nchw = slam_obs.reshape(bsz, SLAM_GRID, SLAM_GRID, SLAM_CHANNELS).permute(0, 3, 1, 2).float()
-        slam_g = _resample_grid_to_world(slam_nchw, env_dims, lead, self.grid_size)
+        slam_g = _resample_grid_to_world(
+            slam_nchw, env_dims, lead, self.grid_size, active_crop=self.swm_active_crop
+        )
         p3 = F.avg_pool2d(slam_g[:, :2], kernel_size=3, stride=1, padding=1)  # (N, 2, G, G)
         feat5 = torch.cat([slam_g, p3], dim=1)  # (N, 5, G, G)
         cell5 = feat5.permute(0, 2, 3, 1).reshape(*lead, self.num_cells, 5).to(dtype=out_dtype)
@@ -2890,6 +2972,7 @@ class SpatialWorldModelHead(nn.Module):
         out_dtype: torch.dtype,
         *,
         env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+        dst_world_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build per-cell 8-ch memory feats ``(*lead, C, 8)`` and global 4-ch mean (D4-equivariant within ``[0, dim)^2``).
 
@@ -2910,7 +2993,14 @@ class SpatialWorldModelHead(nn.Module):
             .permute(0, 3, 1, 2)
             .float()
         )
-        mem_g = _resample_grid_to_world(mem_8, env_dims, lead, self.grid_size)
+        mem_g = _resample_grid_to_world(
+            mem_8,
+            env_dims,
+            lead,
+            self.grid_size,
+            active_crop=self.swm_active_crop,
+            dst_world_dims=dst_world_dims,
+        )
         mem_p3 = F.avg_pool2d(mem_g, kernel_size=3, stride=1, padding=1)
         mem_cat = torch.cat([mem_g, mem_p3], dim=1)  # (N, 8, G, G)
         cell8 = mem_cat.permute(0, 2, 3, 1).reshape(*lead, self.num_cells, 2 * SPATIAL_MEM_DIM).to(dtype=out_dtype)
@@ -2982,13 +3072,31 @@ class SpatialWorldModelHead(nn.Module):
         self,
         self_obs: torch.Tensor,
         cell_static_feats: torch.Tensor | None = None,
+        *,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
         """Build 32-dim strictly D4-invariant cell features ``(..., C, 32)`` from Honest-View ``self_obs`` + static blueprint."""
         so = self_obs.float()
         cell_xy = self.occ_cell_centers_norm.to(device=so.device, dtype=torch.float32)  # (C, 2)
         view_c = (1,) * (so.ndim - 1) + (self.num_cells,)
-        cx = cell_xy[:, 0].view(view_c)
-        cy = cell_xy[:, 1].view(view_c)
+        u_c = cell_xy[:, 0].view(view_c)
+        v_c = cell_xy[:, 1].view(view_c)
+        if self.swm_active_crop:
+            dims_t = _normalize_env_dims_torch(env_dims, tuple(so.shape[:-1]), device=so.device)
+            dim_m = (
+                torch.full((*so.shape[:-1], 1), float(OBS_POS_SCALE), device=so.device, dtype=torch.float32)
+                if dims_t is None
+                else dims_t.to(dtype=torch.float32).clamp(1.0, float(MAP_W)).unsqueeze(-1)
+            )
+            span_x_n = dim_m / float(MAP_W)
+            span_y_n = dim_m / float(MAP_H)
+            cx = u_c * span_x_n
+            cy = v_c * span_y_n
+        else:
+            span_x_n = 1.0
+            span_y_n = 1.0
+            cx = u_c
+            cy = v_c
 
         scale_x = float(OBS_POS_SCALE) / float(MAP_W)
         scale_y = float(OBS_POS_SCALE) / float(MAP_H)
@@ -3048,8 +3156,8 @@ class SpatialWorldModelHead(nn.Module):
             esum = en_sp_f.sum(dim=-1, keepdim=True)
             osum = own_sp_f.sum(dim=-1, keepdim=True)
             has_sp = (esum > 1e-4) & (osum > 1e-4)
-            esx = torch.where(has_sp, (en_sp_f * cx).sum(dim=-1, keepdim=True) / esum.clamp_min(1e-4), 1.0 - ego_x)
-            esy = torch.where(has_sp, (en_sp_f * cy).sum(dim=-1, keepdim=True) / esum.clamp_min(1e-4), 1.0 - ego_y)
+            esx = torch.where(has_sp, (en_sp_f * cx).sum(dim=-1, keepdim=True) / esum.clamp_min(1e-4), span_x_n - ego_x)
+            esy = torch.where(has_sp, (en_sp_f * cy).sum(dim=-1, keepdim=True) / esum.clamp_min(1e-4), span_y_n - ego_y)
             osx = torch.where(has_sp, (own_sp_f * cx).sum(dim=-1, keepdim=True) / osum.clamp_min(1e-4), ego_x)
             osy = torch.where(has_sp, (own_sp_f * cy).sum(dim=-1, keepdim=True) / osum.clamp_min(1e-4), ego_y)
         else:
@@ -3058,7 +3166,7 @@ class SpatialWorldModelHead(nn.Module):
             walk_f = open_f = walk_3 = walk_7 = ones
             cover_f = own_sp_f = en_sp_f = site_a_f = site_b_f = zeros
             cover_3 = own_sp_3 = en_sp_3 = own_sp_7 = en_sp_7 = zeros
-            esx, esy = 1.0 - ego_x, 1.0 - ego_y
+            esx, esy = span_x_n - ego_x, span_y_n - ego_y
             osx, osy = ego_x, ego_y
 
         dist_esp = torch.sqrt((cx - esx).pow(2) + (cy - esy).pow(2) + 1e-6)
@@ -3080,7 +3188,7 @@ class SpatialWorldModelHead(nn.Module):
         dmy = cy - mid_y
         front = dmx * ux + dmy * uy
         front_perp = (dmx * px_raw + dmy * py_raw) * sgn_a
-        border_d = (torch.minimum(torch.minimum(cx, 1.0 - cx), torch.minimum(cy, 1.0 - cy)) * 2.0).expand_as(dx_e)
+        border_d = (torch.minimum(torch.minimum(u_c, 1.0 - u_c), torch.minimum(v_c, 1.0 - v_c)) * 2.0).expand_as(dx_e)
 
         return torch.stack(
             [
@@ -3145,12 +3253,24 @@ class SpatialWorldModelHead(nn.Module):
         q_ctx = self.occ_q_proj(feat)  # (..., 64)
         if self_obs is None:
             so_in = h_t.new_zeros((*h_t.shape[:-1], SELF_OBS_DIM))
-            so_in[..., 0] = 0.5 * float(MAP_W) / float(OBS_POS_SCALE)
-            so_in[..., 1] = 0.5 * float(MAP_H) / float(OBS_POS_SCALE)
+            if self.swm_active_crop:
+                dims_d = _normalize_env_dims_torch(env_dims, tuple(h_t.shape[:-1]), device=h_t.device)
+                dm_d = (
+                    torch.full(h_t.shape[:-1], float(OBS_POS_SCALE), device=h_t.device, dtype=torch.float32)
+                    if dims_d is None
+                    else dims_d.to(dtype=torch.float32).clamp(1.0, float(MAP_W))
+                )
+                so_in[..., 0] = (0.5 * dm_d / float(OBS_POS_SCALE)).to(dtype=so_in.dtype)
+                so_in[..., 1] = (0.5 * dm_d / float(OBS_POS_SCALE)).to(dtype=so_in.dtype)
+            else:
+                so_in[..., 0] = 0.5 * float(MAP_W) / float(OBS_POS_SCALE)
+                so_in[..., 1] = 0.5 * float(MAP_H) / float(OBS_POS_SCALE)
             so_in[..., 4] = 1.0
         else:
             so_in = self_obs
-        cell_geo = self._build_cell_geo_feats(so_in, cell_static_feats=cell_static_feats).to(dtype=q_ctx.dtype)
+        cell_geo = self._build_cell_geo_feats(
+            so_in, cell_static_feats=cell_static_feats, env_dims=env_dims
+        ).to(dtype=q_ctx.dtype)
         k_cell = self.occ_k_net(cell_geo)  # (..., C, 64)
 
         bias_extra: torch.Tensor | None = None
@@ -3166,7 +3286,7 @@ class SpatialWorldModelHead(nn.Module):
         if self.use_spatial_mem and self.occ_mem_k is not None and spatial_mem is not None:
             assert self.occ_mem_bias is not None and self.occ_any_mem_res is not None
             mem_cell8, mem_gmean = self._extract_mem_occ_feats(
-                spatial_mem, q_ctx.dtype, env_dims=mem_dims
+                spatial_mem, q_ctx.dtype, env_dims=mem_dims, dst_world_dims=env_dims
             )
             k_cell = k_cell + self.occ_mem_k(mem_cell8)
             b_m = self.occ_mem_bias(mem_cell8).squeeze(-1)
@@ -3333,8 +3453,9 @@ class SpatialWorldModelHead(nn.Module):
         ego_xy_norm: torch.Tensor,
         *,
         k: int = 3,
-        min_dist_m: float = 4.0,
+        min_dist_m: float | torch.Tensor = 4.0,
         any_prob: torch.Tensor | None = None,
+        env_dims: torch.Tensor | np.ndarray | float | int | None = None,
     ) -> torch.Tensor:
         """Extract top-K ``(rel_x, rel_y, conf)`` peaks with greedy spatial NMS from ``probs (..., G*G)``."""
         orig_shape = probs.shape[:-1]
@@ -3342,17 +3463,36 @@ class SpatialWorldModelHead(nn.Module):
         ego_flat = ego_xy_norm.detach().float().reshape(-1, 2)
         n_rows = p_flat.shape[0]
         g = self.grid_size
-        cell_m = float(MAP_W) / float(g)
         device = p_flat.device
 
-        cy = (torch.arange(g, device=device, dtype=torch.float32) + 0.5) * cell_m
-        cx = (torch.arange(g, device=device, dtype=torch.float32) + 0.5) * cell_m
-        gy_grid, gx_grid = torch.meshgrid(cy, cx, indexing="ij")
-        cell_xy = torch.stack([gx_grid.reshape(-1), gy_grid.reshape(-1)], dim=-1)  # (C, 2)
+        if self.swm_active_crop:
+            dims_t = _normalize_env_dims_torch(env_dims, orig_shape, device=device)
+            dim_m = (
+                torch.full((n_rows,), float(OBS_POS_SCALE), device=device, dtype=torch.float32)
+                if dims_t is None
+                else dims_t.reshape(n_rows).to(dtype=torch.float32).clamp(1.0, float(MAP_W))
+            )
+            u_lin = (torch.arange(g, device=device, dtype=torch.float32) + 0.5) / float(g)
+            gy_u, gx_u = torch.meshgrid(u_lin, u_lin, indexing="ij")
+            unit_xy = torch.stack([gx_u.reshape(-1), gy_u.reshape(-1)], dim=-1)  # (C, 2)
+            cell_xy_n = unit_xy.unsqueeze(0) * dim_m.view(n_rows, 1, 1)  # (N, C, 2) in meters
+            row_idx = torch.arange(n_rows, device=device, dtype=torch.long)
+        else:
+            cell_m = float(MAP_W) / float(g)
+            cy = (torch.arange(g, device=device, dtype=torch.float32) + 0.5) * cell_m
+            cx = (torch.arange(g, device=device, dtype=torch.float32) + 0.5) * cell_m
+            gy_grid, gx_grid = torch.meshgrid(cy, cx, indexing="ij")
+            cell_xy = torch.stack([gx_grid.reshape(-1), gy_grid.reshape(-1)], dim=-1)  # (C, 2)
+            cell_xy_n = cell_xy.unsqueeze(0)
+            row_idx = None
 
         out_rel = torch.zeros((n_rows, k, 2), device=device, dtype=torch.float32)
         out_conf = torch.zeros((n_rows, k, 1), device=device, dtype=torch.float32)
-        min_d2 = float(min_dist_m) * float(min_dist_m)
+        if isinstance(min_dist_m, torch.Tensor):
+            md_t = min_dist_m.to(device=device, dtype=torch.float32).reshape(n_rows, 1)
+            min_d2: float | torch.Tensor = md_t * md_t
+        else:
+            min_d2 = float(min_dist_m) * float(min_dist_m)
         scale_any = (
             any_prob.detach().float().reshape(n_rows)
             if any_prob is not None
@@ -3361,8 +3501,12 @@ class SpatialWorldModelHead(nn.Module):
         # Scale cell probability by local peak mass (sum within NMS radius) so confidence is meaningful in [0, 1].
         for slot in range(k):
             peak_val, peak_idx = p_flat.max(dim=-1)  # (N,)
-            peak_xy = cell_xy[peak_idx]  # (N, 2) in meters
-            d2 = ((cell_xy.unsqueeze(0) - peak_xy.unsqueeze(1)) ** 2).sum(dim=-1)  # (N, C)
+            peak_xy = (
+                cell_xy_n[row_idx, peak_idx]
+                if row_idx is not None
+                else cell_xy[peak_idx]
+            )  # (N, 2) in meters
+            d2 = ((cell_xy_n - peak_xy.unsqueeze(1)) ** 2).sum(dim=-1)  # (N, C)
             near = d2 <= min_d2
             local_mass = (p_flat * near.float()).sum(dim=-1)
             rel_xy = ((peak_xy / float(OBS_POS_SCALE)) - ego_flat).clamp(-2.0, 2.0)
@@ -3393,6 +3537,8 @@ def extract_spatial_wm_targets(
     include_expanded_cell_sf: bool = False,
     include_dynamic_agents: bool = False,
     live_tiles_env: torch.Tensor | None = None,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    active_crop: bool = False,
 ) -> dict[str, torch.Tensor]:
     """GPU-vectorized target extraction for Phase R2 ``SpatialWorldModelHead`` (zero host sync).
 
@@ -3451,13 +3597,28 @@ def extract_spatial_wm_targets(
     # 1. Coarse GxG static-tile masks per (T, E) -> gather solid_mask (bool) to (T, B, G*G).
     #    Defer compute_static_cell_feats() until after the chunk loop so its (T, E, C, 14)
     #    allocation and pool temporaries never overlap with the visibility/FOV intermediates.
-    perm_solid_env = (static_tiles_env == TILE_WALL) | (static_tiles_env == TILE_THIN_COVER)
-    solid_env_g = (
-        perm_solid_env.view(t_len, n_envs, g, cell_tiles_h, g, cell_tiles_w)
-        .permute(0, 1, 2, 4, 3, 5)
-        .reshape(t_len, n_envs, n_cells, cell_tiles_h * cell_tiles_w)
-        .all(dim=-1)
-    )  # (T, E, C)
+    ed_te_t: torch.Tensor | None = None
+    ed_tb_t: torch.Tensor | None = None
+    if active_crop:
+        ed_raw = _normalize_env_dims_torch(env_dims, (t_len, n_envs), device=device)
+        ed_te_t = (
+            torch.full((t_len, n_envs), float(OBS_POS_SCALE), dtype=torch.float32, device=device)
+            if ed_raw is None
+            else ed_raw.to(dtype=torch.float32)
+        )
+        ed_tb_t = ed_te_t[:, env_idx]  # (T, B)
+        solid_env_g = compute_static_solid_grid_torch(
+            static_tiles_env, grid_size=g, env_dims=ed_te_t, active_crop=True
+        )
+        perm_solid_env = (static_tiles_env == TILE_WALL) | (static_tiles_env == TILE_THIN_COVER)
+    else:
+        perm_solid_env = (static_tiles_env == TILE_WALL) | (static_tiles_env == TILE_THIN_COVER)
+        solid_env_g = (
+            perm_solid_env.view(t_len, n_envs, g, cell_tiles_h, g, cell_tiles_w)
+            .permute(0, 1, 2, 4, 3, 5)
+            .reshape(t_len, n_envs, n_cells, cell_tiles_h * cell_tiles_w)
+            .all(dim=-1)
+        )  # (T, E, C)
     if live_tiles_env is None:
         vis_blk_env = perm_solid_env | (static_tiles_env == TILE_DOOR)
         move_blk_env = vis_blk_env | (static_tiles_env == TILE_LOW_COVER)
@@ -3492,8 +3653,12 @@ def extract_spatial_wm_targets(
     occ_enemy_mask = enemy_alive & (~is_vis_enemy)  # (T, B, ts) strictly occluded ONLY!
     del diff_vis, d2_vis, vis_xy, rel_xy, enemies, ag, blue_enemies, red_enemies
 
-    ex_cell = (enemy_xy_n[..., 0] * (float(OBS_POS_SCALE) / float(w_map)) * float(g)).long().clamp(0, g - 1)
-    ey_cell = (enemy_xy_n[..., 1] * (float(OBS_POS_SCALE) / float(h_map)) * float(g)).long().clamp(0, g - 1)
+    if active_crop and ed_tb_t is not None:
+        ex_cell = ((enemy_xy_n[..., 0] * float(OBS_POS_SCALE)) / ed_tb_t.unsqueeze(-1) * float(g)).long().clamp(0, g - 1)
+        ey_cell = ((enemy_xy_n[..., 1] * float(OBS_POS_SCALE)) / ed_tb_t.unsqueeze(-1) * float(g)).long().clamp(0, g - 1)
+    else:
+        ex_cell = (enemy_xy_n[..., 0] * (float(OBS_POS_SCALE) / float(w_map)) * float(g)).long().clamp(0, g - 1)
+        ey_cell = (enemy_xy_n[..., 1] * (float(OBS_POS_SCALE) / float(h_map)) * float(g)).long().clamp(0, g - 1)
     occ_cell_idx = ey_cell * g + ex_cell  # (T, B, ts)
 
     has_occ_cell = torch.zeros((t_len, bsz, n_cells), dtype=torch.bool, device=device)
@@ -3508,6 +3673,8 @@ def extract_spatial_wm_targets(
     gx_f = gx_b.reshape(-1)  # (C,)
     gy_f = gy_b.reshape(-1)  # (C,)
     quad_offs = ((0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75), (0.50, 0.50))
+    pts_unit_x = torch.cat([gx_f + ox for ox, _ in quad_offs], dim=0)  # (5*C,)
+    pts_unit_y = torch.cat([gy_f + oy for _, oy in quad_offs], dim=0)
     pts_list = [
         torch.stack([(gx_f + ox) * cell_m, (gy_f + oy) * cell_m], dim=-1)
         for ox, oy in quad_offs
@@ -3557,8 +3724,13 @@ def extract_spatial_wm_targets(
         eff_vr = torch.where(is_blind, torch.full_like(ego_x, 3.0), torch.full_like(ego_x, SPATIAL_WM_VISION_RANGE))
 
         # --- 3a. Clear-FOV cells via ray_obs ---
-        dx_p = pts_xy[:, 0].view(1, 1, -1) - ego_x.unsqueeze(-1)  # (tc, B, P)
-        dy_p = pts_xy[:, 1].view(1, 1, -1) - ego_y.unsqueeze(-1)
+        if active_crop and ed_tb_t is not None:
+            cm_c = (ed_tb_t[t0:t1] / float(g)).unsqueeze(-1)  # (tc, B, 1)
+            dx_p = pts_unit_x.view(1, 1, -1) * cm_c - ego_x.unsqueeze(-1)
+            dy_p = pts_unit_y.view(1, 1, -1) * cm_c - ego_y.unsqueeze(-1)
+        else:
+            dx_p = pts_xy[:, 0].view(1, 1, -1) - ego_x.unsqueeze(-1)  # (tc, B, P)
+            dy_p = pts_xy[:, 1].view(1, 1, -1) - ego_y.unsqueeze(-1)
         dist_p = torch.hypot(dx_p, dy_p)
         fwd_p = dx_p * ca.unsqueeze(-1) + dy_p * sa.unsqueeze(-1)
         lat_p = -dx_p * sa.unsqueeze(-1) + dy_p * ca.unsqueeze(-1)
@@ -3666,7 +3838,9 @@ def extract_spatial_wm_targets(
     solid_mask.masked_fill_(has_occ_cell, False)
     clear_fov_mask.masked_fill_(has_occ_cell, False)
     clear_fov_mask.masked_fill_(solid_mask, False)
-    cell_static_env = compute_static_cell_feats(static_tiles_env, grid_size=g)  # (T, E, C, 14)
+    cell_static_env = compute_static_cell_feats(
+        static_tiles_env, grid_size=g, env_dims=ed_te_t, active_crop=active_crop
+    )  # (T, E, C, 14)
 
     # 4. Future visibility targets: P(see_enemy_in_k) for k in (1, 4, 8) (zero survivorship bias)
     has_vis_now = vis_tok_mask.any(dim=-1)  # (T, B) bool
@@ -4630,6 +4804,7 @@ class TactiSwarmAgent(nn.Module):
         use_spatial_wm: bool = False,
         spatial_wm_grid: int = 16,
         use_swm_sighting_mem: bool = False,
+        swm_active_crop: bool = False,
         strip_belief_ghost: bool = False,
         ego_move_frame: bool = False,
         use_local_geo_skip: bool = False,
@@ -4792,6 +4967,9 @@ class TactiSwarmAgent(nn.Module):
         self.use_swm_sighting_mem = bool(use_swm_sighting_mem)
         if self.use_swm_sighting_mem and not self.use_spatial_wm:
             raise ValueError("use_swm_sighting_mem=True requires use_spatial_wm=True")
+        self.swm_active_crop = bool(swm_active_crop)
+        if self.swm_active_crop and not self.use_spatial_wm:
+            raise ValueError("swm_active_crop=True requires use_spatial_wm=True")
         self.strip_belief_ghost = bool(strip_belief_ghost)
         self.ego_move_frame = bool(ego_move_frame)
         self.use_local_geo_skip = bool(use_local_geo_skip)
@@ -5128,6 +5306,7 @@ class TactiSwarmAgent(nn.Module):
                 use_slam_obs=self.use_slam_obs,
                 use_spatial_mem=self.use_spatial_mem,
                 use_swm_sighting_mem=self.use_swm_sighting_mem,
+                swm_active_crop=self.swm_active_crop,
             )
             if (self.use_spatial_wm and not self.strip_jepa_dyn)
             else None
@@ -7930,15 +8109,25 @@ class TactiSwarmAgent(nn.Module):
                 stacklevel=2,
             )
         eff_solid = solid_mask
+        eff_crop = bool(getattr(occ_head, "swm_active_crop", False))
+        eff_env_dims = env_dims
         if map_w is not None or map_h is not None:
             mw = float(MAP_W if map_w is None else map_w)
             mh = float(MAP_H if map_h is None else map_h)
-            oob = compute_belief_grid_oob_mask(occ_head.grid_size, mw, mh, device=h_t.device)
+            if eff_crop and eff_env_dims is None:
+                eff_env_dims = float(max(mw, mh))
+            oob = compute_belief_grid_oob_mask(
+                occ_head.grid_size,
+                mw,
+                mh,
+                device=h_t.device,
+                active_crop=eff_crop,
+            )
             if eff_solid is None:
                 eff_solid = oob.expand(*h_t.shape[:-1], occ_head.num_cells)
             else:
                 eff_solid = eff_solid.to(device=h_t.device, dtype=torch.bool) | oob
-        eff_mem_dims = env_dims if mem_dims is None else mem_dims
+        eff_mem_dims = eff_env_dims if mem_dims is None else mem_dims
         return occ_head.predict_occupancy_probs(
             h_t,
             z_opp,
@@ -7948,7 +8137,7 @@ class TactiSwarmAgent(nn.Module):
             slam_obs=slam_obs,
             spatial_mem=spatial_mem,
             sighting_grid=sighting_grid,
-            env_dims=env_dims,
+            env_dims=eff_env_dims,
             mem_dims=eff_mem_dims,
         )
 
@@ -8040,7 +8229,13 @@ class TactiSwarmAgent(nn.Module):
                     map_w=eff_map_w,
                     map_h=eff_map_h,
                 )
-                cell_m = float(MAP_W) / float(occ_head.grid_size)
+                eff_crop = bool(getattr(occ_head, "swm_active_crop", False))
+                eff_env_dims = (
+                    float(max(eff_map_w, eff_map_h))
+                    if (eff_crop and env_dims is None)
+                    else env_dims
+                )
+                cell_m = (float(eff_map_w) if eff_crop else float(MAP_W)) / float(occ_head.grid_size)
                 min_dist_m = float(kwargs.get("min_dist_m", 1.5 * cell_m))
                 rel_ghosts = occ_head.extract_top_k_ghosts(
                     occ_p,
@@ -8048,6 +8243,7 @@ class TactiSwarmAgent(nn.Module):
                     k=self.num_ghosts,
                     min_dist_m=min_dist_m,
                     any_prob=any_p,
+                    env_dims=eff_env_dims,
                 )
                 source_tag = "spatial_wm"
             else:
@@ -9826,6 +10022,7 @@ class TactiSwarmAgent(nn.Module):
             "use_slam_obs": bool(swm.use_slam_obs),
             "use_spatial_mem": bool(swm.use_spatial_mem),
             "use_swm_sighting_mem": bool(swm.use_swm_sighting_mem),
+            "swm_active_crop": bool(swm.swm_active_crop),
         }
         return occ_cfg, occ_sd
 
@@ -9851,6 +10048,7 @@ class TactiSwarmAgent(nn.Module):
         if strip_training_heads:
             cfg["use_spatial_wm"] = False
             cfg["use_swm_sighting_mem"] = False
+            cfg["swm_active_crop"] = False
             sd = {k: v for k, v in sd.items() if not k.startswith("spatial_wm.")}
             if self.use_horizon_pyramid:
                 cfg["strip_pyramid_decoders"] = True
@@ -9908,6 +10106,7 @@ class TactiSwarmAgent(nn.Module):
             "use_spatial_wm": self.use_spatial_wm,
             "spatial_wm_grid": self.spatial_wm_grid,
             "use_swm_sighting_mem": self.use_swm_sighting_mem,
+            "swm_active_crop": self.swm_active_crop,
             "strip_belief_ghost": self.strip_belief_ghost,
             "ego_move_frame": self.ego_move_frame,
             "use_local_geo_skip": self.use_local_geo_skip,
@@ -10891,6 +11090,7 @@ def upgrade_agent_checkpoint(
         "use_macro_option_film",
         "use_macro_move_film",
         "use_swm_sighting_mem",
+        "swm_active_crop",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -11047,6 +11247,11 @@ def upgrade_agent_checkpoint(
             f"Cannot change spatial_wm_grid on an agent with existing SpatialWorldModelHead weights "
             f"(src={src_cfg['spatial_wm_grid']}, target={dst_cfg['spatial_wm_grid']})"
         )
+    if src_cfg["use_spatial_wm"] and dst_cfg["use_spatial_wm"] and dst_cfg["swm_active_crop"] != src_cfg["swm_active_crop"]:
+        raise ValueError(
+            f"Cannot change swm_active_crop on an agent with existing SpatialWorldModelHead weights "
+            f"(src={src_cfg['swm_active_crop']}, target={dst_cfg['swm_active_crop']})"
+        )
     if src_cfg["strip_pyramid_decoders"] and not dst_cfg["strip_pyramid_decoders"]:
         raise ValueError(
             "Cannot restore stripped MultiHorizonPyramidDecoders weights from a deployed checkpoint "
@@ -11113,6 +11318,7 @@ def upgrade_agent_checkpoint(
         "use_macro_option_film",
         "use_macro_move_film",
         "use_swm_sighting_mem",
+        "swm_active_crop",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -11787,6 +11993,7 @@ def build_agent_from_payload(
         "use_macro_option_film",
         "use_macro_move_film",
         "use_swm_sighting_mem",
+        "swm_active_crop",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
@@ -11888,9 +12095,12 @@ def compute_belief_grid_oob_mask(
     map_h: float | int,
     *,
     device: torch.device | str | None = None,
+    active_crop: bool = False,
 ) -> torch.Tensor:
     """Return bool mask ``(grid_size * grid_size,)`` marking cells strictly outside ``[0, map_w) x [0, map_h)``."""
     g = int(grid_size)
+    if active_crop:
+        return torch.zeros((g * g,), device=device, dtype=torch.bool)
     cell_m = float(MAP_W) / float(g)
     xs = torch.arange(g, device=device, dtype=torch.float32) * cell_m
     ys = torch.arange(g, device=device, dtype=torch.float32) * cell_m
@@ -11906,6 +12116,8 @@ def compute_honest_clear_fov_mask_np(
     grid_size: int = 16,
     fov_deg: float = 100.0,
     vision_range: float | None = None,
+    env_dims: np.ndarray | float | int | None = None,
+    active_crop: bool = False,
 ) -> np.ndarray:
     """Pure Honest-View NumPy port of ``ray_obs`` 5-point cell clear-FOV check (zero privileged state).
 
@@ -11913,6 +12125,8 @@ def compute_honest_clear_fov_mask_np(
         self_obs: ``(B, self_obs_dim)`` ego observations for alive/team agents.
         ray_obs: ``(B, NUM_RAYS, ray_feat_dim)`` normalized ray distances in ``[..., 0]``.
         solid_mask: optional ``(G*G,)`` or ``(B, G*G)`` bool permanently solid/OOB mask.
+        env_dims: optional per-env active map edge length (m) when ``active_crop=True`` (default ``OBS_POS_SCALE``).
+        active_crop: if True, sample cells over ``[0, env_dim)^2`` instead of padded ``[0, MAP_W)^2``.
     Returns:
         ``(B, G*G)`` bool mask where all 5 interior cell points (4 quadrants + center) are clearly visible.
     """
@@ -11926,17 +12140,31 @@ def compute_honest_clear_fov_mask_np(
     n_cells = g * g
     if bsz == 0:
         return np.zeros((0, n_cells), dtype=bool)
-    cell_m = float(MAP_W) / float(g)
     g_base = np.arange(g, dtype=np.float32)
     gy_b, gx_b = np.meshgrid(g_base, g_base, indexing="ij")
     gx_f = gx_b.reshape(-1)
     gy_f = gy_b.reshape(-1)
     offs = ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))
-    pts_x = np.concatenate([(gx_f + ox) * cell_m for ox, _ in offs], axis=0)  # (5*C,)
-    pts_y = np.concatenate([(gy_f + oy) * cell_m for _, oy in offs], axis=0)
-
     ego_x = so[:, 0] * float(OBS_POS_SCALE)
     ego_y = so[:, 1] * float(OBS_POS_SCALE)
+    if active_crop:
+        ed_np = _normalize_env_dims_np(env_dims, (bsz,))
+        dim_m = (
+            np.full((bsz,), np.float32(OBS_POS_SCALE), dtype=np.float32)
+            if ed_np is None
+            else np.clip(ed_np.reshape(bsz), np.float32(1.0), np.float32(MAP_W))
+        )
+        cm = (dim_m / np.float32(g))[:, None]
+        pts_ux = np.concatenate([gx_f + ox for ox, _ in offs], axis=0)[None, :]
+        pts_uy = np.concatenate([gy_f + oy for _, oy in offs], axis=0)[None, :]
+        dx = pts_ux * cm - ego_x[:, None]
+        dy = pts_uy * cm - ego_y[:, None]
+    else:
+        cell_m = float(MAP_W) / float(g)
+        pts_x = np.concatenate([(gx_f + ox) * cell_m for ox, _ in offs], axis=0)  # (5*C,)
+        pts_y = np.concatenate([(gy_f + oy) * cell_m for _, oy in offs], axis=0)
+        dx = pts_x[None, :] - ego_x[:, None]
+        dy = pts_y[None, :] - ego_y[:, None]
     ca = so[:, 4]
     sa = so[:, 5]
     is_scout = (so[:, 12] > 0.5).astype(np.float32) if so.shape[-1] > 12 else np.zeros(bsz, dtype=np.float32)
@@ -11946,8 +12174,6 @@ def compute_honest_clear_fov_mask_np(
     base_vr = float(SPATIAL_WM_VISION_RANGE if vision_range is None else vision_range)
     eff_vr = np.where(is_blind, 3.0, base_vr).astype(np.float32)
 
-    dx = pts_x[None, :] - ego_x[:, None]
-    dy = pts_y[None, :] - ego_y[:, None]
     dist = np.hypot(dx, dy)
     fwd = dx * ca[:, None] + dy * sa[:, None]
     lat = -dx * sa[:, None] + dy * ca[:, None]
@@ -11986,21 +12212,44 @@ def compute_static_solid_grid_torch(
     grid_size: int = 16,
     *,
     block_low_cover_clear: bool = False,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    active_crop: bool = False,
 ) -> torch.Tensor:
-    """Pool ``static_tiles`` ``(..., H, W)`` uint8 into ``(..., G*G)`` bool blocked cells.
+    """Layer-1 visibility adapter: pool ``static_tiles`` ``(..., H, W)`` uint8 into ``(..., G*G)`` bool.
 
     Strictly static pre-breach terrain (zero privileged state). By default returns cells where
     every tile is ``TILE_WALL | TILE_THIN_COVER``. When ``block_low_cover_clear=True``, also
     blocks any cell containing a ``TILE_LOW_COVER`` tile (same-cell protection; pair with
     ``low_cover_dil`` on ``compute_honest_clear_fov_mask_torch`` for full down-range low-cover
     shadow protection, since ``ray_obs`` passes through low cover while enemy LOS checks
-    ``low_cover_occludes_z`` against prone silhouettes).
+    ``low_cover_occludes_z`` against prone silhouettes). When ``active_crop=True``, crops each
+    sample to ``[0, env_dim)^2`` (default ``OBS_POS_SCALE`` = 64 m) before pooling to ``G x G``.
     """
     g = int(grid_size)
     if static_tiles.ndim < 2:
         raise ValueError(f"static_tiles must have at least 2 dims (..., H, W), got {tuple(static_tiles.shape)}")
     lead = static_tiles.shape[:-2]
     h_map, w_map = int(static_tiles.shape[-2]), int(static_tiles.shape[-1])
+    if active_crop:
+        flat_n = int(math.prod(lead)) if lead else 1
+        if flat_n == 0:
+            return torch.zeros((*lead, g * g), dtype=torch.bool, device=static_tiles.device)
+        st_f = static_tiles.reshape(flat_n, h_map, w_map)
+        dim_i = _resolve_active_crop_dims(env_dims, lead, g, h_map, w_map, st_f.device)
+        uniq_dims = dim_i.unique().tolist()
+        if len(uniq_dims) == 1:
+            di = int(uniq_dims[0])
+            return compute_static_solid_grid_torch(
+                st_f[:, :di, :di], grid_size=g, block_low_cover_clear=block_low_cover_clear
+            ).reshape(*lead, g * g)
+        out = torch.empty((flat_n, g * g), dtype=torch.bool, device=st_f.device)
+        for d in uniq_dims:
+            di = int(d)
+            mask = dim_i == di
+            out[mask] = compute_static_solid_grid_torch(
+                st_f[mask, :di, :di], grid_size=g, block_low_cover_clear=block_low_cover_clear
+            )
+        return out.reshape(*lead, g * g)
     if h_map % g != 0 or w_map % g != 0:
         raise ValueError(f"static_tiles spatial dims {(h_map, w_map)} must be divisible by grid_size={g}")
     ch, cw = h_map // g, w_map // g
@@ -12026,7 +12275,7 @@ def compute_static_solid_grid_torch(
 
 @torch.no_grad()
 def compute_low_cover_dilated_torch(static_tiles: torch.Tensor, *, t_chunk: int = 8) -> torch.Tensor:
-    """Return 3x3-dilated bool ``TILE_LOW_COVER`` mask of shape ``(..., H, W)`` (zero privileged state).
+    """Layer-1 visibility adapter: 3x3-dilated bool ``TILE_LOW_COVER`` mask ``(..., H, W)`` (zero privileged state).
 
     Chunked along the leading axis for 4D ``(T, E, H, W)`` inputs to bound transient float32 VRAM.
     Pair with ``compute_honest_clear_fov_mask_torch``'s 112-ray x 64-step (2.0 m) shadow cast:
@@ -12063,6 +12312,8 @@ def compute_honest_clear_fov_mask_torch(
     low_cover_dil: torch.Tensor | None = None,
     low_cover_env_idx: torch.Tensor | None = None,
     apply_prone_conceal_cap: bool = False,
+    env_dims: torch.Tensor | np.ndarray | float | int | None = None,
+    active_crop: bool = False,
     t_chunk: int = 8,
 ) -> torch.Tensor:
     """Strict Honest-View PyTorch mirror of ``compute_honest_clear_fov_mask_np`` (zero privileged state).
@@ -12130,6 +12381,11 @@ def compute_honest_clear_fov_mask_torch(
                     lc_c = low_cover_dil
                 else:
                     raise ValueError(f"low_cover_dil must be 3D (E,H,W) or 4D (T,E,H,W), got {tuple(low_cover_dil.shape)}")
+            ed_c: torch.Tensor | np.ndarray | float | int | None = None
+            if active_crop and env_dims is not None:
+                ed_all = _normalize_env_dims_torch(env_dims, (t_len, bsz), device=dev)
+                if ed_all is not None:
+                    ed_c = ed_all[t0:t1].reshape(tc * bsz)
             out[t0:t1] = compute_honest_clear_fov_mask_torch(
                 self_obs[t0:t1].reshape(tc * bsz, self_obs.shape[-1]),
                 ray_obs[t0:t1].reshape(tc * bsz, ray_obs.shape[-2], ray_obs.shape[-1]),
@@ -12140,6 +12396,8 @@ def compute_honest_clear_fov_mask_torch(
                 low_cover_dil=lc_c,
                 low_cover_env_idx=low_cover_env_idx,
                 apply_prone_conceal_cap=apply_prone_conceal_cap,
+                env_dims=ed_c,
+                active_crop=active_crop,
             ).reshape(tc, bsz, n_cells)
         return out
 
@@ -12152,17 +12410,32 @@ def compute_honest_clear_fov_mask_torch(
     if bsz == 0 or ro.ndim != 3 or int(ro.shape[1]) == 0 or int(ro.shape[2]) == 0:
         return torch.zeros((bsz, n_cells), dtype=torch.bool, device=dev)
 
-    cell_m = float(MAP_W) / float(g)
     g_base = torch.arange(g, device=dev, dtype=torch.float32)
     gy_b, gx_b = torch.meshgrid(g_base, g_base, indexing="ij")
     gx_f = gx_b.reshape(-1)
     gy_f = gy_b.reshape(-1)
     offs = ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))
-    pts_x = torch.cat([(gx_f + ox) * cell_m for ox, _ in offs], dim=0)  # (5*C,)
-    pts_y = torch.cat([(gy_f + oy) * cell_m for _, oy in offs], dim=0)
-
     ego_x = so[:, 0] * float(OBS_POS_SCALE)
     ego_y = so[:, 1] * float(OBS_POS_SCALE)
+    dim_m_lc: torch.Tensor | None = None
+    if active_crop:
+        ed_t = _normalize_env_dims_torch(env_dims, (bsz,), device=dev)
+        dim_m_lc = (
+            torch.full((bsz,), float(OBS_POS_SCALE), device=dev, dtype=torch.float32)
+            if ed_t is None
+            else ed_t.reshape(bsz).to(dtype=torch.float32).clamp(1.0, float(MAP_W))
+        )
+        cm_t = (dim_m_lc / float(g)).unsqueeze(1)
+        pts_ux = torch.cat([gx_f + ox for ox, _ in offs], dim=0).unsqueeze(0)
+        pts_uy = torch.cat([gy_f + oy for _, oy in offs], dim=0).unsqueeze(0)
+        dx = pts_ux * cm_t - ego_x.unsqueeze(1)
+        dy = pts_uy * cm_t - ego_y.unsqueeze(1)
+    else:
+        cell_m = float(MAP_W) / float(g)
+        pts_x = torch.cat([(gx_f + ox) * cell_m for ox, _ in offs], dim=0)  # (5*C,)
+        pts_y = torch.cat([(gy_f + oy) * cell_m for _, oy in offs], dim=0)
+        dx = pts_x.unsqueeze(0) - ego_x.unsqueeze(1)
+        dy = pts_y.unsqueeze(0) - ego_y.unsqueeze(1)
     ca = so[:, 4]
     sa = so[:, 5]
     is_scout = (
@@ -12201,8 +12474,6 @@ def compute_honest_clear_fov_mask_torch(
         base_vr_t = torch.full((bsz,), float(vision_range), device=dev, dtype=torch.float32)
     eff_vr = torch.where(is_blind, torch.full_like(base_vr_t, 3.0), base_vr_t)
 
-    dx = pts_x.unsqueeze(0) - ego_x.unsqueeze(1)
-    dy = pts_y.unsqueeze(0) - ego_y.unsqueeze(1)
     dist = torch.hypot(dx, dy)
     fwd = dx * ca.unsqueeze(1) + dy * sa.unsqueeze(1)
     lat = -dx * sa.unsqueeze(1) + dy * ca.unsqueeze(1)
@@ -12244,7 +12515,17 @@ def compute_honest_clear_fov_mask_torch(
         dk = torch.arange(1, n_steps_lc + 1, device=dev, dtype=torch.float32) * step_m
         sx_f = ego_x[:, None, None] + ux_lc[:, :, None] * dk[None, None, :]
         sy_f = ego_y[:, None, None] + uy_lc[:, :, None] * dk[None, None, :]
-        in_b = (sx_f >= 0.0) & (sx_f < float(w_lc)) & (sy_f >= 0.0) & (sy_f < float(h_lc))
+        lim_x_lc = (
+            torch.clamp(dim_m_lc, max=float(w_lc)).view(bsz, 1, 1)
+            if dim_m_lc is not None
+            else float(w_lc)
+        )
+        lim_y_lc = (
+            torch.clamp(dim_m_lc, max=float(h_lc)).view(bsz, 1, 1)
+            if dim_m_lc is not None
+            else float(h_lc)
+        )
+        in_b = (sx_f >= 0.0) & (sx_f < lim_x_lc) & (sy_f >= 0.0) & (sy_f < lim_y_lc)
         sx_i = sx_f.long().clamp(0, w_lc - 1)
         sy_i = sy_f.long().clamp(0, h_lc - 1)
         hits_lc = in_b & lc_dev[e_idx[:, None, None], sy_i, sx_i]
@@ -12347,6 +12628,7 @@ def build_belief_head_from_payload(
         use_slam_obs=bool(b_cfg.get("use_slam_obs", False)),
         use_spatial_mem=bool(b_cfg.get("use_spatial_mem", False)),
         use_swm_sighting_mem=bool(b_cfg.get("use_swm_sighting_mem", False)),
+        swm_active_crop=bool(b_cfg.get("swm_active_crop", False)),
         occ_only=True,
     ).to(device)
     head.load_state_dict(dict(b_sd), strict=True)
