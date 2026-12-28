@@ -58,6 +58,7 @@ MACRO_AUX_HORIZON_TICKS = 100  # 5.0 s @ 20 Hz
 # ---------------------------------------------------------------------------
 MACRO_NUM_OPTIONS = 8
 MACRO_OPTION_EMBED_DIM = 16
+MACRO_MI_SUMMARY_DIM = 7
 MACRO_DECISION_INTERVAL = 40  # K = 40 ticks (2.0 s)
 MACRO_SWITCH_COST = 0.02
 
@@ -1631,6 +1632,295 @@ class GPUEpisodeMacroBuffer:
         if clear:
             self.clear_completed()
         return loss, stats
+
+
+class OptionTrajectoryDiscriminator(nn.Module):
+    """Game-agnostic Tier-2 DIAYN-style trajectory discriminator ``q(o | summary, side)``.
+
+    Contains zero shooter-specific terms: any game's Layer-1 adapter can feed an arbitrary
+    ``in_dim`` trajectory-delta summary vector (canonical action latents, state deltas, or
+    site-canonical formation deltas) to verify that the low-level policy behaves differently
+    under each coach option ``o in 0..num_options-1``.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 64,
+        num_options: int = MACRO_NUM_OPTIONS,
+    ) -> None:
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_options = int(num_options)
+        if self.in_dim < 1 or self.hidden_dim < 1 or self.num_options < 2:
+            raise ValueError(
+                f"OptionTrajectoryDiscriminator needs in_dim>=1, hidden_dim>=1, num_options>=2; "
+                f"got ({self.in_dim}, {self.hidden_dim}, {self.num_options})"
+            )
+        self.net = nn.Sequential(
+            _ortho_init(nn.Linear(self.in_dim, self.hidden_dim)),
+            nn.LayerNorm(self.hidden_dim),
+            nn.SiLU(),
+            _ortho_init(nn.Linear(self.hidden_dim, 2 * self.num_options), std=0.01),
+        )
+
+    def logits_for_side(self, summary: torch.Tensor, is_red: torch.Tensor) -> torch.Tensor:
+        """Return ``(..., num_options)`` option logits sliced by side (0=Blue, 1=Red)."""
+        raw = self.net(summary)
+        blue_logits = raw[..., : self.num_options]
+        red_logits = raw[..., self.num_options :]
+        return torch.where(is_red.bool().unsqueeze(-1), red_logits, blue_logits)
+
+
+def _squad_mean_and_spread(
+    pos_xy: torch.Tensor, alive: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return ``(centroid (N, 2), spread_m (N,), alive_frac (N,))`` safely masking dead/non-finite slots."""
+    al_b = alive.bool()
+    al_f = al_b.to(dtype=pos_xy.dtype)
+    safe_pos = torch.where(al_b.unsqueeze(-1), pos_xy, torch.zeros_like(pos_xy))
+    cnt = al_f.sum(dim=1)
+    denom = cnt.clamp_min(1.0)
+    centroid = safe_pos.sum(dim=1) / denom.unsqueeze(-1)
+    diff_sq = torch.where(al_b, ((safe_pos - centroid.unsqueeze(1)) ** 2).sum(dim=-1), torch.zeros_like(al_f))
+    spread = torch.sqrt((diff_sq.sum(dim=1) / denom).clamp_min(0.0))
+    alive_frac = cnt / max(float(pos_xy.shape[1]), 1.0)
+    return centroid, spread, alive_frac
+
+
+def build_tactiswarm_option_mi_features(
+    pos_cur_m: torch.Tensor,
+    pos_start_m: torch.Tensor,
+    spread_start_m: torch.Tensor,
+    da_start_m: torch.Tensor,
+    db_start_m: torch.Tensor,
+    site_a_xy_m: torch.Tensor,
+    site_b_xy_m: torch.Tensor,
+    alive_cur: torch.Tensor,
+    elapsed_ticks: torch.Tensor,
+    *,
+    disp_scale_m: float = 32.0,
+    horizon_ticks: float = 120.0,
+) -> torch.Tensor:
+    """Layer-1 TactiSwarm adapter producing a 7-d D4/translation-invariant formation delta.
+
+    Features (zero hardcoded waypoints, zero absolute coordinates, zero map IDs, no raw alive count):
+    ``[du_AB, |dv_perp|, dA_prog, dB_prog, spread_cur, spread_delta, elapsed_norm]``.
+    Uses ``|dv_perp|`` so mirror reflections (D4 flips) leave the vector invariant, and omits
+    ``alive_frac`` so the discriminator cannot cheat by classifying casualty rates.
+    """
+    cent_cur, spread_cur, alive_frac = _squad_mean_and_spread(pos_cur_m.float(), alive_cur)
+    cent_start = pos_start_m.float()
+    any_alive = alive_frac > 0.0
+    cent_cur = torch.where(any_alive.unsqueeze(-1), cent_cur, cent_start)
+    ab = site_b_xy_m.float() - site_a_xy_m.float()
+    ab_norm = torch.linalg.norm(ab, dim=-1, keepdim=True).clamp_min(1e-4)
+    u_ab = ab / ab_norm
+    v_perp = torch.stack((-u_ab[:, 1], u_ab[:, 0]), dim=-1)
+    dp = cent_cur - cent_start
+    inv_s = 1.0 / max(float(disp_scale_m), 1e-4)
+    du_ab = ((dp * u_ab).sum(dim=-1) * inv_s).clamp(-2.0, 2.0)
+    dv_perp = ((dp * v_perp).sum(dim=-1).abs() * inv_s).clamp(0.0, 2.0)
+    da_cur = torch.linalg.norm(cent_cur - site_a_xy_m.float(), dim=-1)
+    db_cur = torch.linalg.norm(cent_cur - site_b_xy_m.float(), dim=-1)
+    da_prog = ((da_start_m.float() - da_cur) * inv_s).clamp(-2.0, 2.0)
+    db_prog = ((db_start_m.float() - db_cur) * inv_s).clamp(-2.0, 2.0)
+    sp_cur_n = torch.where(any_alive, (spread_cur / 16.0).clamp(0.0, 3.0), torch.zeros_like(spread_cur))
+    sp_delta_n = torch.where(
+        any_alive, ((spread_cur - spread_start_m.float()) / 16.0).clamp(-2.0, 2.0), torch.zeros_like(spread_cur)
+    )
+    el_n = (elapsed_ticks.float() / max(float(horizon_ticks), 1.0)).clamp(0.0, 1.0)
+    return torch.stack((du_ab, dv_perp, da_prog, db_prog, sp_cur_n, sp_delta_n, el_n), dim=-1)
+
+
+@torch.no_grad()
+def step_tactiswarm_option_mi_tracker(
+    pos_prev_m: torch.Tensor,
+    al_prev: torch.Tensor,
+    pos_next_m: torch.Tensor,
+    al_next: torch.Tensor,
+    sa_m: torch.Tensor,
+    sb_m: torch.Tensor,
+    switched: torch.Tensor,
+    done: torch.Tensor,
+    init_sq: torch.Tensor,
+    prev_alive_mask: torch.Tensor,
+    start_pos: torch.Tensor,
+    start_spread: torch.Tensor,
+    start_da: torch.Tensor,
+    start_db: torch.Tensor,
+    opt_ticks: torch.Tensor,
+    *,
+    min_ticks: int = 20,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Advance the per-squad option-MI formation tracker using exact post-action ``s_{t+1}``.
+
+    - On ``(~init_sq) | switched``: anchor to pre-action ``s_t`` (alive roster ``al_prev``) and reset timer.
+    - On mid-option roster change (``al_next != prev_alive_mask`` without switch): re-anchor directly to
+      the post-death/post-change **survivor** roster ``s_{t+1}`` and reset timer so subsequent valid ticks
+      measure pure survivor motion with zero death-induced centroid/spread discontinuity.
+    - Returns ``(feat, valid, new_init, new_prev_alive_mask, new_start_pos, new_start_spread, new_start_da, new_start_db, new_opt_ticks)``.
+    """
+    sw_b = switched.bool()
+    done_b = done.bool()
+    reset_timer = (~init_sq.bool()) | sw_b
+    roster_changed = (al_next.bool() != prev_alive_mask.bool()).any(dim=1)
+    roster_changed_step = (al_next.bool() != al_prev.bool()).any(dim=1)
+    reanchor_next = torch.where(reset_timer, roster_changed_step, roster_changed)
+
+    cent_p, sp_p, al_frac_p = _squad_mean_and_spread(pos_prev_m.float(), al_prev.bool())
+    cent_n, sp_n, al_frac_n = _squad_mean_and_spread(pos_next_m.float(), al_next.bool())
+    da_p = torch.linalg.norm(cent_p - sa_m.float(), dim=-1)
+    db_p = torch.linalg.norm(cent_p - sb_m.float(), dim=-1)
+    da_n = torch.linalg.norm(cent_n - sa_m.float(), dim=-1)
+    db_n = torch.linalg.norm(cent_n - sb_m.float(), dim=-1)
+
+    new_start_pos = torch.where(reset_timer.unsqueeze(-1), cent_p, start_pos)
+    new_start_sp = torch.where(reset_timer, sp_p, start_spread)
+    new_start_da = torch.where(reset_timer, da_p, start_da)
+    new_start_db = torch.where(reset_timer, db_p, start_db)
+
+    new_start_pos = torch.where(reanchor_next.unsqueeze(-1), cent_n, new_start_pos)
+    new_start_sp = torch.where(reanchor_next, sp_n, new_start_sp)
+    new_start_da = torch.where(reanchor_next, da_n, new_start_da)
+    new_start_db = torch.where(reanchor_next, db_n, new_start_db)
+
+    # Effective ticks after this action: 0 on post-death re-anchor (next tick starts fresh at 1),
+    # and old_ticks + 1 on normal/switch transitions.
+    eff_ticks = torch.where(
+        reanchor_next,
+        torch.zeros_like(opt_ticks),
+        torch.where(reset_timer, torch.zeros_like(opt_ticks), opt_ticks) + 1,
+    )
+    feat = build_tactiswarm_option_mi_features(
+        pos_next_m,
+        new_start_pos,
+        new_start_sp,
+        new_start_da,
+        new_start_db,
+        sa_m,
+        sb_m,
+        al_next.bool(),
+        eff_ticks,
+    )
+    valid = (eff_ticks >= int(min_ticks)) & (al_frac_n > 0.0) & (~reanchor_next) & (~done_b)
+    new_init = ((init_sq.bool() | reset_timer | reanchor_next) & ((al_frac_p > 0.0) | (al_frac_n > 0.0))) & (~done_b)
+    new_prev_mask = torch.where(done_b.unsqueeze(-1), torch.zeros_like(al_next.bool()), al_next.bool())
+    return feat, valid, new_init, new_prev_mask, new_start_pos, new_start_sp, new_start_da, new_start_db, eff_ticks
+
+
+@torch.no_grad()
+def update_option_prior_ema(
+    prior_ema: torch.Tensor,
+    options: torch.Tensor,
+    is_red: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    momentum: float = 0.9,
+) -> torch.Tensor:
+    """Update side-specific empirical option prior ``prior_ema (2, K)`` in-place-safe fashion."""
+    m = float(momentum)
+    if not math.isfinite(m) or not (0.0 <= m <= 1.0):
+        raise ValueError(f"momentum must be in [0, 1], got {momentum!r}")
+    out = prior_ema.clone().float()
+    k = out.shape[1]
+    opts = options.long().clamp(0, k - 1)
+    red_b = is_red.bool()
+    val_b = valid.bool()
+    for side in (0, 1):
+        sel = val_b & (red_b if side == 1 else ~red_b)
+        cnt = int(sel.sum().item())
+        if cnt > 0:
+            hist = torch.bincount(opts[sel], minlength=k).to(dtype=out.dtype, device=out.device) / float(cnt)
+            out[side] = m * out[side] + (1.0 - m) * hist
+    return out
+
+
+@torch.no_grad()
+def compute_diayn_option_rewards(
+    logits_side: torch.Tensor,
+    options: torch.Tensor,
+    is_red: torch.Tensor,
+    prior_ema: torch.Tensor,
+    *,
+    min_prior: float = 1e-3,
+    clamp_abs: float = 2.0,
+) -> torch.Tensor:
+    """Compute bounded DIAYN intrinsic reward ``log q(o | summary, side) - log p_ema(o | side)``.
+
+    Subtracting the empirical side-specific prior ``p_ema`` ensures collapsing onto a single
+    option (even if ``q(o | summary) == 1.0``) yields exact ``0.0`` free reward.
+    """
+    k = logits_side.shape[-1]
+    opts = options.long().clamp(0, k - 1)
+    log_q = F.log_softmax(logits_side.float(), dim=-1).gather(-1, opts.unsqueeze(-1)).squeeze(-1)
+    side_idx = is_red.long().clamp(0, 1)
+    p_row = prior_ema.float().clamp_min(float(min_prior))[side_idx, opts]
+    r_mi = log_q - torch.log(p_row)
+    return r_mi.clamp(-float(clamp_abs), float(clamp_abs))
+
+
+@torch.no_grad()
+def compute_option_mi_advantages(
+    rewards_sq: torch.Tensor,
+    done_sq: torch.Tensor,
+    switched_sq: torch.Tensor,
+    alive_st: torch.Tensor,
+    is_red_st: torch.Tensor,
+    *,
+    team_size: int,
+    gamma: float = 0.99,
+) -> torch.Tensor:
+    """Compute causal backward discounted MI return-to-go per option window, zero-mean unit-std per side.
+
+    ``rewards_sq[t]`` must be scored on the realized *next* state ``s_{t+1}`` caused by ``a_t``.
+    Returns propagate backward to earlier actions inside the same option window and stop cleanly
+    at ``done_sq[t]`` (episode boundary), ``switched_sq[t + 1]`` (option change before ``a_{t+1}``),
+    and the end of the rollout (truncated without bootstrap).
+    Per-side mean/std normalization over alive ticks keeps ``macro_option_mi_coef`` in unit-std
+    task-advantage units regardless of option window length or ``gamma``.
+    """
+    t_len, n_squads = rewards_sq.shape
+    ret_sq = torch.zeros_like(rewards_sq, dtype=torch.float32)
+    running = torch.zeros((n_squads,), dtype=torch.float32, device=rewards_sq.device)
+    g = float(gamma)
+    for t in range(t_len - 1, -1, -1):
+        if t + 1 < t_len:
+            cont = (~done_sq[t].bool()) & (~switched_sq[t + 1].bool())
+            running = rewards_sq[t].float() + g * cont.to(torch.float32) * running
+        else:
+            running = rewards_sq[t].float()
+        ret_sq[t] = running
+    adv_st = ret_sq.unsqueeze(2).expand(-1, -1, int(team_size)).reshape(t_len, n_squads * int(team_size))
+    al_b = alive_st.bool()
+    adv_st = torch.where(al_b, adv_st, torch.zeros_like(adv_st))
+    # Zero-mean, unit-std normalize per side across alive ticks so MI never overwhelms task advantage.
+    red_b = is_red_st.bool().unsqueeze(0)
+    for side_m in (~red_b, red_b):
+        sel_m = al_b & side_m
+        sel_f = sel_m.to(torch.float32)
+        cnt = sel_f.sum()
+        if float(cnt.item()) > 0.0:
+            mean = (adv_st * sel_f).sum() / cnt
+            var = (((adv_st - mean) * sel_f).pow(2).sum() / cnt).clamp_min(0.0)
+            std = torch.sqrt(var)
+            centered = adv_st - mean
+            # Floor denominator at 0.25 so near-zero init/untrained discriminator noise is not
+            # amplified to unit-variance N(0, 1) noise in the policy gradient.
+            normed = torch.where(std > 1e-4, centered / std.clamp_min(0.25), centered)
+            adv_st = torch.where(sel_m, normed, adv_st)
+    return adv_st
 
 
 def compute_option_potential(

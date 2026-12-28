@@ -180,6 +180,7 @@ from src.macro import (
     GPUEpisodeMacroBuffer,
     MACRO_AUX_HORIZON_TICKS,
     MACRO_DECISION_INTERVAL,
+    MACRO_MI_SUMMARY_DIM,
     MACRO_NUM_OPTIONS,
     MACRO_RADIO_DIM,
     MACRO_RADIO_INTERVAL,
@@ -188,15 +189,21 @@ from src.macro import (
     MacroAuxSiteHead,
     MacroRadioBusState,
     MacroRadioChannel,
+    OptionTrajectoryDiscriminator,
     REVISIT_MEM_CELLS,
     REVISIT_MEM_DIM,
     SPATIAL_MEM_CELLS,
     SPATIAL_MEM_DIM,
+    build_tactiswarm_option_mi_features,
+    compute_diayn_option_rewards,
     compute_macro_aux_loss,
     compute_macro_triggers,
+    compute_option_mi_advantages,
     compute_option_potential_torch,
     compute_option_shaping,
     compute_option_shaping_torch,
+    step_tactiswarm_option_mi_tracker,
+    update_option_prior_ema,
 )
 from src.agent_capabilities import (
     UNSUPPORTED_FINE_AIM_ALIGN_FLAGS as _UNSUPPORTED_FINE_AIM_ALIGN_FLAGS,
@@ -7152,6 +7159,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional marginal-entropy diversity hinge weight for SMDP MacroManager (default: 0.0)",
     )
     p.add_argument(
+        "--use-macro-option-film",
+        action="store_true",
+        help="Tier-2 game-agnostic zero-init residual option-FiLM gate after actor_trunk (requires --use-macro-manager)",
+    )
+    p.add_argument(
+        "--macro-option-mi-coef",
+        type=float,
+        default=0.0,
+        help="Tier-2 game-agnostic DIAYN option-obedience intrinsic advantage weight (requires --use-macro-manager; default: 0.0)",
+    )
+    p.add_argument(
+        "--macro-option-mi-min-ticks",
+        type=int,
+        default=20,
+        help="Minimum ticks elapsed inside an option before DIAYN discriminator scoring (default: 20 = 1.0 s)",
+    )
+    p.add_argument(
+        "--macro-option-mi-lr",
+        type=float,
+        default=1e-3,
+        help="Adam learning rate for the DIAYN OptionTrajectoryDiscriminator (default: 1e-3)",
+    )
+    p.add_argument(
+        "--macro-embed-lr-mult",
+        type=float,
+        default=1.0,
+        help=(
+            "When != 1.0, moves macro_manager.option_embed (from unbraked r4) and macro_option_film "
+            "into a KL-braked agent_lr group (eps=1e-8, capped at 1e-3; default: 1.0)"
+        ),
+    )
+    p.add_argument(
         "--unbrake-r4-aux-lr",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -9697,6 +9736,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         revisit_local_ring_arg = bool(getattr(args, "revisit_local_ring", False))
         spatial_mem_local_ring_arg = bool(getattr(args, "spatial_mem_local_ring", False))
         use_armed_ego_compass_arg = bool(getattr(args, "use_armed_ego_compass", False))
+        use_macro_option_film_arg = bool(getattr(args, "use_macro_option_film", False))
+        macro_option_mi_coef = float(getattr(args, "macro_option_mi_coef", 0.0) or 0.0)
+        macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
+        macro_option_mi_lr = float(getattr(args, "macro_option_mi_lr", 1e-3))
+        macro_embed_lr_mult = float(getattr(args, "macro_embed_lr_mult", 1.0))
+        if not math.isfinite(macro_option_mi_coef) or macro_option_mi_coef < 0.0:
+            raise ValueError(f"--macro-option-mi-coef must be finite and >= 0, got {macro_option_mi_coef}")
+        if macro_option_mi_min_ticks < 1:
+            raise ValueError(f"--macro-option-mi-min-ticks must be >= 1, got {macro_option_mi_min_ticks}")
+        if not math.isfinite(macro_option_mi_lr) or macro_option_mi_lr <= 0.0:
+            raise ValueError(f"--macro-option-mi-lr must be finite and > 0, got {macro_option_mi_lr}")
+        if not math.isfinite(macro_embed_lr_mult) or macro_embed_lr_mult <= 0.0:
+            raise ValueError(f"--macro-embed-lr-mult must be finite and > 0, got {macro_embed_lr_mult}")
         use_armed_site_canon_arg = bool(getattr(args, "use_armed_site_canon", False))
         use_armed_site_mask_arg = bool(getattr(args, "use_armed_site_mask", False))
         use_grid_prop_arg = bool(getattr(args, "use_grid_prop", False))
@@ -10022,6 +10074,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_armed_ego_compass": bool(
                         getattr(agent, "use_armed_ego_compass", False) or use_armed_ego_compass_arg
                     ),
+                    "use_macro_option_film": bool(
+                        getattr(agent, "use_macro_option_film", False) or use_macro_option_film_arg
+                    ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
@@ -10197,6 +10252,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_armed_ego_compass_arg and not bool(getattr(agent, "use_armed_ego_compass", False)):
                     raise ValueError(
                         "--resume with --use-armed-ego-compass requires a checkpoint trained with use_armed_ego_compass=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
+                if use_macro_option_film_arg and not bool(getattr(agent, "use_macro_option_film", False)):
+                    raise ValueError(
+                        "--resume with --use-macro-option-film requires a checkpoint trained with use_macro_option_film=True "
                         "(or pass --allow-arch-upgrade)"
                     )
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
@@ -10479,6 +10539,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_armed_ego_compass": bool(
                         getattr(agent, "use_armed_ego_compass", False) or use_armed_ego_compass_arg
                     ),
+                    "use_macro_option_film": bool(
+                        getattr(agent, "use_macro_option_film", False) or use_macro_option_film_arg
+                    ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
                     ),
@@ -10655,6 +10718,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-armed-ego-compass requires a checkpoint trained with use_armed_ego_compass=True "
                         "(or pass --allow-arch-upgrade)"
                     )
+                if use_macro_option_film_arg and not bool(getattr(agent, "use_macro_option_film", False)):
+                    raise ValueError(
+                        "--init-from with --use-macro-option-film requires a checkpoint trained with use_macro_option_film=True "
+                        "(or pass --allow-arch-upgrade)"
+                    )
                 if use_armed_site_canon_arg and not bool(getattr(agent, "use_armed_site_canon", False)):
                     raise ValueError(
                         "--init-from with --use-armed-site-canon requires a checkpoint trained with use_armed_site_canon=True "
@@ -10815,6 +10883,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 revisit_local_ring=revisit_local_ring_arg,
                 spatial_mem_local_ring=spatial_mem_local_ring_arg,
                 use_armed_ego_compass=use_armed_ego_compass_arg,
+                use_macro_option_film=use_macro_option_film_arg,
                 use_armed_site_canon=use_armed_site_canon_arg,
                 use_armed_site_mask=use_armed_site_mask_arg,
                 use_grid_prop=use_grid_prop_arg,
@@ -10901,6 +10970,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         revisit_local_ring_active = bool(getattr(agent, "revisit_local_ring", False))
         spatial_mem_local_ring_active = bool(getattr(agent, "spatial_mem_local_ring", False))
         use_armed_ego_compass_active = bool(getattr(agent, "use_armed_ego_compass", False))
+        use_macro_option_film_active = bool(getattr(agent, "use_macro_option_film", False))
+        if macro_option_mi_coef > 0.0 and not bool(getattr(agent, "use_macro_manager", False)):
+            raise ValueError("--macro-option-mi-coef > 0 requires --use-macro-manager")
         use_armed_site_canon_active = bool(getattr(agent, "use_armed_site_canon", False))
         use_armed_site_mask_active = bool(getattr(agent, "use_armed_site_mask", False))
         use_grid_prop_active = bool(getattr(agent, "use_grid_prop", False))
@@ -11510,6 +11582,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["spatial_mem_local_ring_resolved"] = bool(spatial_mem_local_ring_active)
         save_config["use_armed_ego_compass"] = bool(use_armed_ego_compass_active)
         save_config["use_armed_ego_compass_resolved"] = bool(use_armed_ego_compass_active)
+        save_config["use_macro_option_film"] = bool(use_macro_option_film_active)
+        save_config["macro_option_mi_coef"] = float(macro_option_mi_coef)
+        save_config["macro_option_mi_min_ticks"] = int(macro_option_mi_min_ticks)
+        save_config["macro_option_mi_lr"] = float(macro_option_mi_lr)
+        save_config["macro_embed_lr_mult"] = float(macro_embed_lr_mult)
         save_config["use_armed_site_canon"] = bool(use_armed_site_canon_active)
         save_config["use_armed_site_canon_resolved"] = bool(use_armed_site_canon_active)
         save_config["use_armed_site_mask"] = bool(use_armed_site_mask_active)
@@ -12545,6 +12622,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             else []
         )
         smdp_policy_ids = {id(p) for p in smdp_policy_params}
+        macro_embed_params: list[nn.Parameter] = []
+        if macro_embed_lr_mult != 1.0:
+            if _mm_mod is not None and getattr(_mm_mod, "option_embed", None) is not None:
+                macro_embed_params.extend(list(_mm_mod.option_embed.parameters()))
+            _mof_mod = getattr(agent, "macro_option_film", None)
+            if _mof_mod is not None:
+                macro_embed_params.extend(list(_mof_mod.parameters()))
+        macro_embed_ids = {id(p) for p in macro_embed_params}
+        save_config["macro_embed_lr_mult_resolved"] = float(macro_embed_lr_mult) if macro_embed_ids else None
         save_config["unbrake_r4_aux_lr_resolved"] = bool(unbrake_r4_aux_lr_active)
         save_config["cf_lr_mult_resolved"] = float(cf_lr_mult) if cf_opt_ids else None
         save_config["smdp_lr_mult_resolved"] = float(smdp_lr_mult) if smdp_policy_ids else None
@@ -12557,7 +12643,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "params": [
                     p for p in core_params
-                    if id(p) not in arn_ids and id(p) not in pyr_to_actor_ids and id(p) not in nav_door_ids
+                    if id(p) not in arn_ids
+                    and id(p) not in pyr_to_actor_ids
+                    and id(p) not in nav_door_ids
+                    and id(p) not in macro_embed_ids
                 ],
                 "lr": args.lr,
             },
@@ -12580,6 +12669,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 id(p) not in cf_to_macro_ids
                 and id(p) not in cf_opt_ids
                 and id(p) not in smdp_policy_ids
+                and id(p) not in macro_embed_ids
                 and id(p) not in km_ids
             )
         ]
@@ -12597,6 +12687,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             idx_opt_smdp = len(opt_groups)
             opt_groups.append(
                 {"params": smdp_policy_params, "lr": min(1e-3, smdp_lr_mult * float(args.lr)), "eps": 1e-8}
+            )
+        idx_opt_macro_embed = -1
+        if macro_embed_params:
+            idx_opt_macro_embed = len(opt_groups)
+            opt_groups.append(
+                {"params": macro_embed_params, "lr": min(1e-3, macro_embed_lr_mult * float(args.lr)), "eps": 1e-8}
             )
         idx_opt_pyr_to_actor = -1
         if pyr_to_actor_params:
@@ -12677,6 +12773,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("macro_cf_planner/macro_cf_decoders must sit in exactly one optimizer group")
         if smdp_policy_ids and (n_opt_params != n_opt_unique or not smdp_policy_ids <= {id(p) for g in opt_groups for p in g["params"]}):
             raise RuntimeError("macro_manager.policy_net must sit in exactly one optimizer group")
+        if macro_embed_ids and (n_opt_params != n_opt_unique or not macro_embed_ids <= {id(p) for g in opt_groups for p in g["params"]}):
+            raise RuntimeError("macro option_embed/macro_option_film must sit in exactly one optimizer group")
         optimizer = torch.optim.Adam(
             opt_groups,
             lr=args.lr,
@@ -13051,6 +13149,64 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if (smdp_active and macro_shape_coef > 0.0)
             else None
         )
+        # Opt-in Tier-2 DIAYN option-obedience discriminator (--macro-option-mi-coef).
+        mi_active = bool(use_macro_manager_active and macro_option_mi_coef > 0.0)
+        mi_disc: OptionTrajectoryDiscriminator | None = (
+            OptionTrajectoryDiscriminator(
+                in_dim=MACRO_MI_SUMMARY_DIM, hidden_dim=64, num_options=MACRO_NUM_OPTIONS
+            ).to(device)
+            if mi_active
+            else None
+        )
+        mi_disc_opt: torch.optim.Adam | None = (
+            torch.optim.Adam(mi_disc.parameters(), lr=macro_option_mi_lr)
+            if mi_disc is not None
+            else None
+        )
+        mi_prior_ema: torch.Tensor | None = (
+            torch.full((2, MACRO_NUM_OPTIONS), 1.0 / MACRO_NUM_OPTIONS, dtype=torch.float32, device=device)
+            if mi_active
+            else None
+        )
+        buf_mi_feat: torch.Tensor | None = (
+            torch.zeros((t_len, n_squads, MACRO_MI_SUMMARY_DIM), dtype=torch.float32, device=device)
+            if mi_active
+            else None
+        )
+        buf_mi_opt: torch.Tensor | None = (
+            torch.zeros((t_len, n_squads), dtype=torch.long, device=device) if mi_active else None
+        )
+        buf_mi_valid: torch.Tensor | None = (
+            torch.zeros((t_len, n_squads), dtype=torch.bool, device=device) if mi_active else None
+        )
+        buf_mi_sw: torch.Tensor | None = (
+            torch.zeros((t_len, n_squads), dtype=torch.bool, device=device) if mi_active else None
+        )
+        buf_mi_done: torch.Tensor | None = (
+            torch.zeros((t_len, n_squads), dtype=torch.bool, device=device) if mi_active else None
+        )
+        mi_prev_alive_mask_sq: torch.Tensor | None = (
+            torch.zeros((n_squads, team_size), dtype=torch.bool, device=device) if mi_active else None
+        )
+        mi_start_pos_sq: torch.Tensor | None = (
+            torch.zeros((n_squads, 2), dtype=torch.float32, device=device) if mi_active else None
+        )
+        mi_start_spread_sq: torch.Tensor | None = (
+            torch.zeros((n_squads,), dtype=torch.float32, device=device) if mi_active else None
+        )
+        mi_start_da_sq: torch.Tensor | None = (
+            torch.zeros((n_squads,), dtype=torch.float32, device=device) if mi_active else None
+        )
+        mi_start_db_sq: torch.Tensor | None = (
+            torch.zeros((n_squads,), dtype=torch.float32, device=device) if mi_active else None
+        )
+        mi_opt_ticks_sq: torch.Tensor | None = (
+            torch.zeros((n_squads,), dtype=torch.long, device=device) if mi_active else None
+        )
+        mi_init_sq_t: torch.Tensor | None = (
+            torch.zeros((n_squads,), dtype=torch.bool, device=device) if mi_active else None
+        )
+        mi_stats_u: dict[str, float] | None = None
         if t3_osc_penalty > 0.0:
             w_anti_stall = float(base_rew_weights_np[REW_ANTI_STALL])
             if w_anti_stall <= 0.0:
@@ -17509,6 +17665,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if idx_opt_pyr_to_actor >= 0:
                 # KL-braked via agent_lr (zero during critic_only_warmup, ramped on upgrade warmup).
                 optimizer.param_groups[idx_opt_pyr_to_actor]["lr"] = min(1e-3, pyr_to_actor_lr_mult * agent_lr)
+            if idx_opt_macro_embed >= 0:
+                # KL-braked via agent_lr so option_embed / macro_option_film co-adapt safely with the actor.
+                optimizer.param_groups[idx_opt_macro_embed]["lr"] = min(1e-3, macro_embed_lr_mult * agent_lr)
             if idx_opt_cf_to_macro >= 0:
                 # Unbraked SMDP residual adapter (zero during critic_only_warmup, ramped on upgrade warmup).
                 cf_tm_base_lr = r4_lr_val if r4_lr_val is not None else (0.0 if critic_only_warmup else cur_lr)
@@ -19902,7 +20061,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     pending_smdp_done_t = done_smdp_t
                             smdp_ep_tick = torch.where(done_smdp_t, torch.zeros_like(smdp_ep_tick), smdp_ep_tick + 1)
 
-                            if eff_macro_shape_coef > 0.0:
+                            if eff_macro_shape_coef > 0.0 or mi_active:
                                 assert scratch_next_self is not None and scratch_next_gs_env is not None
                                 if use_cuda_sim:
                                     _slice_learner_self_gpu(next_obs.self_obs, scratch_next_self)
@@ -19912,6 +20071,80 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     scratch_next_self.copy_(pin_self, non_blocking=True)
                                     np.copyto(pin_gs_env_np, next_obs.global_state)
                                     scratch_next_gs_env.copy_(pin_gs_env, non_blocking=True)
+
+                            if (
+                                mi_active
+                                and buf_mi_feat is not None
+                                and buf_mi_opt is not None
+                                and buf_mi_valid is not None
+                                and buf_mi_sw is not None
+                                and buf_mi_done is not None
+                                and mi_start_pos_sq is not None
+                                and mi_start_spread_sq is not None
+                                and mi_start_da_sq is not None
+                                and mi_start_db_sq is not None
+                                and mi_opt_ticks_sq is not None
+                                and mi_prev_alive_mask_sq is not None
+                                and mi_init_sq_t is not None
+                            ):
+                                assert scratch_next_self is not None and scratch_next_gs_env is not None
+                                so_mi_next_sq = scratch_next_self.view(n_squads, team_size, SELF_OBS_DIM)
+                                gs_mi_next_sq = (
+                                    scratch_next_gs_env.index_select(0, squad_to_env_t)
+                                    if has_dual_envs
+                                    else scratch_next_gs_env
+                                )
+                                so_mi_prev_sq = buf_self[t].view(n_squads, team_size, SELF_OBS_DIM)
+                                opt_mi_cur = (
+                                    cur_macro_opt_sq_t
+                                    if cur_macro_opt_sq_t is not None
+                                    else (
+                                        buf_macro_opt[t].view(n_squads, team_size)[:, 0]
+                                        if buf_macro_opt is not None
+                                        else torch.zeros((n_squads,), dtype=torch.long, device=device)
+                                    )
+                                )
+                                sw_mi = (
+                                    cur_macro_sw_t.bool()
+                                    if cur_macro_sw_t is not None
+                                    else torch.zeros_like(mi_init_sq_t)
+                                )
+                                (
+                                    mi_feat_t,
+                                    mi_valid_t,
+                                    mi_init_sq_t,
+                                    mi_prev_alive_mask_sq,
+                                    mi_start_pos_sq,
+                                    mi_start_spread_sq,
+                                    mi_start_da_sq,
+                                    mi_start_db_sq,
+                                    mi_opt_ticks_sq,
+                                ) = step_tactiswarm_option_mi_tracker(
+                                    so_mi_prev_sq[..., 0:2] * float(OBS_POS_SCALE),
+                                    so_mi_prev_sq[..., 8] > 0.5,
+                                    so_mi_next_sq[..., 0:2] * float(OBS_POS_SCALE),
+                                    so_mi_next_sq[..., 8] > 0.5,
+                                    gs_mi_next_sq[:, 1:3] * float(OBS_POS_SCALE),
+                                    gs_mi_next_sq[:, 4:6] * float(OBS_POS_SCALE),
+                                    sw_mi,
+                                    done_smdp_t.bool(),
+                                    mi_init_sq_t,
+                                    mi_prev_alive_mask_sq,
+                                    mi_start_pos_sq,
+                                    mi_start_spread_sq,
+                                    mi_start_da_sq,
+                                    mi_start_db_sq,
+                                    mi_opt_ticks_sq,
+                                    min_ticks=macro_option_mi_min_ticks,
+                                )
+                                buf_mi_feat[t] = mi_feat_t
+                                buf_mi_opt[t] = opt_mi_cur.long().clamp(0, MACRO_NUM_OPTIONS - 1)
+                                buf_mi_sw[t] = sw_mi
+                                buf_mi_done[t] = done_smdp_t.bool()
+                                buf_mi_valid[t] = mi_valid_t
+
+                            if eff_macro_shape_coef > 0.0:
+                                assert scratch_next_self is not None and scratch_next_gs_env is not None
                                 so_prev_sq = buf_self[t].view(n_squads, team_size, SELF_OBS_DIM)
                                 so_next_sq = scratch_next_self.view(n_squads, team_size, SELF_OBS_DIM)
                                 gs_prev_sq = (
@@ -20758,6 +20991,94 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     var = (((adv_scalar - mean) * sel_f).pow(2).sum() / denom).clamp_min(0.0)
                     normed = (adv_scalar - mean) / (torch.sqrt(var) + 1e-8)
                     adv_scalar = torch.where(grp_mask.unsqueeze(0) & (cnt > 0.0), normed, adv_scalar)
+
+                mi_stats_u = (
+                    {
+                        "macro_mi_n_valid": 0,
+                        "macro_mi_disc_acc": None,
+                        "macro_mi_disc_loss": None,
+                        "macro_mi_reward_mean": None,
+                        "macro_mi_reward_std": None,
+                        "macro_mi_opt_ent_blue": None,
+                        "macro_mi_opt_ent_red": None,
+                        "macro_mi_max_opt_frac_blue": None,
+                        "macro_mi_max_opt_frac_red": None,
+                    }
+                    if mi_active
+                    else None
+                )
+                if (
+                    mi_active
+                    and mi_disc is not None
+                    and mi_disc_opt is not None
+                    and buf_mi_feat is not None
+                    and buf_mi_opt is not None
+                    and buf_mi_valid is not None
+                    and buf_mi_sw is not None
+                    and buf_mi_done is not None
+                    and mi_prior_ema is not None
+                ):
+                    mi_is_red_b = squad_is_red_t.unsqueeze(0).expand(t_len, n_squads)
+                    mi_valid_flat = buf_mi_valid.reshape(-1)
+                    mi_n_valid = int(mi_valid_flat.sum().item())
+                    if mi_n_valid >= 4:
+                        mi_f_v = buf_mi_feat.reshape(-1, MACRO_MI_SUMMARY_DIM)[mi_valid_flat]
+                        mi_o_v = buf_mi_opt.reshape(-1)[mi_valid_flat]
+                        mi_r_v = mi_is_red_b.reshape(-1)[mi_valid_flat]
+                        with torch.no_grad():
+                            mi_logits_all = mi_disc.logits_for_side(buf_mi_feat, mi_is_red_b)
+                            mi_rew_raw = compute_diayn_option_rewards(
+                                mi_logits_all, buf_mi_opt, mi_is_red_b, mi_prior_ema
+                            )
+                            mi_rew_sq = torch.where(buf_mi_valid, mi_rew_raw, torch.zeros_like(mi_rew_raw))
+                            # Causal backward discounted return-to-go per option window, zero-mean per side.
+                            mi_adv_st = compute_option_mi_advantages(
+                                mi_rew_sq,
+                                buf_mi_done,
+                                buf_mi_sw,
+                                buf_alive,
+                                ~stream_is_blue_t,
+                                team_size=team_size,
+                                gamma=0.99,
+                            )
+                            adv_scalar = adv_scalar + macro_option_mi_coef * mi_adv_st.to(adv_scalar.dtype)
+                            mi_logits_v_pre = mi_logits_all.reshape(-1, MACRO_NUM_OPTIONS)[mi_valid_flat]
+                            mi_acc_pre = float((mi_logits_v_pre.argmax(dim=-1) == mi_o_v).float().mean().item())
+                            mi_loss_pre = float(F.cross_entropy(mi_logits_v_pre, mi_o_v).item())
+                            mi_rew_v = mi_rew_sq.reshape(-1)[mi_valid_flat]
+                            mi_ent_side: dict[str, float | None] = {}
+                            mi_max_side: dict[str, float | None] = {}
+                            for s_name, s_mask in (("blue", ~mi_r_v), ("red", mi_r_v)):
+                                if int(s_mask.sum().item()) > 0:
+                                    s_hist = torch.bincount(mi_o_v[s_mask], minlength=MACRO_NUM_OPTIONS).float()
+                                    s_p = s_hist / s_hist.sum().clamp_min(1.0)
+                                    mi_ent_side[s_name] = round(float(-(s_p * s_p.clamp_min(1e-8).log()).sum().item()), 4)
+                                    mi_max_side[s_name] = round(float(s_p.max().item()), 4)
+                                else:
+                                    mi_ent_side[s_name] = None
+                                    mi_max_side[s_name] = None
+                            mi_prior_ema = update_option_prior_ema(
+                                mi_prior_ema, mi_o_v, mi_r_v, torch.ones_like(mi_o_v, dtype=torch.bool)
+                            )
+                        # One detached discriminator step on current rollout summary features (zero actor grad).
+                        with torch.enable_grad():
+                            mi_logits_tr = mi_disc.logits_for_side(mi_f_v, mi_r_v)
+                            mi_ce_loss = F.cross_entropy(mi_logits_tr, mi_o_v)
+                            mi_disc_opt.zero_grad(set_to_none=True)
+                            mi_ce_loss.backward()
+                            torch.nn.utils.clip_grad_norm_(mi_disc.parameters(), 1.0)
+                            mi_disc_opt.step()
+                        mi_stats_u = {
+                            "macro_mi_n_valid": mi_n_valid,
+                            "macro_mi_disc_acc": round(mi_acc_pre, 4),
+                            "macro_mi_disc_loss": round(mi_loss_pre, 4),
+                            "macro_mi_reward_mean": round(float(mi_rew_v.mean().item()), 5),
+                            "macro_mi_reward_std": round(float(mi_rew_v.std(unbiased=False).item()), 5),
+                            "macro_mi_opt_ent_blue": mi_ent_side["blue"],
+                            "macro_mi_opt_ent_red": mi_ent_side["red"],
+                            "macro_mi_max_opt_frac_blue": mi_max_side["blue"],
+                            "macro_mi_max_opt_frac_red": mi_max_side["red"],
+                        }
 
                 # Precompute epoch-invariant targets ONCE before ppo_epochs loop (chunked over squads to bound VRAM):
                 if ema_agent is not None and ema_chunk_fn is not None and kl_anchor_w > 0.0 and pg_scale > 0.0:
@@ -22750,6 +23071,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             for s, c in zip(opt_s_list[MACRO_NUM_OPTIONS:], opt_c_list[MACRO_NUM_OPTIONS:])
                         ],
                     }
+                if mi_stats_u is not None:
+                    record.update(mi_stats_u)
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
             if life_value_deaths_t is not None:

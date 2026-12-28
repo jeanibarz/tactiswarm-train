@@ -4438,6 +4438,7 @@ class TactiSwarmAgent(nn.Module):
         use_dynamic_map_planner: bool = False,
         use_aim_comp_move: bool = False,
         use_reload_head: bool = False,
+        use_macro_option_film: bool = False,
     ) -> None:
         super().__init__()
         if str(static_map_pool_mode) not in VALID_STATIC_MAP_POOL_MODES:
@@ -4535,6 +4536,9 @@ class TactiSwarmAgent(nn.Module):
         self.use_macro_mingru = bool(use_macro_mingru)
         self.macro_dim = int(macro_dim)
         self.use_macro_manager = bool(use_macro_manager)
+        self.use_macro_option_film = bool(use_macro_option_film)
+        if self.use_macro_option_film and not self.use_macro_manager:
+            raise ValueError("use_macro_option_film=True requires use_macro_manager=True")
         self.use_macro_radio = bool(use_macro_radio)
         self.use_world_core = bool(use_world_core)
         self.action_embed_dim = int(action_embed_dim)
@@ -5087,6 +5091,18 @@ class TactiSwarmAgent(nn.Module):
             nn.init.zeros_(self.nav_door_proj.weight)
         else:
             self.nav_door_proj = None
+
+        # Tier-2 game-agnostic zero-init residual option-FiLM gate (--use-macro-option-film).
+        # Bypasses actor_trunk.0 column suppression while preserving exact 0.0 step-0 logits on
+        # checkpoint upgrade (bias=False so missing/zero option embeddings leave feat unchanged).
+        if self.use_macro_option_film:
+            with torch.random.fork_rng(devices=[]):
+                self.macro_option_film: nn.Linear | None = nn.Linear(
+                    MACRO_OPTION_EMBED_DIM, 2 * d_model, bias=False
+                )
+            nn.init.zeros_(self.macro_option_film.weight)
+        else:
+            self.macro_option_film = None
 
         # 20. Known-Map Static Blueprint Encoder + MatchBrief MLP (KM-1, #1011, RFC draft).
         # Created strictly last and isolated with fork_rng so global RNG state matches paired
@@ -5834,7 +5850,7 @@ class TactiSwarmAgent(nn.Module):
     def _get_cpu_actor_plan(self) -> tuple[Any, ...] | None:
         """Cached version-checked CPU fp32 eval plan for ``actor_logits``."""
         d = self.__dict__
-        if d.get("training", True) or d.get("use_world_core", False):
+        if d.get("training", True) or d.get("use_world_core", False) or d.get("use_macro_option_film", False):
             return None
         nn_mod = torch.nn.modules.module
         if nn_mod._global_forward_hooks or nn_mod._global_forward_pre_hooks:
@@ -7398,6 +7414,7 @@ class TactiSwarmAgent(nn.Module):
                 else h_t.new_zeros((*h_t.shape[:-1], self.macro_dim))
             )
             parts.append(zm)
+        opt_emb: torch.Tensor | None = None
         if self.use_macro_manager and self.macro_manager is not None:
             if macro_option is not None:
                 if self_obs is not None:
@@ -7429,6 +7446,9 @@ class TactiSwarmAgent(nn.Module):
             feat = self.actor_trunk[1](trunk_pre + self.armed_compass_proj(aec_in))
         else:
             feat = self.actor_trunk(torch.cat(parts, dim=-1))
+        if self.use_macro_option_film and self.macro_option_film is not None and opt_emb is not None:
+            _mof_g, _mof_b = self.macro_option_film(opt_emb.to(dtype=feat.dtype)).chunk(2, dim=-1)
+            feat = feat * (1.0 + _mof_g.tanh()) + _mof_b
         if self.use_horizon_pyramid and self.horizon_pyramid_bottleneck is not None:
             if forecast_residual is not None:
                 fc_res = forecast_residual
@@ -9561,6 +9581,7 @@ class TactiSwarmAgent(nn.Module):
             "use_macro_mingru": self.use_macro_mingru,
             "macro_dim": self.macro_dim,
             "use_macro_manager": self.use_macro_manager,
+            "use_macro_option_film": self.use_macro_option_film,
             "use_macro_radio": self.use_macro_radio,
             "use_world_core": self.use_world_core,
             "action_embed_dim": self.action_embed_dim,
@@ -10554,6 +10575,7 @@ def upgrade_agent_checkpoint(
         "use_dynamic_map_planner",
         "use_aim_comp_move",
         "use_reload_head",
+        "use_macro_option_film",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -10773,6 +10795,7 @@ def upgrade_agent_checkpoint(
         "use_dynamic_map_planner",
         "use_aim_comp_move",
         "use_reload_head",
+        "use_macro_option_film",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -11203,6 +11226,10 @@ def upgrade_agent_checkpoint(
             assert upgraded.armed_compass_proj is not None
             nn.init.zeros_(upgraded.armed_compass_proj.weight)
 
+        if not src_cfg["use_macro_option_film"] and dst_cfg["use_macro_option_film"]:
+            assert upgraded.macro_option_film is not None
+            nn.init.zeros_(upgraded.macro_option_film.weight)
+
         if not src_cfg["use_grid_prop"] and dst_cfg["use_grid_prop"]:
             assert upgraded.grid_prop is not None
             nn.init.zeros_(upgraded.grid_prop.read_net[2].weight)
@@ -11432,6 +11459,7 @@ def build_agent_from_payload(
         "use_dynamic_map_planner",
         "use_aim_comp_move",
         "use_reload_head",
+        "use_macro_option_film",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",

@@ -14476,6 +14476,8 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
         # MacroManager(in_dim, 64, 8, 16): policy_net (64*in_dim+1104) + option_embed (256) + actor_trunk (2048)
         mgr_in = 128 + (32 if has_mm else 0) + (16 if has_mrad else 0)
         expected_params_ref += 64 * mgr_in + 3_408
+        if bool(getattr(cpu_agent, "use_macro_option_film", False)):
+            expected_params_ref += 16 * 2 * int(cpu_agent.d_model)
     if has_mrad:
         # MacroVQRadio(in_dim, 16, 16, 16): tx (64*in_dim+1104) + cb (256) + rx (3152) + actor_trunk (2048)
         mrad_in = 128 + (32 if has_mm else 0)
