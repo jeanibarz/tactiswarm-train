@@ -102,6 +102,7 @@ from sim.contract import (
     REW_COMBAT,
     REW_SITE_PROG,
     REW_UTILITY,
+    SO_ALIVE,
     RULE_AMMO_CQB,
     RULE_COMMS_VOICE_ONLY,
     RULE_DYNAMIC_MOVEMENT,
@@ -153,6 +154,7 @@ from src.replay_bank import (
 )
 from src.bot_pool import ScriptedBotPool
 from src.bots import make_bot
+from src.fact_values import aim_cost_in_contact, aim_credit, validate_aim_credit_coef
 from src.phase_timer import PHASE_TIMING_MODES, PhaseTimer
 from src.horizon_pyramid import (
     CF_LATENT_DIM,
@@ -7629,6 +7631,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "to be pinned when > 0 (RFC F4). Default 0.0 leaves today's objective unchanged."
         ),
     )
+    p.add_argument(
+        "--aim-credit-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Issue #1441 (optional Layer-1/3 shooter-specific training adapter, NOT Tier-2 core): "
+            "add fast credit for aiming at clear, unsmoked, unblinded threats to the normalized advantage. "
+            "Refreshes live tiles on 100%% of updates when > 0. Default 0.0 leaves training unchanged."
+        ),
+    )
     p.add_argument("--clip-coef", type=float, default=0.2)
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument(
@@ -9365,6 +9377,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             0.0 if life_value_raw is None else life_value_raw,
             getattr(args, "combat_weight", None),
         )
+        aim_credit_coef = validate_aim_credit_coef(getattr(args, "aim_credit_coef", 0.0))
         util_bc_coef_init = float(getattr(args, "util_bc_coef", 0.0) or 0.0)
         if not math.isfinite(util_bc_coef_init) or util_bc_coef_init < 0.0:
             raise ValueError(f"--util-bc-coef must be finite and >= 0.0, got {util_bc_coef_init!r}")
@@ -11509,6 +11522,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         save_config["approach_pbrs_cap"] = approach_pbrs_cap
         save_config["approach_shaping_mask_bfs_drop"] = approach_shaping_mask_bfs_drop
         save_config["life_value"] = life_value
+        save_config["aim_credit_coef"] = aim_credit_coef
         if gamma_vec_tuple is not None:
             save_config["gamma_vec"] = list(gamma_vec_tuple)
         if gae_lambda_vec_tuple is not None:
@@ -12899,10 +12913,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pin_static_tiles_np: np.ndarray | None = (
             pin_static_tiles.numpy() if pin_static_tiles is not None else None
         )
-        need_live_tiles_rollout = bool(use_spatial_wm_active and swm_dynamic_afford_arg)
+        need_live_tiles_rollout = bool(
+            (use_spatial_wm_active and swm_dynamic_afford_arg) or aim_credit_coef > 0.0
+        )
         buf_live_tiles_env: torch.Tensor | None = (
             torch.zeros((t_len, n_envs, MAP_H, MAP_W), dtype=torch.uint8, device=device)
             if need_live_tiles_rollout
+            else None
+        )
+        last_live_tiles_env_t: torch.Tensor | None = (
+            torch.zeros((n_envs, MAP_H, MAP_W), dtype=torch.uint8, device=device)
+            if aim_credit_coef > 0.0
             else None
         )
         pin_live_tiles: torch.Tensor | None = (
@@ -13131,6 +13152,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         pat_deaths_t: torch.Tensor | None = None
         life_value_deaths_t: torch.Tensor | None = None
+        aim_stats_t: torch.Tensor | None = None
         # T3 (issue #265): built only when the penalty is on, so a run at 0 is unchanged.
         t3_osc_tracker: T3OscTracker | None = None
         t3_posture_env_np: np.ndarray | None = None
@@ -18059,8 +18081,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             match_brief_dirty_rollout = False
                         buf_match_brief_base_env[t].copy_(cur_match_brief_base_env)
                     if (
-                        use_spatial_wm_active
-                        and run_jepa_this_update
+                        ((use_spatial_wm_active and run_jepa_this_update) or aim_credit_coef > 0.0)
                         and buf_live_tiles_env is not None
                     ):
                         env.copy_live_tiles_to(buf_live_tiles_env[t])
@@ -18160,8 +18181,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             match_brief_dirty_rollout = False
                         buf_match_brief_base_env[t].copy_(cur_match_brief_base_env)
                     if (
-                        use_spatial_wm_active
-                        and run_jepa_this_update
+                        ((use_spatial_wm_active and run_jepa_this_update) or aim_credit_coef > 0.0)
                         and buf_live_tiles_env is not None
                         and pin_live_tiles is not None
                         and pin_live_tiles_np is not None
@@ -20737,6 +20757,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if use_bfs_retake_active:
                     assert buf_geo is not None and geo_scratch_gpu is not None
                     _slice_learner_geo_gpu(geo_scratch_gpu, buf_geo[t_len])
+                if last_live_tiles_env_t is not None:
+                    env.copy_live_tiles_to(last_live_tiles_env_t)
             else:
                 if need_rollout_extras:
                     env.compute_rollout_extras(
@@ -20756,6 +20778,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 last_ray_t.copy_(pin_ray, non_blocking=True)
                 last_rc_env_t.copy_(pin_rc_env, non_blocking=True)
                 last_gs_env_t.copy_(pin_gs_env, non_blocking=True)
+                if (
+                    last_live_tiles_env_t is not None
+                    and pin_live_tiles is not None
+                    and pin_live_tiles_np is not None
+                ):
+                    env.get_batch_map_tiles(pin_live_tiles_np)
+                    last_live_tiles_env_t.copy_(pin_live_tiles, non_blocking=False)
                 if collect_nav_obs and buf_nav is not None and pin_nav is not None:
                     buf_nav[t_len].copy_(pin_nav, non_blocking=True)
                 if use_audio_stem_active and buf_audio is not None and pin_audio is not None:
@@ -21079,6 +21108,34 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             "macro_mi_max_opt_frac_blue": mi_max_side["blue"],
                             "macro_mi_max_opt_frac_red": mi_max_side["red"],
                         }
+
+                aim_stats_t = None
+                if aim_credit_coef > 0.0:
+                    assert buf_live_tiles_env is not None and last_live_tiles_env_t is not None
+                    aim_steps = [
+                        aim_cost_in_contact(
+                            buf_self[ti],
+                            (buf_gs_env[ti] if ti < t_len else last_gs_env_t)[stream_to_env_t],
+                            buf_live_tiles_env[ti] if ti < t_len else last_live_tiles_env_t,
+                            stream_to_env_t,
+                            tokens=buf_tok[ti],
+                            token_mask=buf_tmask[ti],
+                        )
+                        for ti in range(t_len + 1)
+                    ]
+                    aim_cost_t = torch.stack([c for c, _ in aim_steps])
+                    aim_contact_t = torch.stack([c for _, c in aim_steps])
+                    aim_adv_t = aim_credit(aim_cost_t, aim_contact_t, buf_self[..., SO_ALIVE] > 0.5, buf_done)
+                    adv_scalar = adv_scalar + aim_credit_coef * aim_adv_t.to(adv_scalar.dtype)
+                    aim_n = aim_contact_t.sum().clamp_min(1)
+                    aim_stats_t = torch.stack(
+                        [
+                            aim_cost_t.sum() / aim_n,
+                            aim_contact_t.float().mean(),
+                            aim_adv_t.mean(),
+                            aim_adv_t.pow(2).mean().sqrt(),
+                        ]
+                    )
 
                 # Precompute epoch-invariant targets ONCE before ppo_epochs loop (chunked over squads to bound VRAM):
                 if ema_agent is not None and ema_chunk_fn is not None and kl_anchor_w > 0.0 and pg_scale > 0.0:
@@ -23075,6 +23132,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     record.update(mi_stats_u)
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
+            if aim_stats_t is not None:
+                for aim_key, aim_val in zip(("cost", "contact", "credit_mean", "credit_rms"), aim_stats_t.tolist()):
+                    record[f"aim_{aim_key}"] = round(aim_val, 6)
             if life_value_deaths_t is not None:
                 record["life_value_deaths"] = int(life_value_deaths_t.item())
                 record["life_value_eff_cost"] = float(life_value * combat_w)
