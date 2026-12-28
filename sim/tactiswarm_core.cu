@@ -243,6 +243,7 @@ __global__ void k_batch_step_physics(
     const uint8_t *stance_acts,
     const uint8_t *callouts,
     const uint8_t *postures,
+    const uint8_t *reloads,
     float *out_rewards,
     uint8_t *out_dones
 ) {
@@ -259,10 +260,29 @@ __global__ void k_batch_step_physics(
         &stance_acts[(size_t)e * TS_MAX_AGENTS],
         (callouts != nullptr) ? &callouts[(size_t)e * TS_MAX_AGENTS] : nullptr,
         (postures != nullptr) ? &postures[(size_t)e * TS_MAX_AGENTS] : nullptr,
+        (reloads != nullptr) ? &reloads[(size_t)e * TS_MAX_AGENTS] : nullptr,
         rew
     );
 
     out_dones[e] = env->done;
+}
+
+__global__ void k_batch_compute_reload_mask(
+    const TSEnv *envs,
+    int n_envs,
+    uint8_t *out_reload_mask
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_envs * TS_MAX_AGENTS;
+    if (idx >= total || out_reload_mask == nullptr) return;
+    int e = idx / TS_MAX_AGENTS;
+    int i = idx % TS_MAX_AGENTS;
+    const TSEnv *env = &envs[e];
+    if (env->done || i >= (int)env->n_agents) {
+        out_reload_mask[idx] = 0u;
+        return;
+    }
+    out_reload_mask[idx] = ts_can_manual_reload(env, &env->agents[i]) ? 1u : 0u;
 }
 
 /* 1 thread per (env, agent) slot: eliminates the outer agent loop so nvcc 12.8 cannot
@@ -1751,13 +1771,32 @@ int ts_cuda_batch_compute_callout_mask(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
-int ts_cuda_batch_step_ex(
+int ts_cuda_batch_compute_reload_mask(
+    TSCudaBatch *b,
+    uint8_t *d_reload_mask,
+    void *cuda_stream
+) {
+    if (!b || !d_reload_mask) return -1;
+    ScopedCudaDevice dev_guard(b->device_id);
+    if (!dev_guard.ok()) return -2;
+    cudaStream_t stream = to_stream(cuda_stream);
+    int total = b->n_envs * TS_MAX_AGENTS;
+    int threads = 128;
+    int blocks = (total + threads - 1) / threads;
+    k_batch_compute_reload_mask<<<blocks, threads, 0, stream>>>(
+        b->d_envs, b->n_envs, d_reload_mask
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+}
+
+int ts_cuda_batch_step_ex2(
     TSCudaBatch *b,
     const uint8_t *d_move_dirs,
     const uint8_t *d_aim_deltas,
     const uint8_t *d_stance_acts,
     const uint8_t *d_callouts,
     const uint8_t *d_postures,
+    const uint8_t *d_reloads,
     float *d_self_obs,
     float *d_ray_obs,
     float *d_tokens,
@@ -1783,7 +1822,7 @@ int ts_cuda_batch_step_ex(
     int blocks = (b->n_envs + threads - 1) / threads;
     k_batch_step_physics<<<blocks, threads, 0, stream>>>(
         b->d_envs, b->n_envs,
-        d_move_dirs, d_aim_deltas, d_stance_acts, d_callouts, d_postures,
+        d_move_dirs, d_aim_deltas, d_stance_acts, d_callouts, d_postures, d_reloads,
         d_rewards, d_dones
     );
     if (cudaGetLastError() != cudaSuccess) return -3;
@@ -1816,6 +1855,47 @@ int ts_cuda_batch_step_ex(
         if (cudaGetLastError() != cudaSuccess) return -3;
     }
     return 0;
+}
+
+int ts_cuda_batch_step_ex(
+    TSCudaBatch *b,
+    const uint8_t *d_move_dirs,
+    const uint8_t *d_aim_deltas,
+    const uint8_t *d_stance_acts,
+    const uint8_t *d_callouts,
+    const uint8_t *d_postures,
+    float *d_self_obs,
+    float *d_ray_obs,
+    float *d_tokens,
+    uint8_t *d_token_mask,
+    float *d_rule_card,
+    float *d_global_state,
+    float *d_rewards,
+    uint8_t *d_dones,
+    uint8_t *d_callout_mask,
+    uint8_t auto_reset,
+    void *cuda_stream
+) {
+    return ts_cuda_batch_step_ex2(
+        b,
+        d_move_dirs,
+        d_aim_deltas,
+        d_stance_acts,
+        d_callouts,
+        d_postures,
+        nullptr,
+        d_self_obs,
+        d_ray_obs,
+        d_tokens,
+        d_token_mask,
+        d_rule_card,
+        d_global_state,
+        d_rewards,
+        d_dones,
+        d_callout_mask,
+        auto_reset,
+        cuda_stream
+    );
 }
 
 int ts_cuda_batch_step(

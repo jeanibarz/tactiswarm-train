@@ -249,7 +249,24 @@ void ts_batch_compute_callout_mask(
     }
 }
 
-void ts_batch_step_ex(
+void ts_batch_compute_reload_mask(
+    const TSEnv *envs,
+    int n_envs,
+    uint8_t *out_reload_mask
+) {
+    if (!envs || n_envs <= 0 || !out_reload_mask) return;
+    for (int e = 0; e < n_envs; ++e) {
+        const TSEnv *env = &envs[e];
+        uint8_t *row = &out_reload_mask[(size_t)e * TS_MAX_AGENTS];
+        memset(row, 0, TS_MAX_AGENTS);
+        if (env->done) continue;
+        for (int i = 0; i < (int)env->n_agents; ++i) {
+            row[i] = ts_can_manual_reload(env, &env->agents[i]) ? 1u : 0u;
+        }
+    }
+}
+
+void ts_batch_step_ex2(
     TSEnv *envs,
     int n_envs,
     const uint8_t *move_dirs,
@@ -257,6 +274,7 @@ void ts_batch_step_ex(
     const uint8_t *stance_acts,
     const uint8_t *callouts,
     const uint8_t *postures,
+    const uint8_t *reloads,
     float *out_self_obs,
     float *out_ray_obs,
     float *out_tokens,
@@ -285,6 +303,7 @@ void ts_batch_step_ex(
             &stance_acts[(size_t)e * TS_MAX_AGENTS],
             (callouts != NULL) ? &callouts[(size_t)e * TS_MAX_AGENTS] : NULL,
             (postures != NULL) ? &postures[(size_t)e * TS_MAX_AGENTS] : NULL,
+            (reloads != NULL) ? &reloads[(size_t)e * TS_MAX_AGENTS] : NULL,
             rew
         );
 
@@ -340,6 +359,47 @@ void ts_batch_step_ex(
             );
         }
     }
+}
+
+void ts_batch_step_ex(
+    TSEnv *envs,
+    int n_envs,
+    const uint8_t *move_dirs,
+    const uint8_t *aim_deltas,
+    const uint8_t *stance_acts,
+    const uint8_t *callouts,
+    const uint8_t *postures,
+    float *out_self_obs,
+    float *out_ray_obs,
+    float *out_tokens,
+    uint8_t *out_token_mask,
+    float *out_rule_card,
+    float *out_global_state,
+    float *out_rewards,
+    uint8_t *out_dones,
+    uint8_t *out_callout_mask,
+    uint8_t auto_reset
+) {
+    ts_batch_step_ex2(
+        envs,
+        n_envs,
+        move_dirs,
+        aim_deltas,
+        stance_acts,
+        callouts,
+        postures,
+        NULL,
+        out_self_obs,
+        out_ray_obs,
+        out_tokens,
+        out_token_mask,
+        out_rule_card,
+        out_global_state,
+        out_rewards,
+        out_dones,
+        out_callout_mask,
+        auto_reset
+    );
 }
 
 void ts_batch_step(
@@ -618,15 +678,7 @@ void ts_request_manual_reload(TSEnv *env, int agent_idx) {
     if (!env || env->done) return;
     if (agent_idx < 0 || agent_idx >= (int)env->n_agents) return;
     TSAgent *a = &env->agents[agent_idx];
-    if (!a->alive) return;
-    if (a->reload_cd > 0u || a->ammo >= a->max_ammo) return;
-    /* RFC #188: no reload initiation while the weapon-ready lock is active */
-    if ((env->spec.rule_flags & TS_RULE_DYNAMIC_MOVEMENT) != 0u && ts_dyn_gun_locked(a)) return;
-    if ((env->spec.rule_flags & TS_RULE_AMMO_CQB) != 0u) {
-        if (a->weapon == TS_WEAPON_KNIFE || a->draw_cd > 0u || ts_active_reserve(a) == 0u) {
-            return;
-        }
-    }
+    if (!ts_can_manual_reload(env, a)) return;
     const TSWeaponSpec *w = &WEAPONS[a->weapon < TS_NUM_WEAPONS ? a->weapon : 0u];
     ts_begin_reload(env, a, w);
     if (a->reload_cd == 0u) return;

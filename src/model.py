@@ -205,6 +205,28 @@ MOVE_EGO_FLAG: int = int(getattr(_sim_contract, "MOVE_EGO_FLAG", 0x80))
 STANCE_MASK_FILL: float = -1e4
 CALLOUT_MASK_FILL: float = STANCE_MASK_FILL
 DEFAULT_CALLOUT_INIT_BIAS: float = -4.0
+DEFAULT_RELOAD_INIT_BIAS: float = -4.0
+
+
+def apply_reload_mask(reload_logits: torch.Tensor, reload_mask: torch.Tensor) -> torch.Tensor:
+    """Mask illegal manual reload (bin 2) out of ``[..., 3]`` ``[AUTO, HOLD, RELOAD]`` logits."""
+    legal = reload_mask.to(device=reload_logits.device, dtype=torch.bool).reshape(reload_logits.shape[:-1])
+    out = reload_logits.clone()
+    out[..., 2] = torch.where(legal, out[..., 2], out.new_full((), STANCE_MASK_FILL))
+    return out
+
+
+def sample_reload_action(
+    reload_logits: torch.Tensor,
+    reload_mask: torch.Tensor | None = None,
+    *,
+    deterministic: bool = False,
+) -> torch.Tensor:
+    """Sample 3-way ``[AUTO=0, HOLD=1, RELOAD=2]`` reload command (1:1 with ``TS_RELOAD_ACT_*``)."""
+    logits = apply_reload_mask(reload_logits, reload_mask) if reload_mask is not None else reload_logits
+    if deterministic:
+        return logits.argmax(dim=-1).to(torch.uint8)
+    return torch.distributions.Categorical(logits=logits.float()).sample().to(torch.uint8)
 # Exact (11, 7) barycentric projection table mapping 11-bin fine aim actions onto the 7 coarse
 # aim columns so prev_act / ActionEncoder / JEPA stay 21-D while preserving exact angle expectation:
 #   0..6 -> identity I_7 (-45, -15, -5, 0, +5, +15, +45 deg)
@@ -4383,6 +4405,7 @@ class TactiSwarmAgent(nn.Module):
         use_match_brief: bool = False,
         use_dynamic_map_planner: bool = False,
         use_aim_comp_move: bool = False,
+        use_reload_head: bool = False,
     ) -> None:
         super().__init__()
         if str(static_map_pool_mode) not in VALID_STATIC_MAP_POOL_MODES:
@@ -4511,6 +4534,7 @@ class TactiSwarmAgent(nn.Module):
         self.use_match_brief = bool(use_match_brief)
         self.use_dynamic_map_planner = bool(use_dynamic_map_planner)
         self.use_aim_comp_move = bool(use_aim_comp_move)
+        self.use_reload_head = bool(use_reload_head)
         self.use_armed_ego_compass = bool(use_armed_ego_compass)
         self.use_armed_site_canon = bool(use_armed_site_canon)
         self.use_armed_site_mask = bool(use_armed_site_mask)
@@ -5076,6 +5100,21 @@ class TactiSwarmAgent(nn.Module):
             self.register_buffer("_acm_nav_offs", _NAV_DIR_OFFSETS_T.clone(), persistent=False)
         else:
             self.aim_comp_move_proj = None
+
+        # Issue #1447: optional 3-way manual reload head ([0=AUTO, 1=HOLD, 2=RELOAD], 1:1 with TS_RELOAD_ACT_*).
+        # Created strictly last inside fork_rng so legacy RNG order is bit-identical when False.
+        # Zero-init weights + bias [0, -4.0, -4.0] preserve AUTO=0 behavior at step 0 on upgrade.
+        if self.use_reload_head:
+            with torch.random.fork_rng(devices=[]):
+                self.reload_head: nn.Linear | None = nn.Linear(d_model, 3)
+                nn.init.zeros_(self.reload_head.weight)
+                with torch.no_grad():
+                    assert self.reload_head.bias is not None
+                    self.reload_head.bias[0] = 0.0
+                    self.reload_head.bias[1] = DEFAULT_RELOAD_INIT_BIAS
+                    self.reload_head.bias[2] = DEFAULT_RELOAD_INIT_BIAS
+        else:
+            self.reload_head = None
 
     def compute_dynamic_map_plan(
         self,
@@ -7774,6 +7813,8 @@ class TactiSwarmAgent(nn.Module):
         match_brief: torch.Tensor | None = None,
         dynamic_map_plan: torch.Tensor | None = None,
         aim_action: torch.Tensor | None = None,
+        reload_mask: torch.Tensor | None = None,
+        raw_reload_logits: bool = False,
         _return_actor_feat: bool = False,
         _skip_move_logits: bool = False,
     ) -> dict[str, Any]:
@@ -8341,6 +8382,7 @@ class TactiSwarmAgent(nn.Module):
         callout_logits: torch.Tensor | None = None
         actor_feat_ret: torch.Tensor | None = None
         nav_canon_ret: torch.Tensor | None = None
+        need_actor_feat = _return_actor_feat or (self.use_reload_head and self.reload_head is not None)
         if self.use_callout_head and self.callout_head is not None:
             al_res = self.actor_logits(
                 h_t,
@@ -8382,10 +8424,10 @@ class TactiSwarmAgent(nn.Module):
                 dynamic_map_plan=dyn_plan_eff,
                 aim_action=aim_action,
                 _km_residual=km_res_eff,
-                _return_actor_feat=_return_actor_feat,
+                _return_actor_feat=need_actor_feat,
                 _skip_move_logits=_skip_move_logits,
             )
-            if _return_actor_feat:
+            if need_actor_feat:
                 move_logits, aim_logits, stance_logits, callout_logits, actor_feat_ret, nav_canon_ret = al_res
             else:
                 move_logits, aim_logits, stance_logits, callout_logits = al_res
@@ -8427,13 +8469,19 @@ class TactiSwarmAgent(nn.Module):
                 dynamic_map_plan=dyn_plan_eff,
                 aim_action=aim_action,
                 _km_residual=km_res_eff,
-                _return_actor_feat=_return_actor_feat,
+                _return_actor_feat=need_actor_feat,
                 _skip_move_logits=_skip_move_logits,
             )
-            if _return_actor_feat:
+            if need_actor_feat:
                 move_logits, aim_logits, stance_logits, actor_feat_ret, nav_canon_ret = al_res
             else:
                 move_logits, aim_logits, stance_logits = al_res
+
+        reload_logits: torch.Tensor | None = None
+        if self.use_reload_head and self.reload_head is not None and actor_feat_ret is not None:
+            reload_logits = self.reload_head(actor_feat_ret)
+            if reload_mask is not None and not raw_reload_logits:
+                reload_logits = apply_reload_mask(reload_logits, reload_mask)
 
         out: dict[str, Any] = {
             "h_t": h_t,
@@ -8447,6 +8495,8 @@ class TactiSwarmAgent(nn.Module):
             "state": next_state,
             "hidden": next_state,
         }
+        if reload_logits is not None:
+            out["reload_logits"] = reload_logits
         if _return_actor_feat:
             out["_actor_feat"] = actor_feat_ret
             out["_nav_canon_act"] = nav_canon_ret
@@ -9447,6 +9497,7 @@ class TactiSwarmAgent(nn.Module):
             "use_match_brief": self.use_match_brief,
             "use_dynamic_map_planner": self.use_dynamic_map_planner,
             "use_aim_comp_move": self.use_aim_comp_move,
+            "use_reload_head": bool(self.use_reload_head),
             "use_unit_bearing_enc": bool(self.use_unit_bearing_enc),
             "num_stance_acts": self.num_stance_acts,
             "armed_relative_nav": bool(self.armed_relative_nav),
@@ -10402,6 +10453,7 @@ def upgrade_agent_checkpoint(
         "use_match_brief",
         "use_dynamic_map_planner",
         "use_aim_comp_move",
+        "use_reload_head",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -10620,6 +10672,7 @@ def upgrade_agent_checkpoint(
         "use_match_brief",
         "use_dynamic_map_planner",
         "use_aim_comp_move",
+        "use_reload_head",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -11075,6 +11128,19 @@ def upgrade_agent_checkpoint(
             assert isinstance(rx_last, nn.Linear)
             _layer_init(rx_last, std=0.1, bias_const=0.0)
 
+        if not src_cfg["use_reload_head"] and dst_cfg["use_reload_head"]:
+            assert upgraded.reload_head is not None
+            nn.init.zeros_(upgraded.reload_head.weight)
+            if upgraded.reload_head.bias is not None:
+                upgraded.reload_head.bias[0] = 0.0
+                upgraded.reload_head.bias[1] = DEFAULT_RELOAD_INIT_BIAS
+                upgraded.reload_head.bias[2] = DEFAULT_RELOAD_INIT_BIAS
+            spliced_tensors["reload_head.weight"] = ["rows(all)<-zero"]
+            spliced_tensors["reload_head.bias"] = [
+                "row(0)<-0",
+                f"rows(1:)<-{DEFAULT_RELOAD_INIT_BIAS:g}",
+            ]
+
     upgraded.train(src_agent.training)
     report: dict[str, Any] = {
         "upgraded": was_upgraded,
@@ -11265,6 +11331,7 @@ def build_agent_from_payload(
         "use_match_brief",
         "use_dynamic_map_planner",
         "use_aim_comp_move",
+        "use_reload_head",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",

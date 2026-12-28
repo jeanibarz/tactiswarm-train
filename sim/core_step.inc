@@ -1097,6 +1097,21 @@ TS_HD static inline void ts_step_decay_and_canisters(
     }
 }
 
+/* Issue #1447: shared enemy-LOS exposure check for TS_EV_RELOAD_START (auto & AI manual reload). */
+TS_HD static inline uint8_t ts_reload_is_exposed(const TSEnv *env, const TSAgent *a, int n_agents) {
+    for (int j = 0; j < n_agents; ++j) {
+        const TSAgent *e = &env->agents[j];
+        if (!e->alive || e->team == a->team) continue;
+        float edx = e->x - a->x, edy = e->y - a->y;
+        float spot_vr = ts_target_spot_range(env, e, a, env->spec.vision_range);
+        if (edx * edx + edy * edy > spot_vr * spot_vr) continue;
+        if (has_los_z(env, e->x, e->y, ts_agent_sight_z(e), a->x, a->y, ts_agent_sight_z(a), NULL, NULL)) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
 /* step_env Phase 2 (2a, 2b Pass 1 & Pass 2): site pre-check, action decode, firearms/utility & melee. */
 TS_HD static inline void ts_step_decode_and_actions(
     TSEnv *env,
@@ -1104,6 +1119,7 @@ TS_HD static inline void ts_step_decode_and_actions(
     const uint8_t *aim_deltas,
     const uint8_t *stance_acts,
     const uint8_t *postures,
+    const uint8_t *reloads,
     float *env_rew,
     int n_agents,
     int ts,
@@ -1119,10 +1135,14 @@ TS_HD static inline void ts_step_decode_and_actions(
     float *exec_mdy,
     uint32_t *out_fired_mask,
     uint32_t *out_meleed_mask,
-    uint32_t *out_focus_cut_hi_mask
+    uint32_t *out_focus_cut_hi_mask,
+    uint32_t *out_no_idle_auto_reload_mask
 ) {
     uint32_t fired_mask = 0u;
     uint32_t meleed_mask = 0u;
+    uint32_t no_idle_auto_mask = 0u;
+    uint8_t exec_reload[TS_MAX_AGENTS];
+    for (int i = 0; i < TS_MAX_AGENTS; ++i) exec_reload[i] = (uint8_t)TS_RELOAD_ACT_AUTO;
     /* 2a. Pre-compute site occupancy so channeling_site drops Breacher shield before movement & combat */
     int pre_blue_in_a = 0, pre_red_in_a = 0;
     int pre_blue_in_b = 0, pre_red_in_b = 0;
@@ -1240,9 +1260,13 @@ TS_HD static inline void ts_step_decode_and_actions(
         incoming.move_dir = (md_in > 0u && md_in < TS_NUM_MOVE_DIRS) ? (uint8_t)(md_in | ego_bit) : 0u;
         incoming.aim_idx  = ts_sanitize_aim_idx(aim_deltas[i], flags);
         incoming.act_idx  = ts_sanitize_stance_act(stance_acts[i], flags);
-        incoming.aux      = (postures != NULL && postures[i] < (uint8_t)TS_NUM_POSTURE_ACTS)
-                          ? postures[i]
-                          : (uint8_t)TS_POSTURE_ACT_KEEP;
+        uint8_t pact_in = (postures != NULL && postures[i] < (uint8_t)TS_NUM_POSTURE_ACTS)
+                        ? postures[i]
+                        : (uint8_t)TS_POSTURE_ACT_KEEP;
+        uint8_t ract_in = (reloads != NULL && reloads[i] < (uint8_t)TS_NUM_RELOAD_ACTS)
+                        ? reloads[i]
+                        : (uint8_t)TS_RELOAD_ACT_AUTO;
+        incoming.aux      = (uint8_t)(pact_in | (uint8_t)(ract_in << TS_RELOAD_ACT_SHIFT));
 
         TSAction act;
         if (delay == 0u) {
@@ -1257,6 +1281,11 @@ TS_HD static inline void ts_step_decode_and_actions(
         const uint8_t pact = (uint8_t)(act.aux & TS_POSTURE_ACT_MASK);
         if (pact != TS_POSTURE_ACT_KEEP) {
             ts_apply_posture_req(env, a, (uint8_t)(pact - 1u));
+        }
+        const uint8_t ract = (uint8_t)((act.aux & TS_RELOAD_ACT_MASK) >> TS_RELOAD_ACT_SHIFT);
+        exec_reload[i] = (ract < (uint8_t)TS_NUM_RELOAD_ACTS) ? ract : (uint8_t)TS_RELOAD_ACT_AUTO;
+        if (exec_reload[i] != TS_RELOAD_ACT_AUTO) {
+            no_idle_auto_mask |= (1u << (uint32_t)i);
         }
 
         uint8_t md = act.move_dir & 0x7Fu;
@@ -1453,6 +1482,26 @@ TS_HD static inline void ts_step_decode_and_actions(
                           (ts_posture_request(a) != TS_POSTURE_STAND && !is_sprinting[i]),
                           1);
         dir_speed_mult[i] *= ts_posture_speed_mult_rule(a, dyn_move);
+
+        /* Issue #1447: AI manual reload (parity with ts_request_manual_reload).
+         * Hoisted into Section 2a BEFORE shield_up & Pass 1 firing so both teams drop shield
+         * and suppress fire/melee/switch/channeling symmetrically prior to any shot resolution.
+         * (Bull-Rush / evade_ticks > 0 already fails ts_can_manual_reload via ts_dyn_gun_locked.) */
+        if (exec_reload[i] == TS_RELOAD_ACT_RELOAD && ts_can_manual_reload(env, a)) {
+            const TSWeaponSpec *rw = &WEAPONS[a->weapon < TS_NUM_WEAPONS ? a->weapon : 0u];
+            ts_begin_reload(env, a, rw);
+            if (a->reload_cd > 0u) {
+                a->idle_no_fire_ticks = 0u;
+                env->stats.reloads_started++;
+                uint8_t exposed = ts_reload_is_exposed(env, a, n_agents);
+                emit_event(env, TS_EV_RELOAD_START, i, -1, exposed ? TS_EVF_EXPOSED : 0u);
+                emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, 3u, (uint8_t)i);
+                if (act.act_idx == 2u || act.act_idx == TS_ACT_MELEE || act.act_idx == TS_ACT_SWITCH_SIDEARM) {
+                    act.act_idx = 0u;
+                    exec_act[i] = 0u;
+                }
+            }
+        }
 
         /* M5 + M4: Breacher shield raise hysteresis (under TS_RULE_TACTICAL_REALISM).
          * Hoisted into Section 2a so both teams drop shield symmetrically BEFORE 2b firing. */
@@ -1794,6 +1843,7 @@ TS_HD static inline void ts_step_decode_and_actions(
     *out_fired_mask = fired_mask;
     *out_meleed_mask = meleed_mask;
     *out_focus_cut_hi_mask = focus_cut_hi_mask;
+    *out_no_idle_auto_reload_mask = no_idle_auto_mask;
 }
 
 /* step_env Phase 3 (3, 3b): 60 Hz 3-substep movement, grenade flight, dyn maneuvers & medic heal. */
@@ -1812,7 +1862,8 @@ TS_HD static inline void ts_step_movement_and_heal(
     const float *exec_mdy,
     uint32_t fired_mask,
     uint32_t meleed_mask,
-    uint32_t focus_cut_hi_mask
+    uint32_t focus_cut_hi_mask,
+    uint32_t no_idle_auto_reload_mask
 ) {
     const int realism = (flags & TS_RULE_TACTICAL_REALISM) != 0u;
     const int ammo_cqb = (flags & TS_RULE_AMMO_CQB) != 0u;
@@ -2111,9 +2162,10 @@ TS_HD static inline void ts_step_movement_and_heal(
             if (!fired && ((focus_cut_hi_mask & (1u << (uint32_t)i)) == 0u) && a->draw_cd == 0u && a->idle_no_fire_ticks < 0xFFFFu) a->idle_no_fire_ticks++;
             int can_auto_reload = !(ammo_cqb && (a->weapon == TS_WEAPON_KNIFE || a->draw_cd > 0u ||
                                                  ts_active_reserve(a) == 0u || meleed));
+            int allow_idle_auto = ((no_idle_auto_reload_mask & (1u << (uint32_t)i)) == 0u);
             if (can_auto_reload && !(dyn_move && ts_dyn_gun_locked(a)) &&
                 (a->ammo == 0u ||
-                 (!fired &&
+                 (allow_idle_auto && !fired &&
                   a->ammo < a->max_ammo &&
                   a->idle_no_fire_ticks >= 16u &&
                   exec_act[i] == 0u &&
@@ -2122,15 +2174,7 @@ TS_HD static inline void ts_step_movement_and_heal(
                 if (a->reload_cd > 0u) {
                     env->stats.reloads_started++;
                     emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, 3u, (uint8_t)i);
-                    uint8_t exposed = 0u;
-                    for (int j = 0; j < n_agents && !exposed; ++j) {
-                        const TSAgent *e = &env->agents[j];
-                        if (!e->alive || e->team == a->team) continue;
-                        float edx = e->x - a->x, edy = e->y - a->y;
-                        float spot_vr = ts_target_spot_range(env, e, a, env->spec.vision_range);
-                        if (edx * edx + edy * edy > spot_vr * spot_vr) continue;
-                        if (has_los_z(env, e->x, e->y, ts_agent_sight_z(e), a->x, a->y, ts_agent_sight_z(a), NULL, NULL)) exposed = 1u;
-                    }
+                    uint8_t exposed = ts_reload_is_exposed(env, a, n_agents);
                     emit_event(env, TS_EV_RELOAD_START, i, -1, exposed ? TS_EVF_EXPOSED : 0u);
                 }
             }
@@ -2659,6 +2703,7 @@ TS_HD static void step_env(
     const uint8_t *stance_acts,
     const uint8_t *callouts,
     const uint8_t *postures,
+    const uint8_t *reloads,
     float *env_rew
 ) {
     memset(env_rew, 0, sizeof(float) * TS_MAX_AGENTS * TS_NUM_REW_COMPS);
@@ -2687,20 +2732,21 @@ TS_HD static void step_env(
     uint32_t fired_mask = 0u;
     uint32_t meleed_mask = 0u;
     uint32_t focus_cut_hi_mask = 0u;
+    uint32_t no_idle_auto_reload_mask = 0u;
 
     ts_step_decode_and_actions(
-        env, move_dirs, aim_deltas, stance_acts, postures, env_rew,
+        env, move_dirs, aim_deltas, stance_acts, postures, reloads, env_rew,
         n_agents, ts, flags, map_dim_f,
         exec_move, exec_act, is_sprinting, tagged_active,
         dir_speed_mult, exec_daim, exec_mdx, exec_mdy,
-        &fired_mask, &meleed_mask, &focus_cut_hi_mask
+        &fired_mask, &meleed_mask, &focus_cut_hi_mask, &no_idle_auto_reload_mask
     );
 
     ts_step_movement_and_heal(
         env, env_rew, n_agents, flags, map_dim,
         exec_move, exec_act, is_sprinting, tagged_active,
         dir_speed_mult, exec_mdx, exec_mdy,
-        fired_mask, meleed_mask, focus_cut_hi_mask
+        fired_mask, meleed_mask, focus_cut_hi_mask, no_idle_auto_reload_mask
     );
 
     ts_step_radio_memory_and_sites(

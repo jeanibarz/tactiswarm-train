@@ -391,6 +391,21 @@ TS_HD static inline void ts_begin_reload(const TSEnv *env, TSAgent *a, const TSW
     }
 }
 
+/* Issue #1447: shared manual-reload legality check used by ts_request_manual_reload,
+ * in-step TS_RELOAD_ACT_RELOAD, and ts_batch_compute_reload_mask (CPU & CUDA). */
+TS_HD static inline int ts_can_manual_reload(const TSEnv *env, const TSAgent *a) {
+    if (!a->alive) return 0;
+    if (a->reload_cd > 0u || a->ammo >= a->max_ammo) return 0;
+    /* RFC #188: no reload initiation while the weapon-ready lock is active */
+    if ((env->spec.rule_flags & TS_RULE_DYNAMIC_MOVEMENT) != 0u && ts_dyn_gun_locked(a)) return 0;
+    if ((env->spec.rule_flags & TS_RULE_AMMO_CQB) != 0u) {
+        if (a->weapon == TS_WEAPON_KNIFE || a->draw_cd > 0u || ts_active_reserve(a) == 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Phase 2: append one privileged CTDE event to this tick's ring (dropped + flagged when full). */
 TS_HD static void emit_event_detail(
     TSEnv *env, uint8_t kind, int actor, int target, uint8_t flags, uint8_t detail

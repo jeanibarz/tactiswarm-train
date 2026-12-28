@@ -189,6 +189,14 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_NUM_POSTURE_ACTS    4
 #define TS_POSTURE_ACT_MASK    0x03u
 
+/* Vectorized reload action codes carried in TSAction.aux[3:2] & TSRP3[24:23] (Issue #1447) */
+#define TS_RELOAD_ACT_AUTO     0u   /* Legacy default: ammo==0 OR calm <75% mag auto-reload */
+#define TS_RELOAD_ACT_HOLD     1u   /* Manual mode: suppress calm <75% auto-reload (keep ammo==0) */
+#define TS_RELOAD_ACT_RELOAD   2u   /* Manual mode: request manual reload now (parity w/ human hook) */
+#define TS_NUM_RELOAD_ACTS     3
+#define TS_RELOAD_ACT_SHIFT    2u
+#define TS_RELOAD_ACT_MASK     0x0Cu
+
 /* Read-only AutoPosture state bits returned by ts_batch_get_auto_posture_flags (zero ABI change) */
 #define TS_AUTO_POSTURE_FLAG_IN_COVER     1u
 #define TS_AUTO_POSTURE_FLAG_TEMP_POSTURE 2u
@@ -425,7 +433,7 @@ typedef struct {
     uint8_t move_dir;   /* 0..8 (bit 7 = TS_MOVE_EGO_FLAG) */
     uint8_t aim_idx;    /* 0..6 (legacy), 0..10 (RULE_FINE_AIM), 64..244 (RULE_HUMAN_CONT_AIM) */
     uint8_t act_idx;    /* 0..4 */
-    uint8_t aux;        /* [1:0]=TS_POSTURE_ACT_* (0=KEEP, 1=STAND, 2=CROUCH, 3=PRONE); [7:2] reserved */
+    uint8_t aux;        /* [1:0]=TS_POSTURE_ACT_* (0=KEEP, 1=STAND, 2=CROUCH, 3=PRONE); [3:2]=TS_RELOAD_ACT_* (0=AUTO, 1=HOLD, 2=RELOAD); [7:4] reserved */
 } TSAction;
 
 typedef struct {
@@ -1057,6 +1065,36 @@ void ts_batch_step_ex(
     uint8_t *out_dones,            /* [n_envs] */
     uint8_t *out_callout_mask,     /* [n_envs, TS_MAX_AGENTS, TS_NUM_CALLOUT_ACTS] or NULL */
     uint8_t auto_reset             /* 1 = immediately reset done envs (writing post-reset obs) */
+);
+
+/* Issue #1447: extended step accepting optional 6th uint8 action array (reloads, NULL = all AUTO=0).
+ * ts_batch_step_ex delegates here with reloads=NULL so existing ABI callers stay unchanged. */
+void ts_batch_step_ex2(
+    TSEnv *envs,
+    int n_envs,
+    const uint8_t *move_dirs,      /* [n_envs, TS_MAX_AGENTS] */
+    const uint8_t *aim_deltas,     /* [n_envs, TS_MAX_AGENTS] */
+    const uint8_t *stance_acts,    /* [n_envs, TS_MAX_AGENTS] */
+    const uint8_t *callouts,       /* [n_envs, TS_MAX_AGENTS] or NULL (all silent) */
+    const uint8_t *postures,       /* [n_envs, TS_MAX_AGENTS] or NULL (all KEEP=0) */
+    const uint8_t *reloads,        /* [n_envs, TS_MAX_AGENTS] or NULL (all AUTO=0) */
+    float *out_self_obs,           /* [n_envs, TS_MAX_AGENTS, TS_SELF_OBS_DIM] */
+    float *out_ray_obs,            /* [n_envs, TS_MAX_AGENTS, TS_NUM_RAYS, TS_RAY_FEAT_DIM] */
+    float *out_tokens,             /* [n_envs, TS_MAX_AGENTS, TS_MAX_TOKENS, TS_TOKEN_DIM] */
+    uint8_t *out_token_mask,       /* [n_envs, TS_MAX_AGENTS, TS_MAX_TOKENS] */
+    float *out_rule_card,          /* [n_envs, TS_RULE_CARD_DIM] */
+    float *out_global_state,       /* [n_envs, TS_GLOBAL_STATE_DIM] */
+    float *out_rewards,            /* [n_envs, TS_MAX_AGENTS, TS_NUM_REW_COMPS] */
+    uint8_t *out_dones,            /* [n_envs] */
+    uint8_t *out_callout_mask,     /* [n_envs, TS_MAX_AGENTS, TS_NUM_CALLOUT_ACTS] or NULL */
+    uint8_t auto_reset             /* 1 = immediately reset done envs (writing post-reset obs) */
+);
+
+/* Compute per-agent manual reload legality masks [n_envs, TS_MAX_AGENTS] (1 = legal, 0 = masked). */
+void ts_batch_compute_reload_mask(
+    const TSEnv *envs,
+    int n_envs,
+    uint8_t *out_reload_mask       /* [n_envs, TS_MAX_AGENTS] */
 );
 
 /* Compute per-agent callout action masks [n_envs, TS_MAX_AGENTS, TS_NUM_CALLOUT_ACTS] without stepping. */

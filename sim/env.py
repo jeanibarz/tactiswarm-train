@@ -46,6 +46,7 @@ from .contract import (
     POSTURE_STAND,
     OBS_POS_SCALE,
     RAY_FEAT_DIM,
+    RELOAD_ACT_AUTO,
     RULE_CARD_DIM,
     SELF_OBS_DIM,
     SLAM_CHANNELS,
@@ -678,6 +679,35 @@ def load_lib() -> ctypes.CDLL:
         ctypes.c_uint8,
     ]
     lib.ts_batch_step_ex.restype = None
+
+    lib.ts_batch_step_ex2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint8,
+    ]
+    lib.ts_batch_step_ex2.restype = None
+
+    lib.ts_batch_compute_reload_mask.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.ts_batch_compute_reload_mask.restype = None
 
     lib.ts_batch_compute_callout_mask.argtypes = [
         ctypes.c_void_p,
@@ -1376,6 +1406,8 @@ class TactiSwarmVecEnv:
         self._act_buf = np.zeros((self.n_envs, MAX_AGENTS), dtype=np.uint8)
         self._callout_buf = np.zeros((self.n_envs, MAX_AGENTS), dtype=np.uint8)
         self._posture_buf = np.zeros((self.n_envs, MAX_AGENTS), dtype=np.uint8)
+        self._reload_buf = np.zeros((self.n_envs, MAX_AGENTS), dtype=np.uint8)
+        self._reload_mask_buf = np.zeros((self.n_envs, MAX_AGENTS), dtype=np.uint8)
         self._callout_mask: np.ndarray | None = None
 
         # Phase 2 per-tick event export buffers ([n_envs, MAX_EVENTS] structured + counts)
@@ -1867,6 +1899,16 @@ class TactiSwarmVecEnv:
         buf[:, : a.shape[1]] = a
         return buf
 
+    def compute_reload_mask(self) -> np.ndarray:
+        """Return ``[n_envs, MAX_AGENTS]`` uint8 manual-reload legality mask (1 = legal, 0 = masked)."""
+        base = self._ensure_open()
+        self._lib.ts_batch_compute_reload_mask(
+            ctypes.c_void_p(base),
+            self.n_envs,
+            _u8_ptr(self._reload_mask_buf),
+        )
+        return self._reload_mask_buf
+
     def step(
         self,
         move_dirs: Any,
@@ -1875,6 +1917,7 @@ class TactiSwarmVecEnv:
         callouts: Any | None = None,
         auto_reset: bool | None = None,
         postures: Any | None = None,
+        reloads: Any | None = None,
     ) -> tuple[BatchObs, np.ndarray, np.ndarray]:
         """Advance all environments by one 20 Hz tick (3x 60 Hz physics substeps).
 
@@ -1882,13 +1925,15 @@ class TactiSwarmVecEnv:
         omitting it or passing ``None`` defaults to all silent (0).
         ``postures`` is an optional 5th uint8 action array ``[n_envs, A]`` (RFC #119 P0:
         ``0=KEEP, 1=STAND, 2=CROUCH, 3=PRONE``); omitting it or passing ``None`` defaults to all KEEP (0).
+        ``reloads`` is an optional 6th uint8 action array ``[n_envs, A]`` (Issue #1447:
+        ``0=AUTO, 1=HOLD, 2=RELOAD``); omitting it or passing ``None`` defaults to all AUTO (0).
         """
         base = self._ensure_open()
         m_arr = self._prepare_action(move_dirs, self._move_buf, 0)
         a_arr = self._prepare_action(aim_deltas, self._aim_buf, AIM_IDX_ZERO)
         s_arr = self._prepare_action(stance_acts, self._act_buf, 0)
         null_u8 = ctypes.POINTER(ctypes.c_uint8)()
-        # Keep c_arr/p_arr alive across the C99 FFI call when _prepare_action allocates a contiguous copy.
+        # Keep c_arr/p_arr/r_arr alive across the C99 FFI call when _prepare_action allocates a contiguous copy.
         c_arr = self._prepare_action(callouts, self._callout_buf, 0) if callouts is not None else None
         c_ptr = _u8_ptr(c_arr) if c_arr is not None else null_u8
         p_arr = (
@@ -1897,6 +1942,12 @@ class TactiSwarmVecEnv:
             else None
         )
         p_ptr = _u8_ptr(p_arr) if p_arr is not None else null_u8
+        r_arr = (
+            self._prepare_action(reloads, self._reload_buf, RELOAD_ACT_AUTO)
+            if reloads is not None
+            else None
+        )
+        r_ptr = _u8_ptr(r_arr) if r_arr is not None else null_u8
         if self.include_callout_mask:
             cm_buf = self._ensure_callout_mask_buffer()
             cm_ptr = _u8_ptr(cm_buf)
@@ -1905,7 +1956,7 @@ class TactiSwarmVecEnv:
             cm_ptr = null_u8
         ar = self.auto_reset if auto_reset is None else bool(auto_reset)
 
-        self._lib.ts_batch_step_ex(
+        self._lib.ts_batch_step_ex2(
             ctypes.c_void_p(base),
             self.n_envs,
             _u8_ptr(m_arr),
@@ -1913,6 +1964,7 @@ class TactiSwarmVecEnv:
             _u8_ptr(s_arr),
             c_ptr,
             p_ptr,
+            r_ptr,
             _f32_ptr(self.self_obs),
             _f32_ptr(self.ray_obs),
             _f32_ptr(self.tokens),
@@ -2891,14 +2943,15 @@ def snapshot_to_dict(snap: TSRenderSnapshot) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Compact Deterministic Replay Recording & Playback (~3-6 KB per 5v5 match!)
 # TSRP3 packs (move_dir[3:0], stance_act[6:4], ego[7], aim_delta[15:8],
-# callout[20:16], posture[22:21], reserved[31:23]) into exact uint32
+# callout[20:16], posture[22:21], reload[24:23], reserved[31:25]) into exact uint32
 # (4 bytes / agent / tick), compressed with zlib (zeros compress nearly free).
 # Preserves full aim_idx in 0..255 (7-bin, 11-bin fine aim, and 64..244 human
 # 0.5-deg quantized aim), stance in 0..7, move in 0..15 + MOVE_EGO_FLAG,
-# Team Communication RFC v7 callout in 0..31 (0..19 live), and RFC #119
-# voluntary posture action in 0..3 (0=KEEP, 1=STAND, 2=CROUCH, 3=PRONE).
-# Legacy TSRP1 and TSRP2 blobs remain 100% readable via ReplayPlayer.from_bytes()
-# (decoding with callouts = 0, postures = 0).
+# Team Communication RFC v7 callout in 0..31 (0..19 live), RFC #119
+# voluntary posture action in 0..3 (0=KEEP, 1=STAND, 2=CROUCH, 3=PRONE), and
+# Issue #1447 reload command in 0..3 (0=AUTO, 1=HOLD, 2=RELOAD).
+# Legacy TSRP1, TSRP2, and pre-#1447 TSRP3 blobs remain 100% readable via ReplayPlayer.from_bytes()
+# (decoding with callouts = 0, postures = 0, reloads = 0).
 # ---------------------------------------------------------------------------
 
 _REPLAY_MAGIC_V1 = b"TSRP1"
@@ -2951,8 +3004,9 @@ def pack_actions(
     stance_acts: np.ndarray,
     callouts: np.ndarray | None = None,
     postures: np.ndarray | None = None,
+    reloads: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Pack action tuples into TSRP3 uint32: move[3:0] | stance[6:4] | ego[7] | aim[15:8] | callout[20:16] | posture[22:21]."""
+    """Pack action tuples into TSRP3 uint32: move[3:0] | stance[6:4] | ego[7] | aim[15:8] | callout[20:16] | posture[22:21] | reload[24:23]."""
     m_raw = np.asarray(move_dirs, dtype=np.uint32)
     m = m_raw & 0x0F
     ego = m_raw & 0x80
@@ -2966,28 +3020,36 @@ def pack_actions(
         p = np.zeros_like(m_raw, dtype=np.uint32)
     else:
         p = np.asarray(postures, dtype=np.uint32) & np.uint32(0x03)
-    return (m | (s << 4) | ego | (a << 8) | (c << 16) | (p << 21)).astype("<u4", copy=False)
+    if reloads is None:
+        r = np.zeros_like(m_raw, dtype=np.uint32)
+    else:
+        r = np.asarray(reloads, dtype=np.uint32) & np.uint32(0x03)
+    return (m | (s << 4) | ego | (a << 8) | (c << 16) | (p << 21) | (r << 23)).astype("<u4", copy=False)
 
 
 def unpack_actions(
     packed: np.ndarray,
     *,
     return_postures: bool = False,
+    return_reloads: bool = False,
 ) -> tuple[np.ndarray, ...]:
     """Unpack TSRP3 uint32 (or legacy uint16 TSRP2) codes into actions.
 
     Returns the pinned 4-tuple ``(move_dirs, aim_deltas, stance_acts, callouts)`` by default.
-    When ``return_postures=True``, returns the 5-tuple appending ``postures`` from bits ``[22:21]``.
+    When ``return_postures=True``, appends ``postures`` from bits ``[22:21]``.
+    When ``return_reloads=True``, appends ``reloads`` from bits ``[24:23]``.
     """
     p = np.asarray(packed, dtype=np.uint32)
     move_dirs = (p & 0x8F).astype(np.uint8)
     aim_deltas = ((p >> 8) & 0xFF).astype(np.uint8)
     stance_acts = ((p >> 4) & 0x07).astype(np.uint8)
     callouts = ((p >> 16) & 0x1F).astype(np.uint8)
+    out: list[np.ndarray] = [move_dirs, aim_deltas, stance_acts, callouts]
     if return_postures:
-        postures = ((p >> 21) & 0x03).astype(np.uint8)
-        return move_dirs, aim_deltas, stance_acts, callouts, postures
-    return move_dirs, aim_deltas, stance_acts, callouts
+        out.append(((p >> 21) & 0x03).astype(np.uint8))
+    if return_reloads:
+        out.append(((p >> 23) & 0x03).astype(np.uint8))
+    return tuple(out)
 
 
 class ReplayRecorder:
@@ -3007,6 +3069,7 @@ class ReplayRecorder:
         stance_acts: Sequence[int] | np.ndarray,
         callouts: Sequence[int] | np.ndarray | None = None,
         postures: Sequence[int] | np.ndarray | None = None,
+        reloads: Sequence[int] | np.ndarray | None = None,
     ) -> None:
         m = np.asarray(move_dirs, dtype=np.uint8).reshape(-1)[: self.n_agents]
         a = np.asarray(aim_deltas, dtype=np.uint8).reshape(-1)[: self.n_agents]
@@ -3025,7 +3088,13 @@ class ReplayRecorder:
             p = np.asarray(postures, dtype=np.uint8).reshape(-1)[: self.n_agents]
             if p.size != self.n_agents:
                 raise ValueError(f"Expected {self.n_agents} agent postures per tick")
-        self._ticks.append(pack_actions(m, a, s, c, p))
+        if reloads is None:
+            r = np.zeros((self.n_agents,), dtype=np.uint8)
+        else:
+            r = np.asarray(reloads, dtype=np.uint8).reshape(-1)[: self.n_agents]
+            if r.size != self.n_agents:
+                raise ValueError(f"Expected {self.n_agents} agent reloads per tick")
+        self._ticks.append(pack_actions(m, a, s, c, p, r))
 
     @property
     def n_ticks(self) -> int:
@@ -3077,16 +3146,30 @@ class ReplayPlayer:
         self.n_agents = int(self.packed_actions.shape[1])
         self.version = int(version)
 
-    def _unpack_actions(self, *, return_postures: bool = False) -> tuple[np.ndarray, ...]:
+    def _unpack_actions(
+        self, *, return_postures: bool = False, return_reloads: bool = False
+    ) -> tuple[np.ndarray, ...]:
         if self.version == 1:
             m, a, s = _unpack_actions_v1(self.packed_actions)
             z = np.zeros_like(m, dtype=np.uint8)
-            return (m, a, s, z, z.copy()) if return_postures else (m, a, s, z)
+            out: list[np.ndarray] = [m, a, s, z]
+            if return_postures:
+                out.append(z.copy())
+            if return_reloads:
+                out.append(z.copy())
+            return tuple(out)
         if self.version == 2:
             m, a, s = _unpack_actions_v2(self.packed_actions)
             z = np.zeros_like(m, dtype=np.uint8)
-            return (m, a, s, z, z.copy()) if return_postures else (m, a, s, z)
-        return unpack_actions(self.packed_actions, return_postures=return_postures)
+            out = [m, a, s, z]
+            if return_postures:
+                out.append(z.copy())
+            if return_reloads:
+                out.append(z.copy())
+            return tuple(out)
+        return unpack_actions(
+            self.packed_actions, return_postures=return_postures, return_reloads=return_reloads
+        )
 
     @classmethod
     def from_bytes(cls, blob: bytes) -> ReplayPlayer:
@@ -3139,9 +3222,14 @@ class ReplayPlayer:
         with TactiSwarmVecEnv(n_envs=1, spec=self.spec, seed=self.seed, auto_reset=False) as env:
             env.reset(seeds=self.seed)
             yield env.get_render_snapshot(0)
-            moves, aims, acts, callouts, postures = self._unpack_actions(return_postures=True)
+            moves, aims, acts, callouts, postures, reloads = self._unpack_actions(
+                return_postures=True, return_reloads=True
+            )
             for t in range(self.n_ticks):
-                env.step(moves[t], aims[t], acts[t], callouts[t], auto_reset=False, postures=postures[t])
+                env.step(
+                    moves[t], aims[t], acts[t], callouts[t],
+                    auto_reset=False, postures=postures[t], reloads=reloads[t],
+                )
                 yield env.get_render_snapshot(0)
 
     def replay_all(self) -> tuple[np.ndarray, list[TSRenderSnapshot]]:
@@ -3151,8 +3239,13 @@ class ReplayPlayer:
             env.reset(seeds=self.seed)
             tiles = env.get_map_tiles(0)
             snaps.append(env.get_render_snapshot(0))
-            moves, aims, acts, callouts, postures = self._unpack_actions(return_postures=True)
+            moves, aims, acts, callouts, postures, reloads = self._unpack_actions(
+                return_postures=True, return_reloads=True
+            )
             for t in range(self.n_ticks):
-                env.step(moves[t], aims[t], acts[t], callouts[t], auto_reset=False, postures=postures[t])
+                env.step(
+                    moves[t], aims[t], acts[t], callouts[t],
+                    auto_reset=False, postures=postures[t], reloads=reloads[t],
+                )
                 snaps.append(env.get_render_snapshot(0))
         return tiles, snaps

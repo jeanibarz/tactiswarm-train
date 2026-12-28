@@ -155,6 +155,12 @@ AGENT_FLAG_CAPABILITIES: tuple[AgentFlagCapability, ...] = (
         teacher=False,
         replay_bank=False,
     ),
+    AgentFlagCapability(
+        "use_reload_head",
+        teacher=False,
+        replay_bank=False,
+        note="Optional 3-way [AUTO, HOLD, RELOAD] head (#1447); training/rollout wiring follows in a dedicated slice.",
+    ),
 )
 
 AGENT_FLAG_CAPABILITY_BY_NAME: dict[str, AgentFlagCapability] = {

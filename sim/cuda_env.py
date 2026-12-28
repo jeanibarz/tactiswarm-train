@@ -37,6 +37,7 @@ from .contract import (
     OBS_POS_SCALE,
     POSTURE_ACT_KEEP,
     RAY_FEAT_DIM,
+    RELOAD_ACT_AUTO,
     RULE_CARD_DIM,
     SELF_OBS_DIM,
     SLAM_CHANNELS,
@@ -199,6 +200,35 @@ def load_cuda_lib() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.ts_cuda_batch_step_ex.restype = ctypes.c_int
+
+    lib.ts_cuda_batch_step_ex2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+    ]
+    lib.ts_cuda_batch_step_ex2.restype = ctypes.c_int
+
+    lib.ts_cuda_batch_compute_reload_mask.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_cuda_batch_compute_reload_mask.restype = ctypes.c_int
 
     lib.ts_cuda_batch_compute_callout_mask.argtypes = [
         ctypes.c_void_p,
@@ -540,6 +570,8 @@ class TactiSwarmCudaVecEnv:
         self._act_buf = torch.zeros((self.n_envs, MAX_AGENTS), dtype=torch.uint8, device=dev)
         self._callout_buf = torch.zeros((self.n_envs, MAX_AGENTS), dtype=torch.uint8, device=dev)
         self._posture_buf = torch.zeros((self.n_envs, MAX_AGENTS), dtype=torch.uint8, device=dev)
+        self._reload_buf = torch.zeros((self.n_envs, MAX_AGENTS), dtype=torch.uint8, device=dev)
+        self._reload_mask_buf = torch.zeros((self.n_envs, MAX_AGENTS), dtype=torch.uint8, device=dev)
         self._callout_mask: torch.Tensor | None = None
         self._auto_posture_flags: torch.Tensor | None = None
 
@@ -1088,6 +1120,17 @@ class TactiSwarmCudaVecEnv:
         buf[:, : a.shape[1]].copy_(a_t)
         return buf
 
+    def compute_reload_mask(self) -> torch.Tensor:
+        """Return ``[n_envs, MAX_AGENTS]`` GPU uint8 manual-reload legality mask (1 = legal, 0 = masked)."""
+        batch = self._ensure_open()
+        rc = self._lib.ts_cuda_batch_compute_reload_mask(
+            batch,
+            ctypes.c_void_p(self._reload_mask_buf.data_ptr()),
+            self._stream_ptr(),
+        )
+        _check_rc(rc, "ts_cuda_batch_compute_reload_mask")
+        return self._reload_mask_buf
+
     def step(
         self,
         move_dirs: Any,
@@ -1096,6 +1139,7 @@ class TactiSwarmCudaVecEnv:
         callouts: Any | None = None,
         auto_reset: bool | None = None,
         postures: Any | None = None,
+        reloads: Any | None = None,
     ) -> tuple[BatchObs, torch.Tensor, torch.Tensor]:
         """Advance all environments by one 20 Hz tick on GPU with zero host round-trips.
 
@@ -1103,12 +1147,14 @@ class TactiSwarmCudaVecEnv:
         omitting it or passing ``None`` defaults to all silent (0).
         ``postures`` is an optional 5th uint8 action array/tensor ``[n_envs, A]`` (RFC #119 P0:
         ``0=KEEP, 1=STAND, 2=CROUCH, 3=PRONE``); omitting it or passing ``None`` defaults to all KEEP (0).
+        ``reloads`` is an optional 6th uint8 action array/tensor ``[n_envs, A]`` (Issue #1447:
+        ``0=AUTO, 1=HOLD, 2=RELOAD``); omitting it or passing ``None`` defaults to all AUTO (0).
         """
         batch = self._ensure_open()
         m_t = self._prepare_action(move_dirs, self._move_buf, 0)
         a_t = self._prepare_action(aim_deltas, self._aim_buf, AIM_IDX_ZERO)
         s_t = self._prepare_action(stance_acts, self._act_buf, 0)
-        # Keep c_t/p_t alive across the CUDA kernel launch when _prepare_action allocates temporary tensors.
+        # Keep c_t/p_t/r_t alive across the CUDA kernel launch when _prepare_action allocates temporary tensors.
         c_t = self._prepare_action(callouts, self._callout_buf, 0) if callouts is not None else None
         c_ptr = ctypes.c_void_p(c_t.data_ptr()) if c_t is not None else ctypes.c_void_p(0)
         p_t = (
@@ -1117,6 +1163,12 @@ class TactiSwarmCudaVecEnv:
             else None
         )
         p_ptr = ctypes.c_void_p(p_t.data_ptr()) if p_t is not None else ctypes.c_void_p(0)
+        r_t = (
+            self._prepare_action(reloads, self._reload_buf, RELOAD_ACT_AUTO)
+            if reloads is not None
+            else None
+        )
+        r_ptr = ctypes.c_void_p(r_t.data_ptr()) if r_t is not None else ctypes.c_void_p(0)
         if self.include_callout_mask:
             cm_buf = self._ensure_callout_mask_buffer()
             cm_ptr = ctypes.c_void_p(cm_buf.data_ptr())
@@ -1125,13 +1177,14 @@ class TactiSwarmCudaVecEnv:
             cm_ptr = ctypes.c_void_p(0)
         ar = self.auto_reset if auto_reset is None else bool(auto_reset)
 
-        rc = self._lib.ts_cuda_batch_step_ex(
+        rc = self._lib.ts_cuda_batch_step_ex2(
             batch,
             ctypes.c_void_p(m_t.data_ptr()),
             ctypes.c_void_p(a_t.data_ptr()),
             ctypes.c_void_p(s_t.data_ptr()),
             c_ptr,
             p_ptr,
+            r_ptr,
             ctypes.c_void_p(self.self_obs.data_ptr()),
             ctypes.c_void_p(self.ray_obs.data_ptr()),
             ctypes.c_void_p(self.tokens.data_ptr()),
@@ -1144,7 +1197,7 @@ class TactiSwarmCudaVecEnv:
             ctypes.c_uint8(1 if ar else 0),
             self._stream_ptr(),
         )
-        _check_rc(rc, "ts_cuda_batch_step_ex")
+        _check_rc(rc, "ts_cuda_batch_step_ex2")
         self._obs_view.callout_mask = cm_buf
 
         if ar:

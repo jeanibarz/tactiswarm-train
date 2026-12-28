@@ -265,6 +265,59 @@ POSTURE_ACT_PRONE = 3
 NUM_POSTURE_ACTS = 4
 POSTURE_ACT_NAMES = ("keep", "stand", "crouch", "prone")
 
+# Vectorized reload action codes carried in TSAction.aux[3:2] & TSRP3[24:23] (Issue #1447)
+RELOAD_ACT_AUTO = 0    # Legacy default: ammo==0 OR calm <75% mag auto-reload
+RELOAD_ACT_HOLD = 1    # Manual mode: suppress calm <75% auto-reload (keep ammo==0)
+RELOAD_ACT_RELOAD = 2  # Manual mode: request manual reload now (parity w/ human hook)
+NUM_RELOAD_ACTS = 3
+RELOAD_ACT_SHIFT = 2
+RELOAD_ACT_MASK = 0x0C
+RELOAD_ACT_NAMES = ("auto", "hold", "reload")
+
+
+def compute_reload_mask_from_self_obs(
+    self_obs: Any,
+    rule_flags: int | None = None,
+) -> Any:
+    """Conservative honest-view manual-reload legality mask from ``self_obs`` (default mag_mult == 1).
+
+    Mirrors ``ts_can_manual_reload`` in ``sim/core_events.inc`` without inspecting privileged state:
+    returns a bool array matching ``self_obs.shape[:-1]`` (True = manual reload legal).
+    Caveats: (1) under ``TS_RULE_DYNAMIC_MOVEMENT``, ``so[58]`` carries the *projected* sprint-out
+    lock while sprinting (so this mask conservatively returns ``False`` for sprinting agents even
+    though keeping sprint leaves ``gun_ready_cd == 0``; stopping sprint arms the lock before manual
+    reload runs); (2) pre-step masks reflect pre-decrement cooldowns; (3) for mutators that scale
+    magazine/reserve sizes (``mag_mult != 1``), prefer ``env.compute_reload_mask()``.
+    """
+    import numpy as np
+
+    so = np.asarray(self_obs, dtype=np.float32)
+    alive = so[..., 8] > 0.5
+    reloading = so[..., 33] > 0.0
+    mag_full = so[..., 32] >= (1.0 - 1e-5)
+    legal = alive & (~reloading) & (~mag_full)
+    flags = int(DEFAULT_RULE_FLAGS if rule_flags is None else rule_flags)
+    if (flags & int(RULE_DYNAMIC_MOVEMENT)) != 0 and so.shape[-1] > 58:
+        evade_active = so[..., 56] > 0.0
+        gun_ready_cd = so[..., 58] > 0.0
+        legal = legal & (~evade_active) & (~gun_ready_cd)
+    if (flags & int(RULE_AMMO_CQB)) != 0 and so.shape[-1] > 54:
+        is_pistol = so[..., 50] > 0.5
+        is_knife = so[..., 51] > 0.5
+        draw_cd = so[..., 54] > 0.0
+        # Default mag / init reserve sizes (mag_mult == 1): Shotgun 8/16, Carbine 24/24, DMR 8/12, Pistol 12/12
+        is_carbine = so[..., 44] > 0.5
+        is_dmr = so[..., 45] > 0.5
+        p_mag = np.where(is_carbine, 24.0, 8.0)
+        p_tot_init = np.where(is_carbine, 48.0, np.where(is_dmr, 20.0, 24.0))
+        p_mag_cur = np.round(so[..., 32] * p_mag)
+        p_res = np.round(so[..., 52] * p_tot_init) - p_mag_cur
+        s_mag_cur = np.round(so[..., 32] * 12.0)
+        s_res = np.round(so[..., 53] * 24.0) - s_mag_cur
+        has_reserve = np.where(is_pistol, s_res > 0.0, p_res > 0.0)
+        legal = legal & (~is_knife) & (~draw_cd) & has_reserve
+    return legal
+
 # Read-only AutoPosture state bits returned by ts_batch_get_auto_posture_flags (zero ABI change)
 AUTO_POSTURE_FLAG_IN_COVER = 1
 AUTO_POSTURE_FLAG_TEMP_POSTURE = 2
