@@ -1724,11 +1724,13 @@ def compute_option_shaping(
     coef: float = 0.05,
     switched: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Switch-safe PBRS option shaping using active ``option_active`` with ``Phi(terminal) == 0``.
+    """Switch-safe telescoping PBRS option shaping using active ``option_active`` with ``Phi(terminal) == 0``.
 
-    Evaluates ``gamma * Phi(s_{t+1}, o_t) - Phi(s_t, o_t)`` under the active option ``o_t``
-    (so ``t == 0`` immediately shapes toward the chosen option) and zeros out mid-episode
+    Evaluates ``gamma * Phi(s_{t+1}, o_t, t_{t+1}) - Phi(s_t, o_t, t_t)`` under the active option
+    ``o_t`` (so ``t == 0`` immediately shapes toward the chosen option) and zeros out mid-episode
     switch ticks (``switched == True``) to eliminate switch-boundary potential impulses.
+    Transitions across the ``tick_norm == 0.17`` phase boundary on fake options are intentionally
+    kept so dynamic-potential PBRS telescopes instead of leaking free double-leg credit.
     """
     phi_prev = compute_option_potential(
         pos_prev, site_a_xy, site_b_xy, option_active, is_red,
@@ -1738,14 +1740,8 @@ def compute_option_shaping(
         pos_next, site_a_xy, site_b_xy, option_active, is_red,
         tick_norm_next, armed_next, alive_next, done,
     )
-    # Zero shaping on already-dead agents at s_t, fake-option phase-flip ticks, and switch ticks
-    opt_l = np.asarray(option_active, dtype=np.int64)
-    is_fake_opt = (~np.asarray(is_red, dtype=bool)) & ((opt_l == 4) | (opt_l == 5))
-    phase_flip = is_fake_opt & (
-        (np.asarray(tick_norm_prev, dtype=np.float32) < np.float32(0.17))
-        != (np.asarray(tick_norm_next, dtype=np.float32) < np.float32(0.17))
-    )
-    active_mask = alive_prev.astype(bool) & (~phase_flip[:, None])
+    # Zero shaping on already-dead agents at s_t and mid-episode switch ticks.
+    active_mask = alive_prev.astype(bool)
     if switched is not None:
         active_mask = active_mask & (~np.asarray(switched, dtype=bool)[:, None])
     delta = np.where(active_mask, float(gamma) * phi_next - phi_prev, np.float32(0.0))
@@ -1844,7 +1840,7 @@ def compute_option_shaping_torch(
     geo_dist_a_next: torch.Tensor | None = None,
     geo_dist_b_next: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pure-GPU switch-safe & phase-flip-safe PBRS option shaping matching ``compute_option_shaping``."""
+    """Pure-GPU switch-safe telescoping PBRS option shaping matching ``compute_option_shaping``."""
     zero_done = torch.zeros_like(done, dtype=torch.bool)
     phi_prev = compute_option_potential_torch(
         pos_prev,
@@ -1872,10 +1868,8 @@ def compute_option_shaping_torch(
         geo_dist_a=geo_dist_a_next,
         geo_dist_b=geo_dist_b_next,
     )
-    opt_l = option_active.long()
-    is_fake_opt = (~is_red.bool()) & ((opt_l == 4) | (opt_l == 5))
-    phase_flip = is_fake_opt & ((tick_norm_prev.float() < 0.17) != (tick_norm_next.float() < 0.17))
-    active_mask = alive_prev.bool() & (~phase_flip.unsqueeze(1))
+    # Keep tick_norm == 0.17 transitions unmasked so dynamic-potential PBRS telescopes exactly.
+    active_mask = alive_prev.bool()
     if switched is not None:
         active_mask = active_mask & (~switched.bool().unsqueeze(1))
     delta = torch.where(active_mask, float(gamma) * phi_next - phi_prev, torch.zeros_like(phi_prev))

@@ -13040,6 +13040,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         t3_anti_stall_scale = 0.0
         t3_pen_ticks_u = 0
         t3_alive_ticks_u = 0
+        # Side-specific (0..7 Blue/Attack, 8..15 Red/Defend) so option 4/5 do not mix FAKE vs ROTATE.
+        macro_opt_shape_sum_t: torch.Tensor | None = (
+            torch.zeros((2 * MACRO_NUM_OPTIONS,), dtype=torch.float64, device=device)
+            if (smdp_active and macro_shape_coef > 0.0)
+            else None
+        )
+        macro_opt_shape_cnt_t: torch.Tensor | None = (
+            torch.zeros((2 * MACRO_NUM_OPTIONS,), dtype=torch.float64, device=device)
+            if (smdp_active and macro_shape_coef > 0.0)
+            else None
+        )
         if t3_osc_penalty > 0.0:
             w_anti_stall = float(base_rew_weights_np[REW_ANTI_STALL])
             if w_anti_stall <= 0.0:
@@ -17802,6 +17813,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             if squad_mradio_latch_tick is not None:
                 squad_mradio_latch_tick.fill_(-1)
+            if macro_opt_shape_sum_t is not None and macro_opt_shape_cnt_t is not None:
+                macro_opt_shape_sum_t.zero_()
+                macro_opt_shape_cnt_t.zero_()
             if retake_preserve_state_active:
                 assert (
                     buf_rst_h_phys is not None
@@ -19948,6 +19962,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                     switched=cur_macro_sw_t,
                                 )
                                 buf_rew[t, :, REW_SITE_PROG].add_(sh_opt_t.reshape(n_streams))
+                                if macro_opt_shape_sum_t is not None and macro_opt_shape_cnt_t is not None:
+                                    opt_bucket = (
+                                        opt_cur_use_t.clamp(0, MACRO_NUM_OPTIONS - 1)
+                                        + squad_is_red_t.long() * MACRO_NUM_OPTIONS
+                                    )
+                                    opt_exp = opt_bucket.unsqueeze(1).expand(-1, team_size).reshape(-1)
+                                    valid_sh = so_prev_sq[..., 8] > 0.5
+                                    if cur_macro_sw_t is not None:
+                                        valid_sh = valid_sh & (~cur_macro_sw_t.bool().unsqueeze(1))
+                                    al_f = valid_sh.reshape(-1).to(torch.float64)
+                                    macro_opt_shape_sum_t.scatter_add_(
+                                        0, opt_exp, sh_opt_t.reshape(-1).to(torch.float64) * al_f
+                                    )
+                                    macro_opt_shape_cnt_t.scatter_add_(0, opt_exp, al_f)
 
                 if vlm_coach_hooks is not None:
                     # After this tick's rewards land (and after the SMDP block, which accumulates raw
@@ -22704,6 +22732,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 record["smdp_lr"] = smdp_lr_val
                 record["cf_lr"] = cf_lr_val
+                if macro_opt_shape_sum_t is not None and macro_opt_shape_cnt_t is not None:
+                    opt_s_list, opt_c_list = torch.stack(
+                        (macro_opt_shape_sum_t, macro_opt_shape_cnt_t)
+                    ).cpu().tolist()
+                    record["macro_opt_shaping_counts"] = {
+                        "blue": [int(round(c)) for c in opt_c_list[:MACRO_NUM_OPTIONS]],
+                        "red": [int(round(c)) for c in opt_c_list[MACRO_NUM_OPTIONS:]],
+                    }
+                    record["macro_opt_shaping_mean"] = {
+                        "blue": [
+                            round(s / c, 6) if c > 0.0 else None
+                            for s, c in zip(opt_s_list[:MACRO_NUM_OPTIONS], opt_c_list[:MACRO_NUM_OPTIONS])
+                        ],
+                        "red": [
+                            round(s / c, 6) if c > 0.0 else None
+                            for s, c in zip(opt_s_list[MACRO_NUM_OPTIONS:], opt_c_list[MACRO_NUM_OPTIONS:])
+                        ],
+                    }
             if pat_deaths_t is not None:
                 record["pat_deaths"] = int(pat_deaths_t.item())
             if life_value_deaths_t is not None:
