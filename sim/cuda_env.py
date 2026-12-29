@@ -535,9 +535,11 @@ class TactiSwarmCudaVecEnv:
             raise MemoryError(f"ts_cuda_batch_create({self.n_envs}, device={self.device_id}) failed")
         self._batch: int | None = int(ptr)
 
-        # Host-side 64-byte-aligned per-env TSMutatorSpec mirror (matches TactiSwarmVecEnv._specs contract)
+        # Host-side 64-byte-aligned per-env TSMutatorSpec mirrors: active _specs vs staged _pending_specs
         self._specs_array_type = TSMutatorSpec * self.n_envs
         self._specs_buf, self._specs = _aligned_mutator_spec_array(self.n_envs)
+        self._pending_specs_buf, self._pending_specs = _aligned_mutator_spec_array(self.n_envs)
+        self._pending_dirty = np.zeros((self.n_envs,), dtype=np.uint8)
         if specs is not None:
             self.set_mutators(specs)
         elif spec is not None:
@@ -550,6 +552,7 @@ class TactiSwarmCudaVecEnv:
                 map_select=map_select,
             )
             self.set_mutators(default_spec)
+        self._commit_pending_specs(None)
 
         # Preallocated contiguous GPU-resident observation, reward & done tensors
         dev = self.device
@@ -856,24 +859,56 @@ class TactiSwarmCudaVecEnv:
         src_t = torch.from_numpy(dims_np).to(device=self.device, non_blocking=False)
         self._env_dims.index_copy_(0, idx_t, src_t)
 
-    def set_mutators(self, specs: TSMutatorSpec | Sequence[TSMutatorSpec]) -> None:
-        """Update per-environment mutator specs (takes effect on next reset)."""
+    def _stage_mutators(
+        self,
+        specs: TSMutatorSpec | Sequence[TSMutatorSpec],
+        mask: np.ndarray | None = None,
+    ) -> None:
+        """Stage mutator specs into ``_pending_specs`` without modifying live ``_specs``."""
         if isinstance(specs, TSMutatorSpec):
-            for i in range(self.n_envs):
+            targets = range(self.n_envs) if mask is None else np.flatnonzero(mask)
+            for i in targets:
+                idx = int(i)
                 ctypes.memmove(
-                    ctypes.byref(self._specs[i]),
+                    ctypes.byref(self._pending_specs[idx]),
                     ctypes.byref(specs),
                     ctypes.sizeof(TSMutatorSpec),
                 )
+                self._pending_dirty[idx] = 1
         else:
             if len(specs) != self.n_envs:
                 raise ValueError(f"Expected {self.n_envs} mutator specs, got {len(specs)}")
-            for i, sp in enumerate(specs):
+            targets = range(self.n_envs) if mask is None else np.flatnonzero(mask)
+            for i in targets:
+                idx = int(i)
                 ctypes.memmove(
-                    ctypes.byref(self._specs[i]),
-                    ctypes.byref(sp),
+                    ctypes.byref(self._pending_specs[idx]),
+                    ctypes.byref(specs[idx]),
                     ctypes.sizeof(TSMutatorSpec),
                 )
+                self._pending_dirty[idx] = 1
+
+    def _commit_pending_specs(self, mask: np.ndarray | None = None) -> None:
+        """Copy dirty staged specs into active ``_specs`` for slots being reset."""
+        if not bool(self._pending_dirty.any()):
+            return
+        dirty = (
+            self._pending_dirty != 0
+            if mask is None
+            else ((self._pending_dirty != 0) & (mask != 0))
+        )
+        for i in np.flatnonzero(dirty):
+            idx = int(i)
+            ctypes.memmove(
+                ctypes.byref(self._specs[idx]),
+                ctypes.byref(self._pending_specs[idx]),
+                ctypes.sizeof(TSMutatorSpec),
+            )
+            self._pending_dirty[idx] = 0
+
+    def set_mutators(self, specs: TSMutatorSpec | Sequence[TSMutatorSpec]) -> None:
+        """Stage per-environment mutator specs (takes effect on each env's next reset)."""
+        self._stage_mutators(specs, None)
 
     def _normalize_mask(self, mask: Any, name: str) -> np.ndarray:
         if isinstance(mask, torch.Tensor):
@@ -909,7 +944,7 @@ class TactiSwarmCudaVecEnv:
                 raise ValueError(f"seeds must have shape ({self.n_envs},), got {seed_arr.shape}")
 
         if specs is not None:
-            self.set_mutators(specs)
+            self._stage_mutators(specs, mask_arr)
 
         s0: int | None = None
         if seeds is None:
@@ -920,6 +955,8 @@ class TactiSwarmCudaVecEnv:
 
         if mask_arr is not None and not mask_arr.any():
             return self._obs_view
+
+        self._commit_pending_specs(mask_arr)
 
         if seed_arr is None:
             assert s0 is not None
@@ -1098,6 +1135,14 @@ class TactiSwarmCudaVecEnv:
             if t.shape[1] > MAX_AGENTS:
                 raise ValueError(f"Action agent dim {t.shape[1]} exceeds MAX_AGENTS={MAX_AGENTS}")
             if t.device != self.device or t.dtype != torch.uint8:
+                if t.dtype != torch.uint8:
+                    if t.is_floating_point() or t.is_complex() or t.dtype == torch.bool:
+                        raise ValueError(f"Action tensor must have an integer dtype, got {t.dtype}")
+                    if t.numel() > 0:
+                        lo = int(t.min().item())
+                        hi = int(t.max().item())
+                        if lo < 0 or hi > 255:
+                            raise ValueError(f"Action values must be in [0, 255], got [{lo}, {hi}]")
                 t = t.to(device=self.device, dtype=torch.uint8, non_blocking=True)
             if t.shape[1] == MAX_AGENTS:
                 return t.contiguous()
@@ -1105,7 +1150,18 @@ class TactiSwarmCudaVecEnv:
             buf[:, : t.shape[1]].copy_(t)
             return buf
 
-        a = np.asarray(arr, dtype=np.uint8)
+        raw = np.asarray(arr)
+        if raw.dtype == np.uint8:
+            a = raw
+        elif np.issubdtype(raw.dtype, np.integer):
+            if raw.size > 0:
+                lo = int(raw.min())
+                hi = int(raw.max())
+                if lo < 0 or hi > 255:
+                    raise ValueError(f"Action values must be in [0, 255], got [{lo}, {hi}]")
+            a = raw.astype(np.uint8, copy=False)
+        else:
+            raise ValueError(f"Action array must have an integer dtype, got {raw.dtype}")
         if a.ndim == 1 and self.n_envs == 1:
             a = a[np.newaxis, :]
         if a.ndim != 2 or a.shape[0] != self.n_envs:
@@ -1531,6 +1587,9 @@ class TactiSwarmCudaVecEnv:
             raise RuntimeError(f"ts_cuda_set_env_state failed (rc={rc})")
         # Sync host-side self._specs[env_idx] directly from first 64 bytes of validated TSEnv (zero D2H!)
         ctypes.memmove(ctypes.byref(self._specs[env_idx]), buf.ctypes.data, ctypes.sizeof(TSMutatorSpec))
+        ctypes.memmove(ctypes.byref(self._pending_specs[env_idx]), ctypes.byref(self._specs[env_idx]), ctypes.sizeof(TSMutatorSpec))
+        self._pending_dirty[env_idx] = 0
+        self.dones[env_idx].fill_(1 if buf[_TSEnvRaw.done.offset] else 0)
         self._env_dims[env_idx] = float(map_dims(resolve_map_id(self._specs[env_idx]))[0])
         self._any_bfs_dirty = True
         self._any_static_tiles_dirty = True

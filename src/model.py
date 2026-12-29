@@ -226,10 +226,15 @@ def sample_reload_action(
     deterministic: bool = False,
 ) -> torch.Tensor:
     """Sample 3-way ``[AUTO=0, HOLD=1, RELOAD=2]`` reload command (1:1 with ``TS_RELOAD_ACT_*``)."""
-    logits = apply_reload_mask(reload_logits, reload_mask) if reload_mask is not None else reload_logits
+    if reload_mask is not None:
+        legal = reload_mask.to(device=reload_logits.device, dtype=torch.bool).reshape(reload_logits.shape[:-1])
+        logits = reload_logits.float().clone()
+        logits[..., 2] = torch.where(legal, logits[..., 2], logits.new_full((), float("-inf")))
+    else:
+        logits = reload_logits.float()
     if deterministic:
         return logits.argmax(dim=-1).to(torch.uint8)
-    return torch.distributions.Categorical(logits=logits.float()).sample().to(torch.uint8)
+    return torch.distributions.Categorical(logits=logits).sample().to(torch.uint8)
 # Exact (11, 7) barycentric projection table mapping 11-bin fine aim actions onto the 7 coarse
 # aim columns so prev_act / ActionEncoder / JEPA stay 21-D while preserving exact angle expectation:
 #   0..6 -> identity I_7 (-45, -15, -5, 0, +5, +15, +45 deg)
@@ -7026,13 +7031,14 @@ class TactiSwarmAgent(nn.Module):
             )
             if voice_film is not None and self.use_voice_film:
                 q = _apply_cached_film(q, voice_film.attn_scale, voice_film.attn_shift)
+            tokens_safe = torch.where(token_mask.bool().unsqueeze(-1), tokens, torch.zeros_like(tokens))
             tok_in = (
-                augment_tokens_with_unit_bearing(tokens, token_mask)
+                augment_tokens_with_unit_bearing(tokens_safe, token_mask)
                 if self.use_unit_bearing_enc
-                else tokens
+                else tokens_safe
             )
             ent = self.entity_encoder(tok_in)
-            ent = self._apply_call_kind_emb(ent, tokens, token_mask)
+            ent = self._apply_call_kind_emb(ent, tokens_safe, token_mask)
             return self.world_core.fuse_entities(q, ent, token_mask)
 
         # Ray fan MLP: (B, 24, 2) -> (B, 48) -> (B, 48)
@@ -7073,14 +7079,17 @@ class TactiSwarmAgent(nn.Module):
             q = _apply_cached_film(q, voice_film.attn_scale, voice_film.attn_shift)
 
         # Entity tokens: (B, M, 16[+4]) -> (B, M, D)
+        mask_bool_3d = token_mask.bool().unsqueeze(-1)  # (B, M, 1)
+        # Zero masked padding rows before unit-bearing/entity_encoder, cross-attention, and mean pooling.
+        tokens_safe = torch.where(mask_bool_3d, tokens, torch.zeros_like(tokens))
         tok_in = (
-            augment_tokens_with_unit_bearing(tokens, token_mask)
+            augment_tokens_with_unit_bearing(tokens_safe, token_mask)
             if self.use_unit_bearing_enc
-            else tokens
+            else tokens_safe
         )
         ent = self.entity_encoder(tok_in)
-        ent = self._apply_call_kind_emb(ent, tokens, token_mask)
-        mask_bool_3d = token_mask.bool().unsqueeze(-1)  # (B, M, 1)
+        ent = self._apply_call_kind_emb(ent, tokens_safe, token_mask)
+        ent = torch.where(mask_bool_3d, ent, torch.zeros_like(ent))
         mask_f_3d = mask_bool_3d.to(ent.dtype)  # (B, M, 1)
 
         # 2-layer Masked Cross-Attention (self queries entities).
@@ -8455,6 +8464,7 @@ class TactiSwarmAgent(nn.Module):
                     solid_mask=kwargs.get("solid_mask"),
                     slam_obs=slam_obs,
                     spatial_mem=spatial_mem,
+                    sighting_grid=kwargs.get("sighting_grid"),
                     env_dims=env_dims,
                     mem_dims=mem_dims,
                     map_w=eff_map_w,
@@ -12171,6 +12181,17 @@ def upgrade_critic_checkpoint(
     return upgraded
 
 
+def _resolve_payload_swm_sighting_clear_fov(payload: Mapping[str, Any]) -> bool | None:
+    """Resolve persisted ``swm_sighting_clear_fov`` from payload metadata (belief_config > train_config)."""
+    b_cfg = payload.get("belief_config")
+    if isinstance(b_cfg, Mapping) and "swm_sighting_clear_fov" in b_cfg:
+        return bool(b_cfg["swm_sighting_clear_fov"])
+    tc_raw = payload.get("train_config")
+    if isinstance(tc_raw, Mapping) and "swm_sighting_clear_fov" in tc_raw:
+        return bool(tc_raw["swm_sighting_clear_fov"])
+    return None
+
+
 def build_agent_from_payload(
     payload: dict[str, Any], device: str | torch.device = "cpu"
 ) -> TactiSwarmAgent:
@@ -12313,6 +12334,10 @@ def build_agent_from_payload(
                 b = agent.macro_cf_planner.win_roll_head.bias
                 state_dict["macro_cf_planner.win_roll_head.bias"] = torch.zeros_like(b)
     agent.load_state_dict(state_dict, strict=True)
+    if getattr(agent, "spatial_wm", None) is not None:
+        cf = _resolve_payload_swm_sighting_clear_fov(payload)
+        if cf is not None:
+            agent.spatial_wm.swm_sighting_clear_fov = cf
     agent.eval()
     return agent
 
@@ -12356,12 +12381,7 @@ def build_critic_from_payload(
 def load_agent(path: str | Path, device: str | torch.device = "cpu") -> TactiSwarmAgent:
     """Load deployed ``TactiSwarmAgent`` with backward-compatible config defaults."""
     payload = torch.load(path, map_location=device, weights_only=False)
-    agent = build_agent_from_payload(payload, device=device)
-    if getattr(agent, "spatial_wm", None) is not None:
-        tc_raw = payload.get("train_config")
-        if isinstance(tc_raw, Mapping) and "swm_sighting_clear_fov" in tc_raw:
-            agent.spatial_wm.swm_sighting_clear_fov = bool(tc_raw["swm_sighting_clear_fov"])
-    return agent
+    return build_agent_from_payload(payload, device=device)
 
 
 def compute_belief_grid_oob_mask(
@@ -12641,18 +12661,26 @@ def compute_honest_clear_fov_mask_torch(
                 fov_deg[t0:t1].reshape(tc * bsz)
                 if (isinstance(fov_deg, torch.Tensor) and fov_deg.ndim == 2)
                 else (
-                    fov_deg.unsqueeze(0).expand(tc, -1).reshape(tc * bsz)
-                    if (isinstance(fov_deg, torch.Tensor) and fov_deg.ndim == 1)
-                    else fov_deg
+                    fov_deg
+                    if (isinstance(fov_deg, torch.Tensor) and fov_deg.ndim == 1 and fov_deg.numel() == 1)
+                    else (
+                        fov_deg.unsqueeze(0).expand(tc, -1).reshape(tc * bsz)
+                        if (isinstance(fov_deg, torch.Tensor) and fov_deg.ndim == 1)
+                        else fov_deg
+                    )
                 )
             )
             vr_c: float | torch.Tensor | None = (
                 vision_range[t0:t1].reshape(tc * bsz)
                 if (isinstance(vision_range, torch.Tensor) and vision_range.ndim == 2)
                 else (
-                    vision_range.unsqueeze(0).expand(tc, -1).reshape(tc * bsz)
-                    if (isinstance(vision_range, torch.Tensor) and vision_range.ndim == 1)
-                    else vision_range
+                    vision_range
+                    if (isinstance(vision_range, torch.Tensor) and vision_range.ndim == 1 and vision_range.numel() == 1)
+                    else (
+                        vision_range.unsqueeze(0).expand(tc, -1).reshape(tc * bsz)
+                        if (isinstance(vision_range, torch.Tensor) and vision_range.ndim == 1)
+                        else vision_range
+                    )
                 )
             )
             lc_c: torch.Tensor | None = None
@@ -12939,17 +12967,15 @@ def build_belief_head_from_payload(
     device: str | torch.device = "cpu",
 ) -> SpatialWorldModelHead | None:
     """Return ``agent.spatial_wm`` if present, else construct an ``occ_only`` sidecar head from ``payload``."""
+    cf_persisted = _resolve_payload_swm_sighting_clear_fov(payload)
     if agent is not None and getattr(agent, "spatial_wm", None) is not None:
-        tc_swm = payload.get("train_config")
-        if isinstance(tc_swm, Mapping) and "swm_sighting_clear_fov" in tc_swm:
-            agent.spatial_wm.swm_sighting_clear_fov = bool(tc_swm["swm_sighting_clear_fov"])
+        if cf_persisted is not None:
+            agent.spatial_wm.swm_sighting_clear_fov = cf_persisted
         return agent.spatial_wm
     b_cfg = payload.get("belief_config")
     b_sd = payload.get("belief_state_dict")
     if not (isinstance(b_cfg, Mapping) and isinstance(b_sd, Mapping) and b_sd):
         return None
-    tc_raw = payload.get("train_config")
-    cf_default = bool(tc_raw.get("swm_sighting_clear_fov", True)) if isinstance(tc_raw, Mapping) else True
     sg_static_default = SWM_SIGHTING_DEFAULT_USE_STATIC
     sg_ch_default = SWM_SIGHTING_DEFAULT_CHANNELS
     _b_st_raw = b_cfg.get("swm_sighting_use_static")
@@ -12969,7 +12995,7 @@ def build_belief_head_from_payload(
         use_spatial_mem=bool(b_cfg.get("use_spatial_mem", False)),
         use_swm_sighting_mem=bool(b_cfg.get("use_swm_sighting_mem", False)),
         swm_active_crop=bool(b_cfg.get("swm_active_crop", False)),
-        swm_sighting_clear_fov=bool(b_cfg.get("swm_sighting_clear_fov", cf_default)),
+        swm_sighting_clear_fov=True if cf_persisted is None else cf_persisted,
         swm_sighting_use_static=sg_static_default if _b_st_raw is None else bool(_b_st_raw),
         swm_sighting_channels=sg_ch_default if _b_ch_raw is None else int(_b_ch_raw),
         occ_only=True,

@@ -899,7 +899,7 @@ TS_HD TS_NOINLINE static uint32_t ts_step_melee_pass(
 }
 
 TS_HD TS_NOINLINE static void ts_step_dyn_maneuvers(
-    TSEnv *env, const float *evade_x0, const float *evade_y0, float *env_rew
+    TSEnv *env, const float *evade_x0, const float *evade_y0, float *env_rew, int map_dim
 ) {
     const int n_agents = (int)env->n_agents;
     const float rush_r = 2.0f * TS_AGENT_RADIUS + 0.10f;
@@ -981,7 +981,7 @@ TS_HD TS_NOINLINE static void ts_step_dyn_maneuvers(
             float kvy = knock_vy[j];
             v->x += kvx * TS_DT_SUB;
             v->y += kvy * TS_DT_SUB;
-            resolve_tile_collision(env->tiles, &v->x, &v->y, &kvx, &kvy);
+            resolve_tile_collision_dim(env->tiles, map_dim, &v->x, &v->y, &kvx, &kvy);
         }
     }
     /* Phase 2b: resolve shield, Kevlar armor, stagger, damage, kills & end rush. */
@@ -1499,6 +1499,7 @@ TS_HD static inline void ts_step_decode_and_actions(
                 if (act.act_idx == 2u || act.act_idx == TS_ACT_MELEE || act.act_idx == TS_ACT_SWITCH_SIDEARM) {
                     act.act_idx = 0u;
                     exec_act[i] = 0u;
+                    a->last_act = 0u;
                 }
             }
         }
@@ -1531,6 +1532,7 @@ TS_HD static inline void ts_step_decode_and_actions(
                                 (!is_sprinting[i] &&
                                  act.act_idx != 2u && act.act_idx != TS_ACT_MELEE && act.act_idx != TS_ACT_SWITCH_SIDEARM &&
                                  a->vault_ticks == 0u &&
+                                 a->reload_cd == 0u &&
                                  (a->vx * a->vx + a->vy * a->vy <= TS_CHANNEL_MAX_SPEED * TS_CHANNEL_MAX_SPEED)));
             if (hands_off_ok) {
                 float dxa = a->x - env->site_a_x, dya = a->y - env->site_a_y;
@@ -2095,7 +2097,7 @@ TS_HD static inline void ts_step_movement_and_heal(
 
     /* RFC #188 M2: advance maneuvers (2-pass simultaneous Bull-Rush contact, wall stop, end posture) */
     if (dyn_move) {
-        ts_step_dyn_maneuvers(env, evade_x0, evade_y0, env_rew);
+        ts_step_dyn_maneuvers(env, evade_x0, evade_y0, env_rew, map_dim);
     }
 
     /* Finalize vault completion, refresh cover/crouch/spread, run scavenge & auto-reload */
@@ -2419,6 +2421,7 @@ TS_HD static inline void ts_step_radio_memory_and_sites(
                         (!is_sprinting[i] &&
                          exec_act[i] != 2u && exec_act[i] != TS_ACT_MELEE && exec_act[i] != TS_ACT_SWITCH_SIDEARM &&
                          a->vault_ticks == 0u &&
+                         a->reload_cd == 0u &&
                          (a->vx * a->vx + a->vy * a->vy <= TS_CHANNEL_MAX_SPEED * TS_CHANNEL_MAX_SPEED)));
 
         float dxa = a->x - env->site_a_x;

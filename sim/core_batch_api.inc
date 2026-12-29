@@ -685,7 +685,8 @@ void ts_request_manual_reload(TSEnv *env, int agent_idx) {
     a->idle_no_fire_ticks = 0u;
     a->shield_up = 0u;
     env->stats.reloads_started++;
-    emit_event(env, TS_EV_RELOAD_START, agent_idx, -1, 0u);
+    uint8_t exposed = ts_reload_is_exposed(env, a, (int)env->n_agents);
+    emit_event(env, TS_EV_RELOAD_START, agent_idx, -1, exposed ? TS_EVF_EXPOSED : 0u);
     emit_sound(env, a->x, a->y, 8.0f * env->spec.sound_range_mult, 10u, a->team, TS_SOUND_RELOAD_CLICK, (uint8_t)agent_idx);
 }
 
@@ -945,6 +946,9 @@ TS_HD_BOTH static inline int ts_validate_env_state(const TSEnv *tmp) {
         tmp->defuse_prog < 0.0f || tmp->defuse_prog > 1.0f) {
         return TS_ERR_INVALID_STATE;
     }
+    for (uint32_t c = 0; c < TS_MAP_CELLS; ++c) {
+        if (tmp->tiles[c] > TS_TILE_DOOR) return TS_ERR_INVALID_STATE;
+    }
 
     /* Agents: finite floats, vitals/timers, enums & indices */
     for (uint32_t i = 0; i < tmp->n_agents; ++i) {
@@ -962,6 +966,7 @@ TS_HD_BOTH static inline int ts_validate_env_state(const TSEnv *tmp) {
             return TS_ERR_INVALID_STATE;
         }
         if (a->hp < 0.0f || a->max_hp <= 0.0f || a->hp > a->max_hp + 1e-3f ||
+            (a->alive && a->hp <= 0.0f) ||
             a->armor < 0.0f || a->max_armor < 0.0f || a->armor > a->max_armor + 1e-3f ||
             a->shield_hp < 0.0f || a->max_shield_hp < 0.0f || a->shield_hp > a->max_shield_hp + 1e-3f ||
             a->med_pool < 0.0f ||

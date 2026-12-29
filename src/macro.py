@@ -307,6 +307,8 @@ class BoundedMacroMinGRUCell(nn.Module):
         """Unroll ``x_seq (T, B, in_dim)`` via exact fp32 O(log T) Hillis-Steele parallel scan."""
         t_len = x_seq.shape[0]
         in_dtype = x_seq.dtype
+        if t_len == 0:
+            return x_seq.new_empty((0, x_seq.shape[1], h_init.shape[-1])), h_init.float()
         u_gate_all, cand_all = self.proj(x_seq).chunk(2, dim=-1)
         g_all = self._bounded_gate(u_gate_all, clock_ratio=clock_ratio)
         u_all = cand_all.float()
@@ -2039,6 +2041,7 @@ def compute_option_mi_advantages(
     *,
     team_size: int,
     gamma: float = 0.99,
+    active_sq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute causal backward discounted MI return-to-go per option window, zero-mean unit-std per side.
 
@@ -2046,7 +2049,10 @@ def compute_option_mi_advantages(
     Returns propagate backward to earlier actions inside the same option window and stop cleanly
     at ``done_sq[t]`` (episode boundary), ``switched_sq[t + 1]`` (option change before ``a_{t+1}``),
     and the end of the rollout (truncated without bootstrap).
-    Per-side mean/std normalization over alive ticks keeps ``macro_option_mi_coef`` in unit-std
+    When ``active_sq`` ``(T, n_squads)`` is supplied (e.g., ``buf_mi_is_rand`` for randomized
+    windows, not post-``min_ticks`` reward mask), excluded ticks stay strictly ``0.0`` and do not
+    participate in per-side mean/std normalization.
+    Per-side mean/std normalization over active alive ticks keeps ``macro_option_mi_coef`` in unit-std
     task-advantage units regardless of option window length or ``gamma``.
     """
     t_len, n_squads = rewards_sq.shape
@@ -2062,11 +2068,22 @@ def compute_option_mi_advantages(
         ret_sq[t] = running
     adv_st = ret_sq.unsqueeze(2).expand(-1, -1, int(team_size)).reshape(t_len, n_squads * int(team_size))
     al_b = alive_st.bool()
-    adv_st = torch.where(al_b, adv_st, torch.zeros_like(adv_st))
-    # Zero-mean, unit-std normalize per side across alive ticks so MI never overwhelms task advantage.
+    if active_sq is not None:
+        act_st = (
+            active_sq.bool()
+            .unsqueeze(2)
+            .expand(-1, -1, int(team_size))
+            .reshape(t_len, n_squads * int(team_size))
+        )
+        active_b = al_b & act_st
+    else:
+        active_b = al_b
+    adv_st = torch.where(active_b, adv_st, torch.zeros_like(adv_st))
+    # Zero-mean, unit-std normalize per side across active alive ticks so MI never overwhelms
+    # task advantage or leaks opposite-sign bias onto excluded policy-selected ticks.
     red_b = is_red_st.bool().unsqueeze(0)
     for side_m in (~red_b, red_b):
-        sel_m = al_b & side_m
+        sel_m = active_b & side_m
         sel_f = sel_m.to(torch.float32)
         cnt = sel_f.sum()
         if float(cnt.item()) > 0.0:

@@ -180,7 +180,6 @@ class GpuBatchAutoPosture:
             latched = self._latched_in_cover[:, :n_a]
             stand_or_dead = (post_t == POSTURE_STAND) | (~alive)
             in_cover = torch.where(stand_or_dead, so_cov & alive, latched)
-            self._latched_in_cover[:, :n_a] = in_cover
 
         skip = evading | (temp_post & (~on_site))
         if live_mask is not None:
@@ -203,6 +202,8 @@ class GpuBatchAutoPosture:
             skip = skip | (~sm[:, :n_a])
 
         active = ~skip
+        if state_flags is None:
+            self._latched_in_cover[:, :n_a] = torch.where(active, in_cover, latched)
         upd = active & alive
         dead_act = active & (~alive)
 

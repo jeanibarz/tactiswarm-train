@@ -407,6 +407,8 @@ class MinGRUCell(nn.Module):
         """
         t_len = x_seq.shape[0]
         in_dtype = x_seq.dtype
+        if t_len == 0:
+            return x_seq.new_empty((0, x_seq.shape[1], h_init.shape[-1])), h_init.to(in_dtype)
         rho = self.clock_ratio if clock_ratio is None else float(clock_ratio)
         g_all, u_all = self.proj(x_seq).chunk(2, dim=-1)
         g_all = scale_mingru_gate(torch.sigmoid(g_all.float()), rho)
@@ -1423,6 +1425,8 @@ class WorldCore(nn.Module):
         """Attend self query ``q (B, D)`` over discrete entity tokens ``ent (B, M, D)`` + DeepSets."""
         mask_bool_3d = token_mask.bool().unsqueeze(-1)  # (B, M, 1)
         mask_f_3d = mask_bool_3d.to(ent.dtype)  # (B, M, 1)
+        # Zero masked padding rows before cross-attention and mean pooling (0 * NaN = NaN).
+        ent = torch.where(mask_bool_3d, ent, torch.zeros_like(ent))
 
         for layer in self.cross_attn_layers:
             q = layer(q, ent, mask_bool_3d, mask_f_3d)

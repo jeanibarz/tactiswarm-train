@@ -1854,26 +1854,44 @@ def encode_sim_move_dir(move_dir: Any, ego_move_frame: bool) -> Any:
     """
     if not ego_move_frame:
         return move_dir
+    if isinstance(move_dir, bool):
+        return 0
     if isinstance(move_dir, int):
+        if move_dir < 0 or move_dir > 0xFF:
+            return 0
         d = move_dir & 0x7F
         return (d | MOVE_EGO_FLAG) if (1 <= d < NUM_MOVE_DIRS) else 0
     # Duck-typed torch.Tensor branch (avoids top-level torch import)
     if hasattr(move_dir, "bitwise_or") and hasattr(move_dir, "to"):
+        if str(getattr(move_dir, "dtype", "")) == "torch.bool":
+            return move_dir.to(dtype=move_dir.dtype) & False
+        in_range = (move_dir >= 0) & (move_dir <= 0xFF)
         d = move_dir & 0x7F
-        valid = (d >= 1) & (d < NUM_MOVE_DIRS)
+        valid = in_range & (d >= 1) & (d < NUM_MOVE_DIRS)
         valid_t = valid.to(dtype=d.dtype)
         return (d * valid_t).bitwise_or(valid_t * MOVE_EGO_FLAG)
     # Duck-typed NumPy scalar or ndarray branch
     if hasattr(move_dir, "dtype") and hasattr(move_dir, "astype"):
         dtype = move_dir.dtype
         if type(move_dir).__name__ != "ndarray" and getattr(move_dir, "ndim", -1) == 0:
-            d = int(move_dir) & 0x7F
+            if dtype.kind == "b":
+                return dtype.type(0)
+            val = int(move_dir)
+            if val < 0 or val > 0xFF:
+                return dtype.type(0)
+            d = val & 0x7F
             return dtype.type((d | MOVE_EGO_FLAG) if (1 <= d < NUM_MOVE_DIRS) else 0)
+        if dtype.kind == "b":
+            return move_dir * dtype.type(0)
+        in_range = (move_dir >= 0) & (move_dir <= 0xFF)
         d = move_dir & dtype.type(0x7F)
-        valid = (d >= 1) & (d < NUM_MOVE_DIRS)
+        valid = in_range & (d >= 1) & (d < NUM_MOVE_DIRS)
         valid_a = valid.astype(dtype, copy=False)
         return (d * valid_a) | (valid_a * dtype.type(MOVE_EGO_FLAG))
-    d = int(move_dir) & 0x7F
+    val = int(move_dir)
+    if val < 0 or val > 0xFF:
+        return 0
+    d = val & 0x7F
     return (d | MOVE_EGO_FLAG) if (1 <= d < NUM_MOVE_DIRS) else 0
 
 

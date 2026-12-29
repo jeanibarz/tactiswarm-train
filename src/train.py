@@ -679,7 +679,7 @@ def _resolve_swm_sighting_clear_fov(
     is_resume: bool,
     agent: Any,
 ) -> bool:
-    """Resolve effective clear-FOV erasing flag: inherit checkpoint state on --resume when omitted."""
+    """Resolve effective clear-FOV erasing flag: inherit checkpoint state on --resume / --init-from when omitted."""
     if raw_arg is not None:
         return bool(raw_arg)
     if is_resume:
@@ -687,6 +687,20 @@ def _resolve_swm_sighting_clear_fov(
         if swm is not None:
             return bool(getattr(swm, "swm_sighting_clear_fov", True))
     return True
+
+
+def _resolve_swm_active_crop(
+    raw_arg: bool | None,
+    *,
+    is_resume: bool,
+    agent: Any,
+) -> bool:
+    """Resolve effective SWM active-crop flag: inherit checkpoint state on --resume / --init-from when omitted."""
+    if raw_arg is not None:
+        return bool(raw_arg)
+    if is_resume:
+        return bool(getattr(agent, "swm_active_crop", False))
+    return False
 
 
 def teacher_distill_schedule(
@@ -5238,6 +5252,7 @@ def _validate_pfsp_seed_agent(
     env_has_slam_obs: bool | None = None,
     env_has_static_map_obs: bool | None = None,
     env_has_match_brief: bool | None = None,
+    resolved_rule_flags: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Validate architecture, state_dict key/shape, and weight finiteness for a PFSP league seed.
 
@@ -5341,6 +5356,20 @@ def _validate_pfsp_seed_agent(
             raise ValueError(
                 f"Heterogeneous PFSP seed {ckpt_path} requires use_match_brief=True, "
                 "but live env does not emit match_brief_base."
+            )
+        if (
+            bool(getattr(seed_agent, "use_dynamic_map_planner", False))
+            and resolved_rule_flags is not None
+            and (int(resolved_rule_flags) & int(RULE_COMMS_VOICE_ONLY))
+        ):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} enables use_dynamic_map_planner=True, "
+                "which cannot run with TS_RULE_COMMS_VOICE_ONLY."
+            )
+        if bool(getattr(seed_agent, "use_reload_head", False)):
+            raise ValueError(
+                f"Heterogeneous PFSP seed {ckpt_path} enables use_reload_head=True, "
+                "which is not supported in Pool B SLOT_SNAP_0 (reload_mask is omitted and reload_act is discarded)."
             )
         seed_sd = seed_agent.state_dict()
         for k, v in seed_sd.items():
@@ -7781,13 +7810,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--swm-sighting-clear-fov",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Apply Honest-View clear-FOV negative-evidence erasing (with low-cover shadow & prone cap) inside --use-swm-sighting-mem (default: True on fresh runs; inherits checkpoint value on --resume unless explicitly passed)",
+        help="Apply Honest-View clear-FOV negative-evidence erasing (with low-cover shadow & prone cap) inside --use-swm-sighting-mem (default: True on fresh runs; inherits checkpoint value on --resume / --init-from unless explicitly passed)",
     )
     p.add_argument(
         "--use-swm-active-crop",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Crop SpatialWorldModelHead GxG occupancy/sighting grids to active [0, env_dim)^2 instead of padded [0, MAP_W)^2 (64m -> 4m cells, 0%% dead padding; 128m intact; requires --use-spatial-wm)",
+        default=None,
+        help="Crop SpatialWorldModelHead GxG occupancy/sighting grids to active [0, env_dim)^2 instead of padded [0, MAP_W)^2 (64m -> 4m cells, 0%% dead padding; 128m intact; requires --use-spatial-wm; default: False on fresh runs; inherits checkpoint value on --resume / --init-from unless explicitly passed)",
     )
     p.add_argument(
         "--swm-sighting-lr-mult",
@@ -9848,7 +9877,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         use_swm_sighting_mem_arg = bool(getattr(args, "use_swm_sighting_mem", False))
         swm_sighting_clear_fov_raw = getattr(args, "swm_sighting_clear_fov", None)
         swm_sighting_clear_fov_arg = True if swm_sighting_clear_fov_raw is None else bool(swm_sighting_clear_fov_raw)
-        swm_active_crop_arg = bool(getattr(args, "use_swm_active_crop", False))
+        swm_active_crop_raw = getattr(args, "use_swm_active_crop", None)
+        swm_active_crop_arg = False if swm_active_crop_raw is None else bool(swm_active_crop_raw)
         macro_option_mi_coef = float(getattr(args, "macro_option_mi_coef", 0.0) or 0.0)
         macro_option_mi_min_ticks = int(getattr(args, "macro_option_mi_min_ticks", 20))
         macro_option_mi_lr = float(getattr(args, "macro_option_mi_lr", 1e-3))
@@ -10200,8 +10230,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_swm_sighting_mem": bool(
                         getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
                     ),
-                    "swm_active_crop": bool(
-                        getattr(agent, "swm_active_crop", False) or swm_active_crop_arg
+                    "swm_active_crop": (
+                        bool(getattr(agent, "swm_active_crop", False))
+                        if swm_active_crop_raw is None
+                        else bool(swm_active_crop_raw)
                     ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
@@ -10395,8 +10427,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--resume with --use-swm-sighting-mem requires a checkpoint trained with use_swm_sighting_mem=True "
                         "(or pass --allow-arch-upgrade)"
                     )
-                if swm_active_crop_arg != bool(getattr(agent, "swm_active_crop", False)) and bool(
-                    getattr(agent, "use_spatial_wm", False)
+                if (
+                    swm_active_crop_raw is not None
+                    and bool(swm_active_crop_raw) != bool(getattr(agent, "swm_active_crop", False))
+                    and bool(getattr(agent, "use_spatial_wm", False))
                 ):
                     raise ValueError(
                         "--resume cannot flip --use-swm-active-crop on a checkpoint with existing SpatialWorldModelHead weights"
@@ -10690,8 +10724,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "use_swm_sighting_mem": bool(
                         getattr(agent, "use_swm_sighting_mem", False) or use_swm_sighting_mem_arg
                     ),
-                    "swm_active_crop": bool(
-                        getattr(agent, "swm_active_crop", False) or swm_active_crop_arg
+                    "swm_active_crop": (
+                        bool(getattr(agent, "swm_active_crop", False))
+                        if swm_active_crop_raw is None
+                        else bool(swm_active_crop_raw)
                     ),
                     "use_armed_site_canon": bool(
                         getattr(agent, "use_armed_site_canon", False) or use_armed_site_canon_arg
@@ -10884,8 +10920,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         "--init-from with --use-swm-sighting-mem requires a checkpoint trained with use_swm_sighting_mem=True "
                         "(or pass --allow-arch-upgrade)"
                     )
-                if swm_active_crop_arg != bool(getattr(agent, "swm_active_crop", False)) and bool(
-                    getattr(agent, "use_spatial_wm", False)
+                if (
+                    swm_active_crop_raw is not None
+                    and bool(swm_active_crop_raw) != bool(getattr(agent, "swm_active_crop", False))
+                    and bool(getattr(agent, "use_spatial_wm", False))
                 ):
                     raise ValueError(
                         "--init-from cannot flip --use-swm-active-crop on a checkpoint with existing SpatialWorldModelHead weights"
@@ -11211,11 +11249,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         swm_sighting_clear_fov_arg = _resolve_swm_sighting_clear_fov(
             swm_sighting_clear_fov_raw,
-            is_resume=bool(args.resume),
+            is_resume=bool(args.resume or init_from_arg),
             agent=agent,
         )
         if use_spatial_wm_active and getattr(agent, "spatial_wm", None) is not None:
             agent.spatial_wm.swm_sighting_clear_fov = bool(swm_sighting_clear_fov_arg)
+        swm_active_crop_arg = _resolve_swm_active_crop(
+            swm_active_crop_raw,
+            is_resume=bool(args.resume or init_from_arg),
+            agent=agent,
+        )
         swm_active_crop_active = bool(
             getattr(agent, "swm_active_crop", False) and use_spatial_wm_active
         )
@@ -12247,6 +12290,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         env_has_slam_obs=use_slam_obs_active,
                         env_has_static_map_obs=use_static_map_obs_active,
                         env_has_match_brief=use_match_brief_active,
+                        resolved_rule_flags=int(resolved_rule_flags),
                     )
                     native_seed_agent = raw_seed_agent.to(device).eval()
                     native_seed_agent.env_dynamic_movement = bool(
@@ -21510,6 +21554,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 ~stream_is_blue_t,
                                 team_size=team_size,
                                 gamma=0.99,
+                                active_sq=buf_mi_is_rand,
                             )
                             adv_scalar = adv_scalar + macro_option_mi_coef * mi_adv_st.to(adv_scalar.dtype)
                             mi_logits_v_pre = mi_logits_all.reshape(-1, MACRO_NUM_OPTIONS)[mi_valid_flat]

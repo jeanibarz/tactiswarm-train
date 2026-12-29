@@ -1371,9 +1371,11 @@ class TactiSwarmVecEnv:
             raise MemoryError(f"ts_batch_create({self.n_envs}) failed")
         self._envs: int | None = int(ptr)
 
-        # Per-env 64-byte-aligned TSMutatorSpec C array
+        # Per-env 64-byte-aligned TSMutatorSpec C arrays: live active _specs vs staged _pending_specs
         self._specs_array_type = TSMutatorSpec * self.n_envs
         self._specs_buf, self._specs = _aligned_mutator_spec_array(self.n_envs)
+        self._pending_specs_buf, self._pending_specs = _aligned_mutator_spec_array(self.n_envs)
+        self._pending_dirty = np.zeros((self.n_envs,), dtype=np.uint8)
         if specs is not None:
             self.set_mutators(specs)
         elif spec is not None:
@@ -1386,6 +1388,7 @@ class TactiSwarmVecEnv:
                 map_select=map_select,
             )
             self.set_mutators(default_spec)
+        self._commit_pending_specs(None)
         self._vis_team_size[:] = [int(sp.team_size) for sp in self._specs]
         self._env_dims = np.full((self.n_envs,), OBS_POS_SCALE, dtype=np.float32)
         self._sync_env_dims()
@@ -1643,24 +1646,56 @@ class TactiSwarmVecEnv:
             idx = int(i)
             self._env_dims[idx] = float(map_dims(resolve_map_id(self._specs[idx]))[0])
 
-    def set_mutators(self, specs: TSMutatorSpec | Sequence[TSMutatorSpec]) -> None:
-        """Update per-environment mutator specs (takes effect on next reset)."""
+    def _stage_mutators(
+        self,
+        specs: TSMutatorSpec | Sequence[TSMutatorSpec],
+        mask: np.ndarray | None = None,
+    ) -> None:
+        """Stage mutator specs into ``_pending_specs`` without modifying live ``_specs``."""
         if isinstance(specs, TSMutatorSpec):
-            for i in range(self.n_envs):
+            targets = range(self.n_envs) if mask is None else np.flatnonzero(mask)
+            for i in targets:
+                idx = int(i)
                 ctypes.memmove(
-                    ctypes.byref(self._specs[i]),
+                    ctypes.byref(self._pending_specs[idx]),
                     ctypes.byref(specs),
                     ctypes.sizeof(TSMutatorSpec),
                 )
+                self._pending_dirty[idx] = 1
         else:
             if len(specs) != self.n_envs:
                 raise ValueError(f"Expected {self.n_envs} mutator specs, got {len(specs)}")
-            for i, sp in enumerate(specs):
+            targets = range(self.n_envs) if mask is None else np.flatnonzero(mask)
+            for i in targets:
+                idx = int(i)
                 ctypes.memmove(
-                    ctypes.byref(self._specs[i]),
-                    ctypes.byref(sp),
+                    ctypes.byref(self._pending_specs[idx]),
+                    ctypes.byref(specs[idx]),
                     ctypes.sizeof(TSMutatorSpec),
                 )
+                self._pending_dirty[idx] = 1
+
+    def _commit_pending_specs(self, mask: np.ndarray | None = None) -> None:
+        """Copy dirty staged specs into active ``_specs`` for slots being reset."""
+        if not bool(self._pending_dirty.any()):
+            return
+        dirty = (
+            self._pending_dirty != 0
+            if mask is None
+            else ((self._pending_dirty != 0) & (mask != 0))
+        )
+        for i in np.flatnonzero(dirty):
+            idx = int(i)
+            ctypes.memmove(
+                ctypes.byref(self._specs[idx]),
+                ctypes.byref(self._pending_specs[idx]),
+                ctypes.sizeof(TSMutatorSpec),
+            )
+            self._pending_dirty[idx] = 0
+
+    def set_mutators(self, specs: TSMutatorSpec | Sequence[TSMutatorSpec]) -> None:
+        """Stage per-environment mutator specs (takes effect on each env's next reset)."""
+        self._stage_mutators(specs, None)
 
     def _normalize_mask(self, mask: Any, name: str) -> np.ndarray:
         """Validate shape (n_envs,) and return a contiguous uint8 mask without wraparound."""
@@ -1697,7 +1732,7 @@ class TactiSwarmVecEnv:
                 raise ValueError(f"seeds must have shape ({self.n_envs},), got {seed_arr.shape}")
 
         if specs is not None:
-            self.set_mutators(specs)
+            self._stage_mutators(specs, mask_arr)
 
         s0: int | None = None
         if seeds is None:
@@ -1708,6 +1743,8 @@ class TactiSwarmVecEnv:
 
         if mask_arr is not None and not mask_arr.any():
             return self._obs_view
+
+        self._commit_pending_specs(mask_arr)
 
         if seed_arr is None:
             assert s0 is not None
@@ -1886,7 +1923,18 @@ class TactiSwarmVecEnv:
             self._obs_view.callout_mask = None
 
     def _prepare_action(self, arr: Any, buf: np.ndarray, default_val: int) -> np.ndarray:
-        a = np.asarray(arr, dtype=np.uint8)
+        raw = np.asarray(arr)
+        if raw.dtype == np.uint8:
+            a = raw
+        elif np.issubdtype(raw.dtype, np.integer):
+            if raw.size > 0:
+                lo = int(raw.min())
+                hi = int(raw.max())
+                if lo < 0 or hi > 255:
+                    raise ValueError(f"Action values must be in [0, 255], got [{lo}, {hi}]")
+            a = raw.astype(np.uint8, copy=False)
+        else:
+            raise ValueError(f"Action array must have an integer dtype, got {raw.dtype}")
         if a.ndim == 1 and self.n_envs == 1:
             a = a[np.newaxis, :]
         if a.ndim != 2 or a.shape[0] != self.n_envs:
@@ -2179,7 +2227,14 @@ class TactiSwarmVecEnv:
         )
         if spec_rc != 0:
             raise RuntimeError(f"ts_get_env_spec failed (rc={spec_rc})")
+        ctypes.memmove(
+            ctypes.byref(self._pending_specs[env_idx]),
+            ctypes.byref(self._specs[env_idx]),
+            ctypes.sizeof(TSMutatorSpec),
+        )
+        self._pending_dirty[env_idx] = 0
         # A restored state starts a new pixel-stagger phase, as the retake callers reset the agent state.
+        self.dones[env_idx] = np.uint8(buf[_TSEnvRaw.done.offset] != 0)
         self._env_dims[env_idx] = float(map_dims(resolve_map_id(self._specs[env_idx]))[0])
         self._vis_team_size[env_idx] = int(self._specs[env_idx].team_size)
         self._vis_tick[env_idx] = 0
@@ -3052,6 +3107,27 @@ def unpack_actions(
     return tuple(out)
 
 
+_MAX_REPLAY_RAW_BYTES = 64 * 1024 * 1024
+
+
+def _coerce_replay_tick_vec(
+    values: Sequence[int] | np.ndarray, expected: int, label: str
+) -> np.ndarray:
+    raw = np.asarray(values).reshape(-1)
+    if raw.size != expected:
+        raise ValueError(f"Expected {expected} agent {label} per tick, got {raw.size}")
+    if raw.dtype == np.uint8:
+        return raw
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError(f"Agent {label} must have an integer dtype, got {raw.dtype}")
+    if raw.size > 0:
+        lo = int(raw.min())
+        hi = int(raw.max())
+        if lo < 0 or hi > 255:
+            raise ValueError(f"Agent {label} values must be in [0, 255], got [{lo}, {hi}]")
+    return raw.astype(np.uint8, copy=False)
+
+
 class ReplayRecorder:
     """Records a deterministic single-match action log (TSRP3: 4 bytes/agent/tick, zlib-compressed)."""
 
@@ -3071,29 +3147,24 @@ class ReplayRecorder:
         postures: Sequence[int] | np.ndarray | None = None,
         reloads: Sequence[int] | np.ndarray | None = None,
     ) -> None:
-        m = np.asarray(move_dirs, dtype=np.uint8).reshape(-1)[: self.n_agents]
-        a = np.asarray(aim_deltas, dtype=np.uint8).reshape(-1)[: self.n_agents]
-        s = np.asarray(stance_acts, dtype=np.uint8).reshape(-1)[: self.n_agents]
-        if m.size != self.n_agents or a.size != self.n_agents or s.size != self.n_agents:
-            raise ValueError(f"Expected {self.n_agents} agent actions per tick")
-        if callouts is None:
-            c = np.zeros((self.n_agents,), dtype=np.uint8)
-        else:
-            c = np.asarray(callouts, dtype=np.uint8).reshape(-1)[: self.n_agents]
-            if c.size != self.n_agents:
-                raise ValueError(f"Expected {self.n_agents} agent callouts per tick")
-        if postures is None:
-            p = np.zeros((self.n_agents,), dtype=np.uint8)
-        else:
-            p = np.asarray(postures, dtype=np.uint8).reshape(-1)[: self.n_agents]
-            if p.size != self.n_agents:
-                raise ValueError(f"Expected {self.n_agents} agent postures per tick")
-        if reloads is None:
-            r = np.zeros((self.n_agents,), dtype=np.uint8)
-        else:
-            r = np.asarray(reloads, dtype=np.uint8).reshape(-1)[: self.n_agents]
-            if r.size != self.n_agents:
-                raise ValueError(f"Expected {self.n_agents} agent reloads per tick")
+        m = _coerce_replay_tick_vec(move_dirs, self.n_agents, "actions")
+        a = _coerce_replay_tick_vec(aim_deltas, self.n_agents, "actions")
+        s = _coerce_replay_tick_vec(stance_acts, self.n_agents, "actions")
+        c = (
+            np.zeros((self.n_agents,), dtype=np.uint8)
+            if callouts is None
+            else _coerce_replay_tick_vec(callouts, self.n_agents, "callouts")
+        )
+        p = (
+            np.zeros((self.n_agents,), dtype=np.uint8)
+            if postures is None
+            else _coerce_replay_tick_vec(postures, self.n_agents, "postures")
+        )
+        r = (
+            np.zeros((self.n_agents,), dtype=np.uint8)
+            if reloads is None
+            else _coerce_replay_tick_vec(reloads, self.n_agents, "reloads")
+        )
         self._ticks.append(pack_actions(m, a, s, c, p, r))
 
     @property
@@ -3184,9 +3255,15 @@ class ReplayPlayer:
             off = len(_REPLAY_MAGIC_V1)
         else:
             raise ValueError("Invalid TactiSwarm replay magic header")
+        if off + 4 > len(blob):
+            raise ValueError("Truncated TactiSwarm replay metadata length")
         (meta_len,) = struct.unpack("<I", blob[off : off + 4])
         off += 4
+        if off + meta_len > len(blob):
+            raise ValueError("Truncated TactiSwarm replay metadata payload")
         meta = json.loads(blob[off : off + meta_len].decode("utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError("Corrupt TactiSwarm replay metadata object")
         off += meta_len
 
         spec_bytes = base64.b64decode(meta["spec_b64"])
@@ -3197,10 +3274,40 @@ class ReplayPlayer:
         if spec.map_flags == 0x3F80:
             spec.map_flags = 0
 
-        raw = zlib.decompress(blob[off:])
-        n_ticks = int(meta["n_ticks"])
-        n_agents = int(meta["n_agents"])
+        raw_n_ticks = meta["n_ticks"]
+        raw_n_agents = meta["n_agents"]
+        if isinstance(raw_n_ticks, bool) or not isinstance(raw_n_ticks, int):
+            raise ValueError(f"Invalid replay n_ticks: {raw_n_ticks!r}")
+        if isinstance(raw_n_agents, bool) or not isinstance(raw_n_agents, int):
+            raise ValueError(f"Invalid replay n_agents: {raw_n_agents!r}")
+        n_ticks = raw_n_ticks
+        n_agents = raw_n_agents
+        if n_ticks < 0:
+            raise ValueError(f"Invalid negative replay n_ticks: {n_ticks}")
+        if not (1 <= n_agents <= MAX_AGENTS):
+            raise ValueError(f"Invalid replay n_agents: {n_agents} (expected 1..{MAX_AGENTS})")
+        expected_agents = 2 * int(spec.team_size)
+        if n_agents != expected_agents:
+            raise ValueError(
+                f"Replay n_agents ({n_agents}) does not match spec 2*team_size ({expected_agents})"
+            )
+
         word_dtype = "<u4" if version == 3 else "<u2"
+        word_bytes = 4 if version == 3 else 2
+        expected_bytes = n_ticks * n_agents * word_bytes
+        if expected_bytes > _MAX_REPLAY_RAW_BYTES:
+            raise ValueError(
+                f"Replay payload exceeds max size ({expected_bytes} > {_MAX_REPLAY_RAW_BYTES} bytes)"
+            )
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(blob[off:], max_length=expected_bytes + 1)
+        if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data:
+            raise ValueError("Corrupt or oversized compressed replay payload")
+        raw += decomp.flush()
+        if len(raw) != expected_bytes:
+            raise ValueError(
+                f"Replay action payload size mismatch: got {len(raw)} bytes, expected {expected_bytes}"
+            )
         if n_ticks == 0:
             arr = np.zeros((0, n_agents), dtype=word_dtype)
         else:

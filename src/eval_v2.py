@@ -3207,6 +3207,7 @@ class MatchResult:
     red_free_defuse_opps: int = 0
     red_free_defuse_convs: int = 0
     loop_ticks: int = 0
+    completed: np.ndarray | None = None
 
     def win_rate(self, team: int) -> float:
         return float(np.mean(self.winners == team)) if len(self.winners) else 0.0
@@ -3264,7 +3265,11 @@ def _classify_match_outcomes(
         elif w == 2:
             dl += 1
             cell["dl"] += 1
-        elif w == -1 and bound > 0 and t < bound:
+        elif w == -1 and (
+            bool(res.completed[i])
+            if (res.completed is not None and i < len(res.completed))
+            else (bound > 0 and t < bound)
+        ):
             ties += 1
             cell["ties"] += 1
         else:
@@ -4559,6 +4564,8 @@ def play_matchup(
             defused=defused,
             red_free_defuse_opps=int(red_free_defuse_opps),
             red_free_defuse_convs=int(red_free_defuse_convs),
+            loop_ticks=int(loop_ticks),
+            completed=done.copy(),
         )
     finally:
         if "auto_posture_runner" in locals() and auto_posture_runner is not None:
@@ -4629,7 +4636,19 @@ def play_batched_matchups(
         if int(ep_start) < 0:
             raise ValueError(f"ep_start must be >= 0, got {ep_start}")
         pool_slug = "heldout" if map_pool == "spatial_heldout" else map_pool
-        eff_track_id = track_id or f"era{CURRENT_PHYSICS_ERA}_std/5v5/{pool_slug}"
+        if track_id:
+            eff_track_id = track_id
+        else:
+            sp0 = preset_mutator(preset_id=buckets[0][2])
+            _apply_rule_flags(sp0, rule_flags_or, rule_flags_clear)
+            rf0 = int(sp0.rule_flags)
+            ts0 = int(getattr(sp0, "team_size", 5) or 5)
+            rule_slug = (
+                f"era{CURRENT_PHYSICS_ERA}_std"
+                if rf0 == int(DEFAULT_RULE_FLAGS)
+                else f"era{CURRENT_PHYSICS_ERA}_rf_{rf0:x}"
+            )
+            eff_track_id = f"{rule_slug}/{ts0}v{ts0}/{pool_slug}"
         eff_epoch = int(batch_seed if epoch is None else epoch)
         if eff_epoch < 0:
             raise ValueError(f"epoch must be >= 0, got {eff_epoch}")
@@ -5283,6 +5302,7 @@ def play_batched_matchups(
                     red_free_defuse_opps=int(red_free_defuse_opps_b[b_idx]),
                     red_free_defuse_convs=int(red_free_defuse_convs_b[b_idx]),
                     loop_ticks=int(loop_ticks),
+                    completed=done[sl].copy(),
                 )
             )
         return results
@@ -5856,6 +5876,7 @@ def eval_vs_checkpoints(
         s_red = seed * 100 + 10 * o_i + 2
         buckets.append((1, rec["agent"], preset_id, s_red))
 
+    prev_learner_dyn_move = getattr(learner, "env_dynamic_movement", None)
     prev_learner_realism = getattr(learner, "env_realism_rules", None)
     saved_opp_flags: list[tuple[TactiSwarmAgent, Any, Any]] = [
         (
@@ -5865,11 +5886,12 @@ def eval_vs_checkpoints(
         )
         for opp_ag, _ in loaded_cache.values()
     ]
-    eff_opp_dyn_move = bool(resolved_rf_h2h & int(RULE_DYNAMIC_MOVEMENT))
+    eff_dyn_move = bool(resolved_rf_h2h & int(RULE_DYNAMIC_MOVEMENT))
     eff_realism = bool(resolved_rf_h2h & int(RULE_TACTICAL_REALISM))
+    learner.env_dynamic_movement = eff_dyn_move
     learner.env_realism_rules = eff_realism
     for opp_ag, _, _ in saved_opp_flags:
-        opp_ag.env_dynamic_movement = eff_opp_dyn_move
+        opp_ag.env_dynamic_movement = eff_dyn_move
         opp_ag.env_realism_rules = eff_realism
     try:
         res_all = play_batched_matchups(
@@ -5896,10 +5918,11 @@ def eval_vs_checkpoints(
             skip_aux_diagnostics=bool(skip_aux_diagnostics),
         )
     finally:
-        learner.env_realism_rules = prev_learner_realism
         for opp_ag, prev_dyn, prev_real in saved_opp_flags:
             opp_ag.env_dynamic_movement = prev_dyn
             opp_ag.env_realism_rules = prev_real
+        learner.env_dynamic_movement = prev_learner_dyn_move
+        learner.env_realism_rules = prev_learner_realism
 
     n_opp = len(opp_records)
     he_active = bool(
@@ -8062,6 +8085,10 @@ def _play_voice_round_ex(
     if agent_rf or rule_flags_clear:
         for sp in specs:
             _apply_rule_flags(sp, agent_rf, rule_flags_clear)
+    if int(max_ticks) > 0:
+        for sp in specs:
+            if int(max_ticks) < int(sp.max_ticks):
+                sp.max_ticks = int(max_ticks)
     use_aud, use_vis = _multimodal_obs_flags([agent])
     any_comms_active = any((int(sp.rule_flags) & int(RULE_TEAM_COMMS)) != 0 for sp in specs)
     opp = make_bot(
@@ -8120,7 +8147,7 @@ def _play_voice_round_ex(
         )
 
         km_caches_chk: dict[int, StaticBlueprintCache] = {}
-        for tick in range(max_ticks):
+        for tick in range(round_loop_ticks(specs)):
             if learner_team == 0:
                 bm, ba, bs_ = learner.act_batch(
                     obs, team=0, team_size=ts, **_km_call_kwargs(learner, env, km_caches_chk, team=0, team_size=ts)
@@ -17109,7 +17136,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--track-id",
         type=str,
         default=None,
-        help="Optional track_id label passed into pair_hash_v1 seeding (default: era<N>_std/5v5/<map_pool>)",
+        help="Optional track_id label passed into pair_hash_v1 seeding (default: era<N>_{std|rf_<hex>}/<ts>v<ts>/<map_pool>)",
     )
     ap.add_argument(
         "--ep-start",
