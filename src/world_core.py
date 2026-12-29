@@ -2247,21 +2247,23 @@ class GameAdapter(nn.Module):
                 tokens = tokens[..., :exp_tok_dim]
             elif in_tok_dim < exp_tok_dim:
                 tokens = F.pad(tokens, (0, exp_tok_dim - in_tok_dim))
+            mask_bool_3d = token_mask.bool().unsqueeze(-1)
+            tokens_safe = torch.where(mask_bool_3d, tokens, torch.zeros_like(tokens))
             tok_in = (
-                augment_tokens_with_unit_bearing(tokens, token_mask)
+                augment_tokens_with_unit_bearing(tokens_safe, token_mask)
                 if self.use_unit_bearing_enc
-                else tokens
+                else tokens_safe
             )
             ent = self.entity_encoder(tok_in)
-            if self.call_kind_emb is not None and tokens.shape[-1] > 12:
+            if self.call_kind_emb is not None and tokens_safe.shape[-1] > 12:
                 is_call = (
                     token_mask.bool()
-                    & (tokens[..., 5] > 0.5)
-                    & (tokens[..., 11] > 0.25)
-                    & (tokens[..., 11] < 0.75)
+                    & (tokens_safe[..., 5] > 0.5)
+                    & (tokens_safe[..., 11] > 0.25)
+                    & (tokens_safe[..., 11] < 0.75)
                 )
                 scale = float(max(1, self.num_callout_acts - 1))
-                kind_idx = (tokens[..., 12] * scale).round().clamp(0.0, scale).long()
+                kind_idx = (tokens_safe[..., 12] * scale).round().clamp(0.0, scale).long()
                 emb = self.call_kind_emb(kind_idx).to(dtype=ent.dtype)
                 ent = ent + emb * is_call.unsqueeze(-1).to(dtype=ent.dtype)
             tmask = token_mask

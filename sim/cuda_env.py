@@ -1578,6 +1578,8 @@ class TactiSwarmCudaVecEnv:
             arr = np.asarray(state)
             if arr.dtype != np.uint8:
                 raise ValueError(f"state must have dtype uint8, got {arr.dtype}")
+            if arr.ndim != 1:
+                raise ValueError(f"state must be a 1D uint8 array, got shape {arr.shape}")
             buf = np.ascontiguousarray(arr)
         nbytes = self.env_state_bytes
         if buf.size < nbytes:

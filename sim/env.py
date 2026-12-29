@@ -47,7 +47,10 @@ from .contract import (
     OBS_POS_SCALE,
     RAY_FEAT_DIM,
     RELOAD_ACT_AUTO,
+    DEFAULT_RULE_FLAGS,
+    RULE_AMMO_CQB,
     RULE_CARD_DIM,
+    RULE_DYNAMIC_MOVEMENT,
     SELF_OBS_DIM,
     SLAM_CHANNELS,
     SLAM_GRID,
@@ -89,6 +92,48 @@ assert COMMS_EVENT_DTYPE.itemsize == 24
 
 # Geodesic BFS unreachable sentinel mirroring TS_BFS_UNREACHABLE in tactiswarm_core.h
 BFS_UNREACHABLE = 255
+
+
+def compute_reload_mask_from_self_obs(
+    self_obs: Any,
+    rule_flags: int | None = None,
+) -> np.ndarray:
+    """Conservative honest-view manual-reload legality mask from ``self_obs`` (default mag_mult == 1).
+
+    Mirrors ``ts_can_manual_reload`` in ``sim/core_events.inc`` without inspecting privileged state:
+    returns a bool array matching ``self_obs.shape[:-1]`` (True = manual reload legal).
+    Caveats: (1) under ``TS_RULE_DYNAMIC_MOVEMENT``, ``so[58]`` carries the *projected* sprint-out
+    lock while sprinting (so this mask conservatively returns ``False`` for sprinting agents even
+    though keeping sprint leaves ``gun_ready_cd == 0``; stopping sprint arms the lock before manual
+    reload runs); (2) pre-step masks reflect pre-decrement cooldowns; (3) for mutators that scale
+    magazine/reserve sizes (``mag_mult != 1``), prefer ``env.compute_reload_mask()``.
+    """
+    so = np.asarray(self_obs, dtype=np.float32)
+    alive = so[..., 8] > 0.5
+    reloading = so[..., 33] > 0.0
+    mag_full = so[..., 32] >= (1.0 - 1e-5)
+    legal = alive & (~reloading) & (~mag_full)
+    flags = int(DEFAULT_RULE_FLAGS if rule_flags is None else rule_flags)
+    if (flags & int(RULE_DYNAMIC_MOVEMENT)) != 0 and so.shape[-1] > 58:
+        evade_active = so[..., 56] > 0.0
+        gun_ready_cd = so[..., 58] > 0.0
+        legal = legal & (~evade_active) & (~gun_ready_cd)
+    if (flags & int(RULE_AMMO_CQB)) != 0 and so.shape[-1] > 54:
+        is_pistol = so[..., 50] > 0.5
+        is_knife = so[..., 51] > 0.5
+        draw_cd = so[..., 54] > 0.0
+        # Default mag / init reserve sizes (mag_mult == 1): Shotgun 8/16, Carbine 24/24, DMR 8/12, Pistol 12/12
+        is_carbine = so[..., 44] > 0.5
+        is_dmr = so[..., 45] > 0.5
+        p_mag = np.where(is_carbine, 24.0, 8.0)
+        p_tot_init = np.where(is_carbine, 48.0, np.where(is_dmr, 20.0, 24.0))
+        p_mag_cur = np.round(so[..., 32] * p_mag)
+        p_res = np.round(so[..., 52] * p_tot_init) - p_mag_cur
+        s_mag_cur = np.round(so[..., 32] * 12.0)
+        s_res = np.round(so[..., 53] * 24.0) - s_mag_cur
+        has_reserve = np.where(is_pistol, s_res > 0.0, p_res > 0.0)
+        legal = legal & (~is_knife) & (~draw_cd) & has_reserve
+    return np.asarray(legal, dtype=bool)
 
 
 def extract_rule_bits_hi(specs: Sequence[TSMutatorSpec]) -> np.ndarray:
@@ -2213,6 +2258,8 @@ class TactiSwarmVecEnv:
             arr = np.asarray(state)
             if arr.dtype != np.uint8:
                 raise ValueError(f"state must have dtype uint8, got {arr.dtype}")
+            if arr.ndim != 1:
+                raise ValueError(f"state must be a 1D uint8 array, got shape {arr.shape}")
             buf = np.ascontiguousarray(arr)
         nbytes = self.env_state_bytes
         if buf.size < nbytes:
@@ -3266,7 +3313,15 @@ class ReplayPlayer:
             raise ValueError("Corrupt TactiSwarm replay metadata object")
         off += meta_len
 
-        spec_bytes = base64.b64decode(meta["spec_b64"])
+        required_keys = ("spec_b64", "n_ticks", "n_agents", "seed", "preset_id")
+        missing = [k for k in required_keys if k not in meta]
+        if missing:
+            raise ValueError(f"Missing required replay metadata key(s): {', '.join(missing)}")
+
+        raw_spec_b64 = meta["spec_b64"]
+        if not isinstance(raw_spec_b64, str):
+            raise ValueError(f"Invalid replay spec_b64: expected str, got {type(raw_spec_b64).__name__}")
+        spec_bytes = base64.b64decode(raw_spec_b64)
         if len(spec_bytes) != ctypes.sizeof(TSMutatorSpec):
             raise ValueError("Corrupt TSMutatorSpec payload in replay")
         spec = TSMutatorSpec.from_buffer_copy(spec_bytes)
@@ -3312,10 +3367,16 @@ class ReplayPlayer:
             arr = np.zeros((0, n_agents), dtype=word_dtype)
         else:
             arr = np.frombuffer(raw, dtype=word_dtype).reshape(n_ticks, n_agents).copy()
+        raw_seed = meta["seed"]
+        raw_preset_id = meta["preset_id"]
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+            raise ValueError(f"Invalid replay seed: {raw_seed!r}")
+        if isinstance(raw_preset_id, bool) or not isinstance(raw_preset_id, int):
+            raise ValueError(f"Invalid replay preset_id: {raw_preset_id!r}")
         return cls(
             spec=spec,
-            seed=int(meta["seed"]),
-            preset_id=int(meta["preset_id"]),
+            seed=raw_seed,
+            preset_id=raw_preset_id,
             packed_actions=arr,
             version=version,
         )
