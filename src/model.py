@@ -2451,14 +2451,22 @@ def compute_static_cell_feats(
 
 
 SWM_SIGHTING_GRID_CHANNELS: int = 5
+SWM_SIGHTING_DEFAULT_USE_STATIC: bool = False
+SWM_SIGHTING_DEFAULT_CHANNELS: int = 12
 SWM_SIGHTING_DECAY_FAST: float = math.exp(-1.0 / 100.0)  # tau = 5.0 s at POLICY_HZ = 20 Hz
 SWM_SIGHTING_DECAY_SLOW: float = math.exp(-1.0 / 400.0)  # tau = 20.0 s at POLICY_HZ = 20 Hz
 
 
-def swm_sighting_param_count() -> int:
+def swm_sighting_param_count(
+    *,
+    use_static: bool = SWM_SIGHTING_DEFAULT_USE_STATIC,
+    channels: int = SWM_SIGHTING_DEFAULT_CHANNELS,
+) -> int:
     """Exact closed-form parameter count of ``SpatialWorldModelHead.occ_sighting_*`` D4-iso CNN."""
-    # _D4IsoConv2d(11, 24, 3) + 3 * _D4IsoConv2d(24, 24, 3) + Conv2d(24, 1, 1, bias=False)
-    return int((11 * 24 * 3 + 24) + 3 * (24 * 24 * 3 + 24) + 24)
+    in_ch = (6 if bool(use_static) else 0) + SWM_SIGHTING_GRID_CHANNELS
+    ch = int(channels)
+    # _D4IsoConv2d(in_ch, ch, 3) + 3 * _D4IsoConv2d(ch, ch, 3) + Conv2d(ch, 1, 1, bias=False)
+    return int((in_ch * ch * 3 + ch) + 3 * (ch * ch * 3 + ch) + ch)
 
 
 class _D4IsoConv2d(nn.Module):
@@ -2829,6 +2837,8 @@ def spatial_wm_param_count(
     use_slam_obs: bool = False,
     use_spatial_mem: bool = False,
     use_swm_sighting_mem: bool = False,
+    swm_sighting_use_static: bool = SWM_SIGHTING_DEFAULT_USE_STATIC,
+    swm_sighting_channels: int = SWM_SIGHTING_DEFAULT_CHANNELS,
 ) -> int:
     """Exact closed-form parameter count of ``SpatialWorldModelHead``."""
     _ = int(grid_size)
@@ -2882,7 +2892,10 @@ def spatial_wm_param_count(
             + (40 * 32 + 32 + 32 * n_vis_out)
         )
     if bool(use_swm_sighting_mem):
-        p_r4 += swm_sighting_param_count()
+        p_r4 += swm_sighting_param_count(
+            use_static=swm_sighting_use_static,
+            channels=swm_sighting_channels,
+        )
     return int(p_occ + p_ego + p_vis + p_r4)
 
 
@@ -2974,11 +2987,15 @@ class SpatialWorldModelHead(nn.Module):
         use_swm_sighting_mem: bool = False,
         swm_active_crop: bool = False,
         swm_sighting_clear_fov: bool = True,
+        swm_sighting_use_static: bool = SWM_SIGHTING_DEFAULT_USE_STATIC,
+        swm_sighting_channels: int = SWM_SIGHTING_DEFAULT_CHANNELS,
         occ_only: bool = False,
     ) -> None:
         super().__init__()
         if int(grid_size) not in (8, 16):
             raise ValueError(f"spatial_wm_grid must be 8 or 16, got {grid_size}")
+        if int(swm_sighting_channels) < 1:
+            raise ValueError(f"swm_sighting_channels must be >= 1, got {swm_sighting_channels}")
         self.d_model = int(d_model)
         self.phys_dim = int(phys_dim)
         self.opp_dim = int(opp_dim)
@@ -2991,6 +3008,8 @@ class SpatialWorldModelHead(nn.Module):
         self.use_swm_sighting_mem = bool(use_swm_sighting_mem)
         self.swm_active_crop = bool(swm_active_crop)
         self.swm_sighting_clear_fov = bool(swm_sighting_clear_fov)
+        self.swm_sighting_use_static = bool(swm_sighting_use_static)
+        self.swm_sighting_channels = int(swm_sighting_channels)
         self.occ_only = bool(occ_only)
 
         # 1. Strictly D4-Isotropic Multi-Scale Blueprint + Ego/Site Bilinear Spatial Query Occupancy Head
@@ -3121,15 +3140,18 @@ class SpatialWorldModelHead(nn.Module):
 
         # 5. Tier-2 game-agnostic exact D4-equivariant fading entity-sighting dilated CNN residual
         #    (strictly at end of __init__ so legacy RNG is bit-identical; Single-Zero on out).
-        #    Layer-2 invariant: receives generic (static_6ch, sighting_5ch) on GxG; zero sandbag/gun rules.
+        #    Defaults to sighting-only 5-ch, 12 hidden channels (1,536 params): Cycle-10 LOMO CV
+        #    and 3-seed held-out tests proved static terrain st_6 inside the 17x17 RF CNN memorized
+        #    training layouts (+0.31 to +0.59 nats pool8 overfit). Legacy (use_static=True, ch=24)
+        #    remains supported for loading Cycle 4-9 checkpoints and sidecars.
         if self.use_swm_sighting_mem:
-            self.occ_sighting_in: _D4IsoConv2d | None = _D4IsoConv2d(
-                6 + SWM_SIGHTING_GRID_CHANNELS, 24, dilation=1
-            )
-            self.occ_sighting_c1: _D4IsoConv2d | None = _D4IsoConv2d(24, 24, dilation=1)
-            self.occ_sighting_c2: _D4IsoConv2d | None = _D4IsoConv2d(24, 24, dilation=2)
-            self.occ_sighting_c3: _D4IsoConv2d | None = _D4IsoConv2d(24, 24, dilation=4)
-            self.occ_sighting_out: nn.Conv2d | None = nn.Conv2d(24, 1, kernel_size=1, bias=False)
+            _sg_in_ch = (6 if self.swm_sighting_use_static else 0) + SWM_SIGHTING_GRID_CHANNELS
+            _sg_ch = self.swm_sighting_channels
+            self.occ_sighting_in: _D4IsoConv2d | None = _D4IsoConv2d(_sg_in_ch, _sg_ch, dilation=1)
+            self.occ_sighting_c1: _D4IsoConv2d | None = _D4IsoConv2d(_sg_ch, _sg_ch, dilation=1)
+            self.occ_sighting_c2: _D4IsoConv2d | None = _D4IsoConv2d(_sg_ch, _sg_ch, dilation=2)
+            self.occ_sighting_c3: _D4IsoConv2d | None = _D4IsoConv2d(_sg_ch, _sg_ch, dilation=4)
+            self.occ_sighting_out: nn.Conv2d | None = nn.Conv2d(_sg_ch, 1, kernel_size=1, bias=False)
             nn.init.zeros_(self.occ_sighting_out.weight)
         else:
             self.occ_sighting_in = None
@@ -3503,26 +3525,31 @@ class SpatialWorldModelHead(nn.Module):
             and self.occ_sighting_c3 is not None
             and self.occ_sighting_out is not None
             and sighting_grid is not None
-            and cell_static_feats is not None
+            and ((not self.swm_sighting_use_static) or cell_static_feats is not None)
         ):
             lead = occ_logits.shape[:-1]
             bsz_s = int(math.prod(lead)) if lead else 1
             g = self.grid_size
-            # Team-canonicalized static terrain (6 ch): [walk, cover, own_sp, en_sp, site_a, site_b]
-            csf_6 = cell_static_feats.reshape(bsz_s, self.num_cells, -1).to(
-                device=occ_logits.device, dtype=q_ctx.dtype
-            )
-            is_red_s = (so_in[..., 9] > 0.5).reshape(bsz_s, 1)
-            own_sp_s = torch.where(is_red_s, csf_6[..., 4], csf_6[..., 3])
-            en_sp_s = torch.where(is_red_s, csf_6[..., 3], csf_6[..., 4])
-            st_6 = torch.stack(
-                [csf_6[..., 0], csf_6[..., 2], own_sp_s, en_sp_s, csf_6[..., 5], csf_6[..., 6]],
-                dim=1,
-            ).reshape(bsz_s, 6, g, g)
             sg_5 = sighting_grid.reshape(bsz_s, SWM_SIGHTING_GRID_CHANNELS, g, g).to(
                 device=occ_logits.device, dtype=q_ctx.dtype
             )
-            x_s = F.silu(self.occ_sighting_in(torch.cat([st_6, sg_5], dim=1)))
+            if self.swm_sighting_use_static:
+                assert cell_static_feats is not None
+                # Legacy team-canonicalized static terrain (6 ch): [walk, cover, own_sp, en_sp, site_a, site_b]
+                csf_6 = cell_static_feats.reshape(bsz_s, self.num_cells, -1).to(
+                    device=occ_logits.device, dtype=q_ctx.dtype
+                )
+                is_red_s = (so_in[..., 9] > 0.5).reshape(bsz_s, 1)
+                own_sp_s = torch.where(is_red_s, csf_6[..., 4], csf_6[..., 3])
+                en_sp_s = torch.where(is_red_s, csf_6[..., 3], csf_6[..., 4])
+                st_6 = torch.stack(
+                    [csf_6[..., 0], csf_6[..., 2], own_sp_s, en_sp_s, csf_6[..., 5], csf_6[..., 6]],
+                    dim=1,
+                ).reshape(bsz_s, 6, g, g)
+                x_in_s = torch.cat([st_6, sg_5], dim=1)
+            else:
+                x_in_s = sg_5
+            x_s = F.silu(self.occ_sighting_in(x_in_s))
             x_s = x_s + F.silu(self.occ_sighting_c1(x_s))
             x_s = x_s + F.silu(self.occ_sighting_c2(x_s))
             x_s = x_s + F.silu(self.occ_sighting_c3(x_s))
@@ -5001,6 +5028,8 @@ class TactiSwarmAgent(nn.Module):
         spatial_wm_grid: int = 16,
         use_swm_sighting_mem: bool = False,
         swm_active_crop: bool = False,
+        swm_sighting_use_static: bool = SWM_SIGHTING_DEFAULT_USE_STATIC,
+        swm_sighting_channels: int = SWM_SIGHTING_DEFAULT_CHANNELS,
         strip_belief_ghost: bool = False,
         ego_move_frame: bool = False,
         use_local_geo_skip: bool = False,
@@ -5166,6 +5195,10 @@ class TactiSwarmAgent(nn.Module):
         self.swm_active_crop = bool(swm_active_crop)
         if self.swm_active_crop and not self.use_spatial_wm:
             raise ValueError("swm_active_crop=True requires use_spatial_wm=True")
+        if int(swm_sighting_channels) < 1:
+            raise ValueError(f"swm_sighting_channels must be >= 1, got {swm_sighting_channels}")
+        self.swm_sighting_use_static = bool(swm_sighting_use_static)
+        self.swm_sighting_channels = int(swm_sighting_channels)
         self.strip_belief_ghost = bool(strip_belief_ghost)
         self.ego_move_frame = bool(ego_move_frame)
         self.use_local_geo_skip = bool(use_local_geo_skip)
@@ -5503,6 +5536,8 @@ class TactiSwarmAgent(nn.Module):
                 use_spatial_mem=self.use_spatial_mem,
                 use_swm_sighting_mem=self.use_swm_sighting_mem,
                 swm_active_crop=self.swm_active_crop,
+                swm_sighting_use_static=self.swm_sighting_use_static,
+                swm_sighting_channels=self.swm_sighting_channels,
             )
             if (self.use_spatial_wm and not self.strip_jepa_dyn)
             else None
@@ -10219,6 +10254,8 @@ class TactiSwarmAgent(nn.Module):
             "use_spatial_mem": bool(swm.use_spatial_mem),
             "use_swm_sighting_mem": bool(swm.use_swm_sighting_mem),
             "swm_active_crop": bool(swm.swm_active_crop),
+            "swm_sighting_use_static": bool(getattr(swm, "swm_sighting_use_static", SWM_SIGHTING_DEFAULT_USE_STATIC)),
+            "swm_sighting_channels": int(getattr(swm, "swm_sighting_channels", SWM_SIGHTING_DEFAULT_CHANNELS)),
         }
         if not bool(getattr(swm, "swm_sighting_clear_fov", True)):
             occ_cfg["swm_sighting_clear_fov"] = False
@@ -10305,6 +10342,8 @@ class TactiSwarmAgent(nn.Module):
             "spatial_wm_grid": self.spatial_wm_grid,
             "use_swm_sighting_mem": self.use_swm_sighting_mem,
             "swm_active_crop": self.swm_active_crop,
+            "swm_sighting_use_static": self.swm_sighting_use_static,
+            "swm_sighting_channels": self.swm_sighting_channels,
             "strip_belief_ghost": self.strip_belief_ghost,
             "ego_move_frame": self.ego_move_frame,
             "use_local_geo_skip": self.use_local_geo_skip,
@@ -11237,6 +11276,7 @@ def upgrade_agent_checkpoint(
         "audio_dim",
         "audio_ears",
         "spatial_wm_grid",
+        "swm_sighting_channels",
         "num_aim_deltas",
         "num_stance_acts",
         "num_callout_acts",
@@ -11289,6 +11329,7 @@ def upgrade_agent_checkpoint(
         "use_macro_move_film",
         "use_swm_sighting_mem",
         "swm_active_crop",
+        "swm_sighting_use_static",
         "use_unit_bearing_enc",
         "armed_relative_nav",
         "use_callout_head",
@@ -11449,6 +11490,19 @@ def upgrade_agent_checkpoint(
         raise ValueError(
             f"Cannot change swm_active_crop on an agent with existing SpatialWorldModelHead weights "
             f"(src={src_cfg['swm_active_crop']}, target={dst_cfg['swm_active_crop']})"
+        )
+    if (
+        src_cfg["use_swm_sighting_mem"]
+        and dst_cfg["use_swm_sighting_mem"]
+        and (
+            bool(dst_cfg["swm_sighting_use_static"]) != bool(src_cfg["swm_sighting_use_static"])
+            or int(dst_cfg["swm_sighting_channels"]) != int(src_cfg["swm_sighting_channels"])
+        )
+    ):
+        raise ValueError(
+            "Cannot change swm_sighting_use_static/swm_sighting_channels on an agent with existing "
+            f"occ_sighting_* weights (src=({src_cfg['swm_sighting_use_static']}, {src_cfg['swm_sighting_channels']}), "
+            f"target=({dst_cfg['swm_sighting_use_static']}, {dst_cfg['swm_sighting_channels']}))"
         )
     if src_cfg["strip_pyramid_decoders"] and not dst_cfg["strip_pyramid_decoders"]:
         raise ValueError(
@@ -12196,6 +12250,8 @@ def build_agent_from_payload(
         "use_macro_move_film",
         "use_swm_sighting_mem",
         "swm_active_crop",
+        "swm_sighting_use_static",
+        "swm_sighting_channels",
         "use_unit_bearing_enc",
         "num_stance_acts",
         "armed_relative_nav",
@@ -12215,8 +12271,20 @@ def build_agent_from_payload(
         "strip_cf_decoders",
     }
     filtered = {k: v for k, v in cfg.items() if k in valid_keys}
-    agent = TactiSwarmAgent(**filtered).to(device)
+    for _sk in ("swm_sighting_use_static", "swm_sighting_channels"):
+        if filtered.get(_sk, None) is None:
+            filtered.pop(_sk, None)
     state_dict = payload.get("agent_state_dict", payload.get("state_dict"))
+    # Infer legacy 11-ch/24-ch sighting CNN shape when older checkpoints omit these config keys.
+    if (
+        isinstance(state_dict, Mapping)
+        and "spatial_wm.occ_sighting_in.weight_cec" in state_dict
+        and ("swm_sighting_use_static" not in filtered or "swm_sighting_channels" not in filtered)
+    ):
+        _w_cec = state_dict["spatial_wm.occ_sighting_in.weight_cec"]
+        filtered.setdefault("swm_sighting_use_static", int(_w_cec.shape[1]) == 6 + SWM_SIGHTING_GRID_CHANNELS)
+        filtered.setdefault("swm_sighting_channels", int(_w_cec.shape[0]))
+    agent = TactiSwarmAgent(**filtered).to(device)
     # Legacy checkpoints saved before #329 carry subgoal_manager.* / subgoal_compass_skip.* weights;
     # strip them on load while keeping strict=True for every remaining parameter.
     if isinstance(state_dict, Mapping) and any(
@@ -12882,6 +12950,16 @@ def build_belief_head_from_payload(
         return None
     tc_raw = payload.get("train_config")
     cf_default = bool(tc_raw.get("swm_sighting_clear_fov", True)) if isinstance(tc_raw, Mapping) else True
+    sg_static_default = SWM_SIGHTING_DEFAULT_USE_STATIC
+    sg_ch_default = SWM_SIGHTING_DEFAULT_CHANNELS
+    if "occ_sighting_in.weight_cec" in b_sd and (
+        "swm_sighting_use_static" not in b_cfg or "swm_sighting_channels" not in b_cfg
+    ):
+        _w_cec = b_sd["occ_sighting_in.weight_cec"]
+        sg_static_default = int(_w_cec.shape[1]) == 6 + SWM_SIGHTING_GRID_CHANNELS
+        sg_ch_default = int(_w_cec.shape[0])
+    _b_st_raw = b_cfg.get("swm_sighting_use_static")
+    _b_ch_raw = b_cfg.get("swm_sighting_channels")
     head = SpatialWorldModelHead(
         d_model=int(b_cfg.get("d_model", getattr(agent, "d_model", 128))),
         phys_dim=int(b_cfg.get("phys_dim", getattr(agent, "phys_dim", 32))),
@@ -12892,6 +12970,8 @@ def build_belief_head_from_payload(
         use_swm_sighting_mem=bool(b_cfg.get("use_swm_sighting_mem", False)),
         swm_active_crop=bool(b_cfg.get("swm_active_crop", False)),
         swm_sighting_clear_fov=bool(b_cfg.get("swm_sighting_clear_fov", cf_default)),
+        swm_sighting_use_static=sg_static_default if _b_st_raw is None else bool(_b_st_raw),
+        swm_sighting_channels=sg_ch_default if _b_ch_raw is None else int(_b_ch_raw),
         occ_only=True,
     ).to(device)
     head.load_state_dict(dict(b_sd), strict=True)

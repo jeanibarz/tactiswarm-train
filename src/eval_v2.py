@@ -217,6 +217,8 @@ from src.model import (
     STATIC_BP_GRID,
     STATIC_MAP_CHANNELS,
     agent_env_rule_flags,
+    SWM_SIGHTING_DEFAULT_CHANNELS,
+    SWM_SIGHTING_DEFAULT_USE_STATIC,
     SquadPolicyWrapper,
     StaticBlueprintCache,
     TactiSwarmAgent,
@@ -14724,6 +14726,12 @@ def nano_expected_params_ref(cpu_agent: TactiSwarmAgent) -> int:
             use_slam_obs=has_slam,
             use_spatial_mem=has_smem,
             use_swm_sighting_mem=bool(getattr(cpu_agent, "use_swm_sighting_mem", False)),
+            swm_sighting_use_static=bool(
+                getattr(cpu_agent, "swm_sighting_use_static", SWM_SIGHTING_DEFAULT_USE_STATIC)
+            ),
+            swm_sighting_channels=int(
+                getattr(cpu_agent, "swm_sighting_channels", SWM_SIGHTING_DEFAULT_CHANNELS)
+            ),
         )
     # Independent closed-form parameter budgets for Phase 4 macro modules (d_model=128)
     has_mm = bool(getattr(cpu_agent, "use_macro_mingru", False))
