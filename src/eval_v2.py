@@ -15913,6 +15913,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 @functools.lru_cache(maxsize=1)
 def _current_git_sha() -> str:
     """Return short HEAD commit SHA for eval provenance (empty string if unavailable)."""
+    env_sha = os.environ.get("TACTISWARM_GIT_SHA", "").strip()
+    if 7 <= len(env_sha) <= 40 and all(c in "0123456789abcdefABCDEF" for c in env_sha):
+        return env_sha[:12].lower()
     try:
         proc = subprocess.run(
             ["git", "-C", str(_REPO_ROOT), "rev-parse", "--short=12", "HEAD"],
