@@ -61,6 +61,7 @@ MACRO_OPTION_EMBED_DIM = 16
 MACRO_MI_SUMMARY_DIM = 7
 MACRO_DECISION_INTERVAL = 40  # K = 40 ticks (2.0 s)
 MACRO_SWITCH_COST = 0.02
+MACRO_SUBSET_MODES: tuple[str, ...] = ("none", "random_fraction")
 
 BLUE_MACRO_OPTIONS: tuple[str, ...] = (
     "EXEC_A",
@@ -660,12 +661,85 @@ def compute_macro_triggers(
     return is_t0 | is_periodic | is_armed_chg | is_alive_drop
 
 
+def compute_macro_subset_size(alive_cnt: torch.Tensor, fraction: float = 0.4) -> torch.Tensor:
+    """Compute bounded per-env primary-subset size ``k_eff`` for any squad size ``T >= 1``.
+
+    Returns ``0`` when ``alive_cnt == 0``, ``1`` when ``alive_cnt == 1``, and
+    ``clamp(round(fraction * alive_cnt), 1, alive_cnt - 1)`` for ``alive_cnt >= 2``
+    (using PyTorch ``torch.round`` round-half-to-even semantics).
+    """
+    f = float(fraction)
+    if not (0.0 < f < 1.0):
+        raise ValueError(f"subset fraction must be in (0, 1), got {fraction}")
+    ac = alive_cnt.long().clamp_min(0)
+    raw_k = torch.round(ac.float() * f).long()
+    upper = (ac - 1).clamp_min(1)
+    k_multi = torch.minimum(torch.maximum(raw_k, torch.ones_like(raw_k)), upper)
+    return torch.where(ac <= 1, ac, k_multi)
+
+
+def select_subset_mask_gumbel_top_k(
+    alive_team: torch.Tensor,
+    unit_scores: torch.Tensor | None = None,
+    *,
+    fraction: float = 0.4,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Permutation-equivariant, static-shape Gumbel-top-k subset mask over ``(E, T)`` alive units.
+
+    Layer-2 game-agnostic primitive: accepts no slot IDs, unit indices, or map assumptions.
+    When ``unit_scores is None`` (zero-parameter ``random_fraction`` mode), all alive units
+    share constant score ``0.0`` and i.i.d. Gumbel noise gives an exact uniform random
+    ``k_eff``-subset; a future learned per-unit scorer can drop into ``unit_scores`` with zero
+    plumbing changes. Non-finite or extreme ``unit_scores`` are sanitized to ``[-1e4, 1e4]``
+    and dead units are filled with ``-inf`` so ``mask.sum(dim=1) == k_eff`` holds without
+    slot-ID tie-breaking bias. Pass ``generator=None`` inside ``torch.compile`` regions.
+    """
+    al = alive_team.bool()
+    if al.ndim != 2:
+        raise ValueError(f"alive_team must be 2-D (E, T), got shape {tuple(al.shape)}")
+    e_sz, t_sz = al.shape
+    device = al.device
+    if unit_scores is None:
+        base = torch.zeros((e_sz, t_sz), device=device, dtype=torch.float32)
+    else:
+        if unit_scores.shape != al.shape:
+            raise ValueError(
+                f"unit_scores shape {tuple(unit_scores.shape)} must match alive_team {tuple(al.shape)}"
+            )
+        base = torch.nan_to_num(
+            unit_scores.to(device=device, dtype=torch.float32),
+            nan=0.0,
+            posinf=1e4,
+            neginf=-1e4,
+        ).clamp(-1e4, 1e4)
+    if generator is None:
+        u = torch.rand_like(base).clamp(1e-7, 1.0 - 1e-7)
+    else:
+        u = torch.rand((e_sz, t_sz), device=device, dtype=torch.float32, generator=generator).clamp(
+            1e-7, 1.0 - 1e-7
+        )
+    gumbel = -torch.log(-torch.log(u))
+    noisy = (base + gumbel).masked_fill(~al, float("-inf"))
+    order = noisy.argsort(dim=1, descending=True)
+    ranks = torch.empty_like(order)
+    rank_vals = torch.arange(t_sz, device=device, dtype=torch.long).unsqueeze(0).expand(e_sz, t_sz)
+    ranks.scatter_(1, order, rank_vals)
+    k_eff = compute_macro_subset_size(al.sum(dim=1), fraction=fraction)
+    return al & (ranks < k_eff.unsqueeze(1))
+
+
 class MacroManager(nn.Module):
     """Side-specific 8-option hierarchical SMDP macro manager (Phase 4 Slice 4.3a).
 
     Evaluated ONLY on team-visible decision ticks (via captain correlation) and embeds the
     active option into a 16d vector concatenated into ``actor_trunk`` (leaving ``Voice-FiLM``
     ``KL("") == 0.000000`` mathematically untouched).
+
+    Optional zero-parameter ``subset_mode="random_fraction"`` splits a bounded fraction of
+    alive teammates onto the primary option via permutation-equivariant Gumbel-top-k without
+    adding any parameters or changing ``state_dict`` keys (default ``"none"`` keeps legacy
+    monolithic team broadcast bit-identical).
     """
 
     def __init__(
@@ -674,12 +748,22 @@ class MacroManager(nn.Module):
         hidden_dim: int = 64,
         num_options: int = MACRO_NUM_OPTIONS,
         embed_dim: int = MACRO_OPTION_EMBED_DIM,
+        subset_mode: str = "none",
+        subset_fraction: float = 0.4,
     ) -> None:
         super().__init__()
+        if subset_mode not in MACRO_SUBSET_MODES:
+            raise ValueError(
+                f"subset_mode must be one of {MACRO_SUBSET_MODES}, got {subset_mode!r}"
+            )
+        if not (0.0 < float(subset_fraction) < 1.0):
+            raise ValueError(f"subset_fraction must be in (0, 1), got {subset_fraction}")
         self.in_dim = int(in_dim)
         self.hidden_dim = int(hidden_dim)
         self.num_options = int(num_options)
         self.embed_dim = int(embed_dim)
+        self.subset_mode = str(subset_mode)
+        self.subset_fraction = float(subset_fraction)
 
         # Shared trunk -> 2 * num_options logits (0..7 for Blue, 8..15 for Red)
         self.policy_net = nn.Sequential(
@@ -774,6 +858,40 @@ class MacroManager(nn.Module):
         logp_env = torch.where(trig, lp, torch.zeros_like(lp))
         switched = trig & (chosen != prev_l)
         return new_opt, logp_env, captain_feat, switched
+
+    def assign_subset_options(
+        self,
+        primary_option_env: torch.Tensor,
+        alive_team: torch.Tensor,
+        secondary_option_env: torch.Tensor | None = None,
+        *,
+        unit_scores: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map team-level ``primary_option_env (E,)`` to per-agent ``(E, T)`` options and mask.
+
+        When ``self.subset_mode == "none"`` (default), broadcasts ``primary_option_env`` to all
+        teammates identically (exact legacy parity). When ``self.subset_mode == "random_fraction"``,
+        selects a bounded ``k_eff``-subset of alive teammates via ``select_subset_mask_gumbel_top_k``
+        and assigns ``secondary_option_env`` to the remaining teammates (defaults to
+        ``primary_option_env`` if omitted so callers always control the fallback option without
+        hardcoding game-specific option IDs here).
+        """
+        e_sz, t_sz = alive_team.shape
+        prim = primary_option_env.long().view(e_sz, 1).expand(e_sz, t_sz)
+        al = alive_team.bool()
+        if self.subset_mode == "none":
+            return prim, al
+        prim_mask = select_subset_mask_gumbel_top_k(
+            al,
+            unit_scores=unit_scores,
+            fraction=self.subset_fraction,
+            generator=generator,
+        )
+        if secondary_option_env is None:
+            return prim, prim_mask
+        sec = secondary_option_env.long().view(e_sz, 1).expand(e_sz, t_sz)
+        return torch.where(prim_mask, prim, sec), prim_mask
 
 
 @dataclass

@@ -12952,14 +12952,14 @@ def build_belief_head_from_payload(
     cf_default = bool(tc_raw.get("swm_sighting_clear_fov", True)) if isinstance(tc_raw, Mapping) else True
     sg_static_default = SWM_SIGHTING_DEFAULT_USE_STATIC
     sg_ch_default = SWM_SIGHTING_DEFAULT_CHANNELS
+    _b_st_raw = b_cfg.get("swm_sighting_use_static")
+    _b_ch_raw = b_cfg.get("swm_sighting_channels")
     if "occ_sighting_in.weight_cec" in b_sd and (
-        "swm_sighting_use_static" not in b_cfg or "swm_sighting_channels" not in b_cfg
+        _b_st_raw is None or _b_ch_raw is None
     ):
         _w_cec = b_sd["occ_sighting_in.weight_cec"]
         sg_static_default = int(_w_cec.shape[1]) == 6 + SWM_SIGHTING_GRID_CHANNELS
         sg_ch_default = int(_w_cec.shape[0])
-    _b_st_raw = b_cfg.get("swm_sighting_use_static")
-    _b_ch_raw = b_cfg.get("swm_sighting_channels")
     head = SpatialWorldModelHead(
         d_model=int(b_cfg.get("d_model", getattr(agent, "d_model", 128))),
         phys_dim=int(b_cfg.get("phys_dim", getattr(agent, "phys_dim", 32))),
