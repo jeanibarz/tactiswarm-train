@@ -1829,9 +1829,10 @@ int ts_cuda_batch_step_ex2(
     if (!dev_guard.ok()) return -2;
     cudaStream_t stream = to_stream(cuda_stream);
 
-    int threads = 64;
-    int blocks = (b->n_envs + threads - 1) / threads;
-    k_batch_step_physics<<<blocks, threads, 0, stream>>>(
+    /* 1 block of 1 thread per env (matches k_batch_reset): avoids leaving most
+     * GPU SMs idle at n_envs=256..1024 (old <<<ceil(n/64), 64>>> used only 8/82
+     * SMs on RTX 3090 at n_envs=512) and eliminates cross-env warp divergence. */
+    k_batch_step_physics<<<b->n_envs, 1, 0, stream>>>(
         b->d_envs, b->n_envs,
         d_move_dirs, d_aim_deltas, d_stance_acts, d_callouts, d_postures, d_reloads,
         d_rewards, d_dones
