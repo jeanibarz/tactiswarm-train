@@ -968,6 +968,21 @@ TS_HD static void add_team_reward(
     }
 }
 
+TS_HD static void add_team_reward_alive(
+    float *env_rew,
+    const TSEnv *env,
+    uint8_t team,
+    int comp,
+    float val
+) {
+    if (val == 0.0f) return;
+    for (int i = 0; i < (int)env->n_agents; ++i) {
+        if (env->agents[i].alive && env->agents[i].team == team) {
+            env_rew[i * TS_NUM_REW_COMPS + comp] += val;
+        }
+    }
+}
+
 TS_HD static inline void ts_resolve_round_end(
     TSEnv *env, float *env_rew, int blue_alive, int red_alive, uint32_t flags
 ) {

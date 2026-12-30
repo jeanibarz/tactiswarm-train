@@ -2401,7 +2401,7 @@ TS_HD static inline void ts_step_radio_memory_and_sites(
                 uint8_t sm_team = env->smokes[smoke_idx].team;
                 if (sm_team == 0u) env->stats.smoke_los_blocks_blue++;
                 else env->stats.smoke_los_blocks_red++;
-                add_team_reward(env_rew, env, sm_team, TS_REW_UTILITY, 0.02f / (float)ts);
+                add_team_reward_alive(env_rew, env, sm_team, TS_REW_UTILITY, 0.02f / (float)ts);
             }
         }
         if (team_comms) env->k2_vis_ring[read_idx][i] = k2_tick_vis;

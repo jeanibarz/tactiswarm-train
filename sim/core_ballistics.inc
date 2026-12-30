@@ -1262,7 +1262,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         suppress_assist_mask |= tbit;
                         env->stats.suppression_assists++;
                         emit_event(env, TS_EV_SUPPRESS_ASSIST, (int)v->last_suppressor, hit_agent, 0u);
-                        env_rew[(int)v->last_suppressor * TS_NUM_REW_COMPS + TS_REW_UTILITY] += 0.03f;
+                        if (env->agents[v->last_suppressor].alive) {
+                            env_rew[(int)v->last_suppressor * TS_NUM_REW_COMPS + TS_REW_UTILITY] += 0.03f;
+                        }
                     }
 
                     /* Crossfire assist: >= 2 alive allies of shooter have LOS on victim (lean-aware) */

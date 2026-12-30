@@ -2027,9 +2027,10 @@ def compute_gae_gpu(
 
     ``combat_alive_next`` (``(T, streams)`` bool, ``--per-agent-termination``, issue #278 C1):
     whether each agent is still alive *after* step ``t``, read from that step's own observation
-    before any reset or retake restore. When given, the COMBAT channel (``REW_COMBAT``) stops at
-    the agent's death: it bootstraps 0 there instead of ``V(dead)``, because a dead agent earns no
-    more COMBAT reward. The other channels keep the round-level ``done``. ``None`` is the legacy path.
+    before any reset or retake restore. When given, the agent-local channels (``REW_UTILITY`` and
+    ``REW_COMBAT``) stop at the agent's death: they bootstrap 0 there instead of ``V(dead)``,
+    because dead agents receive no ``TS_REW_UTILITY`` or ``TS_REW_COMBAT`` reward. The team
+    channels keep the round-level ``done``. ``None`` is the legacy path.
     """
     t_len = int(buf_rew.shape[0])
     n_comp = int(buf_rew.shape[-1])
@@ -2041,15 +2042,12 @@ def compute_gae_gpu(
             )
         if n_comp <= REW_COMBAT:
             raise ValueError(f"combat_alive_next needs a COMBAT channel (index {REW_COMBAT}), got {n_comp} channels")
-        nt_combat = (~buf_done.bool() & combat_alive_next.bool()).to(torch.float32).unsqueeze(-1)
-        nonterminal = torch.cat(
-            [
-                nonterminal.expand(*buf_done.shape, REW_COMBAT),
-                nt_combat,
-                nonterminal.expand(*buf_done.shape, n_comp - REW_COMBAT - 1),
-            ],
-            dim=-1,
-        )
+        nt_local = (~buf_done.bool() & combat_alive_next.bool()).to(torch.float32).unsqueeze(-1)
+        local_mask = torch.zeros(n_comp, dtype=torch.bool, device=buf_rew.device)
+        if n_comp > REW_UTILITY:
+            local_mask[REW_UTILITY] = True
+        local_mask[REW_COMBAT] = True
+        nonterminal = torch.where(local_mask.view(1, 1, n_comp), nt_local, nonterminal)
     if t_len > 1:
         next_v = torch.cat([buf_val[1:], next_val.unsqueeze(0)], dim=0)
     else:
