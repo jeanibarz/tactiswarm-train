@@ -4944,7 +4944,6 @@ def play_batched_matchups(
                     # when other episodes end and break paired-CRN alignment across checkpoints.
                     and float(sensor_jam_p) == 0.0
                     and n_done > 0
-                    and (n_total - n_done) <= (n_total * 45) // 100
                 )
                 else None
             )
@@ -6041,6 +6040,9 @@ def eval_vs_checkpoints(
         if save_paired_wins:
             entry["paired_wins"] = [
                 int(x) for x in np.concatenate([(r_blue.winners == 0), (r_red.winners == 1)]).astype(np.int8)
+            ]
+            entry["paired_outcomes"] = [
+                int(x) for x in np.concatenate([r_blue.winners, r_red.winners]).astype(np.int8)
             ]
         opponents_out[lbl] = entry
 
@@ -17031,7 +17033,7 @@ def resolve_eval_preset_args(args: argparse.Namespace) -> argparse.Namespace:
             "seed": SELECTION_SEED,
             "episodes": 128,
             "sections": DEFAULT_EVAL_SECTIONS,
-            "save_paired_wins": False,
+            "save_paired_wins": True,
         }
     elif preset in EVAL_PRESETS:
         defaults = EVAL_PRESETS[preset]

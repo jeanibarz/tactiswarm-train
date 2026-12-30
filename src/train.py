@@ -26,10 +26,8 @@ import os
 # instead of cold-compiling into /tmp. Keep OMP_* inside __main__ so latency tests
 # never inherit OMP_WAIT_POLICY=PASSIVE.
 os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
-os.environ.setdefault(
-    "TORCHINDUCTOR_CACHE_DIR",
-    os.path.join(os.path.expanduser("~"), ".cache", "tactiswarm", "inductor"),
-)
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "tactiswarm", "inductor"))
+os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "tactiswarm", "triton"))
 
 if __name__ == "__main__":
     os.environ.setdefault("OMP_NUM_THREADS", "8")
@@ -42,6 +40,7 @@ if __name__ == "__main__":
 
 import argparse
 from collections import deque
+from collections.abc import Mapping
 from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, fields as dataclass_fields
@@ -1721,7 +1720,7 @@ T3_MOVE_WINDOW = 16  # commanded-move ticks: this tick and the 15 before it
 T3_NET_MAX_M = 0.45  # net displacement over those ticks (the osc16 net threshold)
 T3_CONTACT_HORIZON = 48  # unengaged: no contact tick in this tick and the 47 before it
 T3_COVER_MIN_TICKS = 8  # exempt when crouched or leaning on at least 8 of the last 16 ticks
-T3_ACT_FIRE, T3_ACT_UTILITY, T3_ACT_MELEE = 2, 3, 5
+T3_ACT_FIRE, T3_ACT_UTILITY = 2, 3
 # The sim decrements smoke_cd before it checks ``smoke_cd == 0`` for a throw in the same step, so in
 # the pre-step observation (so[15] = min(1, 0.1 * smoke_cd)) a throw needs smoke_cd <= 1.
 T3_THROW_CD_OBS_MAX = 0.15
@@ -1735,7 +1734,7 @@ def validate_t3_osc_params(
     max_idle_gap: int = 0,
     cover_min_ticks: int = T3_COVER_MIN_TICKS,
 ) -> tuple[float, float, float, int, int]:
-    """Validate optional ``T3OscTracker`` tuning knobs (defaults match frozen #265 T3)."""
+    """Validate optional ``T3OscTracker`` tuning knobs (defaults match #265 T3 except knife-fire/air-melee)."""
     pm = float(path_min_m)
     pr = float(path_ratio_min)
     nm = float(net_max_m)
@@ -1779,15 +1778,17 @@ class T3OscTracker:
        must also satisfy ``path >= path_min_m`` and ``path >= path_ratio_min * net`` (matching
        ``eval_v2``'s ``osc16`` filter at ``0.45`` / ``2.2``).
     2. Unengaged. No contact tick among this tick and the 47 before it. A contact tick has an enemy
-       token visible, or act 2 (fire) or act 5 (melee) commanded, or act 3 (utility) commanded when it
-       actually throws (a charge held and a cooldown of 0 at the sim's check), or damage taken (hp
-       lower than on the previous tick, the step-1 rule of ``tools/nav16_bout_windows.py``).
+       token visible, or act 2 (fire) commanded while holding a firearm (not knife: ``so[:, 51] <= 0.5``),
+       or act 3 (utility) commanded when it actually throws (a charge held and a cooldown of 0 at the
+       sim's check), or damage taken (hp lower than on the previous tick, the step-1 rule of
+       ``tools/nav16_bout_windows.py``). Empty-air knife-fire and melee swings do not reset contact.
     3. Not in a cover posture. The agent was crouched or leaning (posture bits 0-2) on fewer than
        ``cover_min_ticks`` (default 8) of the last 16 ticks. ``cover_obs`` is deliberately not an
        exemption (it is 0.5 beside any wall).
 
     Standing still (``move == 0``) never counts. A round end (``done``) clears every history.
-    With all optional parameters at their defaults, behavior is bit-identical to frozen #265 T3.
+    With all optional parameters at their defaults, behavior matches #265 T3 except for the
+    knife-fire / air-melee contact tightening above.
     """
 
     _NEVER = 1 << 20  # "ticks since the last contact" when the round has had none
@@ -1879,7 +1880,11 @@ class T3OscTracker:
             enemy_visible = ((tmask_seq[t] > 0) & (tok_seq[t][..., 1] > 0.5)).any(dim=-1)
             throws = (st == T3_ACT_UTILITY) & (so[:, 13] > 0.0) & (so[:, 15] < T3_THROW_CD_OBS_MAX)
             damaged = self.hp_valid & (hp < self.prev_hp - 1e-6)
-            contact = enemy_visible | (st == T3_ACT_FIRE) | (st == T3_ACT_MELEE) | throws | damaged
+            is_knife = so[:, 51] > 0.5 if so.shape[-1] > 51 else torch.zeros_like(alive)
+            gun_fire = (st == T3_ACT_FIRE) & (~is_knife)
+            # Only actual firearm discharge resets non-combat stagnation; knife FIRE / MELEE
+            # count as contact only when an enemy is visible (preventing air-slash loops).
+            contact = enemy_visible | gun_fire | throws | damaged
             self.since_contact = torch.where(
                 contact,
                 torch.zeros_like(self.since_contact),
@@ -2823,6 +2828,122 @@ def _apply_retake_state_restore_impl(
                 )
                 dst_state.prev_act.index_fill_(0, miss_idx_t, 0.0)
     return True
+
+
+class _SparseResetMemBuffer:
+    """Event-indexed sparse storage for retake reset-carry grid memories.
+
+    ``buf_rst_h_revisit_mem`` / ``buf_rst_h_spatial_mem`` are >99% zeros when
+    ``retake_preserve_state`` is enabled; storing only non-zero stream snapshots
+    cuts persistent VRAM from gigabytes down to an ``int32 (T, S)`` index table
+    plus a small geometrically growing value slab.
+    """
+
+    def __init__(
+        self,
+        t_len: int,
+        n_streams: int,
+        row_shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype = torch.float32,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        self.t_len = int(t_len)
+        self.n_streams = int(n_streams)
+        self.row_shape = tuple(int(x) for x in row_shape)
+        self.dtype = dtype
+        self.device = torch.device(device)
+        self._index = torch.full((self.t_len, self.n_streams), -1, dtype=torch.int32, device=self.device)
+        self._values: torch.Tensor | None = None
+        self._count = 0
+
+    @property
+    def count(self) -> int:
+        return self._count
+
+    def nbytes(self) -> int:
+        total = self._index.numel() * self._index.element_size()
+        if self._values is not None:
+            total += self._values.numel() * self._values.element_size()
+        return total
+
+    def clear(self) -> None:
+        self._index.fill_(-1)
+        self._count = 0
+
+    def record_step(self, t: int, vals: torch.Tensor) -> None:
+        """Record non-zero rows for timestep ``t`` (safe if called again for the same ``t``)."""
+        self._index[t].fill_(-1)
+        nz = vals.ne(0).flatten(1).any(dim=1).nonzero(as_tuple=False).squeeze(-1)
+        k = int(nz.numel())
+        if k == 0:
+            return
+        need = self._count + k
+        if self._values is None or need > self._values.shape[0]:
+            prev_cap = 0 if self._values is None else int(self._values.shape[0])
+            new_cap = max(64, need, prev_cap * 2)
+            new_buf = torch.zeros((new_cap, *self.row_shape), dtype=self.dtype, device=self.device)
+            if self._values is not None and self._count > 0:
+                new_buf[: self._count].copy_(self._values[: self._count])
+            self._values = new_buf
+        start = self._count
+        end = start + k
+        self._values[start:end].copy_(vals.index_select(0, nz).to(dtype=self.dtype))
+        ids = torch.arange(start, end, dtype=torch.int32, device=self.device)
+        self._index[t].index_copy_(0, nz, ids)
+        self._count = end
+
+    def _materialize(
+        self, sub_idx: torch.Tensor, *, return_none_when_empty: bool = True
+    ) -> torch.Tensor | None:
+        if self._count == 0 or self._values is None:
+            if return_none_when_empty:
+                return None
+            return torch.zeros((self.t_len, sub_idx.shape[1], *self.row_shape), dtype=self.dtype, device=self.device)
+        out = torch.zeros((self.t_len, sub_idx.shape[1], *self.row_shape), dtype=self.dtype, device=self.device)
+        ti, bi = (sub_idx >= 0).nonzero(as_tuple=True)
+        if ti.numel() > 0:
+            out[ti, bi] = self._values.index_select(0, sub_idx[ti, bi].long())
+        return out
+
+    def materialize_slice(
+        self, s_lo: int, s_hi: int, *, return_none_when_empty: bool = True
+    ) -> torch.Tensor | None:
+        if self._count == 0:
+            if return_none_when_empty:
+                return None
+            return torch.zeros((self.t_len, s_hi - s_lo, *self.row_shape), dtype=self.dtype, device=self.device)
+        return self._materialize(self._index[:, s_lo:s_hi], return_none_when_empty=return_none_when_empty)
+
+    def materialize_indices(
+        self, idx_t: torch.Tensor, *, return_none_when_empty: bool = True
+    ) -> torch.Tensor | None:
+        if self._count == 0:
+            if return_none_when_empty:
+                return None
+            return torch.zeros((self.t_len, idx_t.numel(), *self.row_shape), dtype=self.dtype, device=self.device)
+        return self._materialize(
+            self._index.index_select(1, idx_t), return_none_when_empty=return_none_when_empty
+        )
+
+
+def _should_auto_skip_compile(
+    compile_arg: bool | None,
+    *,
+    device_type: str,
+    total_steps: int,
+    global_step: int,
+    steps_per_update: int,
+    max_auto_skip_updates: int = 6,
+) -> bool:
+    """Skip default torch.compile on tiny <=6-update probes when --compile was not passed explicitly."""
+    if compile_arg is not None or device_type != "cuda":
+        return False
+    remaining = max(0, int(total_steps) - int(global_step))
+    if remaining == 0:
+        return True
+    est_updates = max(1, math.ceil(remaining / max(1, int(steps_per_update))))
+    return est_updates <= max_auto_skip_updates
 
 
 def _slice_teacher_rollout_state(
@@ -5657,6 +5778,242 @@ class _AsyncEvalWorker:
                     q.cancel_join_thread()
                 except Exception:
                     pass
+
+
+OPTIM_STATE_META_VERSION = 1
+CHECKPOINTED_OPTIM_PREFIXES: tuple[str, ...] = ("agent.", "critic.")
+
+
+def build_optimizer_param_meta(
+    optimizer: torch.optim.Optimizer,
+    named_modules: Sequence[tuple[str, nn.Module | None]],
+) -> tuple[dict[str, Any], set[int]]:
+    """Build a JSON/pickle-safe parameter manifest for ``optimizer`` and skip-indices for uncheckpointed modules.
+
+    Only parameters under ``CHECKPOINTED_OPTIM_PREFIXES`` (``agent.*``, ``critic.*``) are persisted and
+    restored so freshly initialized training-only auxiliaries never inherit stale Adam moments.
+    """
+    param_id_to_name: dict[int, str] = {}
+    for prefix, mod in named_modules:
+        if mod is None:
+            continue
+        for pname, p in mod.named_parameters():
+            pid = id(p)
+            if pid not in param_id_to_name:
+                param_id_to_name[pid] = f"{prefix}.{pname}"
+
+    groups_meta: list[dict[str, Any]] = []
+    skip_indices: set[int] = set()
+    seen_ids: set[int] = set()
+    flat_idx = 0
+    for gi, g in enumerate(optimizer.param_groups):
+        names: list[str] = []
+        shapes: list[list[int]] = []
+        for p in g["params"]:
+            pid = id(p)
+            if pid in seen_ids:
+                raise RuntimeError(f"Duplicate parameter encountered in optimizer param_group[{gi}]")
+            seen_ids.add(pid)
+            full_name = param_id_to_name.get(pid)
+            if full_name is None:
+                raise RuntimeError(f"Unnamed parameter (shape={tuple(p.shape)}) in optimizer param_group[{gi}]")
+            names.append(full_name)
+            shapes.append([int(d) for d in p.shape])
+            if not full_name.startswith(CHECKPOINTED_OPTIM_PREFIXES):
+                skip_indices.add(flat_idx)
+            flat_idx += 1
+        betas_raw = g.get("betas", (0.9, 0.999))
+        groups_meta.append(
+            {
+                "names": names,
+                "shapes": shapes,
+                "betas": [float(b) for b in betas_raw],
+                "eps": float(g.get("eps", 1e-8)),
+                "weight_decay": float(g.get("weight_decay", 0.0)),
+                "amsgrad": bool(g.get("amsgrad", False)),
+            }
+        )
+    return {"version": OPTIM_STATE_META_VERSION, "groups": groups_meta}, skip_indices
+
+
+def restore_optimizer_state(
+    optimizer: torch.optim.Optimizer,
+    current_meta: Mapping[str, Any],
+    saved_state_dict: Any,
+    saved_meta: Any,
+    *,
+    scaler: Any | None = None,
+    saved_scaler_state_dict: Any = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Validate and restore Adam optimizer state (and optional fp16 GradScaler) onto ``optimizer``.
+
+    All-or-nothing across param groups: any mismatch in group count, parameter names/order,
+    shapes, or Adam hyperparameters (``betas``, ``eps``, ``weight_decay``, ``amsgrad``) leaves
+    ``optimizer`` untouched and returns ``(False, reason, info)``. Target execution flags
+    (``fused``, ``foreach``, ``capturable``, ``differentiable``, ``maximize``,
+    ``decoupled_weight_decay``) and ``lr`` are always preserved from the target optimizer.
+    """
+    info: dict[str, Any] = {
+        "restored_params": 0,
+        "skipped_uncheckpointed": [],
+        "scaler_restored": False,
+    }
+    if not isinstance(saved_state_dict, Mapping):
+        return False, "invalid_state_dict", info
+    saved_groups = saved_state_dict.get("param_groups")
+    saved_state = saved_state_dict.get("state")
+    if not isinstance(saved_groups, list) or not isinstance(saved_state, Mapping):
+        return False, "malformed_state_dict", info
+    if not isinstance(saved_meta, Mapping):
+        return False, "missing_param_meta", info
+    if saved_meta.get("version") != OPTIM_STATE_META_VERSION:
+        return False, f"unsupported_meta_version:{saved_meta.get('version')!r}", info
+    saved_meta_groups = saved_meta.get("groups")
+    cur_meta_groups = current_meta.get("groups")
+    if not isinstance(saved_meta_groups, list) or not isinstance(cur_meta_groups, list):
+        return False, "malformed_param_meta", info
+    if not (len(saved_meta_groups) == len(saved_groups) == len(cur_meta_groups) == len(optimizer.param_groups)):
+        return (
+            False,
+            f"group_count_mismatch(saved={len(saved_groups)},current={len(optimizer.param_groups)})",
+            info,
+        )
+
+    sanitized_groups: list[dict[str, Any]] = []
+    sanitized_state: dict[int, dict[str, Any]] = {}
+    seen_saved_ids: set[int] = set()
+    skipped_unck: list[str] = []
+    restored_count = 0
+
+    for gi, (cur_gm, sav_gm, sav_g, cur_g) in enumerate(
+        zip(cur_meta_groups, saved_meta_groups, saved_groups, optimizer.param_groups)
+    ):
+        if not isinstance(sav_gm, Mapping) or not isinstance(sav_g, Mapping):
+            return False, f"malformed_group_{gi}", info
+        sav_names = sav_gm.get("names")
+        cur_names = cur_gm.get("names")
+        sav_shapes = sav_gm.get("shapes")
+        cur_shapes = cur_gm.get("shapes")
+        sav_pids = sav_g.get("params")
+        if (
+            not isinstance(sav_names, list)
+            or not isinstance(sav_shapes, list)
+            or not isinstance(sav_pids, list)
+        ):
+            return False, f"malformed_group_fields_{gi}", info
+        if len(sav_names) != len(cur_names) or len(sav_shapes) != len(cur_shapes) or len(sav_pids) != len(cur_names):
+            return (
+                False,
+                f"group_{gi}_len_mismatch(saved={len(sav_names)},current={len(cur_names)})",
+                info,
+            )
+        if sav_names != cur_names:
+            diff_idx = next(i for i, (a, b) in enumerate(zip(sav_names, cur_names)) if a != b)
+            return (
+                False,
+                f"group_{gi}_name_mismatch@{diff_idx}(saved={sav_names[diff_idx]!r},current={cur_names[diff_idx]!r})",
+                info,
+            )
+        if sav_shapes != cur_shapes:
+            diff_idx = next(i for i, (a, b) in enumerate(zip(sav_shapes, cur_shapes)) if a != b)
+            return (
+                False,
+                f"group_{gi}_shape_mismatch({cur_names[diff_idx]}:saved={sav_shapes[diff_idx]},current={cur_shapes[diff_idx]})",
+                info,
+            )
+        sav_betas = sav_gm.get("betas")
+        cur_betas = cur_gm.get("betas")
+        if (
+            not isinstance(sav_betas, list)
+            or len(sav_betas) != len(cur_betas)
+            or any(
+                not isinstance(a, (int, float))
+                or isinstance(a, bool)
+                or not math.isfinite(float(a))
+                or not math.isclose(float(a), float(b), rel_tol=0.0, abs_tol=1e-12)
+                for a, b in zip(sav_betas, cur_betas)
+            )
+        ):
+            return False, f"group_{gi}_betas_mismatch(saved={sav_betas},current={cur_betas})", info
+        for hkey in ("eps", "weight_decay"):
+            sv = sav_gm.get(hkey)
+            cv = cur_gm.get(hkey)
+            if (
+                not isinstance(sv, (int, float))
+                or isinstance(sv, bool)
+                or not math.isfinite(float(sv))
+                or not math.isclose(float(sv), float(cv), rel_tol=0.0, abs_tol=1e-12)
+            ):
+                return False, f"group_{gi}_{hkey}_mismatch(saved={sv},current={cv})", info
+        sav_ams = sav_gm.get("amsgrad")
+        cur_ams = bool(cur_gm.get("amsgrad", False))
+        if not isinstance(sav_ams, bool) or sav_ams != cur_ams:
+            return False, f"group_{gi}_amsgrad_mismatch(saved={sav_ams},current={cur_ams})", info
+
+        # Preserve target optimizer execution flags (fused/foreach/capturable/etc.) and lr.
+        san_g = {k: v for k, v in cur_g.items() if k != "params"}
+        san_g["params"] = list(sav_pids)
+        sanitized_groups.append(san_g)
+
+        for pname, expected_shape, sav_pid in zip(cur_names, cur_shapes, sav_pids):
+            if not isinstance(sav_pid, int) or isinstance(sav_pid, bool) or sav_pid in seen_saved_ids:
+                return False, f"group_{gi}_invalid_param_id({pname})", info
+            seen_saved_ids.add(sav_pid)
+            if not pname.startswith(CHECKPOINTED_OPTIM_PREFIXES):
+                skipped_unck.append(pname)
+                continue
+            if sav_pid not in saved_state:
+                continue
+            st = saved_state[sav_pid]
+            if not isinstance(st, Mapping):
+                return False, f"malformed_state_entry({pname})", info
+            if "step" not in st or "exp_avg" not in st or "exp_avg_sq" not in st:
+                return False, f"missing_state_keys({pname})", info
+            exp_avg = st["exp_avg"]
+            exp_avg_sq = st["exp_avg_sq"]
+            if (
+                not isinstance(exp_avg, torch.Tensor)
+                or not isinstance(exp_avg_sq, torch.Tensor)
+                or list(exp_avg.shape) != expected_shape
+                or list(exp_avg_sq.shape) != expected_shape
+            ):
+                return False, f"state_tensor_shape_mismatch({pname})", info
+            step_raw = st["step"]
+            if isinstance(step_raw, torch.Tensor):
+                if step_raw.numel() != 1:
+                    return False, f"state_step_shape_mismatch({pname})", info
+                step_t = step_raw.detach().to(device="cpu", dtype=torch.float32).reshape(()).clone()
+                if not bool(torch.isfinite(step_t).all()):
+                    return False, f"state_step_nonfinite({pname})", info
+            elif isinstance(step_raw, (int, float)) and not isinstance(step_raw, bool) and math.isfinite(float(step_raw)):
+                step_t = torch.tensor(float(step_raw), dtype=torch.float32, device="cpu")
+            else:
+                return False, f"state_step_invalid({pname})", info
+            san_st: dict[str, Any] = {
+                "step": step_t,
+                "exp_avg": exp_avg.detach().cpu().clone(),
+                "exp_avg_sq": exp_avg_sq.detach().cpu().clone(),
+            }
+            if cur_ams:
+                if "max_exp_avg_sq" not in st:
+                    return False, f"missing_max_exp_avg_sq({pname})", info
+                max_sq = st["max_exp_avg_sq"]
+                if not isinstance(max_sq, torch.Tensor) or list(max_sq.shape) != expected_shape:
+                    return False, f"state_max_exp_avg_sq_shape_mismatch({pname})", info
+                san_st["max_exp_avg_sq"] = max_sq.detach().cpu().clone()
+            sanitized_state[sav_pid] = san_st
+            restored_count += 1
+
+    optimizer.load_state_dict({"state": sanitized_state, "param_groups": sanitized_groups})
+    info["restored_params"] = restored_count
+    info["skipped_uncheckpointed"] = skipped_unck
+    if scaler is not None and scaler.is_enabled() and isinstance(saved_scaler_state_dict, Mapping):
+        try:
+            scaler.load_state_dict(copy.deepcopy(dict(saved_scaler_state_dict)))
+            info["scaler_restored"] = True
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            print(f"[Optim] Skipping GradScaler state restore ({exc}); keeping fresh scaler.")
+    return True, "restored", info
 
 
 def _save_checkpoint_from_state_dicts(
@@ -8721,6 +9078,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow function-preserving named-block checkpoint surgery when enabling new modules "
         "(default: True for --init-from, False for --resume)",
     )
+    p.add_argument(
+        "--save-optim-state",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Persist Adam optimizer state (moments + step counters for agent/critic, plus fp16 GradScaler "
+        "state when enabled) in training checkpoints (latest.pt, ckpt_*.pt, live/sync best.pt; never in "
+        "deployed.pt, deployed_best.pt, ckpt_bc.pt, or async best.pt). Opt out with --no-save-optim-state.",
+    )
+    p.add_argument(
+        "--restore-optim-state",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Restore matching Adam optimizer state (and fp16 GradScaler state) on --resume when present; "
+        "legacy checkpoints or mismatched param groups/shapes/hyperparams warn and fall back to fresh Adam. "
+        "Only applies to --resume (--init-from always starts fresh). LR/magnet/entropy schedules still follow "
+        "CLI/meta (adaptive_agent_lr restored when --kl-adaptive-lr is set). Opt out with --no-restore-optim-state.",
+    )
     # Continual Transfer Slice CT-2: Precomputed Cross-Architecture Online Teacher Distillation
     p.add_argument(
         "--teacher-checkpoint",
@@ -10136,9 +10510,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             return dim > 0, dim
 
+        save_optim_state_arg = bool(getattr(args, "save_optim_state", True))
+        restore_optim_state_arg = bool(getattr(args, "restore_optim_state", True))
         if args.resume:
             allow_arch_upgrade = False if raw_allow_arch_upg is None else bool(raw_allow_arch_upg)
-            ckpt = load_checkpoint(args.resume, device=device, load_critic=True)
+            ckpt = load_checkpoint(
+                args.resume,
+                device=device,
+                load_critic=True,
+                load_optimizer=restore_optim_state_arg,
+            )
             agent: TactiSwarmAgent = ckpt["agent"]
             if isinstance(ckpt.get("meta"), dict):
                 for mk in (
@@ -11497,10 +11878,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         # Phase 2D: Semantically-Anchored VQ-Radio setup (anchor projector & rx aux heads are strictly training-only!)
-        use_vq_radio_active = bool(agent.use_vq_radio and agent.vq_radio is not None)
-        if radio_ally_dropout_prob > 0.0 and not use_vq_radio_active:
+        vq_radio_present = bool(agent.use_vq_radio and agent.vq_radio is not None)
+        if radio_ally_dropout_prob > 0.0 and not vq_radio_present:
             raise ValueError("--radio-ally-dropout-prob > 0 requires --use-vq-radio")
         team_comms_active = bool(int(resolved_rule_flags) & int(RULE_TEAM_COMMS))
+        # When TS_RULE_TEAM_COMMS is active, gate_vq_radio_by_team_comms zeroes r_t and all radio
+        # coefficients are 0.0; skip receive/advance/PPO/aux execution (agent.act skips receive
+        # when radio_prev_emb=None) for bit-identical speed.
+        use_vq_radio_active = bool(vq_radio_present and not team_comms_active)
         eff_radio_coef = 0.0 if team_comms_active else radio_coef
         eff_radio_rx_coef = 0.0 if team_comms_active else radio_rx_coef
         eff_radio_rx_bias_reg_coef = 0.0 if team_comms_active else radio_rx_bias_reg_coef
@@ -11508,6 +11893,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         radio_anchor_embs: torch.Tensor | None = None
         radio_anchor_proj: RadioSemanticAnchorProjector | None = None
         radio_rx_heads: RadioRxAuxHeads | None = None
+        if vq_radio_present and team_comms_active and (
+            radio_coef > 0.0
+            or radio_rx_coef > 0.0
+            or radio_rx_bias_reg_coef > 0.0
+            or radio_ally_dropout_prob > 0.0
+        ):
+            print(
+                "[VQ-Radio] TS_RULE_TEAM_COMMS is active (VQ-Radio is muted by "
+                "gate_vq_radio_by_team_comms): hard-gating radio_coef, radio_rx_coef, "
+                "radio_rx_bias_reg, and radio_ally_dropout_prob to 0.0 and skipping VQ-Radio execution."
+            )
         if use_vq_radio_active:
             assert agent.vq_radio is not None
             radio_cache_dir = (
@@ -11540,17 +11936,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"rx_coef={eff_radio_rx_coef:.2f} rx_bias_reg={eff_radio_rx_bias_reg_coef:.2f} "
                 f"ally_drop={eff_radio_ally_dropout_prob:.2f}(warmup={radio_ally_dropout_warmup_frac:.2f})"
             )
-            if team_comms_active and (
-                radio_coef > 0.0
-                or radio_rx_coef > 0.0
-                or radio_rx_bias_reg_coef > 0.0
-                or radio_ally_dropout_prob > 0.0
-            ):
-                print(
-                    "[VQ-Radio] TS_RULE_TEAM_COMMS is active (VQ-Radio is muted by "
-                    "gate_vq_radio_by_team_comms): hard-gating radio_coef, radio_rx_coef, "
-                    "radio_rx_bias_reg, and radio_ally_dropout_prob to 0.0."
-                )
 
         # Phase 3 Slice 3A: Pre-RL TacticalBot BC+DAgger warmstart & BC-aware hparam resolution
         bc_warmstart_steps = max(0, int(getattr(args, "bc_warmstart_steps", 0) or 0))
@@ -12967,19 +13352,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if cf_opt_params:
             idx_opt_cf = len(opt_groups)
             opt_groups.append(
-                {"params": cf_opt_params, "lr": min(1e-3, cf_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": cf_opt_params, "lr": min(1e-3, cf_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_smdp = -1
         if smdp_policy_params:
             idx_opt_smdp = len(opt_groups)
             opt_groups.append(
-                {"params": smdp_policy_params, "lr": min(1e-3, smdp_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": smdp_policy_params, "lr": min(1e-3, smdp_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_macro_embed = -1
         if macro_embed_params:
             idx_opt_macro_embed = len(opt_groups)
             opt_groups.append(
-                {"params": macro_embed_params, "lr": min(1e-3, macro_embed_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": macro_embed_params, "lr": min(1e-3, macro_embed_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_swm_sight = -1
         if swm_sight_params:
@@ -12991,62 +13376,62 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if pyr_to_actor_params:
             idx_opt_pyr_to_actor = len(opt_groups)
             opt_groups.append(
-                {"params": pyr_to_actor_params, "lr": min(1e-3, pyr_to_actor_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": pyr_to_actor_params, "lr": min(1e-3, pyr_to_actor_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_cf_to_macro = -1
         if cf_to_macro_params:
             idx_opt_cf_to_macro = len(opt_groups)
             opt_groups.append(
-                {"params": cf_to_macro_params, "lr": min(1e-3, cf_to_macro_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": cf_to_macro_params, "lr": min(1e-3, cf_to_macro_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_dir_head = -1
         if dir_head_params:
             idx_opt_dir_head = len(opt_groups)
-            opt_groups.append({"params": dir_head_params, "lr": min(2e-3, dir_move_lr_mult * float(args.lr)), "eps": 1e-8})
+            opt_groups.append({"params": dir_head_params, "lr": min(2e-3, dir_move_lr_mult * float(args.lr)), "eps": 1e-5})
         idx_opt_fine_aim = -1
         if fine_aim_params:
             idx_opt_fine_aim = len(opt_groups)
-            opt_groups.append({"params": fine_aim_params, "lr": min(1e-3, fine_aim_lr_mult * float(args.lr)), "eps": 1e-8})
+            opt_groups.append({"params": fine_aim_params, "lr": min(1e-3, fine_aim_lr_mult * float(args.lr)), "eps": 1e-5})
         idx_opt_callout = -1
         if callout_params:
             idx_opt_callout = len(opt_groups)
             co_cap = 3e-3 if callout_bc_coef_init > 0.0 else 1e-3
-            opt_groups.append({"params": callout_params, "lr": min(co_cap, callout_lr_mult * float(args.lr)), "eps": 1e-8})
+            opt_groups.append({"params": callout_params, "lr": min(co_cap, callout_lr_mult * float(args.lr)), "eps": 1e-5})
         idx_opt_reload = -1
         if reload_params:
             idx_opt_reload = len(opt_groups)
-            opt_groups.append({"params": reload_params, "lr": min(1e-3, reload_lr_mult * float(args.lr)), "eps": 1e-8})
+            opt_groups.append({"params": reload_params, "lr": min(1e-3, reload_lr_mult * float(args.lr)), "eps": 1e-5})
         idx_opt_arn_actor = -1
         idx_opt_arn_critic = -1
         if arn_actor_params:
             idx_opt_arn_actor = len(opt_groups)
             opt_groups.append(
-                {"params": arn_actor_params, "lr": min(1e-3, armed_nav_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": arn_actor_params, "lr": min(1e-3, armed_nav_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         if arn_critic_params:
             idx_opt_arn_critic = len(opt_groups)
             opt_groups.append(
-                {"params": arn_critic_params, "lr": min(1e-3, armed_nav_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": arn_critic_params, "lr": min(1e-3, armed_nav_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_nav_door = -1
         if nav_door_params:
             assert nav_door_lr_mult is not None
             idx_opt_nav_door = len(opt_groups)
             opt_groups.append(
-                {"params": nav_door_params, "lr": min(1e-3, nav_door_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": nav_door_params, "lr": min(1e-3, nav_door_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_km = -1
         if km_params:
             assert km_lr_mult is not None
             idx_opt_km = len(opt_groups)
             opt_groups.append(
-                {"params": km_params, "lr": min(1e-3, km_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": km_params, "lr": min(1e-3, km_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         idx_opt_hlg = -1
         if hlg_params:
             idx_opt_hlg = len(opt_groups)
             opt_groups.append(
-                {"params": hlg_params, "lr": min(1e-3, value_hlgauss_lr_mult * float(args.lr)), "eps": 1e-8}
+                {"params": hlg_params, "lr": min(1e-3, value_hlgauss_lr_mult * float(args.lr)), "eps": 1e-5}
             )
         n_opt_params = sum(len(g["params"]) for g in opt_groups)
         n_opt_unique = len({id(p) for g in opt_groups for p in g["params"]})
@@ -13082,13 +13467,109 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         semantic_warmup_frac = float(getattr(args, "semantic_warmup_frac", 0.10))
         ldcb_every = max(1, int(getattr(args, "ldcb_every", 4)))
 
+        if device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
         use_amp = bool(args.amp and device.type == "cuda")
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
         scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
         amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else nullcontext()
+        # Under bfloat16 (7-bit mantissa), differing GEMM shapes between rollout (B,) and PPO
+        # (T, mb_B) inflate lp_consistency to ~0.008-0.011 (30x a small approx_kl). Run rollout
+        # and _ppo_fwd_loss_impl in fp32 (+TF32), while _jepa_fwd_loss_impl (jepa_every > 1),
+        # _critic_warmup_fwd_loss_impl, and ema_chunk_fn stay under amp_ctx (bf16).
+        actor_amp_ctx = nullcontext() if (use_amp and amp_dtype == torch.bfloat16) else amp_ctx
+
+        optim_param_meta, optim_skip_param_indices = build_optimizer_param_meta(
+            optimizer,
+            (
+                ("agent", agent),
+                ("critic", critic),
+                ("aligner", aligner),
+                ("radio_anchor_proj", radio_anchor_proj),
+                ("radio_rx_heads", radio_rx_heads),
+                ("macro_aux_head", macro_aux_head),
+                ("teacher_lat_proj", teacher_lat_proj),
+            ),
+        )
+        optim_state_restored = False
+        optim_restore_reason = "not_resume"
+        if args.resume:
+            if not restore_optim_state_arg:
+                optim_restore_reason = "disabled"
+                print("[Optim] --no-restore-optim-state set; starting with fresh Adam.")
+            elif resumed_from_bc:
+                optim_restore_reason = "resumed_from_bc"
+                print("[Optim] Resumed from BC warmstart; starting with fresh Adam.")
+            elif arch_upgraded_on_resume:
+                optim_restore_reason = "arch_upgraded"
+                print("[Optim] Architecture upgraded on --resume; skipping optimizer state restore (fresh Adam).")
+            elif reinit_critic:
+                optim_restore_reason = "reinit_critic"
+                print("[Optim] CTDECritic re-initialized on --resume; skipping optimizer state restore (fresh Adam).")
+            elif ckpt is None or ckpt.get("optimizer_state_dict") is None:
+                optim_restore_reason = "legacy_missing"
+                print("[Optim] Checkpoint has no saved optimizer state (legacy); starting with fresh Adam.")
+            else:
+                optim_state_restored, optim_restore_reason, optim_restore_info = restore_optimizer_state(
+                    optimizer,
+                    optim_param_meta,
+                    ckpt.get("optimizer_state_dict"),
+                    ckpt.get("optimizer_param_meta"),
+                    scaler=scaler,
+                    saved_scaler_state_dict=ckpt.get("grad_scaler_state_dict"),
+                )
+                if optim_state_restored:
+                    skipped_unck = optim_restore_info["skipped_uncheckpointed"]
+                    skip_note = (
+                        f" (fresh uncheckpointed aux: {len(skipped_unck)} tensors)"
+                        if skipped_unck
+                        else ""
+                    )
+                    scaler_note = " + GradScaler" if optim_restore_info["scaler_restored"] else ""
+                    print(
+                        f"[Optim] Restored Adam state for {optim_restore_info['restored_params']} "
+                        f"tensors{scaler_note}{skip_note}; LR/magnet/entropy schedules follow CLI/meta."
+                    )
+                else:
+                    print(
+                        f"[Optim] Skipping optimizer state restore ({optim_restore_reason}); "
+                        "starting with fresh Adam."
+                    )
+        if ckpt is not None:
+            for _ok in ("optimizer_state_dict", "optimizer_param_meta", "grad_scaler_state_dict"):
+                ckpt.pop(_ok, None)
+        save_config["optim_state_restored"] = bool(optim_state_restored)
+        save_config["optim_state_restore_reason"] = str(optim_restore_reason)
+
+        def _optim_save_kwargs() -> dict[str, Any]:
+            if not save_optim_state_arg or not optimizer.state:
+                return {}
+            out: dict[str, Any] = {
+                "optimizer_state_dict": optimizer.state_dict(),
+                "optimizer_param_meta": optim_param_meta,
+                "optimizer_skip_param_indices": optim_skip_param_indices,
+            }
+            if scaler.is_enabled():
+                out["grad_scaler_state_dict"] = scaler.state_dict()
+            return out
 
         compile_arg = getattr(args, "compile", None)
-        use_compile = bool(device.type == "cuda") if compile_arg is None else bool(compile_arg and device.type == "cuda")
+        est_spu = max(1, int(args.rollout_len) * n_streams)
+        if _should_auto_skip_compile(
+            compile_arg,
+            device_type=device.type,
+            total_steps=int(args.total_steps),
+            global_step=int(global_step),
+            steps_per_update=est_spu,
+        ):
+            use_compile = False
+            print(
+                f"[compile] auto-disabled torch.compile for short probe "
+                f"(remaining_steps={max(0, int(args.total_steps) - int(global_step))}, "
+                f"steps_per_update={est_spu}); pass --compile to force."
+            )
+        else:
+            use_compile = bool(device.type == "cuda") if compile_arg is None else bool(compile_arg and device.type == "cuda")
         compile_mode = str(getattr(args, "compile_mode", "default"))
         compile_active = bool(use_compile and not use_compile_blocked)
         save_config["compile_active"] = compile_active
@@ -13667,13 +14148,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if (retake_preserve_state_active and use_macro_mingru_active)
             else None
         )
-        buf_rst_h_spatial_mem: torch.Tensor | None = (
-            torch.zeros((t_len, n_streams, SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM), dtype=torch.float32, device=device)
+        buf_rst_h_spatial_mem: _SparseResetMemBuffer | None = (
+            _SparseResetMemBuffer(t_len, n_streams, (SPATIAL_MEM_CELLS, SPATIAL_MEM_DIM), dtype=torch.float32, device=device)
             if (retake_preserve_state_active and use_spatial_mem_active)
             else None
         )
-        buf_rst_h_revisit_mem: torch.Tensor | None = (
-            torch.zeros((t_len, n_streams, REVISIT_MEM_CELLS, REVISIT_MEM_DIM), dtype=torch.float32, device=device)
+        buf_rst_h_revisit_mem: _SparseResetMemBuffer | None = (
+            _SparseResetMemBuffer(t_len, n_streams, (REVISIT_MEM_CELLS, REVISIT_MEM_DIM), dtype=torch.float32, device=device)
             if (retake_preserve_state_active and use_revisit_mem_active)
             else None
         )
@@ -15004,7 +15485,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 mb_base_s_t = None
 
-            with amp_ctx:
+            with actor_amp_ctx:
                 out = agent.act(
                     so_t,
                     ro_t,
@@ -15549,7 +16030,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     h_gp_clr=init_h_gp_clr,
                 )
 
-                with amp_ctx:
+                with actor_amp_ctx:
                     mb_vis_tok_flat: torch.Tensor | None = None
                     mb_vis_mask_flat: torch.Tensor | None = None
                     if use_pixel_stem_active and mb_vis is not None:
@@ -18395,9 +18876,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if buf_rst_h_macro is not None:
                     buf_rst_h_macro.zero_()
                 if buf_rst_h_spatial_mem is not None:
-                    buf_rst_h_spatial_mem.zero_()
+                    buf_rst_h_spatial_mem.clear()
                 if buf_rst_h_revisit_mem is not None:
-                    buf_rst_h_revisit_mem.zero_()
+                    buf_rst_h_revisit_mem.clear()
                 if buf_rst_h_gp_clr is not None:
                     buf_rst_h_gp_clr.zero_()
             if buf_raw_winner_np is not None:
@@ -18711,10 +19192,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         buf_rst_h_macro[t].copy_(last_rst_h_macro)
                         last_rst_h_macro.zero_()
                     if buf_rst_h_spatial_mem is not None and last_rst_h_spatial_mem is not None:
-                        buf_rst_h_spatial_mem[t].copy_(last_rst_h_spatial_mem)
+                        buf_rst_h_spatial_mem.record_step(t, last_rst_h_spatial_mem)
                         last_rst_h_spatial_mem.zero_()
                     if buf_rst_h_revisit_mem is not None and last_rst_h_revisit_mem is not None:
-                        buf_rst_h_revisit_mem[t].copy_(last_rst_h_revisit_mem)
+                        buf_rst_h_revisit_mem.record_step(t, last_rst_h_revisit_mem)
                         last_rst_h_revisit_mem.zero_()
                     if buf_rst_h_gp_clr is not None and last_rst_h_gp_clr is not None:
                         buf_rst_h_gp_clr[t].copy_(last_rst_h_gp_clr)
@@ -21700,13 +22181,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             chunk_init_state.h_spatial_mem[s_lo:s_hi]
                             if (use_spatial_mem_active and chunk_init_state.h_spatial_mem is not None)
                             else None,
-                            buf_rst_h_spatial_mem[:, s_lo:s_hi] if buf_rst_h_spatial_mem is not None else None,
+                            buf_rst_h_spatial_mem.materialize_slice(
+                                s_lo, s_hi, return_none_when_empty=(not compile_active)
+                            )
+                            if buf_rst_h_spatial_mem is not None
+                            else None,
                             c_env_dims_sq,
                             buf_prev_xy[:, s_lo:s_hi] if buf_prev_xy is not None else None,
                             chunk_init_state.h_revisit_mem[s_lo:s_hi]
                             if (use_revisit_mem_active and chunk_init_state.h_revisit_mem is not None)
                             else None,
-                            buf_rst_h_revisit_mem[:, s_lo:s_hi] if buf_rst_h_revisit_mem is not None else None,
+                            buf_rst_h_revisit_mem.materialize_slice(
+                                s_lo, s_hi, return_none_when_empty=(not compile_active)
+                            )
+                            if buf_rst_h_revisit_mem is not None
+                            else None,
                             chunk_init_state.h_gp_clr[s_lo:s_hi]
                             if (use_gp_clr_active and chunk_init_state.h_gp_clr is not None)
                             else None,
@@ -22405,7 +22894,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         else None
                     )
                     mb_rst_h_spatial_mem = (
-                        buf_rst_h_spatial_mem[:, mb_idx_t] if buf_rst_h_spatial_mem is not None else None
+                        buf_rst_h_spatial_mem.materialize_indices(
+                            mb_idx_t, return_none_when_empty=(not compile_active)
+                        )
+                        if buf_rst_h_spatial_mem is not None
+                        else None
                     )
                     init_h_revisit_mem = (
                         chunk_init_state.h_revisit_mem[mb_idx_t]
@@ -22413,7 +22906,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         else None
                     )
                     mb_rst_h_revisit_mem = (
-                        buf_rst_h_revisit_mem[:, mb_idx_t] if buf_rst_h_revisit_mem is not None else None
+                        buf_rst_h_revisit_mem.materialize_indices(
+                            mb_idx_t, return_none_when_empty=(not compile_active)
+                        )
+                        if buf_rst_h_revisit_mem is not None
+                        else None
                     )
                     init_h_gp_clr = (
                         chunk_init_state.h_gp_clr[mb_idx_t]
@@ -23858,6 +24355,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         config=save_config,
                         step=global_step,
                         meta=ckpt_meta,
+                        **_optim_save_kwargs(),
                     )
 
             if do_eval:
@@ -23868,6 +24366,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     config=save_config,
                     step=global_step,
                     meta=ckpt_meta,
+                    **_optim_save_kwargs(),
                 )
                 latest_saved_step = global_step
             if eval_res is not None and is_new_best:
@@ -23891,6 +24390,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         config=save_config,
                         step=global_step,
                         meta=ckpt_meta,
+                        **_optim_save_kwargs(),
                     )
                     best_saved_step = global_step
 
@@ -23926,6 +24426,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 config=save_config,
                 step=global_step,
                 meta=final_ckpt_meta,
+                **_optim_save_kwargs(),
             )
             latest_saved_step = global_step
         if not best_path.exists():
@@ -23936,6 +24437,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 config=save_config,
                 step=global_step,
                 meta=final_ckpt_meta,
+                **_optim_save_kwargs(),
             )
             best_saved_step = global_step
 

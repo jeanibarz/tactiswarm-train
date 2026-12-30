@@ -1015,6 +1015,7 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
                     v->last_suppressor = (uint8_t)owner;
                     v->last_suppress_tick = env->tick;
                 }
+                ts_record_hit_dir(v, fl->x, fl->y);
             }
         }
 
@@ -1044,6 +1045,7 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
             }
 
             ts_record_observed_death(env, j);
+            ts_mark_death_alert(v);
             v->hp = 0.0f;
             v->alive = 0u;
             v->vault_ticks = 0u;

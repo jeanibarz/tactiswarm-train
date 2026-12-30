@@ -121,7 +121,7 @@ TS_HD static inline void ts_comms_push_call_token(
     push_token(
         tok_base, msk_base, tok_cnt, TS_TOK_PING,
         a->x, a->y, ca, sa, c->anchor_x, c->anchor_y,
-        0.5f, f12, f13, f14, f15
+        TS_TOK_PING_CALLOUT, f12, f13, f14, f15
     );
     if (*tok_cnt > slot) {
         float *t = &tok_base[slot * TS_TOKEN_DIM];
@@ -598,9 +598,89 @@ TS_HD static inline void ts_obs_push_ping_if_team(
     push_token(
         tok_base, msk_base, tok_cnt, TS_TOK_PING,
         a->x, a->y, ca, sa, pg->x, pg->y,
-        1.0f, 0.0f, 0.0f, 0.0f,
+        TS_TOK_PING_MANUAL, 0.0f, 0.0f, 0.0f,
         (float)pg->ttl * (1.0f / 80.0f)
     );
+}
+
+/* Honest directional hit indicator (unit vector toward incoming damage/shield hit, fixed 4m proxy, f11=0.20). */
+TS_HD static inline void ts_obs_push_hit_dir_if_active(
+    const TSAgent *a,
+    float ca,
+    float sa,
+    float *tok_base,
+    uint8_t *msk_base,
+    int *tok_cnt
+) {
+    if (a->last_hit_ttl == 0u) return;
+    float ang = (float)a->last_hit_angle_q8 * ((2.0f * TS_PI) / 256.0f);
+    float tx = a->x + ts_cosf(ang) * 4.0f;
+    float ty = a->y + ts_sinf(ang) * 4.0f;
+    push_token(
+        tok_base, msk_base, tok_cnt, TS_TOK_PING,
+        a->x, a->y, ca, sa, tx, ty,
+        TS_TOK_PING_HIT_DIR, 0.0f, 0.0f, 0.0f,
+        (float)a->last_hit_ttl * (1.0f / (float)TS_HIT_DIR_TTL)
+    );
+}
+
+/* Honest fallen-teammate alert at dead ally's (x, y) only (never killer position, f11=0.10). */
+TS_HD static inline void ts_obs_push_ally_down_alerts(
+    const TSEnv *env,
+    uint32_t flags,
+    const TSAgent *a,
+    int ts,
+    float ca,
+    float sa,
+    int blinded,
+    float blind_r2,
+    const int *act_pings,
+    int n_act_pings,
+    float *tok_base,
+    uint8_t *msk_base,
+    int *tok_cnt
+) {
+    const int team_base = (a->team == 0u) ? 0 : ts;
+    for (int k = 0; k < ts && *tok_cnt < TS_MAX_TOKENS; ++k) {
+        const TSAgent *ally = &env->agents[team_base + k];
+        if (ally->alive || ally->death_alert_ttl == 0u || ally->team != a->team) continue;
+        float dx = ally->x - a->x;
+        float dy = ally->y - a->y;
+        float d2 = dx * dx + dy * dy;
+        if (blinded && d2 > blind_r2) continue;
+        /* Check radio rules first to skip raytrace when radio already grants the alert;
+         * under blackout/out-of-range, require <= 8 m AND clear wall/door/thin-cover/low-cover/smoke LOS. */
+        int ok = 0;
+        if (!(flags & TS_RULE_COMMS_BLACKOUT)) {
+            if (flags & TS_RULE_PROXIMITY_RADIO) {
+                ok = (d2 <= env->spec.radio_range * env->spec.radio_range);
+                if (!ok) {
+                    for (int pi = 0; pi < n_act_pings; ++pi) {
+                        const TSPing *pg = &env->pings[act_pings[pi]];
+                        if (pg->team != a->team) continue;
+                        float px = pg->x - ally->x;
+                        float py = pg->y - ally->y;
+                        if (px * px + py * py <= 36.0f) {
+                            ok = 1;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                ok = 1;
+            }
+        }
+        if (!ok && d2 <= 64.0f) {
+            ok = has_los_z(env, a->x, a->y, ts_agent_sight_z(a), ally->x, ally->y, TS_SIGHT_Z_STAND, NULL, NULL);
+        }
+        if (!ok) continue;
+        push_token(
+            tok_base, msk_base, tok_cnt, TS_TOK_PING,
+            a->x, a->y, ca, sa, ally->x, ally->y,
+            TS_TOK_PING_ALLY_DOWN, 0.0f, 0.0f, 0.0f,
+            (float)ally->death_alert_ttl * (1.0f / (float)TS_DEATH_ALERT_TTL)
+        );
+    }
 }
 
 TS_HD static inline void ts_obs_push_sound_if_heard(
@@ -874,10 +954,11 @@ static void observe_env(
         int enemy_base = (a->team == 0u) ? ts : 0;
 
         if ((flags & TS_RULE_TEAM_COMMS) != 0u) {
-            /* RFC Team Communication v7 §6.6 explicit 10-tier token priority order:
+            /* RFC Team Communication v7 §6.6 explicit token priority order (11 tiers with 3b):
              * 1. Allies (done above)
              * 2. Live HE warnings
              * 3. Visible enemies
+             * 3b. Incoming-hit direction (f11=0.20) + fallen-teammate alert (f11=0.10)
              * 4. Standing command + newest 3 calls
              * 5. Own memory
              * 6. Teammate memory
@@ -912,6 +993,12 @@ static void observe_env(
                     );
                 }
             }
+
+            /* 3b. Honest incoming-hit directional cue (f11=0.20) & fallen-teammate alert (f11=0.10) */
+            ts_obs_push_hit_dir_if_active(a, ca, sa, tok_base, msk_base, &tok_cnt);
+            ts_obs_push_ally_down_alerts(
+                env, flags, a, ts, ca, sa, blinded, blind_r2, act_pings, n_act_pings, tok_base, msk_base, &tok_cnt
+            );
 
             /* 4. Standing command + newest 3 received calls */
             const TSCallPayload *sc = &env->comms.standing_cmd[a->team & 1u];
@@ -983,7 +1070,7 @@ static void observe_env(
                 );
             }
         } else {
-            /* Legacy exact emission order when TS_RULE_TEAM_COMMS is OFF */
+            /* Pre-comms emission order when TS_RULE_TEAM_COMMS is OFF (plus hit-dir/ally-down after he_warn) */
             for (int k = 0; k < ts; ++k) {
                 int j = enemy_base + k;
                 const TSAgent *en = &env->agents[j];
@@ -1014,6 +1101,11 @@ static void observe_env(
                     );
                 }
             }
+
+            ts_obs_push_hit_dir_if_active(a, ca, sa, tok_base, msk_base, &tok_cnt);
+            ts_obs_push_ally_down_alerts(
+                env, flags, a, ts, ca, sa, blinded, blind_r2, act_pings, n_act_pings, tok_base, msk_base, &tok_cnt
+            );
 
             for (int si = 0; si < n_act_smokes; ++si) {
                 ts_obs_push_smoke_if_near(

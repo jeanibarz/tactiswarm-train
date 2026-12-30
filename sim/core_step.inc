@@ -372,6 +372,9 @@ TS_HD static void ts_dyn_rush_hit(TSEnv *env, int i, const TSRushHit *rh, float 
         if (dmg > 0.0f || shield_broke) {
             v->steady_focus_q8 = 0u;
         }
+        if (v->team != a->team && (dmg > 0.0f || shield_absorbed)) {
+            ts_record_hit_dir(v, a->x, a->y);
+        }
         push_tracer(env, rh->start_x, rh->start_y, v->x, v->y, TS_TRACER_SHIELD_CLANG, a->weapon, a->team, (uint8_t)i);
 
         float dmg_frac = dmg / fmaxf(1.0f, v->max_hp);
@@ -388,6 +391,7 @@ TS_HD static void ts_dyn_rush_hit(TSEnv *env, int i, const TSRushHit *rh, float 
             else env->stats.kills_red++;
             env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
             ts_record_observed_death(env, j);
+            ts_mark_death_alert(v);
             v->hp = 0.0f;
             v->alive = 0u;
             v->vault_ticks = 0u;
@@ -814,6 +818,7 @@ TS_HD TS_NOINLINE static uint32_t ts_step_melee_pass(
                 env, a->x, a->y, mh->end_x, mh->end_y,
                 TS_TRACER_MELEE_MISS, TS_WEAPON_KNIFE, a->team, (uint8_t)i
             );
+            env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= TS_MELEE_MISS_REW_PEN;
             continue;
         }
         int j = (int)mh->target;
@@ -865,6 +870,9 @@ TS_HD TS_NOINLINE static uint32_t ts_step_melee_pass(
             }
         }
         if (v->alive) {
+            if (v->team != a->team && (dmg > 0.0f || shield_absorbed)) {
+                ts_record_hit_dir(v, a->x, a->y);
+            }
             v->hp -= dmg;
             if (v->hp <= 0.0f) {
                 if (v->team != a->team) {
@@ -879,6 +887,7 @@ TS_HD TS_NOINLINE static uint32_t ts_step_melee_pass(
                     env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
                 }
                 ts_record_observed_death(env, j);
+                ts_mark_death_alert(v);
                 v->hp = 0.0f;
                 v->alive = 0u;
                 v->vault_ticks = 0u;
@@ -1051,7 +1060,11 @@ TS_HD static inline void ts_step_decay_and_canisters(
         TSAgent *a = &env->agents[i];
         a->k2_tick_death_mask = 0u;
         a->comms_flags &= (uint8_t)~TS_COMMS_FLAG_CHANNELING;
-        if (!a->alive) continue;
+        if (!a->alive) {
+            if (a->death_alert_ttl > 0u) a->death_alert_ttl--;
+            continue;
+        }
+        if (a->last_hit_ttl > 0u) a->last_hit_ttl--;
         if (a->blind_ticks > 0u) a->blind_ticks--;
         if (a->calm_ticks < 0xFFFFu) a->calm_ticks++;
         if (a->suppression > 0.0f) {

@@ -792,6 +792,8 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
         bore_az += (su1 + su2 - 1.0f) * spread_rad;
     }
     const float mech_r = no_spread ? 0.0f : WEAPON_MECH_RAD[weapon];
+    int shot_wall_close = 0;
+    int shot_ally_blocked = 0;
 
     for (int pel = 0; pel < (int)w->pellets; ++pel) {
         /* Uniform 2D circular pattern disk (area ~ d^2 -> 1/d^2 hit fraction vs target silhouette). */
@@ -1073,6 +1075,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 TSAgent *v = &env->agents[hit_agent];
                 if (v->team == team && !(flags & TS_RULE_FRIENDLY_FIRE)) {
                     /* M6: Allied-body bullet block (zero dmg, no calm_ticks reset, stops suppression ray) */
+                    if (seg == 0) shot_ally_blocked = 1;
                     push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_ALLY_BLOCK, weapon, team, (uint8_t)owner_idx);
                     if (track_sup && n_sup_segs < 4) {
                         sup_segs[n_sup_segs][0] = sup_seg_x0;
@@ -1292,6 +1295,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         ts_set_tag_ticks(v, dyn_tag ? TS_DYN_TAG_TICKS : TS_TAG_TICKS);
                     }
                 }
+                if (v->team != team && (dmg > 0.0f || shield_hit_flag)) {
+                    ts_record_hit_dir(v, seg_x0, seg_y0);
+                }
                 if (!(shot_hit_mask & hbit)) {
                     shot_hit_mask |= hbit;
                     shot_prev_armor[hit_agent] = prev_armor_hit;
@@ -1316,6 +1322,7 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 }
                 if (v->hp <= 0.0f) {
                     ts_record_observed_death(env, hit_agent);
+                    ts_mark_death_alert(v);
                     v->hp = 0.0f;
                     v->alive = 0u;
                     v->vault_ticks = 0u;
@@ -1472,6 +1479,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                         rem_range -= t_tile;
                         emitted = 0;
                     } else {
+                        if (seg == 0 && (muzzle_off + t_tile) < TS_WALL_SHOT_PEN_DIST) {
+                            shot_wall_close = 1;
+                        }
                         push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_WALL, weapon, team, (uint8_t)owner_idx);
                         if (track_sup && n_sup_segs < 4) {
                             sup_segs[n_sup_segs][0] = sup_seg_x0;
@@ -1585,6 +1595,16 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
         damage_door_cell(
             env, door_hit_tx[dk], door_hit_ty[dk], door_hit_dmg[dk], team, owner_idx, TS_EVD_NONE
         );
+    }
+
+    /* Shot-hygiene micro-penalties (once per trigger pull, zero pellet overcounting):
+     * first-segment unproductive (<1.50 m from shooter center) solid-wall shot or non-FF ally block. */
+    if (shot_hit_mask == 0u) {
+        if (shot_ally_blocked) {
+            env_rew[owner_idx * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= TS_ALLY_BLOCK_REW_PEN;
+        } else if (shot_wall_close) {
+            env_rew[owner_idx * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= TS_WALL_SHOT_REW_PEN;
+        }
     }
 
     const float suppress_mult =

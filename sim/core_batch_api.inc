@@ -995,7 +995,9 @@ TS_HD_BOTH static inline int ts_validate_env_state(const TSEnv *tmp) {
         }
         /* Team Communication RFC v7 ABI v4 bounds */
         if (a->site_know_state[0] > TS_SITE_KNOW_CLEAR ||
-            a->site_know_state[1] > TS_SITE_KNOW_CLEAR) {
+            a->site_know_state[1] > TS_SITE_KNOW_CLEAR ||
+            a->last_hit_ttl > TS_HIT_DIR_TTL ||
+            a->death_alert_ttl > TS_DEATH_ALERT_TTL) {
             return TS_ERR_INVALID_STATE;
         }
         for (uint32_t k = 0; k < TS_MAX_PER_TEAM; ++k) {

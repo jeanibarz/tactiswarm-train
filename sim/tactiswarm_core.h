@@ -312,6 +312,17 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_SOUND_BOMB_BEEP           13u /* K6 armed bomb beep (reserved slot in TSEnv, period=20t, radius=15m) */
 #define TS_SOUND_VOICE               14u /* K4 spoken voice callout (reserved per-team slot in TSEnv, radius=6m) */
 
+#define TS_HIT_DIR_TTL               16u /* 0.80 s incoming-hit directional cue (TOK_PING f11=0.20) */
+#define TS_DEATH_ALERT_TTL           100u /* 5.00 s fallen-teammate alert cue (TOK_PING f11=0.10) */
+#define TS_TOK_PING_MANUAL           1.0f
+#define TS_TOK_PING_CALLOUT          0.5f
+#define TS_TOK_PING_HIT_DIR          0.20f
+#define TS_TOK_PING_ALLY_DOWN        0.10f
+#define TS_MELEE_MISS_REW_PEN        0.02f
+#define TS_WALL_SHOT_PEN_DIST        1.50f /* Point-blank solid-wall shot distance from shooter center (m) */
+#define TS_WALL_SHOT_REW_PEN         0.02f /* Once-per-shot REW_COMBAT penalty for firing <1.5m into solid WALL */
+#define TS_ALLY_BLOCK_REW_PEN        0.02f /* Once-per-shot REW_COMBAT penalty on unproductive seg-0 ally block (!FF) */
+
 /* Team Communication RFC v7 K3/K4/K5/K6 constants */
 #define TS_BOMB_BEEP_PERIOD          20u
 #define TS_BOMB_BEEP_RADIUS          15.0f
@@ -538,7 +549,10 @@ typedef struct {
     uint8_t site_know_state[2];                /* K6 per-site knowledge: 0=UNKNOWN, 1=PLANTING, 2=ARMED, 3=CLEAR */
     uint8_t site_quiet_ticks[2];               /* K6 consecutive ticks within hearing-clear radius without bomb beep */
     uint8_t site_vis_age[2][9];                /* K6 ticks since last LOS to site center [0] + 8 ring pts [1..8] (255=unseen) */
-    uint8_t _pad_comms1[6];                    /* Exact 352 B total (16-byte aligned) */
+    uint8_t last_hit_angle_q8;                 /* Direction toward last enemy/non-self hit [0..255 -> 0..2pi) */
+    uint8_t last_hit_ttl;                      /* Decaying ticks remaining for hit-direction cue (0..16) */
+    uint8_t death_alert_ttl;                   /* Decaying ticks remaining after death for ally-down alert (0..100) */
+    uint8_t _pad_comms1[3];                    /* Exact 352 B total (16-byte aligned) */
 } TSAgent;
 
 typedef struct {

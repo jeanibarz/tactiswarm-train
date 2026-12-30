@@ -875,7 +875,7 @@ TS_STATIC_CONST TSWeaponSpec WEAPONS[5] = {
 TS_STATIC_CONST float   WEAPON_SUPPRESS[5]     = { 0.22f, 0.11f, 0.28f, 0.07f, 0.00f };
 TS_STATIC_CONST uint8_t WEAPON_DRAW_TICKS[5]   = { 8u, 8u, 8u, 5u, 4u };
 TS_STATIC_CONST float   WEAPON_SPEED_MULT[5]   = { 1.00f, 1.00f, 1.00f, 1.05f, 1.10f };
-TS_STATIC_CONST float   WEAPON_SOUND_RADIUS[5] = { 26.0f, 26.0f, 26.0f, 18.0f, 5.0f };
+TS_STATIC_CONST float   WEAPON_SOUND_RADIUS[5] = { 42.0f, 42.0f, 46.0f, 28.0f, 5.0f };
 TS_STATIC_CONST uint8_t WEAPON_INIT_RESERVE[5] = { 16u, 24u, 12u, 12u, 0u };
 
 /* Physical-scale ballistics tables (Era 6, 1 tile = 1.0 m; zero ABI struct change).
@@ -925,6 +925,23 @@ TS_HD static inline float ts_posture_silhouette_h(const TSAgent *v) {
 #define TS_FLASH_BURST_Z          1.00f /* flashbang pops about a metre off the floor */
 #define TS_PRONE_MUZZLE_FLASH_Z   1.05f /* #269 Item 3: rising muzzle-flash / dust plume above 0.90 m LOW_COVER */
 #define TS_SIGHT_Z_EPS            1e-3f
+
+/* Record incoming hit direction (honest unit vector toward attacker/impact origin; never distance). */
+TS_HD static inline void ts_record_hit_dir(TSAgent *v, float src_x, float src_y) {
+    float dx = src_x - v->x;
+    float dy = src_y - v->y;
+    if (dx * dx + dy * dy <= 1e-8f) return;
+    float ang = (float)atan2((double)dy, (double)dx);
+    if (ang < 0.0f) ang += 2.0f * TS_PI;
+    int q = (int)floorf(ang * (256.0f / (2.0f * TS_PI)) + 0.5f);
+    v->last_hit_angle_q8 = (uint8_t)(q & 255);
+    v->last_hit_ttl = (uint8_t)TS_HIT_DIR_TTL;
+}
+
+TS_HD static inline void ts_mark_death_alert(TSAgent *v) {
+    v->last_hit_ttl = 0u;
+    v->death_alert_ttl = (uint8_t)TS_DEATH_ALERT_TTL;
+}
 
 #include "core_rng_mutators.inc"
 #include "core_los_acoustics.inc"

@@ -607,7 +607,7 @@ __device__ static void observe_env_block(
         const int enemy_base = (a->team == 0u) ? ts : 0;
 
         if ((flags & TS_RULE_TEAM_COMMS) != 0u) {
-            /* RFC Team Communication v7 §6.6 explicit 10-tier token priority order */
+            /* RFC Team Communication v7 §6.6 explicit 11-tier token priority order (tier 3b: hit-dir/ally-down) */
             if (flags & TS_RULE_HE_GRENADES) {
                 const float warn_r = TS_HE_WARN_RADIUS * env->spec.sound_range_mult;
                 for (int f = 0; f < TS_MAX_FLASHES; ++f) {
@@ -635,6 +635,12 @@ __device__ static void observe_env_block(
                     );
                 }
             }
+
+            /* 3b. Honest incoming-hit directional cue (f11=0.20) & fallen-teammate alert (f11=0.10) */
+            ts_obs_push_hit_dir_if_active(a, ca, sa, tok_base, msk_base, &tok_cnt);
+            ts_obs_push_ally_down_alerts(
+                env, flags, a, ts, ca, sa, blinded, blind_r2, s_act_pings, n_act_pings, tok_base, msk_base, &tok_cnt
+            );
 
             /* 4. Standing command + newest 3 received calls */
             const TSCallPayload *sc = &env->comms.standing_cmd[a->team & 1u];
@@ -706,7 +712,7 @@ __device__ static void observe_env_block(
                 );
             }
         } else {
-            /* Legacy token order when TS_RULE_TEAM_COMMS is off (bit-identical to pre-comms engine) */
+            /* Legacy token order when TS_RULE_TEAM_COMMS is off (pre-comms order + hit-dir/ally-down after he_warn) */
             for (int k = 0; k < ts; ++k) {
                 int j = enemy_base + k;
                 const TSAgent *en = &env->agents[j];
@@ -737,6 +743,11 @@ __device__ static void observe_env_block(
                     );
                 }
             }
+
+            ts_obs_push_hit_dir_if_active(a, ca, sa, tok_base, msk_base, &tok_cnt);
+            ts_obs_push_ally_down_alerts(
+                env, flags, a, ts, ca, sa, blinded, blind_r2, s_act_pings, n_act_pings, tok_base, msk_base, &tok_cnt
+            );
 
             for (int si = 0; si < n_act_smokes; ++si) {
                 ts_obs_push_smoke_if_near(

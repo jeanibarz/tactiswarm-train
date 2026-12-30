@@ -206,6 +206,9 @@ TS_HD TS_NOINLINE static void reset_env(TSEnv *env, const TSMutatorSpec *spec, u
         a->k2_tick_death_mask = 0u;
         a->comms_flags = 0u;
         a->_pad_comms0 = 0u;
+        a->last_hit_angle_q8 = 0u;
+        a->last_hit_ttl = 0u;
+        a->death_alert_ttl = 0u;
         a->site_know_age[0] = 0u;
         a->site_know_age[1] = 0u;
         a->site_know_state[0] = TS_SITE_KNOW_UNKNOWN;

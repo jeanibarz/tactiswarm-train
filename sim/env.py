@@ -364,7 +364,10 @@ class _TSAgent(ctypes.Structure):
         ("site_know_state", ctypes.c_uint8 * 2),
         ("site_quiet_ticks", ctypes.c_uint8 * 2),
         ("site_vis_age", (ctypes.c_uint8 * 9) * 2),
-        ("_pad_comms1", ctypes.c_uint8 * 6),
+        ("last_hit_angle_q8", ctypes.c_uint8),
+        ("last_hit_ttl", ctypes.c_uint8),
+        ("death_alert_ttl", ctypes.c_uint8),
+        ("_pad_comms1", ctypes.c_uint8 * 3),
     ]
 
 

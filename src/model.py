@@ -21,6 +21,7 @@ Architecture highlights (strictly <= 850K deployed params, < 5 ms CPU B=5):
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import copy
 from dataclasses import dataclass, fields as dataclass_fields, replace as dataclass_replace
 import hashlib
 import math
@@ -11048,6 +11049,35 @@ class CTDECritic(nn.Module):
         }
 
 
+def _clone_optimizer_state_to_cpu(
+    optimizer_state_dict: Mapping[str, Any],
+    *,
+    skip_param_indices: set[int] | None = None,
+) -> dict[str, Any]:
+    """Deep-copy a PyTorch optimizer state dict with all tensors detached on CPU."""
+    skip = skip_param_indices or set()
+    raw_groups = optimizer_state_dict.get("param_groups", [])
+    raw_state = optimizer_state_dict.get("state", {})
+    groups_out = [copy.deepcopy(dict(g)) for g in raw_groups]
+    state_out: dict[Any, dict[str, Any]] = {}
+    for pid, st in raw_state.items():
+        if pid in skip or not isinstance(st, Mapping):
+            continue
+        state_out[pid] = {
+            k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+            for k, v in st.items()
+        }
+    return {"state": state_out, "param_groups": groups_out}
+
+
+def _clone_mapping_to_cpu(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Shallow-to-deep copy a metadata dict while detaching any tensors to CPU."""
+    return {
+        k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+        for k, v in raw.items()
+    }
+
+
 def save_checkpoint(
     path: str | Path,
     agent: TactiSwarmAgent,
@@ -11058,8 +11088,12 @@ def save_checkpoint(
     *,
     belief_config: dict[str, Any] | None = None,
     belief_state_dict: dict[str, torch.Tensor] | None = None,
+    optimizer_state_dict: Mapping[str, Any] | None = None,
+    optimizer_param_meta: Mapping[str, Any] | None = None,
+    optimizer_skip_param_indices: set[int] | None = None,
+    grad_scaler_state_dict: Mapping[str, Any] | None = None,
 ) -> None:
-    """Save deployed agent weights (+ optional training-only CTDE critic / belief sidecar) atomically."""
+    """Save deployed agent weights (+ optional training-only CTDE critic / belief / optimizer state) atomically."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -11076,6 +11110,15 @@ def save_checkpoint(
     if belief_config is not None and belief_state_dict is not None:
         payload["belief_config"] = dict(belief_config)
         payload["belief_state_dict"] = {k: v.detach().cpu() for k, v in belief_state_dict.items()}
+    if optimizer_state_dict is not None:
+        payload["optimizer_state_dict"] = _clone_optimizer_state_to_cpu(
+            optimizer_state_dict,
+            skip_param_indices=optimizer_skip_param_indices,
+        )
+        if optimizer_param_meta is not None:
+            payload["optimizer_param_meta"] = copy.deepcopy(dict(optimizer_param_meta))
+    if grad_scaler_state_dict is not None:
+        payload["grad_scaler_state_dict"] = _clone_mapping_to_cpu(grad_scaler_state_dict)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         torch.save(payload, tmp)
@@ -12380,7 +12423,8 @@ def build_critic_from_payload(
 
 def load_agent(path: str | Path, device: str | torch.device = "cpu") -> TactiSwarmAgent:
     """Load deployed ``TactiSwarmAgent`` with backward-compatible config defaults."""
-    payload = torch.load(path, map_location=device, weights_only=False)
+    # Unpickle onto CPU first so checkpoints carrying optimizer state never allocate Adam moments on GPU.
+    payload = torch.load(path, map_location="cpu", weights_only=False)
     return build_agent_from_payload(payload, device=device)
 
 
@@ -13041,16 +13085,21 @@ def load_checkpoint(
     path: str | Path,
     device: str | torch.device = "cpu",
     load_critic: bool = False,
+    *,
+    load_optimizer: bool = False,
 ) -> dict[str, Any]:
     """Load full checkpoint payload including ``agent``, optional ``critic``, ``belief_head``, ``step``, and ``meta``.
 
     Unpickles the ``.pt`` file exactly once (``load_agent`` is not re-invoked on the path).
+    When ``load_optimizer=True``, also returns CPU-resident ``optimizer_state_dict``,
+    ``optimizer_param_meta``, and ``grad_scaler_state_dict`` (``None`` on legacy checkpoints).
     """
-    payload = torch.load(path, map_location=device, weights_only=False)
+    # Unpickle onto CPU first so Adam moments never allocate VRAM on eval/inference/init-from loads.
+    payload = torch.load(path, map_location="cpu", weights_only=False)
     agent = build_agent_from_payload(payload, device=device)
     belief_head = build_belief_head_from_payload(payload, agent=agent, device=device)
     critic: CTDECritic | None = build_critic_from_payload(payload, device=device) if load_critic else None
-    return {
+    out: dict[str, Any] = {
         "agent": agent,
         "belief_head": belief_head,
         "critic": critic,
@@ -13059,6 +13108,11 @@ def load_checkpoint(
         "meta": payload.get("meta", {}),
         "is_bc_cache": bool("bc_cache_key" in payload and "bc_summary" in payload),
     }
+    if load_optimizer:
+        out["optimizer_state_dict"] = payload.get("optimizer_state_dict")
+        out["optimizer_param_meta"] = payload.get("optimizer_param_meta")
+        out["grad_scaler_state_dict"] = payload.get("grad_scaler_state_dict")
+    return out
 
 
 class SquadPolicyWrapper:
