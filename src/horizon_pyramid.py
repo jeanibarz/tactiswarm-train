@@ -2350,8 +2350,11 @@ class HorizonPyramidBottleneck(nn.Module):
         if x_cat.shape[-1] < self.in_dim:
             pad = h_t.new_zeros((*x_cat.shape[:-1], self.in_dim - x_cat.shape[-1]))
             x_cat = torch.cat([x_cat, pad], dim=-1)
-        x_in = _scale_grad(x_cat, grad_scale)
-        z_lat = self.encoder(x_in)
+        # PPO summary path stays unscaled (1.0x into backbone + bottleneck); when grad_scale
+        # may be < 1.0 under grad tracking, run a separate scaled-input aux pass so bottleneck
+        # encoder + summary heads keep 1.0x aux grad (including during warmup=0.0) while
+        # [h_t, z_opp, z_team, z_macro] receive grad_scale * aux_grad (zero Dynamo recompiles).
+        z_lat = self.encoder(x_cat)
 
         sm_l = self.site_maj_5s_head(z_lat)
         ei_l = self.enemy_intent_head(z_lat)
@@ -2365,14 +2368,22 @@ class HorizonPyramidBottleneck(nn.Module):
 
         summary_stats = torch.cat([sm_p, sm_h, ei_p, ei_h, tc_p, tc_h, tw_p, tw_h], dim=-1).to(dtype=z_lat.dtype)
         summary = torch.cat([z_lat, summary_stats], dim=-1)
+        if torch.is_grad_enabled() and (isinstance(grad_scale, torch.Tensor) or float(grad_scale) < 1.0):
+            z_lat_aux = self.encoder(_scale_grad(x_cat, grad_scale))
+            sm_l_aux = self.site_maj_5s_head(z_lat_aux)
+            ei_l_aux = self.enemy_intent_head(z_lat_aux)
+            tc_l_aux = self.tte_contact_head(z_lat_aux)
+            tw_l_aux = self.terminal_win_head(z_lat_aux)
+        else:
+            z_lat_aux, sm_l_aux, ei_l_aux, tc_l_aux, tw_l_aux = z_lat, sm_l, ei_l, tc_l, tw_l
         return {
-            "z_lat": z_lat,
+            "z_lat": z_lat_aux,
             "summary": summary,
             "summary_logits": {
-                "site_maj_5s": sm_l,
-                "enemy_intent": ei_l,
-                "tte_contact": tc_l,
-                "terminal_win": tw_l.squeeze(-1),
+                "site_maj_5s": sm_l_aux,
+                "enemy_intent": ei_l_aux,
+                "tte_contact": tc_l_aux,
+                "terminal_win": tw_l_aux.squeeze(-1),
             },
             "entropies": {
                 "site_maj_5s": sm_h.squeeze(-1),

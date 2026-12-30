@@ -6914,7 +6914,7 @@ def jepa_quality(
 
     Envs are spread over ``map_pool`` (or the single ``map_id``) the way ``play_matchup`` does.
     """
-    from src.train import extract_belief_ghost_targets
+    from src.belief_targets import extract_belief_ghost_targets
 
     _assert_no_human_cont_aim(rule_flags_or)
     pool = _resolve_eval_map_pool(map_pool=map_pool, map_id=map_id)

@@ -212,6 +212,7 @@ from src.agent_capabilities import (
     UNSUPPORTED_FINE_AIM_ALIGN_FLAGS as _UNSUPPORTED_FINE_AIM_ALIGN_FLAGS,
     UNSUPPORTED_TEACHER_FLAGS as _UNSUPPORTED_TEACHER_FLAGS,
 )
+from src.belief_targets import extract_belief_ghost_targets
 from src.metrics import EpisodeAccumulator, compute_team_spatial_spread, evaluate_matchup
 from src.model import (
     ACTION_OH_DIM,
@@ -5007,82 +5008,8 @@ class _EvalVecEnvAdapter:
 
 
 # ---------------------------------------------------------------------------
-# Privileged Belief Ghost Target Extraction (GPU-Vectorized)
-# ---------------------------------------------------------------------------
-
-
-def extract_belief_ghost_targets(
-    global_state: torch.Tensor,
-    self_obs: torch.Tensor,
-    tokens: torch.Tensor,
-    token_mask: torch.Tensor,
-    team_ids: torch.Tensor,
-    team_size: int,
-    num_ghosts: int = 3,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract top-K privileged relative enemy coordinates ``(rel_x, rel_y)`` and validity mask.
-
-    Prioritizes **occluded** alive enemies (those not currently visible in ``TS_TOK_ENEMY_VIS``)
-    sorted by distance, falling back to visible alive enemies if fewer than K are occluded.
-
-    Args:
-        global_state: ``(T, B, 128)`` privileged match + agent states.
-        self_obs: ``(T, B, 32)`` ego observations (``[..., 0:2]`` = ego ``x/64, y/64``).
-        tokens: ``(T, B, 32, 16)`` entity tokens.
-        token_mask: ``(T, B, 32)`` uint8/bool validity mask.
-        team_ids: ``(B,)`` int64 (0 = Blue ego, 1 = Red ego).
-        team_size: active agents per team.
-        num_ghosts: top-K ghosts (default 3).
-    Returns:
-        ``(targets [T, B, K, 2], valid [T, B, K])`` with coords clamped to ``[-1, 1]``.
-    """
-    t_len, bsz, _ = self_obs.shape
-    device = self_obs.device
-    dtype = self_obs.dtype
-
-    # Extract all 2*team_size agents from global_state[16 : 16 + 4*(2*ts)]
-    n_active = 2 * team_size
-    ag = global_state[..., 16 : 16 + 4 * n_active].reshape(t_len, bsz, n_active, 4)
-    # Blue enemies are indices [team_size : 2*team_size]; Red enemies are [0 : team_size].
-    blue_enemies = ag[:, :, team_size:n_active, :]  # (T, B, ts, 4)
-    red_enemies = ag[:, :, :team_size, :]           # (T, B, ts, 4)
-    is_blue = (team_ids == 0).view(1, bsz, 1, 1)
-    enemies = torch.where(is_blue, blue_enemies, red_enemies)  # (T, B, ts, 4)
-
-    enemy_xy = enemies[..., :2]                     # (T, B, ts, 2) in [0, 1]
-    enemy_alive = enemies[..., 2] > 1e-4            # (T, B, ts)
-
-    ego_xy = self_obs[..., :2].unsqueeze(2)         # (T, B, 1, 2)
-    rel_xy = (enemy_xy - ego_xy).clamp(-1.0, 1.0)   # (T, B, ts, 2)
-    dist2 = (rel_xy * rel_xy).sum(dim=-1)           # (T, B, ts)
-
-    # Identify which enemies are currently directly visible in TOK_ENEMY_VIS (index 1).
-    # Note: sim/tactiswarm_core.c scales tokens[..., 6:8] by (1/32), whereas rel_xy is (1/64).
-    vis_mask = (tokens[..., 1] > 0.5) & (token_mask > 0)        # (T, B, M)
-    vis_xy = tokens[..., 6:8] * 0.5                             # (T, B, M, 2) = (dx/64, dy/64)
-    # Pairwise distance between enemy rel_xy (T, B, ts, 1, 2) and vis tokens (T, B, 1, M, 2)
-    diff_vis = rel_xy.unsqueeze(3) - vis_xy.unsqueeze(2)
-    d2_vis = (diff_vis * diff_vis).sum(dim=-1)                  # (T, B, ts, M)
-    d2_vis = d2_vis.masked_fill(~vis_mask.unsqueeze(2), 1e6)
-    is_visible = d2_vis.min(dim=-1).values < (0.03 * 0.03)      # within ~2 meters
-
-    # Sort score: occluded alive enemies strictly first (dist2 <= 2.0), then visible (+4.0),
-    # then dead (+100.0).
-    score = dist2 + is_visible.to(dtype) * 4.0 + (~enemy_alive).to(dtype) * 100.0
-
-    k_take = min(num_ghosts, team_size)
-    _, top_idx = torch.topk(score, k=k_take, dim=-1, largest=False)  # (T, B, k_take)
-    gather_xy = top_idx.unsqueeze(-1).expand(-1, -1, -1, 2)
-    sel_xy = torch.gather(rel_xy, dim=2, index=gather_xy)            # (T, B, k_take, 2)
-    sel_alive = torch.gather(enemy_alive, dim=2, index=top_idx)      # (T, B, k_take)
-
-    if k_take < num_ghosts:
-        pad = num_ghosts - k_take
-        sel_xy = F.pad(sel_xy, (0, 0, 0, pad))
-        sel_alive = F.pad(sel_alive, (0, pad), value=False)
-
-    sel_xy = sel_xy * sel_alive.to(dtype).unsqueeze(-1)
-    return sel_xy, sel_alive.to(dtype)
+# Privileged belief-ghost target extraction now lives in src/belief_targets.py (#1095)
+# and is re-exported here via the top-level import for backward compatibility.
 
 
 # ---------------------------------------------------------------------------
@@ -5844,6 +5771,7 @@ def restore_optimizer_state(
     *,
     scaler: Any | None = None,
     saved_scaler_state_dict: Any = None,
+    skip_prefixes: tuple[str, ...] = (),
 ) -> tuple[bool, str, dict[str, Any]]:
     """Validate and restore Adam optimizer state (and optional fp16 GradScaler) onto ``optimizer``.
 
@@ -5959,7 +5887,7 @@ def restore_optimizer_state(
             if not isinstance(sav_pid, int) or isinstance(sav_pid, bool) or sav_pid in seen_saved_ids:
                 return False, f"group_{gi}_invalid_param_id({pname})", info
             seen_saved_ids.add(sav_pid)
-            if not pname.startswith(CHECKPOINTED_OPTIM_PREFIXES):
+            if not pname.startswith(CHECKPOINTED_OPTIM_PREFIXES) or (skip_prefixes and pname.startswith(skip_prefixes)):
                 skipped_unck.append(pname)
                 continue
             if sav_pid not in saved_state:
@@ -10496,6 +10424,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         upgraded_cqb_stance_from_legacy = False
         upgraded_stance_src_num = int(NUM_STANCE_ACTS)
         arch_upgraded_on_resume = False
+        arch_upgraded_on_init = False
         preserved_voice_meta: dict[str, Any] = {}
 
         def _compute_critic_macro_dim(ag: TactiSwarmAgent) -> tuple[bool, int]:
@@ -11013,7 +10942,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             global_step = int(ckpt["step"])
         elif init_from_arg:
             allow_arch_upgrade = True if raw_allow_arch_upg is None else bool(raw_allow_arch_upg)
-            ckpt = load_checkpoint(init_from_arg, device=device, load_critic=False)
+            ckpt = load_checkpoint(
+                init_from_arg,
+                device=device,
+                load_critic=False,
+                load_optimizer=restore_optim_state_arg,
+            )
             agent = ckpt["agent"]
             if isinstance(ckpt.get("meta"), dict):
                 for mk in (
@@ -11204,6 +11138,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 assert isinstance(upg_res, tuple)
                 agent, upg_rep = upg_res
                 if bool(upg_rep["upgraded"]):
+                    arch_upgraded_on_init = True
                     newly_added_vq_radio = "use_vq_radio" in upg_rep["added_modules"]
                     newly_added_macro_manager = "use_macro_manager" in upg_rep["added_modules"]
                     if prev_num_aim_deltas < int(getattr(agent, "num_aim_deltas", NUM_AIM_DELTAS)):
@@ -12042,7 +11977,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"--kl-cooldown-min must be finite and in (0.0, 1.0], got {kl_cooldown_min}")
         kl_allow_increase_with_magnet = bool(getattr(args, "kl_allow_increase_with_magnet", False))
         raw_bc_cap = getattr(args, "bc_actor_lr_cap", None)
-        bc_actor_lr_cap = (1.0 if kl_adaptive_lr else 0.5) if raw_bc_cap is None else float(raw_bc_cap)
+        # RL --init-from (non-BC) should not inherit BC's 0.5x actor LR cap silently (#1508).
+        bc_actor_lr_cap = (1.0 if (kl_adaptive_lr or rl_warmstart) else 0.5) if raw_bc_cap is None else float(raw_bc_cap)
         if not math.isfinite(bc_actor_lr_cap) or bc_actor_lr_cap <= 0.0:
             raise ValueError(f"--bc-actor-lr-cap must be finite and > 0, got {bc_actor_lr_cap}")
 
@@ -13492,20 +13428,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ),
         )
         optim_state_restored = False
-        optim_restore_reason = "not_resume"
-        if args.resume:
+        optim_restore_reason = "init_from_bc" if init_from_bc else "not_resume"
+        if args.resume or rl_warmstart:
+            src_label = "--resume" if args.resume else "--init-from"
             if not restore_optim_state_arg:
                 optim_restore_reason = "disabled"
                 print("[Optim] --no-restore-optim-state set; starting with fresh Adam.")
             elif resumed_from_bc:
                 optim_restore_reason = "resumed_from_bc"
                 print("[Optim] Resumed from BC warmstart; starting with fresh Adam.")
-            elif arch_upgraded_on_resume:
+            elif arch_upgraded_on_resume or arch_upgraded_on_init:
                 optim_restore_reason = "arch_upgraded"
-                print("[Optim] Architecture upgraded on --resume; skipping optimizer state restore (fresh Adam).")
+                print(f"[Optim] Architecture upgraded on {src_label}; skipping optimizer state restore (fresh Adam).")
             elif reinit_critic:
                 optim_restore_reason = "reinit_critic"
-                print("[Optim] CTDECritic re-initialized on --resume; skipping optimizer state restore (fresh Adam).")
+                print(f"[Optim] CTDECritic re-initialized on {src_label}; skipping optimizer state restore (fresh Adam).")
             elif ckpt is None or ckpt.get("optimizer_state_dict") is None:
                 optim_restore_reason = "legacy_missing"
                 print("[Optim] Checkpoint has no saved optimizer state (legacy); starting with fresh Adam.")
@@ -13516,7 +13453,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     ckpt.get("optimizer_state_dict"),
                     ckpt.get("optimizer_param_meta"),
                     scaler=scaler,
-                    saved_scaler_state_dict=ckpt.get("grad_scaler_state_dict"),
+                    saved_scaler_state_dict=(ckpt.get("grad_scaler_state_dict") if args.resume else None),
+                    skip_prefixes=(() if args.resume else ("critic.",)),
                 )
                 if optim_state_restored:
                     skipped_unck = optim_restore_info["skipped_uncheckpointed"]

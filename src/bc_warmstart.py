@@ -886,9 +886,9 @@ def run_bc_warmstart(
             + ", ".join(active_unsupported)
         )
     # Lazy import from src.train avoids any circular import when src.train imports this module.
+    from src.belief_targets import extract_belief_ghost_targets
     from src.train import (
         clip_disjoint_grad_norms_,
-        extract_belief_ghost_targets,
         sample_mutator_spec,
         split_agent_param_groups,
     )
