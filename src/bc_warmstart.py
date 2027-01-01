@@ -199,11 +199,11 @@ def _align_teacher_plan(
     - Both teams enable disciplined ``flash_safety=0.85`` to avoid self-blinding.
     - Site centers live on tile midpoints (``k + 0.5``), so ``np.floor`` recovers the exact
       integer tile coordinates without IEEE-754 half-to-even collapse or float32 boundary jitter.
-    - Blue (attack, ``team == 0``) commits to the closer site when ``|da - db| > 0.08`` (preserving
+    - Engine-blue / displayed Red-T (attack, ``team == 0``) commits to the closer site when ``|da - db| > 0.08`` (preserving
       legacy unbalanced Map 0) and splits ~50/50 across Site A/B via a deterministic site-coord
       hash when near-equidistant under balanced spawns.
-    - Red (defend, ``team == 1``) uses an independent bit of the same observable site-coord hash
-      for balanced 3-2 Site A/B anchor coverage without colliding with Blue on balanced spawns.
+    - Engine-red / displayed Blue-CT (defend, ``team == 1``) uses an independent bit of the same observable site-coord hash
+      for balanced 3-2 Site A/B anchor coverage without colliding with the attacking team on balanced spawns.
     """
     if hasattr(bot, "_coach_axes") and isinstance(bot._coach_axes, dict):
         bot._coach_axes["flash_safety"] = 0.85

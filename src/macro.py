@@ -1490,8 +1490,8 @@ class GPUEpisodeMacroBuffer:
             )
             armed_cls = torch.where(
                 self.act_is_red,
-                torch.full_like(sm_fut, 5),  # enemy Blue attacker post-plant defense
-                torch.full_like(sm_fut, 6),  # enemy Red defender retake
+                torch.full_like(sm_fut, 5),  # enemy engine-blue (displayed Red-T) attacker post-plant defense
+                torch.full_like(sm_fut, 6),  # enemy engine-red (displayed Blue-CT) defender retake
             )
             oi_all = torch.where(arm_fut, armed_cls, oi_site)
             self.comp_cf_opp_intent.index_copy_(0, safe_dest, oi_all.reshape(-1))
@@ -2118,7 +2118,7 @@ def compute_option_potential(
         pos_xy: ``(E, T, 2)`` world coords in meters.
         site_a_xy, site_b_xy: ``(E, 2)`` site world coords in meters.
         option_id: ``(E,)`` int option index ``0..7``.
-        is_red: ``(E,)`` bool (True for Red/Defense, False for Blue/Offense).
+        is_red: ``(E,)`` bool (True for engine-red / displayed Blue-CT Defense, False for engine-blue / displayed Red-T Offense).
         tick_norm: ``(E,)`` float in ``[0, 1]``.
         armed_site: ``(E,)`` int (0=none, 1=A, 2=B).
         alive: ``(E, T)`` bool.
@@ -2706,6 +2706,25 @@ def _safe_grid_floor_scalar(val: float, g_sz: int) -> int:
     if val >= float(g_sz):
         return g_sz - 1
     return int(math.floor(val))
+
+
+def _env_dims_c99_ptr(
+    env_dims: torch.Tensor | np.ndarray | float | int | None,
+    bsz: int,
+) -> tuple[int, Any] | None:
+    """Return ``(data_ptr, keepalive)`` for contiguous CPU fp32 ``(bsz,)`` ``env_dims`` without numpy copies."""
+    if env_dims is None:
+        return 0, None
+    if (
+        isinstance(env_dims, torch.Tensor)
+        and env_dims.device.type == "cpu"
+        and env_dims.dtype == torch.float32
+        and env_dims.ndim == 1
+        and int(env_dims.shape[0]) == bsz
+        and env_dims.is_contiguous()
+    ):
+        return env_dims.data_ptr(), env_dims
+    return None
 
 
 def _normalize_env_dims_np(
@@ -3907,14 +3926,11 @@ def _compute_revisit_slip_write_np(
                 wm = 1.0
             vx = (float(so_np[b, 0]) * pos_scale - float(prev_xy_np[b, 0])) * hz
             vy = (float(so_np[b, 1]) * pos_scale - float(prev_xy_np[b, 1])) * hz
-            spd = math.hypot(vx, vy)
-            if not math.isfinite(vx) or not math.isfinite(vy) or not math.isfinite(spd):
+            if not math.isfinite(vx) or not math.isfinite(vy):
                 continue
-            sm = 1.0 - spd * inv_vr
-            if not (sm > 0.0):
-                continue
-            if sm > 1.0:
-                sm = 1.0
+            head_ok_b = False
+            ca = 0.0
+            sa = 0.0
             if ego_move_frame:
                 ca_r = float(so_np[b, 4])
                 sa_r = float(so_np[b, 5])
@@ -3924,13 +3940,52 @@ def _compute_revisit_slip_write_np(
                 hn = 1e-6 if hn_r < 1e-6 else hn_r
                 ca = ca_r / hn
                 sa = sa_r / hn
+                head_ok_b = True
                 wx_b = (c0 * ca - c1 * sa) * wm
                 wy_b = (c0 * sa + c1 * ca) * wm
             else:
+                ca_r = float(so_np[b, 4])
+                sa_r = float(so_np[b, 5])
+                hn_r = math.hypot(ca_r, sa_r)
+                if math.isfinite(ca_r) and math.isfinite(sa_r) and math.isfinite(hn_r) and hn_r >= 1e-6:
+                    ca = ca_r / hn_r
+                    sa = sa_r / hn_r
+                    head_ok_b = True
                 wx_b = c0 * wm
                 wy_b = c1 * wm
             if not math.isfinite(wx_b) or not math.isfinite(wy_b):
                 continue
+            cn = math.hypot(wx_b, wy_b)
+            if not math.isfinite(cn):
+                continue
+            ux = (wx_b / cn) if cn > 1e-6 else 0.0
+            uy = (wy_b / cn) if cn > 1e-6 else 0.0
+            v_along = vx * ux + vy * uy
+            v_mult = 1.0
+            if so_np.shape[-1] > 60:
+                pv = float(so_np[b, 60])
+                if pv > 0.75:
+                    v_mult *= 0.25
+                elif pv > 0.25:
+                    v_mult *= 0.60
+            if head_ok_b and cn > 1e-6:
+                pa_dot = ux * ca + uy * sa
+                if pa_dot < -0.2:
+                    v_mult *= 0.72
+                elif pa_dot < 0.5:
+                    v_mult *= 0.85
+            if so_np.shape[-1] > 35:
+                sup_v = float(so_np[b, 35])
+                if math.isfinite(sup_v):
+                    v_mult *= 1.0 - 0.15 * max(0.0, min(1.0, sup_v))
+            if so_np.shape[-1] > 49 and float(so_np[b, 49]) > 0.5:
+                v_mult *= 0.85
+            v_ref = max(0.25, _REVISIT_V_REF * v_mult)
+            sm = 1.0 - v_along / v_ref
+            if not math.isfinite(sm) or not (sm > 0.0):
+                continue
+            if sm > 1.0:
+                sm = 1.0
             slip_mag[b] = sm * wm
             cmd_wx[b] = wx_b
             cmd_wy[b] = wy_b
@@ -3953,29 +4008,53 @@ def _compute_revisit_slip_write_np(
     hz = np.float32(_REVISIT_TICK_HZ)
     vx = (so_np[:, 0] * pos_scale - prev_xy_np[:, 0]) * hz
     vy = (so_np[:, 1] * pos_scale - prev_xy_np[:, 1]) * hz
-    spd = np.hypot(vx, vy)
-    valid_b &= np.isfinite(vx) & np.isfinite(vy) & np.isfinite(spd)
-    safe_spd = np.where(valid_b, spd, np.float32(0.0))
-    raw_sm = np.clip(np.float32(1.0) - safe_spd * np.float32(1.0 / _REVISIT_V_REF), 0.0, 1.0)
-    valid_b &= raw_sm > np.float32(0.0)
+    valid_b &= np.isfinite(vx) & np.isfinite(vy)
     safe_pa = np.where(valid_b[:, None], pa_dirs, np.float32(0.0))
 
+    ca_raw = so_np[:, 4]
+    sa_raw = so_np[:, 5]
+    hn_raw = np.hypot(ca_raw, sa_raw)
+    head_ok_n = np.isfinite(ca_raw) & np.isfinite(sa_raw) & np.isfinite(hn_raw)
     if ego_move_frame:
-        ca_raw = so_np[:, 4]
-        sa_raw = so_np[:, 5]
-        hn_raw = np.hypot(ca_raw, sa_raw)
-        valid_b &= np.isfinite(ca_raw) & np.isfinite(sa_raw) & np.isfinite(hn_raw)
+        valid_b &= head_ok_n
         hn = np.maximum(np.where(valid_b, hn_raw, np.float32(1.0)), np.float32(1e-6))
         ca = np.where(valid_b, ca_raw, np.float32(0.0)) / hn
         sa = np.where(valid_b, sa_raw, np.float32(0.0)) / hn
         cmd_el = safe_pa @ _REVISIT_EGO_MAT_NP
         wx_raw = (cmd_el[:, 0] * ca - cmd_el[:, 1] * sa) * was_moving
         wy_raw = (cmd_el[:, 0] * sa + cmd_el[:, 1] * ca) * was_moving
+        dir_ok_n = valid_b
     else:
+        dir_ok_n = head_ok_n & (hn_raw >= np.float32(1e-6))
+        hn = np.maximum(np.where(dir_ok_n, hn_raw, np.float32(1.0)), np.float32(1e-6))
+        ca = np.where(dir_ok_n, ca_raw, np.float32(0.0)) / hn
+        sa = np.where(dir_ok_n, sa_raw, np.float32(0.0)) / hn
         cmd_w = safe_pa @ _REVISIT_WORLD_MAT_NP
         wx_raw = cmd_w[:, 0] * was_moving
         wy_raw = cmd_w[:, 1] * was_moving
     valid_b &= np.isfinite(wx_raw) & np.isfinite(wy_raw)
+    cn = np.hypot(np.where(valid_b, wx_raw, np.float32(0.0)), np.where(valid_b, wy_raw, np.float32(0.0)))
+    valid_b &= np.isfinite(cn)
+    cn_ok = cn > np.float32(1e-6)
+    cn_s = np.maximum(cn, np.float32(1e-6))
+    ux = np.where(valid_b & cn_ok, wx_raw, np.float32(0.0)) / cn_s
+    uy = np.where(valid_b & cn_ok, wy_raw, np.float32(0.0)) / cn_s
+    v_along = np.where(valid_b, vx * ux + vy * uy, np.float32(0.0))
+    v_mult = np.ones((bsz,), dtype=np.float32)
+    if so_np.shape[-1] > 60:
+        pv = so_np[:, 60]
+        v_mult *= np.where(pv > np.float32(0.75), np.float32(0.25), np.where(pv > np.float32(0.25), np.float32(0.60), np.float32(1.0)))
+    pa_dot = ux * ca + uy * sa
+    dir_m = np.where(pa_dot < np.float32(-0.2), np.float32(0.72), np.where(pa_dot < np.float32(0.5), np.float32(0.85), np.float32(1.0)))
+    v_mult *= np.where(dir_ok_n & cn_ok, dir_m, np.float32(1.0))
+    if so_np.shape[-1] > 35:
+        sup = so_np[:, 35]
+        v_mult *= np.where(np.isfinite(sup), np.float32(1.0) - np.float32(0.15) * np.clip(sup, 0.0, 1.0), np.float32(1.0))
+    if so_np.shape[-1] > 49:
+        v_mult *= np.where(so_np[:, 49] > np.float32(0.5), np.float32(0.85), np.float32(1.0))
+    v_ref = np.maximum(np.float32(0.25), v_mult * np.float32(_REVISIT_V_REF))
+    raw_sm = np.clip(np.float32(1.0) - v_along / v_ref, 0.0, 1.0)
+    valid_b &= np.isfinite(raw_sm) & (raw_sm > np.float32(0.0))
     slip_mag = np.where(valid_b, raw_sm * was_moving, np.float32(0.0)).astype(np.float32, copy=False)
     cmd_wx = np.where(valid_b, wx_raw, np.float32(0.0)).astype(np.float32, copy=False)
     cmd_wy = np.where(valid_b, wy_raw, np.float32(0.0)).astype(np.float32, copy=False)
@@ -4029,18 +4108,9 @@ def compute_revisit_slip_write(
     vx = (so[..., 0] * pos_scale - pxy[..., 0]) * _REVISIT_TICK_HZ
     vy = (so[..., 1] * pos_scale - pxy[..., 1]) * _REVISIT_TICK_HZ
     zeros = torch.zeros_like(was_moving)
-    # Guard non-finite velocity AND (0, 0) before hypot:
-    # d(hypot(0, 0))/dv = 0/0 = NaN for stationary agents if inputs require gradients.
+    ones = torch.ones_like(was_moving)
     v_ok = torch.isfinite(vx) & torch.isfinite(vy)
-    v_nz = (vx != 0.0) | (vy != 0.0)
-    vx_h = torch.where(v_ok & v_nz, vx, torch.ones_like(vx))
-    vy_h = torch.where(v_ok & v_nz, vy, zeros)
-    spd_raw = torch.hypot(vx_h, vy_h)
-    spd = torch.where(v_ok & v_nz, spd_raw, zeros)
-    valid_b = valid_b & v_ok & torch.isfinite(spd_raw)
-    safe_spd = torch.where(valid_b, spd, zeros)
-    raw_sm = (1.0 - safe_spd * (1.0 / _REVISIT_V_REF)).clamp(0.0, 1.0)
-    valid_b = valid_b & (raw_sm > 0.0)
+    valid_b = valid_b & v_ok
 
     safe_pa = torch.where(valid_b.unsqueeze(-1), pa_dirs, torch.zeros_like(pa_dirs))
     src_mat = (
@@ -4049,20 +4119,22 @@ def compute_revisit_slip_write(
         else (_REVISIT_EGO_MAT_T if ego_move_frame else _REVISIT_WORLD_MAT_T)
     )
     mat = src_mat if src_mat.device == so.device else src_mat.to(device=so.device)
+    ca_raw = so[..., 4]
+    sa_raw = so[..., 5]
+    # Guard non-finite heading AND (0, 0) before hypot:
+    # d(hypot(0, 0))/da = 0/0 = NaN even behind clamp_min(1e-6).
+    head_fin = torch.isfinite(ca_raw) & torch.isfinite(sa_raw)
+    nz = (ca_raw != 0.0) | (sa_raw != 0.0)
+    ca_s = torch.where(head_fin, ca_raw, zeros)
+    sa_s = torch.where(head_fin, sa_raw, zeros)
+    ca_h = torch.where(head_fin & nz, ca_s, ones)
+    sa_h = torch.where(head_fin & nz, sa_s, zeros)
+    hn_raw = torch.hypot(ca_h, sa_h)
+    head_ok = head_fin & torch.isfinite(hn_raw)
     if ego_move_frame:
-        ca_raw = so[..., 4]
-        sa_raw = so[..., 5]
-        # Guard non-finite heading AND (0, 0) before hypot:
-        # d(hypot(0, 0))/da = 0/0 = NaN even behind clamp_min(1e-6).
-        valid_b = valid_b & torch.isfinite(ca_raw) & torch.isfinite(sa_raw)
-        nz = (ca_raw != 0.0) | (sa_raw != 0.0)
-        ca_s = torch.where(valid_b, ca_raw, zeros)
-        sa_s = torch.where(valid_b, sa_raw, zeros)
-        ca_h = torch.where(valid_b & nz, ca_s, torch.ones_like(ca_s))
-        sa_h = torch.where(valid_b & nz, sa_s, zeros)
-        hn_raw = torch.hypot(ca_h, sa_h)
-        valid_b = valid_b & torch.isfinite(hn_raw)
-        hn = torch.where(valid_b, hn_raw, torch.ones_like(hn_raw)).clamp_min(1e-6)
+        valid_b = valid_b & head_ok
+        dir_ok = valid_b
+        hn = torch.where(valid_b, hn_raw, ones).clamp_min(1e-6)
         ca = torch.where(valid_b & nz, ca_s, zeros) / hn
         sa = torch.where(valid_b & nz, sa_s, zeros) / hn
         with torch.autocast(device_type=so.device.type, enabled=False):
@@ -4070,11 +4142,44 @@ def compute_revisit_slip_write(
         wx_raw = (cmd_el[..., 0] * ca - cmd_el[..., 1] * sa) * was_moving
         wy_raw = (cmd_el[..., 0] * sa + cmd_el[..., 1] * ca) * was_moving
     else:
+        dir_ok = head_ok & (hn_raw >= 1e-6) & nz
+        hn = torch.where(dir_ok, hn_raw, ones).clamp_min(1e-6)
+        ca = torch.where(dir_ok, ca_s, zeros) / hn
+        sa = torch.where(dir_ok, sa_s, zeros) / hn
         with torch.autocast(device_type=so.device.type, enabled=False):
             cmd_w = torch.matmul(safe_pa.float(), mat)
         wx_raw = cmd_w[..., 0] * was_moving
         wy_raw = cmd_w[..., 1] * was_moving
-    valid_b = valid_b & torch.isfinite(wx_raw) & torch.isfinite(wy_raw)
+    cmd_ok = torch.isfinite(wx_raw) & torch.isfinite(wy_raw)
+    cn_nz = (wx_raw != 0.0) | (wy_raw != 0.0)
+    wx_h = torch.where(valid_b & cmd_ok & cn_nz, wx_raw, ones)
+    wy_h = torch.where(valid_b & cmd_ok & cn_nz, wy_raw, zeros)
+    cn_raw = torch.hypot(wx_h, wy_h)
+    valid_b = valid_b & cmd_ok & torch.isfinite(cn_raw)
+    cn_ok = cn_nz & (cn_raw > 1e-6)
+    cn_s = torch.where(valid_b & cn_ok, cn_raw, ones).clamp_min(1e-6)
+    ux = torch.where(valid_b & cn_ok, wx_raw, zeros) / cn_s
+    uy = torch.where(valid_b & cn_ok, wy_raw, zeros) / cn_s
+    safe_vx = torch.where(valid_b, vx, zeros)
+    safe_vy = torch.where(valid_b, vy, zeros)
+    v_along = safe_vx * ux + safe_vy * uy
+    v_mult = ones
+    if so.shape[-1] > 60:
+        pv = so[..., 60]
+        v_mult = v_mult * torch.where(pv > 0.75, torch.full_like(ones, 0.25), torch.where(pv > 0.25, torch.full_like(ones, 0.60), ones))
+    pa_dot = ux * ca + uy * sa
+    dir_m = torch.where(pa_dot < -0.2, torch.full_like(ones, 0.72), torch.where(pa_dot < 0.5, torch.full_like(ones, 0.85), ones))
+    v_mult = v_mult * torch.where(dir_ok & cn_ok, dir_m, ones)
+    if so.shape[-1] > 35:
+        sup = so[..., 35]
+        sup_s = torch.where(torch.isfinite(sup), sup, zeros).clamp(0.0, 1.0)
+        sup_m = torch.where(torch.isfinite(sup), 1.0 - 0.15 * sup_s, ones)
+        v_mult = v_mult * sup_m
+    if so.shape[-1] > 49:
+        v_mult = v_mult * torch.where(so[..., 49] > 0.5, torch.full_like(ones, 0.85), ones)
+    v_ref = (v_mult * float(_REVISIT_V_REF)).clamp_min(0.25)
+    raw_sm = (1.0 - v_along / v_ref).clamp(0.0, 1.0)
+    valid_b = valid_b & torch.isfinite(raw_sm) & (raw_sm > 0.0)
     slip_mag = torch.where(valid_b, raw_sm * was_moving, zeros)
     cmd_wx = torch.where(valid_b, wx_raw, zeros)
     cmd_wy = torch.where(valid_b, wy_raw, zeros)
@@ -4186,8 +4291,7 @@ class RevisitGridMemory(nn.Module):
                 (
                     r_rn, r_0, r_1, r_2, r_3,
                     p_w0, p_b0, p_lnw, p_lnb, p_w1,
-                    v0, v1, v2, v3, v4,
-                    d0, d1, d2, d3, d4,
+                    meta0, meta1, meta2, meta3, meta4,
                     r_fwd, r_lat,
                 ) = cached[0]
                 rm = rn._modules
@@ -4200,11 +4304,11 @@ class RevisitGridMemory(nn.Module):
                     and rm.get("3") is r_3
                     and d.get("_fwd_flat_np") is r_fwd
                     and d.get("_lat_flat_np") is r_lat
-                    and r_0._parameters.get("weight") is p_w0 and p_w0._version == v0 and p_w0.data_ptr() == d0
-                    and r_0._parameters.get("bias") is p_b0 and (p_b0 is None or (p_b0._version == v1 and p_b0.data_ptr() == d1))
-                    and r_1._parameters.get("weight") is p_lnw and (p_lnw is None or (p_lnw._version == v2 and p_lnw.data_ptr() == d2))
-                    and r_1._parameters.get("bias") is p_lnb and (p_lnb is None or (p_lnb._version == v3 and p_lnb.data_ptr() == d3))
-                    and r_3._parameters.get("weight") is p_w1 and p_w1._version == v4 and p_w1.data_ptr() == d4
+                    and r_0._parameters.get("weight") is p_w0 and (p_w0._version, p_w0.data_ptr(), p_w0.shape, p_w0.is_contiguous(), p_w0.dtype, p_w0.device) == meta0
+                    and r_0._parameters.get("bias") is p_b0 and (p_b0._version, p_b0.data_ptr(), p_b0.shape, p_b0.is_contiguous(), p_b0.dtype, p_b0.device) == meta1
+                    and r_1._parameters.get("weight") is p_lnw and (p_lnw._version, p_lnw.data_ptr(), p_lnw.shape, p_lnw.is_contiguous(), p_lnw.dtype, p_lnw.device) == meta2
+                    and r_1._parameters.get("bias") is p_lnb and (p_lnb._version, p_lnb.data_ptr(), p_lnb.shape, p_lnb.is_contiguous(), p_lnb.dtype, p_lnb.device) == meta3
+                    and r_3._parameters.get("weight") is p_w1 and (p_w1._version, p_w1.data_ptr(), p_w1.shape, p_w1.is_contiguous(), p_w1.dtype, p_w1.device) == meta4
                 ):
                     return cached[1]
             except (AttributeError, IndexError, TypeError, ValueError):
@@ -4255,20 +4359,27 @@ class RevisitGridMemory(nn.Module):
             self._c99_read_cache = None
             return None
         params = (l0.weight, l0.bias, ln.weight, ln.bias, l1.weight)
-        if any(
-            p.device.type != "cpu"
-            or p.dtype != torch.float32
-            or not p.is_contiguous()
-            or p.is_inference()
-            for p in params
+        if (
+            tuple(l0.weight.shape) != (hid_dim, read_in_dim)
+            or tuple(l0.bias.shape) != (hid_dim,)
+            or tuple(ln.weight.shape) != (hid_dim,)
+            or tuple(ln.bias.shape) != (hid_dim,)
+            or tuple(l1.weight.shape) != (d_model, hid_dim)
+            or any(
+                p.device.type != "cpu"
+                or p.dtype != torch.float32
+                or not p.is_contiguous()
+                or p.is_inference()
+                for p in params
+            )
         ):
             self._c99_read_cache = None
             return None
+        metas = tuple((p._version, p.data_ptr(), p.shape, p.is_contiguous(), p.dtype, p.device) for p in params)
         key = (
             rn, rn[0], rn[1], rn[2], rn[3],
-            l0.weight, l0.bias, ln.weight, ln.bias, l1.weight,
-            l0.weight._version, l0.bias._version, ln.weight._version, ln.bias._version, l1.weight._version,
-            l0.weight.data_ptr(), l0.bias.data_ptr(), ln.weight.data_ptr(), ln.bias.data_ptr(), l1.weight.data_ptr(),
+            *params,
+            *metas,
             fwd_np, lat_np,
         )
         w0_np = l0.weight.detach().numpy()
@@ -4467,8 +4578,12 @@ class RevisitGridMemory(nn.Module):
                     if lib is not None and hasattr(lib, "ts_revisit_mem_step_write_cpu"):
                         w_ptrs = self._get_c99_write_packed()
                         if w_ptrs is not None:
-                            dims_np = _normalize_env_dims_np(env_dims, (bsz,))
-                            dims_ptr = int(dims_np.ctypes.data) if dims_np is not None else 0
+                            dims_fast = _env_dims_c99_ptr(env_dims, bsz)
+                            if dims_fast is not None:
+                                dims_ptr, dims_keep = dims_fast
+                            else:
+                                dims_keep = _normalize_env_dims_np(env_dims, (bsz,))
+                                dims_ptr = int(dims_keep.ctypes.data) if dims_keep is not None else 0
                             pa_ptr = prev_act.data_ptr() if prev_act is not None else 0
                             pa_stride = int(prev_act.shape[1]) if prev_act is not None else 0
                             hp_ptr = has_prev.data_ptr() if has_prev is not None else 0
@@ -4498,6 +4613,7 @@ class RevisitGridMemory(nn.Module):
                                 dims_ptr,
                                 out_t.data_ptr(),
                             )
+                            del dims_keep
                             if rc == 0:
                                 return out_t
 
@@ -4662,7 +4778,8 @@ class RevisitGridMemory(nn.Module):
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
-            dims_np = _normalize_env_dims_np(env_dims, lead)
+            dims_np: np.ndarray | None = None
+            dims_computed = False
             if (
                 not self.training
                 and bsz > 0
@@ -4690,7 +4807,14 @@ class RevisitGridMemory(nn.Module):
                             read_in_dim,
                             hid_dim,
                         ) = packed
-                        dims_ptr = int(dims_np.ctypes.data) if dims_np is not None else 0
+                        dims_fast = _env_dims_c99_ptr(env_dims, bsz)
+                        if dims_fast is not None:
+                            dims_ptr, dims_keep = dims_fast
+                        else:
+                            dims_np = _normalize_env_dims_np(env_dims, lead)
+                            dims_computed = True
+                            dims_keep = dims_np
+                            dims_ptr = int(dims_np.ctypes.data) if dims_np is not None else 0
                         out_t = torch.empty((bsz, self.d_model), dtype=torch.float32)
                         rc = lib.ts_revisit_mem_read_actor_cpu(
                             mem_grid.data_ptr(),
@@ -4715,8 +4839,11 @@ class RevisitGridMemory(nn.Module):
                             w1_ptr,
                             out_t.data_ptr(),
                         )
+                        del dims_keep
                         if rc == 0:
                             return out_t.reshape(*lead, self.d_model)
+            if not dims_computed:
+                dims_np = _normalize_env_dims_np(env_dims, lead)
 
             mem_np = mem_grid.detach().numpy() if mem_grid.dtype == torch.float32 else mem_grid.detach().float().numpy()
             so_np = so_flat.detach().numpy() if so_flat.dtype == torch.float32 else so_flat.detach().float().numpy()

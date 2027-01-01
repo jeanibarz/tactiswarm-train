@@ -107,6 +107,9 @@ TS_HD TS_NOINLINE static void reset_env(TSEnv *env, const TSMutatorSpec *spec, u
         a->role = role;
         a->alive = 1u;
         a->smoke_charges = ROLE_SMOKES[role];
+        a->he_charges = (role == TS_ROLE_BREACHER &&
+                         (env->spec.rule_flags & TS_RULE_HE_GRENADES) != 0u &&
+                         (env->spec.rule_flags & TS_RULE_LEGACY_LOADOUT) == 0u) ? 2u : 0u;
         a->fire_cd = 0;
         a->smoke_cd = 0;
         a->ping_cd = 0;

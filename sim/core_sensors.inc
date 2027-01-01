@@ -554,7 +554,7 @@ TS_HD static void ts_compute_agent_audio_env(
         }
     }
 
-    /* Direct flashes[8] scan for live HE terminal/post-bounce warning (steady 1.0f amplitude) */
+    /* Direct flashes[TS_MAX_FLASHES] scan for live HE terminal/post-bounce warning (steady 1.0f amplitude) */
     if (flags & TS_RULE_HE_GRENADES) {
         const float warn_r = TS_HE_WARN_RADIUS * env->spec.sound_range_mult;
         for (int f = 0; f < TS_MAX_FLASHES; ++f) {

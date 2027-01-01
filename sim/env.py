@@ -367,7 +367,8 @@ class _TSAgent(ctypes.Structure):
         ("last_hit_angle_q8", ctypes.c_uint8),
         ("last_hit_ttl", ctypes.c_uint8),
         ("death_alert_ttl", ctypes.c_uint8),
-        ("_pad_comms1", ctypes.c_uint8 * 3),
+        ("he_charges", ctypes.c_uint8),
+        ("_pad_comms1", ctypes.c_uint8 * 2),
     ]
 
 
@@ -1153,6 +1154,117 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.ts_revisit_mem_read_actor_cpu.restype = ctypes.c_int
 
+    lib.ts_revisit_mem_step_encode_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_revisit_mem_step_encode_cpu.restype = ctypes.c_int
+
+    lib.ts_fast_fire_ctx_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_fast_fire_ctx_cpu.restype = ctypes.c_int
+
+    lib.ts_fast_aim_scorer_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_fast_aim_scorer_cpu.restype = ctypes.c_int
+
+    lib.ts_fast_augment_tokens_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.ts_fast_augment_tokens_cpu.restype = ctypes.c_int
+
+    lib.ts_fast_encode_rays_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.ts_fast_encode_rays_cpu.restype = ctypes.c_int
+
+    lib.ts_fast_split_nav_obs_cpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.ts_fast_split_nav_obs_cpu.restype = ctypes.c_int
+
     lib.ts_grid_prop_cpu.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -1690,8 +1802,8 @@ class TactiSwarmVecEnv:
             for i in range(self.n_envs):
                 self._env_dims[i] = float(map_dims(resolve_map_id(self._specs[i]))[0])
             return
-        for i in np.flatnonzero(mask):
-            idx = int(i)
+        for i_nz in np.flatnonzero(mask):
+            idx = int(i_nz)
             self._env_dims[idx] = float(map_dims(resolve_map_id(self._specs[idx]))[0])
 
     def _stage_mutators(
@@ -2838,6 +2950,7 @@ def snapshot_to_dict(snap: TSRenderSnapshot) -> dict[str, Any]:
                 "role": int(snap.arole[i]),
                 "alive": bool(snap.aalive[i]),
                 "smokes": int(snap.asmokes[i]),
+                "he_charges": int(snap.ahe_charges[i]),
                 "last_act": int(snap.alast_act[i]),
                 "spread_rad": round(float(snap.aaim_spread[i]), 4),
                 "ammo": int(snap.aammo[i]),
@@ -3048,15 +3161,15 @@ def snapshot_to_dict(snap: TSRenderSnapshot) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Compact Deterministic Replay Recording & Playback (~3-6 KB per 5v5 match!)
 # TSRP3 packs (move_dir[3:0], stance_act[6:4], ego[7], aim_delta[15:8],
-# callout[20:16], posture[22:21], reload[24:23], reserved[31:25]) into exact uint32
+# callout[20:16], posture[22:21], reload[24:23], stance_act_hi[25], reserved[31:26]) into exact uint32
 # (4 bytes / agent / tick), compressed with zlib (zeros compress nearly free).
 # Preserves full aim_idx in 0..255 (7-bin, 11-bin fine aim, and 64..244 human
-# 0.5-deg quantized aim), stance in 0..7, move in 0..15 + MOVE_EGO_FLAG,
+# 0.5-deg quantized aim), stance in 0..15 (0..8 live incl. ACT_HE=8), move in 0..15 + MOVE_EGO_FLAG,
 # Team Communication RFC v7 callout in 0..31 (0..19 live), RFC #119
 # voluntary posture action in 0..3 (0=KEEP, 1=STAND, 2=CROUCH, 3=PRONE), and
 # Issue #1447 reload command in 0..3 (0=AUTO, 1=HOLD, 2=RELOAD).
-# Legacy TSRP1, TSRP2, and pre-#1447 TSRP3 blobs remain 100% readable via ReplayPlayer.from_bytes()
-# (decoding with callouts = 0, postures = 0, reloads = 0).
+# Legacy TSRP1, TSRP2, and pre-#1447/#1561 TSRP3 blobs remain 100% readable via ReplayPlayer.from_bytes()
+# (decoding with callouts = 0, postures = 0, reloads = 0, stance_act_hi = 0).
 # ---------------------------------------------------------------------------
 
 _REPLAY_MAGIC_V1 = b"TSRP1"
@@ -3111,11 +3224,13 @@ def pack_actions(
     postures: np.ndarray | None = None,
     reloads: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Pack action tuples into TSRP3 uint32: move[3:0] | stance[6:4] | ego[7] | aim[15:8] | callout[20:16] | posture[22:21] | reload[24:23]."""
+    """Pack action tuples into TSRP3 uint32: move[3:0] | stance[6:4] | ego[7] | aim[15:8] | callout[20:16] | posture[22:21] | reload[24:23] | stance_hi[25]."""
     m_raw = np.asarray(move_dirs, dtype=np.uint32)
     m = m_raw & 0x0F
     ego = m_raw & 0x80
-    s = np.asarray(stance_acts, dtype=np.uint32) & 0x07
+    s_raw = np.asarray(stance_acts, dtype=np.uint32)
+    s_lo = s_raw & np.uint32(0x07)
+    s_hi = (s_raw >> np.uint32(3)) & np.uint32(0x01)
     a = np.asarray(aim_deltas, dtype=np.uint32) & 0xFF
     if callouts is None:
         c = np.zeros_like(m_raw, dtype=np.uint32)
@@ -3129,7 +3244,7 @@ def pack_actions(
         r = np.zeros_like(m_raw, dtype=np.uint32)
     else:
         r = np.asarray(reloads, dtype=np.uint32) & np.uint32(0x03)
-    return (m | (s << 4) | ego | (a << 8) | (c << 16) | (p << 21) | (r << 23)).astype("<u4", copy=False)
+    return (m | (s_lo << 4) | ego | (a << 8) | (c << 16) | (p << 21) | (r << 23) | (s_hi << 25)).astype("<u4", copy=False)
 
 
 def unpack_actions(
@@ -3143,11 +3258,12 @@ def unpack_actions(
     Returns the pinned 4-tuple ``(move_dirs, aim_deltas, stance_acts, callouts)`` by default.
     When ``return_postures=True``, appends ``postures`` from bits ``[22:21]``.
     When ``return_reloads=True``, appends ``reloads`` from bits ``[24:23]``.
+    Stance bit 3 is decoded from bit ``25`` (0 in pre-#1561 TSRP3 blobs).
     """
     p = np.asarray(packed, dtype=np.uint32)
     move_dirs = (p & 0x8F).astype(np.uint8)
     aim_deltas = ((p >> 8) & 0xFF).astype(np.uint8)
-    stance_acts = ((p >> 4) & 0x07).astype(np.uint8)
+    stance_acts = (((p >> 4) & 0x07) | (((p >> 25) & 0x01) << 3)).astype(np.uint8)
     callouts = ((p >> 16) & 0x1F).astype(np.uint8)
     out: list[np.ndarray] = [move_dirs, aim_deltas, stance_acts, callouts]
     if return_postures:

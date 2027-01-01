@@ -161,6 +161,30 @@ AGENT_FLAG_CAPABILITIES: tuple[AgentFlagCapability, ...] = (
         replay_bank=False,
         note="Optional 3-way [AUTO, HOLD, RELOAD] head (#1447); act()/train.py PPO (#1453) + run_eval_suite + eval_v2 play_matchup/play_batched_matchups wired (#1452); diagnostic eval_v2 probes, viewer/server_controllers.py, and self-play opp seats remain AUTO-only.",
     ),
+    AgentFlagCapability(
+        "use_macro_option_film",
+        bc_warmstart=False,
+        teacher=False,
+        fine_aim_align=False,
+        replay_bank=False,
+        note="Requires use_macro_manager=True; threaded in train.py and eval_v2 only.",
+    ),
+    AgentFlagCapability(
+        "use_macro_move_film",
+        bc_warmstart=False,
+        teacher=False,
+        fine_aim_align=False,
+        replay_bank=False,
+        note="Requires use_macro_manager=True; threaded in train.py and eval_v2 only.",
+    ),
+    AgentFlagCapability(
+        "use_swm_sighting_mem",
+        bc_warmstart=False,
+        teacher=False,
+        fine_aim_align=False,
+        replay_bank=False,
+        note="Requires use_spatial_wm=True; sighting grid threaded in train.py and eval_v2 only.",
+    ),
 )
 
 AGENT_FLAG_CAPABILITY_BY_NAME: dict[str, AgentFlagCapability] = {

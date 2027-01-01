@@ -680,14 +680,14 @@ def infer_enemy_intent_labels(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Role-aware self-supervised enemy macro-intent labels from future episode trace.
 
-    In TactiSwarm, engine-Blue (team 0) attacks/plants and engine-Red (team 1)
-    defends/defuses (``sim/core_step.inc``):
-      - Learner **Blue** (enemy = Red defender): plant events belong to learner,
-        so Red's ``EXEC_A/B`` derives strictly from Red's site majority; once
-        armed, Red is in ``RETAKE``.
-      - Learner **Red** (enemy = Blue attacker): Blue's ``EXEC_A/B`` may use
-        Blue plant events + site majority; once armed, Blue is in ``POST_PLANT_DEF``
-        (never ``RETAKE``, even while Red defuses).
+    In TactiSwarm, engine-blue / displayed Red-T (team 0) attacks/plants and
+    engine-red / displayed Blue-CT (team 1) defends/defuses (``sim/core_step.inc``):
+      - Learner **team 0** (enemy = engine-red / displayed Blue-CT defender): plant
+        events belong to learner, so defender ``EXEC_A/B`` derives strictly from
+        defender site majority; once armed, defender is in ``RETAKE``.
+      - Learner **team 1** (enemy = engine-blue / displayed Red-T attacker): attacker
+        ``EXEC_A/B`` may use plant events + site majority; once armed, attacker is in
+        ``POST_PLANT_DEF`` (never ``RETAKE``, even while defenders defuse).
     """
     if int(lookahead_ticks) < 1:
         raise ValueError(f"lookahead_ticks must be >= 1, got {lookahead_ticks}")

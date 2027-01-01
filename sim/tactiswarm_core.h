@@ -89,7 +89,7 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
 #define TS_MAX_PINGS        8
 #define TS_MAX_BULLETS      32
 #define TS_MAX_TRACERS      48
-#define TS_MAX_FLASHES      8
+#define TS_MAX_FLASHES      16
 #define TS_MAX_DROPS        24
 
 #define TS_PHYSICS_HZ       60
@@ -125,8 +125,9 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 
 /* Observation dimensions (STRICT FIXED CONTRACT for Open-Weights Arena)
  * RFC team-communication v7 Slice M1 widens self_obs (62->69), tokens (16->24) and nav_obs (28->32)
- * with all appended slots zeroed until TS_RULE_TEAM_COMMS is active. */
-#define TS_SELF_OBS_DIM     69
+ * with all appended slots zeroed until TS_RULE_TEAM_COMMS is active.
+ * RFC #1561 widens self_obs (69->70) with SO_HE_CHARGES = 69 (zero when legacy loadout or HE disabled). */
+#define TS_SELF_OBS_DIM     70
 #define TS_NUM_RAYS         24
 #define TS_RAY_FEAT_DIM     2                       /* [dist_norm, hit_type_norm] */
 #define TS_MAX_TOKENS       32
@@ -145,6 +146,7 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_TILE_SPAWN_RED   6
 #define TS_TILE_LOW_COVER   7   /* Waist-high cover: blocks movement, transparent to vision/bullets, directional dmg cut */
 #define TS_TILE_DOOR        8   /* Breachable wooden door: blocks movement/vision/bullets until HP=0 or sprint-kicked */
+#define TS_TILE_ALLY_SENTINEL 255u /* Internal ray-hit sentinel (never stored in tiles); used by opt-in ally_distinct_flag */
 
 /* Agent Roles */
 #define TS_ROLE_BREACHER    0   /* 120 HP, 60 armor, 80 frontal shield, 1.00x speed, 2 flashes, Shotgun */
@@ -218,7 +220,9 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_NUM_STANCE_ACTS      5
 #define TS_NUM_STANCE_ACTS_CQB  7
 #define TS_NUM_STANCE_ACTS_DYN  8   /* RFC #188: + TS_ACT_EVADE under TS_RULE_DYNAMIC_MOVEMENT */
+#define TS_NUM_STANCE_ACTS_HE   9   /* RFC #1561: + TS_ACT_HE under TS_RULE_HE_GRENADES && !TS_RULE_LEGACY_LOADOUT */
 #define TS_ACT_EVADE            7u
+#define TS_ACT_HE               8u
 /* RFC #188 M2 evade maneuvers (TSAgent.evade_kind) */
 #define TS_EVADE_NONE           0u
 #define TS_EVADE_SHIELD_RUSH    1u
@@ -279,13 +283,14 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_RULE_HUMAN_CONT_AIM       (1u << 20) /* Human Drop-In 0.5-deg quantized aim codes 64..244 (154 = 0 deg) */
 #define TS_RULE_SMOKE_CQB_LOS        (1u << 21) /* Optical-depth smoke chord LOS (<= 2.20 m) + physical-contact tactile bump */
 #define TS_RULE_AMMO_CQB             (1u << 22) /* Finite primary reserves, Pistol sidearm, Quick-Knife CQB & reserve-preserving scavenging */
-#define TS_RULE_HE_GRENADES          (1u << 23) /* Scout carries 1 bouncing HE frag grenade instead of 1 smoke */
+#define TS_RULE_HE_GRENADES          (1u << 23) /* Breachers carry 2 bouncing HE frag grenades alongside 2 flashes (TS_ACT_HE=8); Scouts carry 1 smoke */
 #define TS_RULE_DYNAMIC_MOVEMENT     (1u << 24) /* RFC #188: move-vs-shoot fire discipline (sprint-out / post-vault gun_ready_cd, 3-zone dispersion, steady_focus_q8, scoped DMR shot), 4 t tagging & snappier stamina */
 /* Bit 25 reserved for TS_RULE_BLIND_FIRE; bit 27 reserved for TS_RULE_POSTURE_CONTROL */
 #define TS_RULE_TEAM_COMMS           (1u << 26) /* Team Communication RFC v7: K2 shared contacts, K3 ally status, K6 site knowledge & bomb beep, K4/K5 voice net (default ON) */
 #define TS_RULE_COMMS_VOICE_ONLY     (1u << 28) /* Team Communication RFC v7 §8 Q1: voice-only preset (disables K2 auto-shared contacts; contacts spread via spoken CONTACT only) */
 #define TS_RULE_LEGACY_ACOUSTICS     (1u << 29) /* Opt-out: restore unoccluded omnidirectional sound hearing through walls and closed doors */
 #define TS_RULE_LEGACY_FLASH         (1u << 30) /* Opt-out: restore legacy binary flashbang cone (40t/18t) and flat 3.0m blind range */
+#define TS_RULE_LEGACY_LOADOUT       (1u << 31) /* Opt-out: restore legacy Scout 1-HE / Breacher Flash-only loadout (disables TS_ACT_HE=8) */
 
 /* Default rule_flags applied by ts_default_mutator (explicit rule_flags=0 restores legacy rules). */
 #define TS_DEFAULT_RULE_FLAGS ( \
@@ -307,21 +312,26 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_SOUND_CQB_RUSTLE          8u  /* Physical enemy body-bump tactile cue (sounds[16], ttl=4, radius=2.20m) */
 #define TS_SOUND_MELEE               9u  /* Quick-Knife / melee slash sound cue (sounds[16], ttl=8, radius=5.0m) */
 #define TS_SOUND_WEAPON_DRAW         10u /* Weapon draw/holster sound cue (sounds[16], ttl=8, radius=6.0m) */
-#define TS_SOUND_HE_WARN             11u /* Live HE terminal/post-bounce warning (emitted directly from flashes[8]) */
+#define TS_SOUND_HE_WARN             11u /* Live HE terminal/post-bounce warning (emitted directly from flashes[16]) */
 #define TS_SOUND_HE_BLAST            12u /* HE detonation blast cue (sounds[16], ttl=16, radius=30m) */
 #define TS_SOUND_BOMB_BEEP           13u /* K6 armed bomb beep (reserved slot in TSEnv, period=20t, radius=15m) */
 #define TS_SOUND_VOICE               14u /* K4 spoken voice callout (reserved per-team slot in TSEnv, radius=6m) */
 
 #define TS_HIT_DIR_TTL               16u /* 0.80 s incoming-hit directional cue (TOK_PING f11=0.20) */
 #define TS_DEATH_ALERT_TTL           100u /* 5.00 s fallen-teammate alert cue (TOK_PING f11=0.10) */
+#define TS_HITCONF_HIT_BIT           0x01u /* Packed in TSAgent._pad_comms1[0]: valid outgoing hit confirm (cleared each tick) */
+#define TS_HITCONF_CRIT_BIT          0x02u /* Packed in TSAgent._pad_comms1[0]: flank or helmet-dink crit confirm */
+#define TS_HITCONF_ACOUSTIC_DIST     12.0f /* Max distance (m) for non-LOS acoustic dink/kill hit-confirm parity */
 #define TS_TOK_PING_MANUAL           1.0f
 #define TS_TOK_PING_CALLOUT          0.5f
 #define TS_TOK_PING_HIT_DIR          0.20f
 #define TS_TOK_PING_ALLY_DOWN        0.10f
-#define TS_MELEE_MISS_REW_PEN        0.02f
+#define TS_MELEE_MISS_REW_PEN        0.02f /* Once-per-slash REW_UTILITY penalty on TS_TRACER_MELEE_MISS */
 #define TS_WALL_SHOT_PEN_DIST        1.50f /* Point-blank solid-wall shot distance from shooter center (m) */
-#define TS_WALL_SHOT_REW_PEN         0.02f /* Once-per-shot REW_COMBAT penalty for firing <1.5m into solid WALL */
-#define TS_ALLY_BLOCK_REW_PEN        0.02f /* Once-per-shot REW_COMBAT penalty on unproductive seg-0 ally block (!FF) */
+#define TS_WALL_SHOT_REW_PEN         0.02f /* Once-per-shot REW_UTILITY penalty for firing <1.5m into solid WALL */
+#define TS_ALLY_BLOCK_REW_PEN        0.02f /* Once-per-shot REW_UTILITY penalty on unproductive seg-0 ally block (!FF) */
+#define TS_ALLY_BLOCK_COMBAT_PEN_BULLET 0.015f /* Per-bullet REW_COMBAT penalty on non-FF ally block */
+#define TS_ALLY_BLOCK_COMBAT_PEN_PELLET 0.004f /* Per-pellet shotgun REW_COMBAT penalty (5 pellets = 0.020f) */
 
 /* Team Communication RFC v7 K3/K4/K5/K6 constants */
 #define TS_BOMB_BEEP_PERIOD          20u
@@ -401,7 +411,7 @@ TS_MAP_DIM_HD static inline uint16_t ts_map_default_max_ticks(uint8_t map_id) {
 #define TS_REW_SITE_PROG    1   /* Dense site capture/defuse progress delta */
 #define TS_REW_PLANT_DEFUSE 2   /* Bonus on completing arm or defuse */
 #define TS_REW_ANTI_STALL   3   /* Mild penalty for zero progress / stall */
-#define TS_REW_UTILITY      4   /* Diagnostic: smoke LOS denial / ping assist (default weight 0 or tiny) */
+#define TS_REW_UTILITY      4   /* Smoke LOS denial / ping & suppression assist / shot-hygiene penalties (default weight 0.02) */
 #define TS_REW_COMBAT       5   /* Diagnostic: damage / flank / kill (default weight 0.0 -> Syte-proof!) */
 
 #define TS_DEFAULT_VISION_RANGE    200.0f /* Strictly > 128x128 diagonal (181.02 m): map-wide LOS */
@@ -544,7 +554,7 @@ typedef struct {
     uint16_t mem_enemy_dead_mask;              /* Bit k = 1 if agent knows enemy k died (first-hand or K2 death clear) */
     uint16_t k2_tick_death_mask;               /* Scratch: deaths seen first-hand on current tick -> written into k2_death_ring */
     uint8_t comms_flags;                       /* Bit 0: actively channeling (planting/defusing) this tick (K3 f22) */
-    uint8_t _pad_comms0;
+    uint8_t _pad_comms0;                       /* Reserved (future decoupled he_cd once self_obs + compute_stance_mask expose it); ABI unchanged */
     uint16_t site_know_age[2];                 /* K6 ticks since site_know_state[s] was set/refreshed */
     uint8_t site_know_state[2];                /* K6 per-site knowledge: 0=UNKNOWN, 1=PLANTING, 2=ARMED, 3=CLEAR */
     uint8_t site_quiet_ticks[2];               /* K6 consecutive ticks within hearing-clear radius without bomb beep */
@@ -552,7 +562,8 @@ typedef struct {
     uint8_t last_hit_angle_q8;                 /* Direction toward last enemy/non-self hit [0..255 -> 0..2pi) */
     uint8_t last_hit_ttl;                      /* Decaying ticks remaining for hit-direction cue (0..16) */
     uint8_t death_alert_ttl;                   /* Decaying ticks remaining after death for ally-down alert (0..100) */
-    uint8_t _pad_comms1[3];                    /* Exact 352 B total (16-byte aligned) */
+    uint8_t he_charges;                        /* RFC #1561: Breacher HE charges (2 default, 0 legacy/!HE) */
+    uint8_t _pad_comms1[2];                    /* [0]: outgoing hit/crit confirm bits; [1]: last_blinder_idx + 1 (0=none). Exact 352 B total */
 } TSAgent;
 
 typedef struct {
@@ -1004,6 +1015,8 @@ typedef struct {
     uint8_t agun_ready_cd[TS_MAX_AGENTS];
     uint8_t asteady_focus_q8[TS_MAX_AGENTS];
     uint8_t adyn_flags[TS_MAX_AGENTS];
+    /* RFC #1561: per-agent HE frag grenade charges (+24 B -> 9108 B; 9212 B w/ TS_MAX_FLASHES=16) */
+    uint8_t ahe_charges[TS_MAX_AGENTS];
 } TSRenderSnapshot;
 
 /* ============================================================================
@@ -1302,6 +1315,22 @@ void ts_batch_compute_rollout_extras(
     float *out_armed_geo_dist
 );
 
+/* Opt-in extended rollout sidecar helper (zero TS_RULE_* bit mutation; leaves defaults bit-exact):
+ *   unclipped_bfs != 0      -> da_n = (da == 255) ? 1.0f : clampf(da/255.0f, 0.0f, 254.0f/255.0f)
+ *                              and env_geo = (dg == 255) ? NAN : (dg / 255.0f)
+ *   ally_distinct_flag != 0 -> nav[8+k] = -0.5f when swept ray stops on a visible ally within 4.0m */
+void ts_batch_compute_rollout_extras_ex(
+    const TSEnv *envs,
+    int n_envs,
+    const uint8_t *static_tiles,
+    const uint8_t *site_bfs,
+    float *out_nav_obs,
+    float *out_critic_map,
+    float *out_armed_geo_dist,
+    int unclipped_bfs,
+    int ally_distinct_flag
+);
+
 /* Slice CT-4: Opt-in Honest-View 64x64x3 patch-major egocentric rasterizer & 2x32 binaural audio.
  * Either output pointer may be NULL to compute only the requested modality.
  * Optional vis_agent_mask [n_envs, TS_MAX_AGENTS] uint8: when non-NULL, only agents with mask != 0
@@ -1471,6 +1500,247 @@ int ts_revisit_mem_read_actor_cpu(
     float ln_eps,
     const float *w1,
     float *out_actor
+);
+
+/* Fused single-call CPU write+read kernel for RevisitGridMemory (revisit_step_encode).
+ * Eliminates Python prev_act/prev_xy/h_in allocations and intermediate mem round-trip.
+ * prev_mem, prev_move_dir, delta_xy_m, done_prev, rule_card, env_dims are all nullable.
+ * pmv_kind: 0=none, 1=int64, 2=int32, 3=uint8, 4=int8, 5=int16.
+ * out_mem == prev_mem aliasing is safe. Returns 0 on success, -1 on invalid args. */
+int ts_revisit_mem_step_encode_cpu(
+    const float *prev_mem,
+    const float *self_obs,
+    int so_stride,
+    const void *prev_move_dir,
+    int pmv_kind,
+    const float *delta_xy_m,
+    const uint8_t *done_prev,
+    const float *rule_card,
+    int rc_rows,
+    int rc_stride,
+    int ego_move_frame,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    float rho,
+    const float *base_gamma,
+    const float *base_alpha,
+    const float *env_dims,
+    const float *fwd_flat,
+    const float *lat_flat,
+    int n_pts,
+    int read_in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    float *out_mem,
+    float *out_actor
+);
+
+/* Track B PR 2: fused CPU B=5 kernels for SelfSpatialMemory (32x32x9, polar-33)
+ * and EgoLocalBPRead (32x32x10 NCHW float32/uint8, polar-25). Thread-safe, re-entrant,
+ * zero heap allocations. out_mem == prev_mem aliasing is safe in ts_self_spatial_step_encode_cpu.
+ * Returns 0 on success, -1 on invalid args. */
+int ts_self_spatial_step_encode_cpu(
+    const float *prev_mem,
+    const float *prev_scalars,  /* nullable: [bsz, 7] [alive,he_chg,smk_chg,ammo,fire_cd,hp,armor] */
+    const float *self_obs,
+    int so_stride,
+    const float *ray_obs,       /* nullable: [bsz, n_rays, ray_stride] */
+    int n_rays,
+    int ray_stride,
+    const void *prev_move_dir,  /* nullable */
+    int pmv_kind,
+    const float *delta_xy_m,    /* nullable: [bsz, 2] */
+    const uint8_t *done_prev,   /* nullable: [bsz] */
+    const float *rule_card,     /* nullable: [rc_rows, rc_stride] */
+    int rc_rows,
+    int rc_stride,
+    int ego_move_frame,
+    int bsz,
+    int grid_size,
+    int mem_dim,
+    float rho,
+    float vision_range,
+    const float *base_gamma,    /* length 9 */
+    const float *base_alpha,    /* length 9 */
+    const float *env_dims,      /* nullable: [bsz] meters */
+    const float *fwd_flat,      /* length n_pts */
+    const float *lat_flat,      /* length n_pts */
+    int n_pts,
+    int read_in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    float *out_mem,
+    float *out_scalars,         /* nullable: [bsz, 7] */
+    float *out_actor
+);
+
+int ts_ego_bp_read_cpu(
+    const void *bp_nchw,        /* [bsz, c_sz, h_sz, w_sz] float32 (is_u8==0) or uint8 (is_u8!=0) */
+    int is_u8,
+    int bsz,
+    int c_sz,
+    int h_sz,
+    int w_sz,
+    const float *self_obs,
+    int so_stride,
+    const float *fwd_flat,      /* length n_pts */
+    const float *lat_flat,      /* length n_pts */
+    int n_pts,
+    const float *env_dims,      /* nullable: [bsz] meters */
+    int read_in_dim,
+    int hid_dim,
+    int d_model,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    float *out_actor
+);
+
+/* Fused CPU inference kernels for src/fast/ (EquivariantFireContext, EquivariantAimScorer,
+ * _augment_tokens, _encode_rays, _split_nav_obs). Thread-safe, zero heap allocations. */
+int ts_fast_fire_ctx_cpu(
+    const float *feat_in,
+    const float *self_obs,
+    int so_stride,
+    const float *ray_obs,
+    int n_rays,
+    int ray_stride,
+    const float *tokens,
+    int n_tok,
+    int tk_stride,
+    const uint8_t *token_mask,
+    int bsz,
+    int d_model,
+    int hid_dim,
+    int out_dim,
+    float wall_close_norm,
+    float ally_close_norm,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    const float *b1,
+    float *out_logits
+);
+
+int ts_fast_aim_scorer_cpu(
+    const float *feat_in,
+    const float *tokens,
+    int n_tok,
+    int tk_stride,
+    const uint8_t *token_mask,
+    const float *aim_deltas_deg,
+    int bsz,
+    int d_model,
+    int num_aim,
+    int hid_dim,
+    const float *w0,
+    const float *b0,
+    const float *w1,
+    const float *b1,
+    float *out_logits
+);
+
+int ts_fast_fire_ctx_nonvis_cpu(
+    const float *feat_in,
+    const float *self_obs,
+    int so_stride,
+    const float *ray_obs,
+    int n_rays,
+    int ray_stride,
+    const float *tokens,
+    int n_tok,
+    int tk_stride,
+    const uint8_t *token_mask,
+    int bsz,
+    int d_model,
+    int hid_dim,
+    int nv_hid_dim,
+    int out_dim,
+    float vision_range,
+    float wall_close_norm,
+    float ally_close_norm,
+    const float *w0,
+    const float *b0,
+    const float *ln_w,
+    const float *ln_b,
+    float ln_eps,
+    const float *w1,
+    const float *b1,
+    const float *nv_w0,
+    const float *nv_b0,
+    const float *nv_ln_w,
+    const float *nv_ln_b,
+    float nv_ln_eps,
+    const float *nv_w1,
+    const float *nv_b1,
+    float *out_logits
+);
+
+int ts_fast_aim_scorer_nonvis_cpu(
+    const float *feat_in,
+    const float *tokens,
+    int n_tok,
+    int tk_stride,
+    const uint8_t *token_mask,
+    const float *aim_deltas_deg,
+    int bsz,
+    int d_model,
+    int num_aim,
+    int hid_dim,
+    int nv_hid_dim,
+    const float *w0,
+    const float *b0,
+    const float *w1,
+    const float *b1,
+    const float *nv_w0,
+    const float *nv_b0,
+    const float *nv_w1,
+    const float *nv_b1,
+    float *out_logits
+);
+
+int ts_fast_augment_tokens_cpu(
+    const float *tokens,
+    int bsz,
+    int n_tok,
+    int tk_stride,
+    int token_dim,
+    float *out_aug,
+    int64_t *out_sub
+);
+
+int ts_fast_encode_rays_cpu(
+    const float *ray_obs,
+    const float *centers,
+    int n_rows,
+    int num_classes,
+    float *out_enc
+);
+
+int ts_fast_split_nav_obs_cpu(
+    const float *nav_obs,
+    int n_rows,
+    int nav_dim,
+    float *out_nav
 );
 
 /* Turn 31 (#1011 Priority 2): fused CPU B=5 kernel for GridPropPlanner min-plus Bellman

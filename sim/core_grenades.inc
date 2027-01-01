@@ -105,6 +105,7 @@ TS_HD TS_NOINLINE static void pop_flash(TSEnv *env, TSFlash *fl, float *env_rew)
         if (d2 > r2) continue;
 
         uint8_t new_blind = 0u;
+        const uint8_t prev_blind = a->blind_ticks;
         float rew_scale = 1.0f;
         if (legacy_flash) {
             int in_cone = 1;
@@ -181,7 +182,15 @@ TS_HD TS_NOINLINE static void pop_flash(TSEnv *env, TSFlash *fl, float *env_rew)
             else env->stats.enemies_blinded_by_red++;
             emit_event(env, TS_EV_FLASH_ENEMY_BLIND, owner, j, 0u);
             /* Diagnostic combat-channel shaping (weight 0 by default -> Syte-proof) */
-            if (owner >= 0) env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.10f * rew_scale;
+            if (owner >= 0) {
+                env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.10f * rew_scale;
+                if (new_blind > prev_blind && env->agents[owner].alive) {
+                    ts_set_last_blinder(a, owner);
+                    float added_scale = (float)(new_blind - prev_blind) * (1.0f / (float)TS_BLIND_TICKS);
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] +=
+                        TS_FLASH_UTIL_BLIND_REW * added_scale;
+                }
+            }
         } else if (j == owner) {
             env->stats.self_blinds++;
             emit_event(env, TS_EV_FLASH_SELF_BLIND, owner, j, 0u);
@@ -783,6 +792,123 @@ TS_HD static int blast_low_cover_occludes_z(
     return hit;
 }
 
+TS_HD static inline int ts_seg_intersects_circle(
+    float ax, float ay, float bx, float by, float cx, float cy, float r
+) {
+    float dx = bx - ax;
+    float dy = by - ay;
+    float len2 = dx * dx + dy * dy;
+    float t = 0.0f;
+    if (len2 > 1e-8f) {
+        t = clampf(((cx - ax) * dx + (cy - ay) * dy) / len2, 0.0f, 1.0f);
+    }
+    float px = ax + dx * t - cx;
+    float py = ay + dy * t - cy;
+    return (px * px + py * py) <= (r * r);
+}
+
+/* CTDE reward-only gate (never exposed in observations): returns 1 when an enemy smoke
+ * sits on/near a bomb site, hides a nearby unoccluded enemy, or intersects an unobstructed
+ * sightline between an alive ally and alive enemy (prevents empty-corner HE farming). */
+TS_HD TS_NOINLINE static int ts_he_smoke_is_tactical(
+    const TSEnv *env, const TSSmoke *sm, uint8_t thrower_team
+) {
+    /* Use full bloom footprint so freshly popped mid-bloom enemy smokes aren't under-counted. */
+    const float sm_r = fmaxf(sm->radius, env->spec.smoke_radius);
+    const float ra = env->site_a_r + sm_r + TS_HE_SMOKE_DISP_SITE_MARGIN;
+    float dax = sm->x - env->site_a_x;
+    float day = sm->y - env->site_a_y;
+    if (dax * dax + day * day <= ra * ra) return 1;
+
+    const float rb = env->site_b_r + sm_r + TS_HE_SMOKE_DISP_SITE_MARGIN;
+    float dbx = sm->x - env->site_b_x;
+    float dby = sm->y - env->site_b_y;
+    if (dbx * dbx + dby * dby <= rb * rb) return 1;
+
+    const float er = sm_r + TS_HE_SMOKE_DISP_ENEMY_R;
+    const float er2 = er * er;
+    const int n_agents = (int)env->n_agents;
+    for (int j = 0; j < n_agents; ++j) {
+        const TSAgent *e = &env->agents[j];
+        if (!e->alive || e->team == thrower_team) continue;
+        float dx = e->x - sm->x;
+        float dy = e->y - sm->y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 <= er2) {
+            if (d2 < 1e-8f) return 1;
+            float d = sqrtf(d2);
+            uint8_t ht = TS_TILE_EMPTY;
+            raycast_tiles(env->tiles, sm->x, sm->y, dx / d, dy / d, d, &ht, NULL, NULL);
+            if (ht == TS_TILE_EMPTY) return 1;
+        }
+    }
+
+    for (int i = 0; i < n_agents; ++i) {
+        const TSAgent *a = &env->agents[i];
+        if (!a->alive || a->team != thrower_team) continue;
+        for (int j = 0; j < n_agents; ++j) {
+            const TSAgent *e = &env->agents[j];
+            if (!e->alive || e->team == thrower_team) continue;
+            if (!ts_seg_intersects_circle(a->x, a->y, e->x, e->y, sm->x, sm->y, sm_r)) continue;
+            float dx = e->x - a->x;
+            float dy = e->y - a->y;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < 1e-8f) return 1;
+            float d = sqrtf(d2);
+            uint8_t ht = TS_TILE_EMPTY;
+            raycast_tiles(env->tiles, a->x, a->y, dx / d, dy / d, d, &ht, NULL, NULL);
+            if (ht == TS_TILE_EMPTY) return 1;
+        }
+    }
+    return 0;
+}
+
+/* CTDE reward-only gate (never exposed in observations): returns 1 when a breached door lies
+ * on a bomb-site approach (within site_r + 6.0 m) or has an unoccluded alive enemy within 10.0 m
+ * (evaluated against intact tiles BEFORE damage_door_cell shatters the doorway). */
+TS_HD TS_NOINLINE static int ts_he_door_is_tactical(
+    const TSEnv *env, float cx, float cy, int dtx, int dty, uint8_t thrower_team
+) {
+    const float ra = env->site_a_r + TS_HE_DOOR_SITE_MARGIN;
+    float dax = cx - env->site_a_x;
+    float day = cy - env->site_a_y;
+    if (dax * dax + day * day <= ra * ra) return 1;
+
+    const float rb = env->site_b_r + TS_HE_DOOR_SITE_MARGIN;
+    float dbx = cx - env->site_b_x;
+    float dby = cy - env->site_b_y;
+    if (dbx * dbx + dby * dby <= rb * rb) return 1;
+
+    const float er2 = TS_HE_DOOR_ENEMY_R * TS_HE_DOOR_ENEMY_R;
+    const int n_agents = (int)env->n_agents;
+    for (int j = 0; j < n_agents; ++j) {
+        const TSAgent *e = &env->agents[j];
+        if (!e->alive || e->team == thrower_team) continue;
+        float dx = cx - e->x;
+        float dy = cy - e->y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 > er2) continue;
+        if (d2 < 1e-8f) return 1;
+        float d = sqrtf(d2);
+        float inv_d = 1.0f / d;
+        uint8_t ht = TS_TILE_EMPTY;
+        int hit_mx = -1, hit_my = -1;
+        raycast_tiles_ex(
+            env->tiles, e->x, e->y, dx * inv_d, dy * inv_d,
+            d + 0.05f, &ht, NULL, NULL, &hit_mx, &hit_my
+        );
+        if (ht == TS_TILE_EMPTY) return 1;
+        if (ht == TS_TILE_DOOR) {
+            int adx = hit_mx - dtx;
+            if (adx < 0) adx = -adx;
+            int ady = hit_my - dty;
+            if (ady < 0) ady = -ady;
+            if (adx + ady <= 1) return 1;
+        }
+    }
+    return 0;
+}
+
 TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_rew) {
     const float prev_vx = fl->vx;
     const float prev_vy = fl->vy;
@@ -900,10 +1026,12 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
                 v->shield_hp -= s_absorb;
                 if (v->shield_hp < 0.0f) v->shield_hp = 0.0f;
                 dmg_after_shield = raw_dmg - s_absorb;
-                env->stats.shield_blocks++;
-                if (v->team == 0u) env->stats.shield_blocks_blue++;
-                else env->stats.shield_blocks_red++;
-                emit_event_detail(env, TS_EV_SHIELD_BLOCK, j, owner, 0u, TS_EVD_HE);
+                if (!is_self) {
+                    env->stats.shield_blocks++;
+                    if (v->team == 0u) env->stats.shield_blocks_blue++;
+                    else env->stats.shield_blocks_red++;
+                    emit_event_detail(env, TS_EV_SHIELD_BLOCK, j, owner, 0u, TS_EVD_HE);
+                }
                 /* Concussive stagger: drop shield & update low nibble ONLY (preserve muzzle_reveal) */
                 v->shield_up = 0u;
                 if (realism && ts_get_shield_raise_cd(v) < TS_SHIELD_RAISE_CD) {
@@ -981,14 +1109,18 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
         const float armor_lost = prev_armor - v->armor;
         const float hp_lost = fminf(prev_hp, dmg);
         const float actual_dmg = hp_lost + armor_lost;
+        const float util_dmg_frac = hp_lost / fmaxf(1.0f, v->max_hp);
         const uint8_t was_suppressed = (v->suppression >= TS_SUPPRESS_ASSIST_MIN) ? 1u : 0u;
 
         if (dmg > 0.0f) {
             v->calm_ticks = 0u;
+            float dmg_frac = dmg / fmaxf(1.0f, v->max_hp);
             if (is_self) {
                 env->stats.he_self_dmg += actual_dmg;
                 if (owner >= 0) {
-                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.15f;
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= (0.15f + 0.20f * dmg_frac);
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] -=
+                        (TS_HE_UTIL_SELF_FLAT + TS_HE_UTIL_SELF_DMG_REW * util_dmg_frac);
                 }
             } else if (is_teammate) {
                 env->stats.he_ff_dmg += actual_dmg;
@@ -996,6 +1128,8 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
                 emit_event_detail(env, TS_EV_FRIENDLY_FIRE, owner, j, 0u, TS_EVD_HE);
                 if (owner >= 0) {
                     env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.25f;
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] -=
+                        (TS_HE_UTIL_FF_FLAT + TS_HE_UTIL_FF_DMG_REW * util_dmg_frac);
                 }
                 float delta_sup = TS_HE_SUPPRESS_MAX * (raw_dmg / TS_HE_MAX_DMG) * suppress_mult * heavy_sup;
                 v->suppression = fminf(1.0f, v->suppression + delta_sup);
@@ -1003,9 +1137,9 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
             } else {
                 if (fl->team == 0u) env->stats.he_enemy_dmg_blue += actual_dmg;
                 else env->stats.he_enemy_dmg_red += actual_dmg;
-                float dmg_frac = dmg / fmaxf(1.0f, v->max_hp);
                 if (owner >= 0) {
                     env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.25f * dmg_frac;
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] += TS_HE_UTIL_DMG_REW * util_dmg_frac;
                 }
                 env_rew[j * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.20f * dmg_frac;
                 float delta_sup = TS_HE_SUPPRESS_MAX * (raw_dmg / TS_HE_MAX_DMG) * suppress_mult * heavy_sup;
@@ -1036,16 +1170,27 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
                 }
                 if (owner >= 0) {
                     env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] += TS_HE_UTIL_KILL_REW;
                 }
+                ts_award_flash_assist(env, env_rew, owner, v);
             } else if (is_self) {
                 emit_event_detail(env, TS_EV_FRIENDLY_FIRE, owner, owner, 0u, TS_EVD_HE);
                 env->stats.he_self_kills++;
+                if (owner >= 0) {
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= 0.50f;
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] -= TS_HE_UTIL_SELF_KILL_PEN;
+                }
             } else {
                 env->stats.he_team_kills++;
+                if (owner >= 0) {
+                    env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] -= TS_HE_UTIL_TK_PEN;
+                }
             }
 
             ts_record_observed_death(env, j);
             ts_mark_death_alert(v);
+            ts_set_last_blinder(v, -1);
+            v->blind_ticks = 0u;
             v->hp = 0.0f;
             v->alive = 0u;
             v->vault_ticks = 0u;
@@ -1068,6 +1213,7 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
      * viewer's ragged smoke dissolve with zero ABI delta and zero post-blast canister embers. */
     if ((flags & TS_RULE_HE_GRENADES) != 0u) {
         const float r_smoke2 = TS_HE_RADIUS * TS_HE_RADIUS;
+        int smoke_disp_rewarded = 0;
         for (int s = 0; s < TS_MAX_SMOKES; ++s) {
             TSSmoke *sm = &env->smokes[s];
             if (!sm->active) continue;
@@ -1090,16 +1236,38 @@ TS_HD TS_NOINLINE static void detonate_he(TSEnv *env, TSFlash *fl, float *env_re
             uint16_t cut = (uint16_t)floorf((float)(sm->ttl - target_ttl) * path_mult + 0.5f);
             if (cut > sm->ttl) cut = sm->ttl;
             sm->ttl = (uint16_t)(sm->ttl - cut);
+            /* Non-farmable CTDE utility credit: enemy smoke only, >= 2.0 s cut, tactical
+             * site/enemy/sightline gate, and strictly once per HE detonation. */
+            if (owner >= 0 && !smoke_disp_rewarded &&
+                sm->team != fl->team && cut >= TS_HE_SMOKE_DISP_MIN_CUT &&
+                ts_he_smoke_is_tactical(env, sm, fl->team)) {
+                env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] += TS_HE_UTIL_SMOKE_DISP_REW;
+                smoke_disp_rewarded = 1;
+            }
         }
     }
 
-    /* Pass A2 (deferred): shatter collected doorways AFTER Pass B so closed doors block shrapnel
-     * on the breach tick (each 2-tile doorway counted once). */
+    /* Pass A2 (deferred): evaluate tactical flags against intact doors BEFORE shattering any
+     * collected doorway (scan-order-invariant), then shatter after Pass B (each 2-tile doorway once). */
+    uint8_t door_tactical[36];
+    for (int b = 0; b < n_breach; ++b) {
+        door_tactical[b] = (owner >= 0 && env->agents[owner].alive)
+            ? (uint8_t)ts_he_door_is_tactical(
+                env, (float)breach_tx[b] + 0.5f, (float)breach_ty[b] + 0.5f,
+                breach_tx[b], breach_ty[b], fl->team
+            )
+            : 0u;
+    }
+    int door_breach_rewarded = 0;
     for (int b = 0; b < n_breach; ++b) {
         int breached = damage_door_cell(
             env, breach_tx[b], breach_ty[b], TS_DOOR_INIT_HP, fl->team, owner, TS_EVD_HE
         );
         env->stats.he_doors_breached += (uint16_t)breached;
+        if (breached && door_tactical[b] && !door_breach_rewarded) {
+            env_rew[owner * TS_NUM_REW_COMPS + TS_REW_UTILITY] += TS_HE_UTIL_DOOR_BREACH_REW;
+            door_breach_rewarded = 1;
+        }
     }
 
     emit_sound(

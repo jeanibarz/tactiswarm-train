@@ -4,8 +4,8 @@ Trains our Scale-Agnostic Nano Tactical Swarm Model (``TactiSwarmAgent``) alongs
 training-only 6-component ``CTDECritic`` on the OpenMP C99 simulation engine:
   - Syte-proof ``DEFAULT_REWARD_WEIGHTS`` (``combat = 0.0`` by default; configurable via
     ``--combat-weight`` for TDM-collapse ablations).
-  - Dual-side training: in every rollout, half the environments train the learner on Blue
-    (Attack) and half on Red (Defend) so one shared policy masters both roles.
+  - Dual-side training: in every rollout, half the environments train the learner on engine-blue
+    (displayed Red-T Attack) and half on engine-red (displayed Blue-CT Defend) so one shared policy masters both roles.
   - Mini-JEPA auxiliary losses: FiLM(z_phys)-modulated multi-step latent dynamics +
     TC-LeWM SIGReg anti-collapse + privileged occluded-enemy Belief Ghost supervision.
   - Blended PFSP opponent pool (scripted bots + historical checkpoints + latest self-copy)
@@ -13885,7 +13885,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         t3_anti_stall_scale = 0.0
         t3_pen_ticks_u = 0
         t3_alive_ticks_u = 0
-        # Side-specific (0..7 Blue/Attack, 8..15 Red/Defend) so option 4/5 do not mix FAKE vs ROTATE.
+        # Side-specific (0..7 engine-blue / displayed Red-T Attack, 8..15 engine-red / displayed Blue-CT Defend) so option 4/5 do not mix FAKE vs ROTATE.
         macro_opt_shape_sum_t: torch.Tensor | None = (
             torch.zeros((2 * MACRO_NUM_OPTIONS,), dtype=torch.float64, device=device)
             if (smdp_active and macro_shape_coef > 0.0)
@@ -23943,21 +23943,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "radio_rx_sum_loss": (
                     round(float(m_radio_rx_sum), 5)
                     if (
-                        use_vq_radio_active
-                        and (radio_rx_heads is not None or (team_comms_active and radio_rx_coef > 0.0))
+                        (use_vq_radio_active and radio_rx_heads is not None)
+                        or (vq_radio_present and team_comms_active and radio_rx_coef > 0.0)
                     )
                     else None
                 ),
                 "radio_rx_cb_loss": (
                     round(float(m_radio_rx_cb), 5)
                     if (
-                        use_vq_radio_active
-                        and (radio_rx_heads is not None or (team_comms_active and radio_rx_coef > 0.0))
+                        (use_vq_radio_active and radio_rx_heads is not None)
+                        or (vq_radio_present and team_comms_active and radio_rx_coef > 0.0)
                     )
                     else None
                 ),
-                "radio_ally_drop_prob": round(float(cur_ally_drop_prob), 4) if use_vq_radio_active else None,
-                "radio_ally_drop_frac": round(float(env_ally_drop.mean()), 4) if use_vq_radio_active else None,
+                "radio_ally_drop_prob": round(float(cur_ally_drop_prob), 4) if vq_radio_present else None,
+                "radio_ally_drop_frac": round(float(env_ally_drop.mean()), 4) if vq_radio_present else None,
                 "ent_coef": round(ent_coef, 5),
                 "prior_kl": round(float(m_prior_kl), 5) if use_prior_kl_static else None,
                 "prior_aim_anneal_alpha": (

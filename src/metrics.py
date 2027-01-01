@@ -654,14 +654,14 @@ def evaluate_matchup(
 
     Args:
         env_factory: Zero-argument callable returning a fresh vectorized environment.
-        blue_policy: Blue (team 0, Attackers) policy with ``.act_batch(obs, team, team_size)``
+        blue_policy: Engine-blue (team 0, displayed Red-T Attackers) policy with ``.act_batch(obs, team, team_size)``
             or callable ``(obs, team, team_size) -> (move, aim, act)``.
-        red_policy: Red (team 1, Defenders) policy.
+        red_policy: Engine-red (team 1, displayed Blue-CT Defenders) policy.
         num_episodes: Exact number of completed episodes to aggregate.
-        mask_allies: If ``True``, mask ``TS_TOK_ALLY`` for ``mask_team`` (default Blue=0).
+        mask_allies: If ``True``, mask ``TS_TOK_ALLY`` for ``mask_team`` (default engine-blue=0).
             May also be ``"blue"``, ``"red"``, or ``"both"``.
-        mask_team: Which team to mask when ``mask_allies=True`` (``0``=Blue, ``1``=Red,
-            ``None``=both). Ignored when ``mask_allies`` is a string or ``False``.
+        mask_team: Which team to mask when ``mask_allies=True`` (``0``=engine-blue / displayed Red-T,
+            ``1``=engine-red / displayed Blue-CT, ``None``=both). Ignored when ``mask_allies`` is a string or ``False``.
         max_steps_per_episode: Safety cap to prevent infinite loops on buggy custom envs.
         spread_sample_stride: Sample spatial spread every K ticks for speed (default 4).
     """

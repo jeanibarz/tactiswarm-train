@@ -7,8 +7,9 @@ Every number is computed with a fixed protocol so arms (2A / 2B / 2C) compare cl
   and takes the first ``N`` completions, which over-samples short rounds; this suite does not.
 - **Seeds.** ``--seed 17`` (Selection, used for every development decision) and ``--seed 23``
   (Report, run once at the end). Map seeds and torch sampling noise both derive from it.
-- **Side-swapped.** The learner plays ``N`` rounds as Blue (attack) and ``N`` as Red (defend)
-  against each scripted bot; the headline win rate is the mean of the two seats.
+- **Side-swapped.** The learner plays ``N`` rounds as engine-blue / displayed Red (T-Attack, ``as_blue``)
+  and ``N`` as engine-red / displayed Blue (CT-Defend, ``as_red``) against each scripted bot; the
+  headline win rate is the mean of the two seats.
 - **Reference rows.** The same protocol is run with a scripted bot in the learner's seat, so a
   learner win rate can be read against what a hand-written bot achieves from the same seat.
 
@@ -5358,7 +5359,7 @@ def _learner_side_metrics(res: MatchResult, team: int) -> dict[str, Any]:
         "p_fire_on_cd": float(f_cd / f_inv) if f_inv > 0 else 0.0,
         "p_util_no_charge": float(u_cmd / u_inv) if u_inv > 0 else 0.0,
         "learner_fire_cmds_per_round": float(f_cmds / n_ep),
-        # Seat-specific objective metrics (Classic 5v5: Blue arms/detonates, Red defuses):
+        # Seat-specific objective metrics (Classic 5v5: engine-blue / displayed Red-T arms/detonates; engine-red / displayed Blue-CT defuses):
         "arm_rate": m.arm_rate,
         "detonate_rate": m.detonate_rate,
         "defuse_rate": m.defuse_rate,

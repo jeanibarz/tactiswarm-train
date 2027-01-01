@@ -20,9 +20,18 @@ NVCCFLAGS   := -O3 --std=c++17 --fmad=false --prec-div=true --prec-sqrt=true \
 CUDA_TARGET := libtactiswarm_cuda.so
 CUDA_SRC    := tactiswarm_core.cu
 
-.PHONY: all cuda asan ubsan wconversion clean
+FAST_CFLAGS := -O3 -march=native -ffp-contract=fast -Wall -Wextra -shared -fPIC
+FAST_TARGET := libtactiswarm_fast.so
+FAST_SRC    := fast_policy_fma.c
 
-all: $(TARGET)
+.PHONY: all fast-lib cuda asan ubsan wconversion clean
+
+all: $(TARGET) $(if $(wildcard $(FAST_SRC)),$(FAST_TARGET))
+
+fast-lib: $(FAST_TARGET)
+
+$(FAST_TARGET): $(FAST_SRC)
+	$(CC) $(FAST_CFLAGS) $(FAST_SRC) $(LDFLAGS) -o $(FAST_TARGET)
 
 $(TARGET): $(SRC) $(KM_SRC) $(HDR) $(INC)
 	$(CC) $(CFLAGS) $(SRC) $(KM_SRC) $(LDFLAGS) -o $(TARGET)
@@ -48,4 +57,4 @@ $(CUDA_TARGET): $(CUDA_SRC) $(SRC) $(HDR) $(INC)
 	$(NVCC) $(NVCCFLAGS) $(CUDA_SRC) -o $(CUDA_TARGET)
 
 clean:
-	rm -f $(TARGET) $(ASAN_TARGET) $(UBSAN_TARGET) $(CUDA_TARGET)
+	rm -f $(TARGET) $(FAST_TARGET) $(ASAN_TARGET) $(UBSAN_TARGET) $(CUDA_TARGET)

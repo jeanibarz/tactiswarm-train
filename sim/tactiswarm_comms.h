@@ -322,6 +322,45 @@ TS_HD static inline uint8_t ts_comms_snap_site(
     return 0u;
 }
 
+/* Pick speaker-owned canister payload for TS_CALLOUT_UTIL_OUT (0=Flash, 1=Smoke, 2=HE).
+ * Under Era-7 dual-utility Breacher loadouts, prefer the speaker's most recently thrown
+ * active unpopped canister (elapsed == 0 first, then smallest elapsed >= 1); only when no
+ * speaker-owned canister is in flight, fall back to the commanded utility action or remaining
+ * charge pool. Under legacy / non-HE loadouts, keep the role default. */
+TS_HD static inline uint8_t ts_comms_util_out_payload(
+    const TSEnv *env, int agent_idx, const TSAgent *a, uint32_t flags
+) {
+    const uint8_t def_uk = ts_agent_util_kind(a->role, flags);
+    const int he_dual = ((flags & TS_RULE_HE_GRENADES) != 0u &&
+                         (flags & TS_RULE_LEGACY_LOADOUT) == 0u);
+    if (!he_dual) return def_uk;
+
+    int best_elapsed = 0x7FFFFFFF;
+    uint8_t best_kind = def_uk;
+    for (int f = 0; f < TS_MAX_FLASHES; ++f) {
+        const TSFlash *fl = &env->flashes[f];
+        if (!fl->active || fl->popped || fl->owner != (uint8_t)agent_idx) continue;
+        const uint8_t k = fl->_pad;
+        if (k > TS_CANISTER_HE) continue;
+        uint16_t fuse = (k == TS_CANISTER_HE)
+            ? (uint16_t)TS_HE_FUSE_TICKS
+            : ((k == TS_CANISTER_SMOKE) ? (uint16_t)TS_SMOKE_CANISTER_FUSE_TICKS
+                                        : (uint16_t)TS_FLASH_FUSE_TICKS);
+        int elapsed = (fuse >= fl->ttl) ? (int)(fuse - fl->ttl) : 0x7FFFFFFF;
+        if (elapsed == 0) return k;
+        if (elapsed < best_elapsed) {
+            best_elapsed = elapsed;
+            best_kind = k;
+        }
+    }
+    if (best_elapsed < 0x7FFFFFFF) return best_kind;
+    if (a->last_act == TS_ACT_HE && a->he_charges > 0u) return TS_CANISTER_HE;
+    if (a->last_act == 3u && a->smoke_charges > 0u) return def_uk;
+    if (a->smoke_charges == 0u && a->he_charges > 0u) return TS_CANISTER_HE;
+    if (a->smoke_charges > 0u && a->he_charges == 0u) return def_uk;
+    return def_uk;
+}
+
 /* Single source of truth for K5 callout masks, anchor snapping, payload construction & routing.
  * Strictly reads ONLY speaker-held state (zero hidden ground truth).
  * Returns 1 if legal, 0 if masked out. */
@@ -605,9 +644,11 @@ TS_HD TS_NOINLINE static int ts_comms_build_call_candidate(
             break;
         }
         case TS_CALLOUT_UTIL_OUT: {
-            if (a->smoke_charges == 0u) return 0;
+            if (a->smoke_charges == 0u && a->he_charges == 0u) return 0;
             ts_comms_aim_ray(env, i, ca, sa, chf, &ax, &ay);
-            payload = ts_agent_util_kind(a->role, flags);
+            payload = (out_call != NULL)
+                ? ts_comms_util_out_payload(env, i, a, flags)
+                : ts_agent_util_kind(a->role, flags);
             /* 1 word -> 4 + 5*1 = 9 ticks air time (13t total incl. 4t key-up wait, down from 18t = 0.90 s). */
             words = 1u;
             priority = 1u;

@@ -485,6 +485,7 @@ void ts_get_render_snapshot(const TSEnv *env, TSRenderSnapshot *snap) {
         snap->arole[i] = a->role;
         snap->aalive[i] = a->alive;
         snap->asmokes[i] = a->smoke_charges;
+        snap->ahe_charges[i] = a->he_charges;
         snap->alast_act[i] = a->last_act;
         snap->aaim_spread[i] = a->spread_rad;
         snap->areload_prog[i] = (a->reload_cd > 0u && a->max_reload > 0u)

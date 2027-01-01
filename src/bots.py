@@ -6516,7 +6516,7 @@ class TacticalFlankBot(ScriptedSquadBot):
         ping_any = ping.any_found
 
         if team == 1:
-            # Red defenders split cleanly across Site A & Site B before plant (no 5-man dogpile!),
+            # Engine-red (displayed Blue-CT) defenders split cleanly across Site A & Site B before plant (no 5-man dogpile!),
             # and rotate their defensive crossfire anchors to whichever site a teammate pings!
             if c_flank_b >= 0.25:
                 if c_flank_b >= 0.8 or team_size <= 2:

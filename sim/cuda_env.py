@@ -412,6 +412,15 @@ def load_cuda_lib() -> ctypes.CDLL:
     ]
     lib.ts_cuda_copy_static_tiles_device.restype = ctypes.c_int
 
+    if hasattr(lib, "ts_cuda_copy_static_site_params_device"):
+        lib.ts_cuda_copy_static_site_params_device.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.ts_cuda_copy_static_site_params_device.restype = ctypes.c_int
+
     lib.ts_cuda_copy_live_tiles_device.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -1448,6 +1457,44 @@ class TactiSwarmCudaVecEnv:
             self._stream_ptr(),
         )
         _check_rc(rc, "ts_cuda_copy_static_tiles_device")
+        if refresh:
+            self._cache_initialized_static = True
+            self._any_static_tiles_dirty = False
+        return out
+
+    @property
+    def has_static_site_params_device(self) -> bool:
+        """True when the loaded CUDA library exports ``ts_cuda_copy_static_site_params_device``."""
+        return hasattr(self._lib, "ts_cuda_copy_static_site_params_device")
+
+    def copy_static_site_params_to(self, out: torch.Tensor) -> torch.Tensor:
+        """Async zero-sync D2D copy of static site params ``[n_envs, 6]`` fp32 ``[ax,ay,ar,bx,by,br]``."""
+        batch = self._ensure_open()
+        if not self.has_static_site_params_device:
+            raise RuntimeError(
+                "Loaded libtactiswarm_cuda.so lacks ts_cuda_copy_static_site_params_device; "
+                "rebuild with `make -C sim cuda`"
+            )
+        if (
+            out.shape != (self.n_envs, 6)
+            or out.dtype != torch.float32
+            or not out.is_cuda
+            or not out.is_contiguous()
+            or out.device != self.device
+        ):
+            raise ValueError(
+                f"out must be contiguous float32 CUDA tensor on {self.device} with shape "
+                f"({self.n_envs}, 6), got shape={tuple(out.shape)} "
+                f"dtype={out.dtype} device={out.device} contiguous={out.is_contiguous()}"
+            )
+        refresh = 1 if (self._any_static_tiles_dirty or not self._cache_initialized_static) else 0
+        rc = self._lib.ts_cuda_copy_static_site_params_device(
+            batch,
+            ctypes.c_void_p(int(out.data_ptr())),
+            int(refresh),
+            self._stream_ptr(),
+        )
+        _check_rc(rc, "ts_cuda_copy_static_site_params_device")
         if refresh:
             self._cache_initialized_static = True
             self._any_static_tiles_dirty = False

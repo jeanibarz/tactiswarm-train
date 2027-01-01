@@ -179,7 +179,7 @@ TS_HD static inline void ts_fill_k3_ally_extras(const TSEnv *env, const TSAgent 
     tok[17] = (ally->blind_ticks > 0u) ? 1.0f : 0.0f;
     tok[18] = (ally->smoke_charges > 0u && uk == TS_CANISTER_SMOKE) ? 1.0f : 0.0f;
     tok[19] = (ally->smoke_charges > 0u && uk == TS_CANISTER_FLASH) ? 1.0f : 0.0f;
-    tok[20] = (ally->smoke_charges > 0u && uk == TS_CANISTER_HE) ? 1.0f : 0.0f;
+    tok[20] = (ally->he_charges > 0u || (ally->smoke_charges > 0u && uk == TS_CANISTER_HE)) ? 1.0f : 0.0f;
     if ((flags & TS_RULE_AMMO_CQB) != 0u) {
         uint8_t pw = (ally->primary_weapon < 3u) ? ally->primary_weapon : 0u;
         uint8_t pmag_cap = scaled_mag_for_weapon(&env->spec, pw);
@@ -246,7 +246,7 @@ TS_HD static inline void ts_fill_callout_mask_row(
     }
 }
 
-/* Per-agent self_obs[0..68] builder shared by C99 observe_env and CUDA observe_env_block.
+/* Per-agent self_obs[0..69] builder shared by C99 observe_env and CUDA observe_env_block.
  * Caller MUST pre-zero so[0..TS_SELF_OBS_DIM-1] (role and weapon one-hots write only the active index). */
 TS_HD static inline void ts_fill_self_obs_agent(
     const TSEnv *env,
@@ -338,6 +338,9 @@ TS_HD static inline void ts_fill_self_obs_agent(
     ts_fill_cqb_self_obs(env, a, so);
     ts_fill_dyn_self_obs(env, a, so);
     ts_fill_comms_self_obs(env, agent_idx, a, so);
+    /* RFC #1561: Breacher HE charges (0.0 when TS_RULE_LEGACY_LOADOUT or !TS_RULE_HE_GRENADES). */
+    so[69] = ((flags & TS_RULE_HE_GRENADES) != 0u && (flags & TS_RULE_LEGACY_LOADOUT) == 0u)
+        ? ((float)a->he_charges * 0.5f) : 0.0f;
 }
 
 /* Privileged CTDE global state [0..127] builder shared by C99 observe_env and CUDA observe_env_block.

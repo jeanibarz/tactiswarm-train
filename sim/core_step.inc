@@ -390,8 +390,11 @@ TS_HD static void ts_dyn_rush_hit(TSEnv *env, int i, const TSRushHit *rh, float 
             if (a->team == 0u) env->stats.kills_blue++;
             else env->stats.kills_red++;
             env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
+            ts_award_flash_assist(env, env_rew, i, v);
             ts_record_observed_death(env, j);
             ts_mark_death_alert(v);
+            ts_set_last_blinder(v, -1);
+            v->blind_ticks = 0u;
             v->hp = 0.0f;
             v->alive = 0u;
             v->vault_ticks = 0u;
@@ -818,7 +821,7 @@ TS_HD TS_NOINLINE static uint32_t ts_step_melee_pass(
                 env, a->x, a->y, mh->end_x, mh->end_y,
                 TS_TRACER_MELEE_MISS, TS_WEAPON_KNIFE, a->team, (uint8_t)i
             );
-            env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= TS_MELEE_MISS_REW_PEN;
+            env_rew[i * TS_NUM_REW_COMPS + TS_REW_UTILITY] -= TS_MELEE_MISS_REW_PEN;
             continue;
         }
         int j = (int)mh->target;
@@ -885,9 +888,12 @@ TS_HD TS_NOINLINE static uint32_t ts_step_melee_pass(
                     if (a->team == 0u) env->stats.kills_blue++;
                     else env->stats.kills_red++;
                     env_rew[i * TS_NUM_REW_COMPS + TS_REW_COMBAT] += 0.50f;
+                    ts_award_flash_assist(env, env_rew, i, v);
                 }
                 ts_record_observed_death(env, j);
                 ts_mark_death_alert(v);
+                ts_set_last_blinder(v, -1);
+                v->blind_ticks = 0u;
                 v->hp = 0.0f;
                 v->alive = 0u;
                 v->vault_ticks = 0u;
@@ -1055,17 +1061,25 @@ TS_HD static inline void ts_step_decay_and_canisters(
         }
     }
 
-    /* 1b. Symmetric per-tick suppression decay, blindness decay & calm timer */
+    /* 1b. Symmetric per-tick suppression decay, blindness decay, hit-confirm clear & calm timer */
     for (int i = 0; i < n_agents; ++i) {
         TSAgent *a = &env->agents[i];
         a->k2_tick_death_mask = 0u;
         a->comms_flags &= (uint8_t)~TS_COMMS_FLAG_CHANNELING;
+        ts_set_hit_confirm(a, 0u);
         if (!a->alive) {
+            a->blind_ticks = 0u;
+            ts_set_last_blinder(a, -1);
             if (a->death_alert_ttl > 0u) a->death_alert_ttl--;
             continue;
         }
         if (a->last_hit_ttl > 0u) a->last_hit_ttl--;
-        if (a->blind_ticks > 0u) a->blind_ticks--;
+        if (a->blind_ticks > 0u) {
+            a->blind_ticks--;
+            if (a->blind_ticks == 0u) ts_set_last_blinder(a, -1);
+        } else {
+            ts_set_last_blinder(a, -1);
+        }
         if (a->calm_ticks < 0xFFFFu) a->calm_ticks++;
         if (a->suppression > 0.0f) {
             if (a->suppress_calm_ticks < TS_SUPPRESS_CALM_TICKS) {
@@ -1108,6 +1122,30 @@ TS_HD static inline void ts_step_decay_and_canisters(
             fl->ttl--;
         }
     }
+}
+
+/* Shared HE frag grenade throw helper (legacy Scout act_idx==3 and RFC #1561 Breacher TS_ACT_HE==8).
+ * Keeps smoke_cd shared until self_obs and src/model.py:compute_stance_mask expose a second cooldown. */
+TS_HD static inline void ts_throw_he(TSEnv *env, int i, TSAgent *a, float map_dim_f, int realism) {
+    a->smoke_cd = realism ? TS_SMOKE_CD_REALISM : 10u;
+    if (realism && a->fire_cd < TS_UTIL_HOLSTER_CD) {
+        a->fire_cd = TS_UTIL_HOLSTER_CD;
+    }
+    float ca = ts_cosf(a->aim_rad);
+    float sa = ts_sinf(a->aim_rad);
+    uint8_t ht = TS_TILE_EMPTY;
+    float d = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 0.55f, &ht, NULL, NULL);
+    float sp_d = (ht != TS_TILE_EMPTY) ? fmaxf(0.0f, d - 0.1f) : 0.40f;
+    float fx = clampf(a->x + ca * sp_d, 1.1f, map_dim_f - 1.1f);
+    float fy = clampf(a->y + sa * sp_d, 1.1f, map_dim_f - 1.1f);
+    float throw_spd = (ts_voluntary_posture(a) != TS_POSTURE_STAND)
+        ? TS_HE_CROUCH_SPEED : TS_HE_SPEED;
+    spawn_canister(
+        env, fx, fy, ca * throw_spd, sa * throw_spd,
+        a->team, (uint8_t)i, TS_CANISTER_HE, TS_HE_FUSE_TICKS
+    );
+    if (a->team == 0u) env->stats.he_thrown_blue++;
+    else env->stats.he_thrown_red++;
 }
 
 /* Issue #1447: shared enemy-LOS exposure check for TS_EV_RELOAD_START (auto & AI manual reload). */
@@ -1521,8 +1559,10 @@ TS_HD static inline void ts_step_decode_and_actions(
          * Hoisted into Section 2a so both teams drop shield symmetrically BEFORE 2b firing. */
         const int rushing_now = (dyn_move && a->evade_ticks > 0u && a->evade_kind == TS_EVADE_SHIELD_RUSH);
         int throwing_flash = (!rushing_now && !(dyn_move && ts_dyn_gun_locked(a)) &&
-                              a->role == TS_ROLE_BREACHER && act.act_idx == 3u &&
-                              a->smoke_charges > 0u && a->smoke_cd == 0u);
+                              a->role == TS_ROLE_BREACHER &&
+                              ((act.act_idx == 3u && a->smoke_charges > 0u) ||
+                               (act.act_idx == TS_ACT_HE && a->he_charges > 0u)) &&
+                              a->smoke_cd == 0u);
         int keying_ping = (!rushing_now && act.act_idx == 4u && a->ping_cd == 0u);
         if (realism && a->role == TS_ROLE_BREACHER) {
             if (throwing_flash && ts_get_shield_raise_cd(a) < TS_SHIELD_THROW_CD) {
@@ -1610,7 +1650,8 @@ TS_HD static inline void ts_step_decode_and_actions(
         const TSWeaponSpec *w = &WEAPONS[a->weapon < TS_NUM_WEAPONS ? a->weapon : 0u];
         uint8_t act_idx = exec_act[i];
         /* RFC #188 hard weapon-ready lock: no firing, utility throw or sidearm switch while gun_ready_cd > 0. */
-        if (dyn_move && ts_dyn_gun_locked(a) && (act_idx == 2u || act_idx == 3u || act_idx == TS_ACT_SWITCH_SIDEARM)) {
+        if (dyn_move && ts_dyn_gun_locked(a) &&
+            (act_idx == 2u || act_idx == 3u || act_idx == TS_ACT_SWITCH_SIDEARM || act_idx == TS_ACT_HE)) {
             act_idx = 0u;
         }
 
@@ -1679,12 +1720,12 @@ TS_HD static inline void ts_step_decode_and_actions(
         } else if (act_idx == 3u && a->smoke_charges > 0u && a->smoke_cd == 0u) {
             a->smoke_charges--;
             a->smoke_cd = realism ? TS_SMOKE_CD_REALISM : 10u;
+            const uint8_t uk = ts_agent_util_kind(a->role, flags);
             if (realism && a->fire_cd < TS_UTIL_HOLSTER_CD) {
                 a->fire_cd = TS_UTIL_HOLSTER_CD;
             }
             float ca = ts_cosf(a->aim_rad);
             float sa = ts_sinf(a->aim_rad);
-            const uint8_t uk = ts_agent_util_kind(a->role, flags);
             if (uk == TS_CANISTER_FLASH) {
                 /* Breacher signature utility: bouncing flashbang (18 m/s, 1 wall bounce, 12-tick fuse) */
                 uint8_t ht = TS_TILE_EMPTY;
@@ -1695,20 +1736,8 @@ TS_HD static inline void ts_step_decode_and_actions(
                 spawn_flash(env, fx, fy, ca * TS_FLASH_SPEED, sa * TS_FLASH_SPEED, a->team, (uint8_t)i);
                 emit_event(env, TS_EV_FLASH_THROWN, i, -1, 0u);
             } else if (uk == TS_CANISTER_HE) {
-                /* Scout opt-in HE frag grenade (18 m/s stand/auto-brace, 10 m/s voluntary crouch/prone, 2 bounces, 22t fuse) */
-                uint8_t ht = TS_TILE_EMPTY;
-                float d = raycast_tiles(env->tiles, a->x, a->y, ca, sa, 0.55f, &ht, NULL, NULL);
-                float sp_d = (ht != TS_TILE_EMPTY) ? fmaxf(0.0f, d - 0.1f) : 0.40f;
-                float fx = clampf(a->x + ca * sp_d, 1.1f, map_dim_f - 1.1f);
-                float fy = clampf(a->y + sa * sp_d, 1.1f, map_dim_f - 1.1f);
-                float throw_spd = (ts_voluntary_posture(a) != TS_POSTURE_STAND)
-                    ? TS_HE_CROUCH_SPEED : TS_HE_SPEED;
-                spawn_canister(
-                    env, fx, fy, ca * throw_spd, sa * throw_spd,
-                    a->team, (uint8_t)i, TS_CANISTER_HE, TS_HE_FUSE_TICKS
-                );
-                if (a->team == 0u) env->stats.he_thrown_blue++;
-                else env->stats.he_thrown_red++;
+                /* Legacy Scout HE frag grenade (TS_RULE_LEGACY_LOADOUT && TS_RULE_HE_GRENADES) */
+                ts_throw_he(env, i, a, map_dim_f, realism);
             } else if (realism) {
                 /* B3: Physics-thrown 1-bounce smoke canister (12 m/s, 14t fuse; crouched = 6.4 m/s ~4.5 m drop) */
                 uint8_t ht = TS_TILE_EMPTY;
@@ -1735,6 +1764,12 @@ TS_HD static inline void ts_step_decode_and_actions(
                 env->stats.smokes_thrown++;
                 emit_event(env, TS_EV_SMOKE_THROWN, i, -1, 0u);
             }
+        } else if (act_idx == TS_ACT_HE &&
+                   (flags & TS_RULE_HE_GRENADES) != 0u &&
+                   (flags & TS_RULE_LEGACY_LOADOUT) == 0u &&
+                   a->he_charges > 0u && a->smoke_cd == 0u) {
+            a->he_charges--;
+            ts_throw_he(env, i, a, map_dim_f, realism);
         } else if (act_idx == 4u && a->ping_cd == 0u) {
             a->ping_cd = realism ? TS_PING_CD_REALISM : 20u;
             if (realism) {

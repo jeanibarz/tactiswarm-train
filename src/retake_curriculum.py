@@ -3,7 +3,7 @@
 Training-only utilities (0 deployed Arena parameters, 0 runtime simulator changes):
 1. ``PostPlantRetakeBank``: Rolling FIFO ring buffer that harvests live bit-exact
    ``TSEnv`` snapshots on exact ``0 -> 1|2`` armed-site transitions (classic
-   ``DEFAULT_RULE_FLAGS`` / legacy ``rule_flags == 0`` by default, with live Red defenders, non-terminal, non-retake
+   ``DEFAULT_RULE_FLAGS`` / legacy ``rule_flags == 0`` by default, with live engine-red (displayed Blue-CT) defenders, non-terminal, non-retake
    source episodes) so PPO can sample post-plant retake starts on demand.
 2. Throw-tick CTDE flashbang credit assignment: aligns pop-tick blind outcomes
    (``t_pop = t_throw + FLASH_FUSE_TICKS``) back to the thrower's exact throw tick

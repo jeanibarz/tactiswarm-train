@@ -38,6 +38,7 @@ import torch.nn.functional as F
 
 import sim.contract as _sim_contract
 from sim.contract import (
+    ACT_HE,
     AIM_DELTAS_DEG,
     AIM_DELTAS_FINE_DEG,
     AIM_IDX_ZERO,
@@ -69,6 +70,7 @@ from sim.contract import (
     NUM_STANCE_ACTS,
     NUM_STANCE_ACTS_CQB,
     NUM_STANCE_ACTS_DYN,
+    NUM_STANCE_ACTS_HE,
     OBS_POS_SCALE,
     RAY_FEAT_DIM,
     REW_COMBAT,
@@ -86,6 +88,7 @@ from sim.contract import (
     SO_EVADE_KIND,
     SO_EVADE_TICKS,
     SO_GUN_READY,
+    SO_HE_CHARGES,
     SO_IN_SITE,
     SO_POSTURE,
     SO_SITE_A_DX,
@@ -259,12 +262,13 @@ _AIM_BARY_NP = np.array(
     ],
     dtype=np.float32,
 )
-# Previous-action stance one-hot for 7/8-action heads, folded onto the 5 legacy slots so ACTION_OH_DIM stays 21:
-# MELEE / SWITCH_SIDEARM (CQB) map to zero rows, EVADE (RFC #188) maps onto SPRINT (a high-velocity motion cue).
-_STANCE_OH_NP = np.zeros((NUM_STANCE_ACTS_DYN, NUM_STANCE_ACTS), dtype=np.float32)
+# Previous-action stance one-hot for 7/8/9-action heads, folded onto the 5 legacy slots so ACTION_OH_DIM stays 21:
+# MELEE / SWITCH_SIDEARM (CQB) map to zero rows, EVADE (RFC #188) maps onto SPRINT (1), HE (RFC #1561) maps onto UTILITY (3).
+_STANCE_OH_NP = np.zeros((NUM_STANCE_ACTS_HE, NUM_STANCE_ACTS), dtype=np.float32)
 _STANCE_OH_NP[:NUM_STANCE_ACTS, :NUM_STANCE_ACTS] = np.eye(NUM_STANCE_ACTS, dtype=np.float32)
 _STANCE_OH_NP[NUM_STANCE_ACTS_DYN - 1, 1] = 1.0
-_VALID_NUM_STANCE_ACTS = (NUM_STANCE_ACTS, NUM_STANCE_ACTS_CQB, NUM_STANCE_ACTS_DYN)
+_STANCE_OH_NP[ACT_HE, 3] = 1.0
+_VALID_NUM_STANCE_ACTS = (NUM_STANCE_ACTS, NUM_STANCE_ACTS_CQB, NUM_STANCE_ACTS_DYN, NUM_STANCE_ACTS_HE)
 # RFC #188 self_obs slots come from sim.contract (zero unless TS_RULE_DYNAMIC_MOVEMENT)
 _SO_EVADE_TICKS = SO_EVADE_TICKS
 _SO_EVADE_CD = SO_EVADE_CD
@@ -332,16 +336,17 @@ def compute_stance_mask(
     num_stance_acts: int = NUM_STANCE_ACTS,
     ammo_cqb: bool | None = None,
     dynamic_movement: bool | None = None,
+    he_grenades: bool | None = None,
 ) -> torch.Tensor:
-    """Compute exact boolean validity mask ``(*, 5)``, ``(*, 7)`` or ``(*, 8)`` for stance actions.
+    """Compute exact boolean validity mask ``(*, 5)``, ``(*, 7)``, ``(*, 8)`` or ``(*, 9)`` for stance actions.
 
     5-action layout: ``[WALK, SPRINT, FIRE, UTILITY, PING]``.
     7-action CQB layout appends ``[MELEE, SWITCH_SIDEARM]`` matching ``sim/tactiswarm_core.c``.
-    8-action layout (RFC #188) appends ``EVADE``. ``dynamic_movement`` says whether the env runs
-    ``TS_RULE_DYNAMIC_MOVEMENT`` (``rule_card`` only encodes bits 0..7); ``None`` means "yes" for an
-    8-action head. Callers holding an agent pass ``agent.env_dynamic_movement``, which the code that
-    builds the env sets. With ``self_obs`` of 62 floats, the weapon-ready lock (``so[58]``) and a running
-    maneuver (``so[56]``) block FIRE / UTILITY / MELEE / SWITCH; both slots are 0 without the rule.
+    8-action layout (RFC #188) appends ``EVADE``. 9-action layout (RFC #1561) appends ``HE``
+    (index ``8``), keeping index ``7`` (``EVADE``) masked false when ``dynamic_movement`` is off.
+    ``dynamic_movement`` says whether the env runs ``TS_RULE_DYNAMIC_MOVEMENT`` (``rule_card`` only
+    encodes bits 0..7); ``None`` means "yes" for an 8-action head and "no" for 9-action heads.
+    ``he_grenades`` defaults to ``True`` on 9-action heads and ``False`` otherwise.
 
     Pure fp32 elementwise ops (zero host syncs, ``torch.compile``-friendly). On eager CPU
     inference, uses a bit-exact vectorized NumPy fast-path to cut dispatch overhead. Mirrors the
@@ -351,6 +356,7 @@ def compute_stance_mask(
     if n_st not in _VALID_NUM_STANCE_ACTS:
         raise ValueError(f"num_stance_acts must be one of {_VALID_NUM_STANCE_ACTS}, got {num_stance_acts}")
     dyn_on = (n_st == NUM_STANCE_ACTS_DYN) if dynamic_movement is None else bool(dynamic_movement)
+    he_on = (n_st == NUM_STANCE_ACTS_HE) if he_grenades is None else bool(he_grenades)
 
     if (
         self_obs.device.type == "cpu"
@@ -457,7 +463,7 @@ def compute_stance_mask(
                 v_switch = cqb_on & (~vault_block) & (~draw_block) & (~gun_lock) & can_switch_target
                 out[..., 5] = v_melee
                 out[..., 6] = v_switch
-        if n_st == NUM_STANCE_ACTS_DYN:
+        if n_st >= NUM_STANCE_ACTS_DYN:
             if dyn_on and has_dyn:
                 out[..., 7] = (
                     (so_np[..., 8] > np.float32(0.5))
@@ -468,6 +474,15 @@ def compute_stance_mask(
                 )
             else:
                 out[..., 7] = False
+        if n_st == NUM_STANCE_ACTS_HE:
+            if he_on and so_np.shape[-1] > SO_HE_CHARGES:
+                out[..., ACT_HE] = (
+                    (so_np[..., SO_HE_CHARGES] >= np.float32(0.25))
+                    & (so_np[..., 15] <= thresh * np.float32(0.1))
+                    & (~gun_lock)
+                )
+            else:
+                out[..., ACT_HE] = False
         return torch.from_numpy(out)
 
     so = self_obs if self_obs.dtype == torch.float32 else self_obs.float()
@@ -552,7 +567,13 @@ def compute_stance_mask(
         )
     else:
         v_evade = torch.zeros(lead, dtype=torch.bool, device=so.device)
-    return torch.stack([v_walk, v_sprint, v_fire, v_util, v_ping, v_melee, v_switch, v_evade], dim=-1)
+    if n_st == NUM_STANCE_ACTS_DYN:
+        return torch.stack([v_walk, v_sprint, v_fire, v_util, v_ping, v_melee, v_switch, v_evade], dim=-1)
+    if he_on and so.shape[-1] > SO_HE_CHARGES:
+        v_he = (so[..., SO_HE_CHARGES] >= 0.25) & (so[..., 15] <= thresh * 0.1) & (~gun_lock_t)
+    else:
+        v_he = torch.zeros(lead, dtype=torch.bool, device=so.device)
+    return torch.stack([v_walk, v_sprint, v_fire, v_util, v_ping, v_melee, v_switch, v_evade, v_he], dim=-1)
 
 
 def apply_stance_mask(
@@ -1148,8 +1169,9 @@ def encode_factored_action(
             _get_aim_bary_table(aim_delta.device, dtype),
         )
     s_l = stance_act.long()
-    # RFC #188: EVADE (7) folds onto SPRINT (1), matching _STANCE_OH_NP and act().
+    # RFC #188 / #1561: EVADE (7) folds onto SPRINT (1); HE (8) folds onto UTILITY (3), matching _STANCE_OH_NP.
     s_l = torch.where(s_l == NUM_STANCE_ACTS_DYN - 1, torch.ones_like(s_l), s_l)
+    s_l = torch.where(s_l == ACT_HE, torch.full_like(s_l, 3), s_l)
     s_legacy = (s_l >= 0) & (s_l < NUM_STANCE_ACTS)
     oh_s = (
         F.one_hot(s_l.clamp(0, NUM_STANCE_ACTS - 1), NUM_STANCE_ACTS).to(dtype)
@@ -9657,7 +9679,7 @@ class TactiSwarmAgent(nn.Module):
                 pa_np[ar_np, s_np + s_off] = 1.0
             else:
                 pa_np[:, s_off : s_off + NUM_STANCE_ACTS] = _STANCE_OH_NP[
-                    np.clip(s_np, 0, NUM_STANCE_ACTS_DYN - 1)
+                    np.clip(s_np, 0, NUM_STANCE_ACTS_HE - 1)
                 ]
             prev_act = torch.from_numpy(pa_np)
             sim_move = (
@@ -9670,8 +9692,9 @@ class TactiSwarmAgent(nn.Module):
             m_l = move if move.dtype == torch.long else move.long()
             a_l = aim if aim.dtype == torch.long else aim.long()
             s_l = stance if stance.dtype == torch.long else stance.long()
-            # RFC #188: EVADE (7) is fed back as SPRINT, matching _STANCE_OH_NP
+            # RFC #188 / #1561: EVADE (7) -> SPRINT (1), HE (8) -> UTILITY (3), matching _STANCE_OH_NP.
             s_l = torch.where(s_l == NUM_STANCE_ACTS_DYN - 1, torch.ones_like(s_l), s_l)
+            s_l = torch.where(s_l == ACT_HE, torch.full_like(s_l, 3), s_l)
             s_off = NUM_MOVE_DIRS + NUM_AIM_DELTAS
             s_idx = s_l.clamp(0, NUM_STANCE_ACTS - 1) + s_off
             if self.num_aim_deltas == NUM_AIM_DELTAS:

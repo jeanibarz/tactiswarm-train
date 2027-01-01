@@ -35,14 +35,14 @@ MAX_SOUNDS = 16
 MAX_PINGS = 8
 MAX_BULLETS = 32
 MAX_TRACERS = 48
-MAX_FLASHES = 8
+MAX_FLASHES = 16
 MAX_DROPS = 24
 
 PHYSICS_HZ = 60
 POLICY_HZ = 20
 DEFAULT_MAX_TICKS = 700
 
-SELF_OBS_DIM = 69
+SELF_OBS_DIM = 70
 # Canonical self_obs slot indices (0..SELF_OBS_DIM-1); mirrors sim/core_obs.inc and sim/tactiswarm_core.cu.
 SO_X = 0
 SO_Y = 1
@@ -116,6 +116,8 @@ SO_COMMS_IS_CALLER = 65
 SO_COMMS_ENABLED = 66
 SO_COMMS_SINCE_TX = 67
 SO_ARMED_ANY = 68
+# RFC #1561 dual-utility HE slot (zero when RULE_LEGACY_LOADOUT or !RULE_HE_GRENADES)
+SO_HE_CHARGES = 69
 NUM_RAYS = 24
 RAY_FEAT_DIM = 2
 MAX_TOKENS = 32
@@ -133,10 +135,25 @@ TOK_PING_HIT_DIR = 0.20
 TOK_PING_ALLY_DOWN = 0.10
 HIT_DIR_TTL = 16
 DEATH_ALERT_TTL = 100
-MELEE_MISS_REW_PEN = 0.02
+MELEE_MISS_REW_PEN = 0.02  # Once-per-slash REW_UTILITY penalty on TRACER_MELEE_MISS
 WALL_SHOT_PEN_DIST = 1.50
-WALL_SHOT_REW_PEN = 0.02
-ALLY_BLOCK_REW_PEN = 0.02
+WALL_SHOT_REW_PEN = 0.02   # Once-per-shot REW_UTILITY penalty for firing <1.5m into solid WALL
+ALLY_BLOCK_REW_PEN = 0.02  # Once-per-shot REW_UTILITY penalty on unproductive seg-0 ally block (!FF)
+ALLY_BLOCK_COMBAT_PEN_BULLET = 0.015  # Per-bullet REW_COMBAT penalty on non-FF ally block
+ALLY_BLOCK_COMBAT_PEN_PELLET = 0.004  # Per-pellet shotgun REW_COMBAT penalty (5 pellets = 0.020)
+# RFC #1561 Slice 4a: mirrors TS_HE_UTIL_* / TS_HE_SMOKE_DISP_* in sim/tactiswarm_core.c.
+HE_UTIL_DMG_REW = 0.25
+HE_UTIL_KILL_REW = 0.50
+HE_UTIL_SELF_FLAT = 0.10
+HE_UTIL_SELF_DMG_REW = 0.30
+HE_UTIL_SELF_KILL_PEN = 0.65
+HE_UTIL_FF_FLAT = 0.25
+HE_UTIL_FF_DMG_REW = 0.25
+HE_UTIL_TK_PEN = 0.50
+HE_UTIL_SMOKE_DISP_REW = 0.08
+HE_SMOKE_DISP_MIN_CUT = 40
+HE_SMOKE_DISP_ENEMY_R = 5.0
+HE_SMOKE_DISP_SITE_MARGIN = 2.0
 RULE_CARD_DIM = 16
 GLOBAL_STATE_DIM = 128
 # Canonical global_state slot indices (0..GLOBAL_STATE_DIM-1); mirrors sim/core_obs.inc.
@@ -209,6 +226,9 @@ ACT_SWITCH_SIDEARM = 6
 # RFC #188 M2: TS_ACT_EVADE (only under RULE_DYNAMIC_MOVEMENT) and the maneuver kinds in TSAgent.evade_kind
 NUM_STANCE_ACTS_DYN = 8
 ACT_EVADE = 7
+# RFC #1561: TS_ACT_HE (only under RULE_HE_GRENADES && !RULE_LEGACY_LOADOUT)
+NUM_STANCE_ACTS_HE = 9
+ACT_HE = 8
 EVADE_NONE = 0
 EVADE_SHIELD_RUSH = 1
 EVADE_VAULT = 2
@@ -465,15 +485,16 @@ RULE_FINE_AIM = 1 << 19
 RULE_HUMAN_CONT_AIM = 1 << 20
 RULE_SMOKE_CQB_LOS = 1 << 21
 RULE_AMMO_CQB = 1 << 22
-RULE_HE_GRENADES = 1 << 23
+RULE_HE_GRENADES = 1 << 23  # Breachers carry 2 HE frags alongside 2 flashes (ACT_HE=8); Scouts carry 1 smoke
 RULE_DYNAMIC_MOVEMENT = 1 << 24  # RFC #188 move-vs-shoot fire discipline (opt-in)
 # Bit 25 reserved for RULE_BLIND_FIRE; bit 27 reserved for RULE_POSTURE_CONTROL
 RULE_TEAM_COMMS = 1 << 26  # Team Communication RFC v7 (default ON)
 RULE_COMMS_VOICE_ONLY = 1 << 28  # RFC v7 §8 Q1: voice-only preset (disables K2 auto contact sharing)
 RULE_LEGACY_ACOUSTICS = 1 << 29  # Opt-out: restore unoccluded omnidirectional sound hearing through walls and closed doors
 RULE_LEGACY_FLASH = 1 << 30  # Opt-out: restore legacy binary flashbang cone (40t/18t) and flat 3.0m blind range
+RULE_LEGACY_LOADOUT = 1 << 31  # Opt-out: restore legacy Scout 1-HE / Breacher Flash-only loadout (disables ACT_HE=8)
 # Opt-out bits that revert live simulator physics to an earlier era (excluded from current-era showcase rankings).
-LEGACY_PHYSICS_MASK = RULE_LEGACY_DEFUSE | RULE_LEGACY_ACOUSTICS | RULE_LEGACY_FLASH
+LEGACY_PHYSICS_MASK = RULE_LEGACY_DEFUSE | RULE_LEGACY_ACOUSTICS | RULE_LEGACY_FLASH | RULE_LEGACY_LOADOUT
 # Monotonic default-ON physics era stamped onto eval_v2 JSON reports so stale evals never silently
 # outrank evaluations run on newer default-ON mechanics:
 #   0 = pre-stamp evals (missing field) or any eval with LEGACY_PHYSICS_MASK set
@@ -482,7 +503,8 @@ LEGACY_PHYSICS_MASK = RULE_LEGACY_DEFUSE | RULE_LEGACY_ACOUSTICS | RULE_LEGACY_F
 #   4 = Era-3 + default-ON TS_RULE_TEAM_COMMS (RFC v7 Slice 8b, #319)
 #   5 = Era-4 + map-wide vision (200.0 m) & firearm range (400.0 m), no prone distance cap at default range
 #   6 = Era-5 + physical-scale ballistics (#841): aerodynamic drag (E ~ exp(-2kd)), 2D shotgun cone + vertical silhouette, unified ke over-penetration & energy-scaled suppression
-CURRENT_PHYSICS_ERA = 6
+#   7 = Era-6 + Breacher dual utility (2 Flash + 2 HE via TS_ACT_HE=8), Scout 1 Smoke default loadout (RFC #1561)
+CURRENT_PHYSICS_ERA = 7
 # Default rule_flags set by C99 ts_default_mutator (matches Era-4 flagship checkpoints;
 # explicit rule_flags=RULE_NONE restores legacy behavior).
 DEFAULT_RULE_FLAGS = (
@@ -1420,7 +1442,7 @@ MUTATOR_PRESETS: dict[int, dict[str, str]] = {
         "id": "explosive_breach",
         "name": "Explosive Breach",
         "protocol": "Protocol B (Rule-Card)",
-        "desc": "HE frag grenades (ON by default in Classic 5v5): each Scout carries 1 bouncing explosive frag that flushes cover & shatters doors.",
+        "desc": "HE frag grenades (ON by default in Classic 5v5): each Breacher carries 2 bouncing explosive frags alongside 2 flashes (ACT_HE=8); Scouts carry 1 smoke.",
     },
 }
 
@@ -1767,15 +1789,16 @@ class TSRenderSnapshot(ctypes.Structure):
         ("agun_ready_cd", ctypes.c_uint8 * MAX_AGENTS),
         ("asteady_focus_q8", ctypes.c_uint8 * MAX_AGENTS),
         ("adyn_flags", ctypes.c_uint8 * MAX_AGENTS),
+        ("ahe_charges", ctypes.c_uint8 * MAX_AGENTS),
     ]
 
 
 @dataclass
 class BatchObs:
     """Zero-copy structured observation batch returned by TactiSwarmVecEnv."""
-    self_obs: object        # np.ndarray [N, MAX_AGENTS, 69] float32
+    self_obs: object        # np.ndarray [N, MAX_AGENTS, 70] float32
     ray_obs: object         # np.ndarray [N, MAX_AGENTS, 24, 2] float32
-    tokens: object          # np.ndarray [N, MAX_AGENTS, 32, 24] float32
+    tokens: object          # np.ndarray [N, MAX_AGENTS, 32, 25] float32
     token_mask: object      # np.ndarray [N, MAX_AGENTS, 32] uint8
     rule_card: object       # np.ndarray [N, 16] float32
     global_state: object    # np.ndarray [N, 128] float32

@@ -1076,6 +1076,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 if (v->team == team && !(flags & TS_RULE_FRIENDLY_FIRE)) {
                     /* M6: Allied-body bullet block (zero dmg, no calm_ticks reset, stops suppression ray) */
                     if (seg == 0) shot_ally_blocked = 1;
+                    /* Gentle proportional line-of-fire penalty on REW_COMBAT (0.015 bullet, 0.004 SG pellet). */
+                    env_rew[owner_idx * TS_NUM_REW_COMPS + TS_REW_COMBAT] -=
+                        (weapon == TS_WEAPON_SHOTGUN) ? TS_ALLY_BLOCK_COMBAT_PEN_PELLET : TS_ALLY_BLOCK_COMBAT_PEN_BULLET;
                     push_tracer(env, seg_x0, seg_y0, hx, hy, TS_TRACER_ALLY_BLOCK, weapon, team, (uint8_t)owner_idx);
                     if (track_sup && n_sup_segs < 4) {
                         sup_segs[n_sup_segs][0] = sup_seg_x0;
@@ -1314,6 +1317,33 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                 }
 
                 v->hp -= dmg;
+                /* CS2-realistic hybrid hit-confirm parity (mirrored in viewer/app/sfx_engine.js):
+                 * direct LOS OR close acoustic dink/kill (dist <= 12.0 m). Evaluated while v->alive == 1. */
+                if (v->team != team && dmg > 0.0f &&
+                    (hit_kind == TS_TRACER_FLESH ||
+                     hit_kind == TS_TRACER_FLANK_FLESH ||
+                     hit_kind == TS_TRACER_HELMET_DINK)) {
+                    const int is_kill_hit = (v->hp <= 0.0f);
+                    const float hdx = v->x - shooter->x;
+                    const float hdy = v->y - shooter->y;
+                    const int close_acoustic =
+                        (hdx * hdx + hdy * hdy <= TS_HITCONF_ACOUSTIC_DIST * TS_HITCONF_ACOUSTIC_DIST) &&
+                        (dink_hit || is_kill_hit);
+                    int allow_confirm = close_acoustic;
+                    if (!allow_confirm) {
+                        float s_fov = env->spec.fov_deg + ROLE_FOV_BONUS[shooter->role < 3u ? shooter->role : 0u];
+                        float s_chf = ts_cosf(clampf(s_fov, 10.0f, 360.0f) * 0.5f * TS_DEG2RAD);
+                        allow_confirm = can_see_agent_fast(
+                            env, owner_idx, hit_agent, ts_cosf(shooter->aim_rad), ts_sinf(shooter->aim_rad),
+                            s_chf, NULL, NULL
+                        );
+                    }
+                    if (allow_confirm) {
+                        uint8_t hc = (uint8_t)(ts_get_hit_confirm(&env->agents[owner_idx]) | TS_HITCONF_HIT_BIT);
+                        if (is_flank_hit || dink_hit) hc |= TS_HITCONF_CRIT_BIT;
+                        ts_set_hit_confirm(&env->agents[owner_idx], hc);
+                    }
+                }
                 if (v->hp <= 0.0f && v->team != team) {
                     uint8_t kf = kill_flags_xfire;
                     if (weapon == TS_WEAPON_PISTOL) kf |= TS_EVF_PISTOL;
@@ -1321,10 +1351,13 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
                     if (v->blind_ticks > 0u) kf |= TS_EVF_VICTIM_BLINDED;
                     if (v->suppression >= TS_SUPPRESS_ASSIST_MIN) kf |= TS_EVF_VICTIM_SUPPRESSED;
                     emit_event(env, TS_EV_KILL, owner_idx, hit_agent, kf);
+                    ts_award_flash_assist(env, env_rew, owner_idx, v);
                 }
                 if (v->hp <= 0.0f) {
                     ts_record_observed_death(env, hit_agent);
                     ts_mark_death_alert(v);
+                    ts_set_last_blinder(v, -1);
+                    v->blind_ticks = 0u;
                     v->hp = 0.0f;
                     v->alive = 0u;
                     v->vault_ticks = 0u;
@@ -1603,9 +1636,9 @@ TS_HD TS_NOINLINE static void fire_hitscan_weapon(
      * first-segment unproductive (<1.50 m from shooter center) solid-wall shot or non-FF ally block. */
     if (shot_hit_mask == 0u) {
         if (shot_ally_blocked) {
-            env_rew[owner_idx * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= TS_ALLY_BLOCK_REW_PEN;
+            env_rew[owner_idx * TS_NUM_REW_COMPS + TS_REW_UTILITY] -= TS_ALLY_BLOCK_REW_PEN;
         } else if (shot_wall_close) {
-            env_rew[owner_idx * TS_NUM_REW_COMPS + TS_REW_COMBAT] -= TS_WALL_SHOT_REW_PEN;
+            env_rew[owner_idx * TS_NUM_REW_COMPS + TS_REW_UTILITY] -= TS_WALL_SHOT_REW_PEN;
         }
     }
 

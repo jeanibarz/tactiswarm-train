@@ -99,14 +99,14 @@ TS_STATIC_ASSERT(offsetof(TSDroppedWeapon, reserve_ammo) == 11, "reserve_ammo mu
 TS_STATIC_ASSERT(sizeof(TSCommsEvent) == 24, "TSCommsEvent must be exactly 24 bytes (ABI v5)");
 TS_STATIC_ASSERT(sizeof(TSCommsStats) == 128, "TSCommsStats must be exactly 128 bytes (ABI v5)");
 TS_STATIC_ASSERT(sizeof(TSCommsState) == 7680, "TSCommsState must be exactly 7680 bytes (ABI v5)");
-TS_STATIC_ASSERT(sizeof(TSEnv) == 55424, "TSEnv must be exactly 55424 bytes (ABI v5)");
+TS_STATIC_ASSERT(sizeof(TSEnv) == 55616, "TSEnv must be exactly 55616 bytes (ABI v5, TS_MAX_FLASHES=16)");
 TS_STATIC_ASSERT(sizeof(TSEnv) % 64 == 0, "TSEnv size must be 64-byte aligned");
 TS_STATIC_ASSERT(TS_ALIGNOF(TSEnv) == 64, "TSEnv must be 64-byte aligned");
 TS_STATIC_ASSERT(offsetof(TSEnv, spec) == 0, "TSEnv::spec must remain at offset 0");
 TS_STATIC_ASSERT(sizeof(TSEvent) == 16, "TSEvent must be exactly 16 bytes");
 TS_STATIC_ASSERT(sizeof(TSEpisodeStats) == 180, "TSEpisodeStats must be exactly 180 bytes");
 TS_STATIC_ASSERT(TS_NUM_EVENT_KINDS == 17, "TS_NUM_EVENT_KINDS must remain 17");
-TS_STATIC_ASSERT(sizeof(TSRenderSnapshot) == 9084, "TSRenderSnapshot must be exactly 9084 bytes (ABI v3)");
+TS_STATIC_ASSERT(sizeof(TSRenderSnapshot) == 9212, "TSRenderSnapshot must be exactly 9212 bytes (RFC #1561, TS_MAX_FLASHES=16)");
 
 #define TS_PI             3.14159265358979323846f
 #define TS_TWO_PI         6.28318530717958647692f
@@ -206,6 +206,8 @@ TS_STATIC_ASSERT(sizeof(TSRenderSnapshot) == 9084, "TSRenderSnapshot must be exa
 #define TS_SOUND_RADIO_CALLOUT  6u
 #define TS_SMOKE_CD_REALISM     40u
 #define TS_UTIL_HOLSTER_CD      8u
+#define TS_FLASH_UTIL_BLIND_REW        0.08f /* Added enemy blind credit in REW_UTILITY (scaled by delta_blind/40) */
+#define TS_FLASH_UTIL_ASSIST_KILL_REW  0.06f /* Teammate flash-assist kill credit in REW_UTILITY */
 /* Slice R4 (M8 + Tier 1 Quick Wins B1, B2, B5, B7, B8; gated under TS_RULE_TACTICAL_REALISM) */
 #define TS_COVER_DMG_STAND_REALISM   0.70f /* HE blast shielding over LOW_COVER */
 #define TS_COVER_DMG_CROUCH_REALISM  0.55f /* HE blast shielding over LOW_COVER */
@@ -345,6 +347,23 @@ TS_STATIC_ASSERT(sizeof(TSRenderSnapshot) == 9084, "TSRenderSnapshot must be exa
 #define TS_HE_PRONE_COVER_LEGACY       0.25f /* #269 Item 7: prone/diving hugging LOW_COVER (!realism) */
 #define TS_HE_PRONE_FAR_COVER_LEGACY   0.45f /* #269 Item 7: prone/diving shrapnel-blocked >= 3.0 m behind cover (!realism) */
 #define TS_HE_COVER_WRAP_DIST          3.0f  /* #269 Item 7: behind-cover distance where blast wave wraps down */
+/* RFC #1561 Slice 4a: non-farmable HE outcome & smoke-dispersion credit routed to TS_REW_UTILITY
+ * (keeps TS_REW_COMBAT untouched and empty throws/door breaches strictly 0.0; Syte-proof at w_u=0.02). */
+#define TS_HE_UTIL_DMG_REW             0.25f /* Per clamped enemy HP frac lost (actual hp_lost / max_hp) */
+#define TS_HE_UTIL_KILL_REW            0.50f /* Per enemy HE elimination */
+#define TS_HE_UTIL_SELF_FLAT           0.10f /* Flat penalty on any self-damage */
+#define TS_HE_UTIL_SELF_DMG_REW        0.30f /* Per clamped self HP frac lost */
+#define TS_HE_UTIL_SELF_KILL_PEN       0.65f /* Lethal HE self-kill penalty (dominates single-kill trade) */
+#define TS_HE_UTIL_FF_FLAT             0.25f /* Flat penalty on teammate FF hit (when FF active) */
+#define TS_HE_UTIL_FF_DMG_REW          0.25f /* Per clamped teammate HP frac lost */
+#define TS_HE_UTIL_TK_PEN              0.50f /* Teammate HE kill penalty */
+#define TS_HE_UTIL_SMOKE_DISP_REW      0.08f /* Once-per-HE bonus for dispersing tactical enemy smoke */
+#define TS_HE_UTIL_DOOR_BREACH_REW     0.04f /* Once-per-HE bonus for breaching a door on enemy/site path */
+#define TS_HE_SMOKE_DISP_MIN_CUT       40u   /* Min TTL ticks removed (2.0 s) to earn dispersion credit */
+#define TS_HE_SMOKE_DISP_ENEMY_R       5.0f  /* Extra margin past smoke radius for nearby/hidden enemy */
+#define TS_HE_SMOKE_DISP_SITE_MARGIN   2.0f  /* Extra margin past site_r + smoke_r for site-blocking smoke */
+#define TS_HE_DOOR_SITE_MARGIN         6.0f  /* Extra margin past site_r for tactical site-path door breach */
+#define TS_HE_DOOR_ENEMY_R             10.0f /* Max distance from breached door to unoccluded alive enemy */
 /* Posture system: stand / crouch / prone, adopted voluntarily through ts_set_manual_posture.
  * Lower postures trade movement speed for accuracy and a smaller bullet hitbox. The automatic
  * cover-brace crouch keeps its legacy effects only (spread + LOW_COVER bonuses): the speed and
@@ -459,7 +478,9 @@ TS_HD static inline int ts_sound_is_self_filtered(uint8_t kind) {
 
 TS_HD static inline uint8_t ts_agent_util_kind(uint8_t role, uint32_t flags) {
     if (role == TS_ROLE_BREACHER) return TS_CANISTER_FLASH;
-    if (role == TS_ROLE_SCOUT && (flags & TS_RULE_HE_GRENADES) != 0u) return TS_CANISTER_HE;
+    if (role == TS_ROLE_SCOUT &&
+        (flags & TS_RULE_HE_GRENADES) != 0u &&
+        (flags & TS_RULE_LEGACY_LOADOUT) != 0u) return TS_CANISTER_HE;
     return TS_CANISTER_SMOKE;
 }
 
@@ -806,11 +827,16 @@ TS_HD static inline float ts_decode_aim_delta_rad(uint8_t aim_idx, uint32_t flag
     return AIM_DELTAS_RAD[idx];
 }
 
-/* Per-bit stance sanitization: 0..4 always, 5..6 iff TS_RULE_AMMO_CQB, 7 (EVADE) iff TS_RULE_DYNAMIC_MOVEMENT. */
+/* Per-bit stance sanitization: 0..4 always, 5..6 iff TS_RULE_AMMO_CQB,
+ * 7 (EVADE) iff TS_RULE_DYNAMIC_MOVEMENT, 8 (HE) iff TS_RULE_HE_GRENADES && !TS_RULE_LEGACY_LOADOUT. */
 TS_HD_BOTH static inline uint8_t ts_sanitize_stance_act(uint8_t raw_act, uint32_t flags) {
     if (raw_act < (uint8_t)TS_NUM_STANCE_ACTS) return raw_act;
     if (raw_act < (uint8_t)TS_NUM_STANCE_ACTS_CQB) return ((flags & TS_RULE_AMMO_CQB) != 0u) ? raw_act : 0u;
     if (raw_act == TS_ACT_EVADE) return ((flags & TS_RULE_DYNAMIC_MOVEMENT) != 0u) ? raw_act : 0u;
+    if (raw_act == TS_ACT_HE) {
+        return ((flags & TS_RULE_HE_GRENADES) != 0u &&
+                (flags & TS_RULE_LEGACY_LOADOUT) == 0u) ? raw_act : 0u;
+    }
     return 0u;
 }
 
@@ -941,6 +967,37 @@ TS_HD static inline void ts_record_hit_dir(TSAgent *v, float src_x, float src_y)
 TS_HD static inline void ts_mark_death_alert(TSAgent *v) {
     v->last_hit_ttl = 0u;
     v->death_alert_ttl = (uint8_t)TS_DEATH_ALERT_TTL;
+}
+
+TS_STATIC_ASSERT(TS_MAX_AGENTS <= 254, "last_blinder_plus1 must fit in uint8_t");
+
+TS_HD_BOTH static inline uint8_t ts_get_hit_confirm(const TSAgent *a) {
+    return (uint8_t)(a->_pad_comms1[0] & (TS_HITCONF_HIT_BIT | TS_HITCONF_CRIT_BIT));
+}
+
+TS_HD_BOTH static inline void ts_set_hit_confirm(TSAgent *a, uint8_t bits) {
+    a->_pad_comms1[0] = (uint8_t)(bits & (TS_HITCONF_HIT_BIT | TS_HITCONF_CRIT_BIT));
+}
+
+TS_HD_BOTH static inline int ts_get_last_blinder(const TSAgent *a) {
+    uint8_t p1 = a->_pad_comms1[1];
+    return (p1 == 0u) ? -1 : ((int)p1 - 1);
+}
+
+TS_HD_BOTH static inline void ts_set_last_blinder(TSAgent *a, int agent_idx) {
+    a->_pad_comms1[1] = (agent_idx >= 0 && agent_idx < TS_MAX_AGENTS)
+        ? (uint8_t)(agent_idx + 1) : 0u;
+}
+
+TS_HD static inline void ts_award_flash_assist(
+    const TSEnv *env, float *env_rew, int killer_idx, const TSAgent *victim
+) {
+    if (victim->blind_ticks == 0u) return;
+    int blinder = ts_get_last_blinder(victim);
+    if (blinder < 0 || blinder >= (int)env->n_agents || blinder == killer_idx) return;
+    const TSAgent *b = &env->agents[blinder];
+    if (!b->alive || b->team == victim->team) return;
+    env_rew[blinder * TS_NUM_REW_COMPS + TS_REW_UTILITY] += TS_FLASH_UTIL_ASSIST_KILL_REW;
 }
 
 #include "core_rng_mutators.inc"

@@ -23,7 +23,7 @@ static_assert(sizeof(TSMutatorSpec) == 64, "CUDA TSMutatorSpec must be exactly 6
 static_assert(alignof(TSMutatorSpec) == 4, "CUDA TSMutatorSpec must keep natural 4-byte alignment");
 static_assert(sizeof(TSAgent) == 352, "CUDA TSAgent must be exactly 352 bytes");
 static_assert(sizeof(TSDroppedWeapon) == 12, "CUDA TSDroppedWeapon must be exactly 12 bytes");
-static_assert(TS_SELF_OBS_DIM == 69, "CUDA TS_SELF_OBS_DIM must be 69");
+static_assert(TS_SELF_OBS_DIM == 70, "CUDA TS_SELF_OBS_DIM must be 70");
 static_assert(TS_TOKEN_DIM == 25, "CUDA TS_TOKEN_DIM must be 25");
 static_assert(TS_NAV_OBS_DIM == 32, "CUDA TS_NAV_OBS_DIM must be 32");
 static_assert(sizeof(TSCommsEvent) == 24, "CUDA TSCommsEvent must be exactly 24 bytes");
@@ -35,7 +35,7 @@ static_assert(
     (TS_MAP_CELLS & 15u) == 0u,
     "CUDA live-tile uint4 copy requires 16-byte alignment"
 );
-static_assert(sizeof(TSEnv) == 55424, "CUDA TSEnv must be exactly 55424 bytes");
+static_assert(sizeof(TSEnv) == 55616, "CUDA TSEnv must be exactly 55616 bytes");
 static_assert(sizeof(TSEnv) % 64 == 0, "CUDA TSEnv must be 64-byte aligned");
 static_assert(alignof(TSEnv) == 64, "CUDA TSEnv must be 64-byte aligned");
 static_assert(offsetof(TSEnv, spec) == 0, "TSEnv::spec must be at offset 0 for zero-D2H spec sync");
@@ -118,7 +118,8 @@ TS_HD static inline bool ts_can_reuse_live_static_tiles(const TSEnv *env) {
         TS_RULE_SMOOTH_NAV | TS_RULE_FINE_AIM | TS_RULE_HUMAN_CONT_AIM |
         TS_RULE_SMOKE_CQB_LOS | TS_RULE_AMMO_CQB | TS_RULE_HE_GRENADES |
         TS_RULE_DYNAMIC_MOVEMENT | TS_RULE_TEAM_COMMS | TS_RULE_COMMS_VOICE_ONLY |
-        TS_RULE_LEGACY_ACOUSTICS | TS_RULE_LEGACY_FLASH;
+        TS_RULE_LEGACY_ACOUSTICS | TS_RULE_LEGACY_FLASH |
+        TS_RULE_LEGACY_LOADOUT;
     return (env->tick == 0u) &&
            (env->map_dirty == 0u) &&
            ((env->spec.rule_flags & ~non_obstacle_mask) == 0u);
@@ -2415,6 +2416,32 @@ int ts_cuda_copy_static_tiles_device(
     }
     if (cudaMemcpyAsync(
             d_out_tiles, b->d_static_tiles, (size_t)b->n_envs * TS_MAP_CELLS,
+            cudaMemcpyDeviceToDevice, stream
+        ) != cudaSuccess) {
+        return -2;
+    }
+    return 0;
+}
+
+int ts_cuda_copy_static_site_params_device(
+    TSCudaBatch *b,
+    float *d_out_site_params,
+    int refresh_cache,
+    void *cuda_stream
+) {
+    if (!b || !d_out_site_params) return -1;
+    ScopedCudaDevice dev_guard(b->device_id);
+    if (!dev_guard.ok()) return -2;
+    cudaStream_t stream = to_stream(cuda_stream);
+    const bool was_uninit = (b->d_static_site_params == nullptr || b->d_static_tiles == nullptr);
+    int rc = ensure_cache_buffers(b, 1, 0, stream);
+    if (rc != 0) return rc;
+    if (refresh_cache != 0 || was_uninit) {
+        rc = launch_nav_cache_update(b, 1, 0, nullptr, nullptr, stream);
+        if (rc != 0) return rc;
+    }
+    if (cudaMemcpyAsync(
+            d_out_site_params, b->d_static_site_params, (size_t)b->n_envs * 6u * sizeof(float),
             cudaMemcpyDeviceToDevice, stream
         ) != cudaSuccess) {
         return -2;
