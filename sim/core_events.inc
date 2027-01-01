@@ -479,7 +479,7 @@ TS_HD static void emit_site_event(TSEnv *env, uint8_t kind, uint8_t site_id, uin
 }
 
 /* Returns 1 if the doorway shattered on this call (0 if already shattered or still intact).
- * TS_NOINLINE keeps the 4-neighbor door sync loops out of step_env/ballistics/HE; empty on C99. */
+ * TS_NOINLINE keeps the bounded flood-fill door sync out of step_env/ballistics/HE; empty on C99. */
 TS_HD TS_NOINLINE static int damage_door_cell(
     TSEnv *env, int tx, int ty, uint8_t dmg, uint8_t team, int actor, uint8_t ev_detail
 ) {
@@ -489,33 +489,50 @@ TS_HD TS_NOINLINE static int damage_door_cell(
 
     uint8_t hp = env->door_hp[idx];
     uint8_t next_hp = (hp > dmg) ? (uint8_t)(hp - dmg) : 0u;
-    env->door_hp[idx] = next_hp;
 
-    /* Keep 4-connected doorway leaves synchronized so 2-tile doorways open cleanly */
+    /* Bounded 4-connected flood-fill (<= 8 contiguous TS_TILE_DOOR cells, zero heap alloc)
+     * so 1x2 and 2x2 doorways sync HP and shatter completely with zero diagonal orphan tile. */
     TS_LOCAL_CONST int DX[4] = { 1, -1, 0, 0 };
     TS_LOCAL_CONST int DY[4] = { 0, 0, 1, -1 };
-    for (int k = 0; k < 4; ++k) {
-        int nx = tx + DX[k], ny = ty + DY[k];
-        if ((unsigned)nx < TS_MAP_W && (unsigned)ny < TS_MAP_H) {
-            int nidx = ny * TS_MAP_W + nx;
-            if (env->tiles[nidx] == TS_TILE_DOOR) {
-                env->door_hp[nidx] = next_hp;
+    int qx[8];
+    int qy[8];
+    int q_head = 0;
+    int q_tail = 1;
+    qx[0] = tx;
+    qy[0] = ty;
+    while (q_head < q_tail && q_tail < 8) {
+        int cx = qx[q_head];
+        int cy = qy[q_head];
+        q_head++;
+        for (int k = 0; k < 4 && q_tail < 8; ++k) {
+            int nx = cx + DX[k];
+            int ny = cy + DY[k];
+            if ((unsigned)nx >= TS_MAP_W || (unsigned)ny >= TS_MAP_H) continue;
+            if (env->tiles[ny * TS_MAP_W + nx] != TS_TILE_DOOR) continue;
+            int seen = 0;
+            for (int j = 0; j < q_tail; ++j) {
+                if (qx[j] == nx && qy[j] == ny) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen) {
+                qx[q_tail] = nx;
+                qy[q_tail] = ny;
+                q_tail++;
             }
         }
     }
 
-    if (next_hp == 0u) {
-        env->tiles[idx] = TS_TILE_EMPTY;
-        for (int k = 0; k < 4; ++k) {
-            int nx = tx + DX[k], ny = ty + DY[k];
-            if ((unsigned)nx < TS_MAP_W && (unsigned)ny < TS_MAP_H) {
-                int nidx = ny * TS_MAP_W + nx;
-                if (env->tiles[nidx] == TS_TILE_DOOR) {
-                    env->tiles[nidx] = TS_TILE_EMPTY;
-                    env->door_hp[nidx] = 0u;
-                }
-            }
+    for (int j = 0; j < q_tail; ++j) {
+        int jidx = qy[j] * TS_MAP_W + qx[j];
+        env->door_hp[jidx] = next_hp;
+        if (next_hp == 0u) {
+            env->tiles[jidx] = TS_TILE_EMPTY;
         }
+    }
+
+    if (next_hp == 0u) {
         env->stats.doors_breached++;
         emit_event_detail(env, TS_EV_DOOR_BREACH, actor, -1, 0u, ev_detail);
         env->map_dirty = 1u;

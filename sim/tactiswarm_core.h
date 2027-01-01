@@ -81,6 +81,7 @@ TS_MAP_DIM_HD static inline int ts_map_logical_dim(uint8_t map_id) {
 #define TS_MAPF_D4_MASK      (TS_MAPF_FLIP_X | TS_MAPF_FLIP_Y | TS_MAPF_TRANSPOSE)
 #define TS_MAPF_PROC_TOPOLOGY (1u << 4)             /* Training-only procedural multi-archetype topology (from map_seed) */
 #define TS_MAPF_SWAP_SITES   (1u << 5)              /* Exchange Site A <-> Site B labels, coords, and site tiles */
+#define TS_MAPF_PROC_HARD    (1u << 6)              /* Hard-maze 128x128 procedural archetypes arch8..10 (from map_seed) */
 #define TS_MAPF_LEGACY_1F    0x3F80u                /* Legacy IEEE-754 1.0f upper half from old bullet_speed_mult */
 #define TS_MAX_PER_TEAM     12
 #define TS_MAX_AGENTS       (TS_MAX_PER_TEAM * 2)   /* 24 max active agents */
@@ -1318,7 +1319,21 @@ void ts_batch_compute_rollout_extras(
 /* Opt-in extended rollout sidecar helper (zero TS_RULE_* bit mutation; leaves defaults bit-exact):
  *   unclipped_bfs != 0      -> da_n = (da == 255) ? 1.0f : clampf(da/255.0f, 0.0f, 254.0f/255.0f)
  *                              and env_geo = (dg == 255) ? NAN : (dg / 255.0f)
- *   ally_distinct_flag != 0 -> nav[8+k] = -0.5f when swept ray stops on a visible ally within 4.0m */
+ *   ally_distinct_flag != 0 -> nav[8+k] = -0.5f when swept ray stops on a visible ally within 4.0m
+ *   smooth_graze != 0       -> flush wall-contact only returns 0.0 when dot < -cos(60 deg) (<= 30 deg from wall plane) */
+void ts_batch_compute_rollout_extras_v2(
+    const TSEnv *envs,
+    int n_envs,
+    const uint8_t *static_tiles,
+    const uint8_t *site_bfs,
+    float *out_nav_obs,
+    float *out_critic_map,
+    float *out_armed_geo_dist,
+    int unclipped_bfs,
+    int ally_distinct_flag,
+    int smooth_graze
+);
+
 void ts_batch_compute_rollout_extras_ex(
     const TSEnv *envs,
     int n_envs,
@@ -1740,6 +1755,14 @@ int ts_fast_split_nav_obs_cpu(
     const float *nav_obs,
     int n_rows,
     int nav_dim,
+    float *out_nav
+);
+
+int ts_fast_split_nav_obs_ex_cpu(
+    const float *nav_obs,
+    int n_rows,
+    int nav_dim,
+    int preserve_ally_flag,
     float *out_nav
 );
 

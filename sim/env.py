@@ -984,6 +984,20 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.ts_batch_compute_rollout_extras.restype = None
 
+    lib.ts_batch_compute_rollout_extras_v2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.ts_batch_compute_rollout_extras_v2.restype = None
+
     lib.ts_batch_compute_multimodal_obs.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -2685,6 +2699,9 @@ class TactiSwarmVecEnv:
         need_nav: bool = False,
         out_cmap: np.ndarray | None = None,
         out_geo: np.ndarray | None = None,
+        unclipped_bfs: bool = False,
+        ally_distinct_flag: bool = False,
+        smooth_graze: bool = False,
     ) -> np.ndarray | None:
         """Compute any subset of ``(nav_obs, critic_map_feats, armed_geo_dist)`` in ONE fused OpenMP pass."""
         base = self._ensure_open()
@@ -2731,15 +2748,29 @@ class TactiSwarmVecEnv:
         else:
             geo_ptr = null_f32
 
-        self._lib.ts_batch_compute_rollout_extras(
-            ctypes.c_void_p(base),
-            self.n_envs,
-            st_ptr,
-            _u8_ptr(bfs),
-            nav_ptr,
-            cm_ptr,
-            geo_ptr,
-        )
+        if unclipped_bfs or ally_distinct_flag or smooth_graze:
+            self._lib.ts_batch_compute_rollout_extras_v2(
+                ctypes.c_void_p(base),
+                self.n_envs,
+                st_ptr,
+                _u8_ptr(bfs),
+                nav_ptr,
+                cm_ptr,
+                geo_ptr,
+                int(bool(unclipped_bfs)),
+                int(bool(ally_distinct_flag)),
+                int(bool(smooth_graze)),
+            )
+        else:
+            self._lib.ts_batch_compute_rollout_extras(
+                ctypes.c_void_p(base),
+                self.n_envs,
+                st_ptr,
+                _u8_ptr(bfs),
+                nav_ptr,
+                cm_ptr,
+                geo_ptr,
+            )
         if need_nav:
             self._obs_view.nav_obs = self._nav_obs
             return self._nav_obs

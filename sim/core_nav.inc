@@ -108,21 +108,29 @@ TS_HD static float intersect_ray_rounded_tile(
     float inv_dx, float inv_dy,
     int tx, int ty,
     float r, float r_sweep,
-    float max_t
+    float max_t,
+    int smooth_graze
 ) {
     const float xmin = (float)tx;
     const float xmax = (float)(tx + 1);
     const float ymin = (float)ty;
     const float ymax = (float)(ty + 1);
 
-    /* Convex distance at t=0: exempt grazing/retreating rays when touching or slightly overlapping. */
+    /* Convex distance at t=0: exempt grazing/retreating rays when touching or slightly overlapping.
+     * Opt-in smooth_graze widens the exemption from 0.057 deg (-1e-3) to dot < -cos(60 deg)
+     * (<= 30 deg into the wall plane / >= 60 deg from inward normal) so shallow slides stay open.
+     * Note: applies tile-level exemption on flush walls/doors when tilted <= 30 deg into them. */
     float cx0 = clampf(x0, xmin, xmax);
     float cy0 = clampf(y0, ymin, ymax);
     float qx0 = x0 - cx0;
     float qy0 = y0 - cy0;
     float d2_0 = qx0 * qx0 + qy0 * qy0;
     if (d2_0 <= r * r) {
-        if (d2_0 <= 1e-8f || (qx0 * dx + qy0 * dy) < -1e-3f * r) {
+        if (d2_0 <= 1e-8f) {
+            return 0.0f;
+        }
+        const float graze_thresh = smooth_graze ? (-0.5f * sqrtf(d2_0)) : (-1e-3f * r);
+        if ((qx0 * dx + qy0 * dy) < graze_thresh) {
             return 0.0f;
         }
         return -1.0f;
@@ -185,7 +193,8 @@ TS_HD static float raycast_swept_disk_tiles(
     float x0, float y0,
     float dx, float dy,
     float max_dist,
-    uint8_t *out_tile
+    uint8_t *out_tile,
+    int smooth_graze
 ) {
     const float r = TS_AGENT_RADIUS;
     const float r_sweep = TS_AGENT_RADIUS - 1e-3f;
@@ -227,7 +236,7 @@ TS_HD static float raycast_swept_disk_tiles(
                     if (!tile_blocks_move(tile)) continue;
                     float cur_cap = fminf(max_dist, best_t + tie_eps);
                     float th = intersect_ray_rounded_tile(
-                        x0, y0, dx, dy, inv_dx, inv_dy, tx, ty, r, r_sweep, cur_cap
+                        x0, y0, dx, dy, inv_dx, inv_dy, tx, ty, r, r_sweep, cur_cap, smooth_graze
                     );
                     if (th >= 0.0f && th < max_dist) {
                         int prio = tile_nav_priority(tile);
@@ -266,7 +275,7 @@ TS_HD static float raycast_swept_disk_tiles(
                     if (!tile_blocks_move(tile)) continue;
                     float cur_cap = fminf(max_dist, best_t + tie_eps);
                     float th = intersect_ray_rounded_tile(
-                        x0, y0, dx, dy, inv_dx, inv_dy, tx, ty, r, r_sweep, cur_cap
+                        x0, y0, dx, dy, inv_dx, inv_dy, tx, ty, r, r_sweep, cur_cap, smooth_graze
                     );
                     if (th >= 0.0f && th < max_dist) {
                         int prio = tile_nav_priority(tile);

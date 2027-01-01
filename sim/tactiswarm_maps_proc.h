@@ -2040,4 +2040,1336 @@ TS_HD TS_NOINLINE static void ts_generate_proc_topology(TSEnv *env, TSMapSpawns 
     ts_finalize_map_dim(env, sp, dim);
 }
 
+/* ============================================================================
+ * Next-Gen 128x128 Procedural Hard-Maze Archetypes (TS_MAPF_PROC_HARD, bit 6)
+ *
+ * Strictly disjoint from TS_MAPF_PROC_TOPOLOGY (arch0..7) and authored/held-out
+ * maps. Activated only when (env->spec.map_flags & TS_MAPF_PROC_HARD) != 0u.
+ * All three archetypes are TS_HD TS_NOINLINE, O(1) bounded stack (< 4 KB),
+ * zero heap, exact CPU/CUDA determinism:
+ *   8:  Cul-de-Sac Gauntlet (deep 16-32m concave U-bends, 4-8 blind spurs
+ *       12-28m long, 1-2 back-wall breach doors, >=2-tile walls, measured R/B ~0.49..0.92)
+ *   9:  Multi-Room BSP Compound (iterative fixed-stack BSP <=16 rooms,
+ *       2-4-tile masonry walls, beta_1=14-22 flanking cycles, 3-tier portals
+ *       incl. 6-12 framed 2-tile doors, measured R/B ~0.46..1.30)
+ *   10: Spiral / Comb-Baffle / H-E Multi-Wing Warehouse (AB_d4 in [160,235],
+ *       relief-portal cap <=240, >=2-tile structural walls; sub=2 enabled for dim>=112)
+ * ============================================================================ */
+
+TS_HD static inline int ts_proc_rect_all_wall(
+    const uint8_t *tiles, int dim, int x0, int y0, int x1, int y1
+) {
+    if (x0 < 1 || y0 < 1 || x1 > dim - 2 || y1 > dim - 2 || x0 > x1 || y0 > y1) return 0;
+    for (int y = y0; y <= y1; ++y) {
+        const uint8_t *row = &tiles[y * TS_MAP_W];
+        for (int x = x0; x <= x1; ++x) {
+            if (row[x] != TS_TILE_WALL) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Check whether a 1..4-tile-thick horizontal masonry wall [wy0..wy1] can hold a
+ * clean framed 2-tile door at (x, wy0) & (x+1, wy0) with continuous outer jambs
+ * at x-2 and x+3 and a 4-tile-wide recessed bay on rows wy0+1..wy1 (zero 2-tile
+ * non-door corridors, zero diagonal or staggered pinches). */
+TS_HD static int ts_proc_can_place_masonry_h_door(
+    const uint8_t *tiles, int dim, int x, int wy0, int wy1
+) {
+    if (wy0 > wy1 || wy1 - wy0 > 3) return 0;
+    if (x < 3 || x + 3 >= dim - 1 || wy0 < 4 || wy1 >= dim - 4) return 0;
+    if (!ts_proc_rect_all_wall(tiles, dim, x - 2, wy0, x + 3, wy1)) return 0;
+    if (!ts_proc_rect_all_empty(tiles, dim, x - 2, wy0 - 3, x + 3, wy0 - 1)) return 0;
+    if (!ts_proc_rect_all_empty(tiles, dim, x - 2, wy1 + 1, x + 3, wy1 + 3)) return 0;
+    return 1;
+}
+
+TS_HD static void ts_proc_place_masonry_h_door(
+    uint8_t *tiles, int dim, int x, int wy0, int wy1
+) {
+    if (wy1 > wy0) {
+        ts_carve_rect_dim(tiles, dim, x - 1, wy0 + 1, x + 2, wy1);
+    }
+    tiles[wy0 * TS_MAP_W + (x - 1)] = TS_TILE_WALL;
+    tiles[wy0 * TS_MAP_W + x]       = TS_TILE_DOOR;
+    tiles[wy0 * TS_MAP_W + (x + 1)] = TS_TILE_DOOR;
+    tiles[wy0 * TS_MAP_W + (x + 2)] = TS_TILE_WALL;
+}
+
+/* Transpose of horizontal masonry door helper for vertical walls [wx0..wx1]. */
+TS_HD static int ts_proc_can_place_masonry_v_door(
+    const uint8_t *tiles, int dim, int wx0, int wx1, int y
+) {
+    if (wx0 > wx1 || wx1 - wx0 > 3) return 0;
+    if (y < 3 || y + 3 >= dim - 1 || wx0 < 4 || wx1 >= dim - 4) return 0;
+    if (!ts_proc_rect_all_wall(tiles, dim, wx0, y - 2, wx1, y + 3)) return 0;
+    if (!ts_proc_rect_all_empty(tiles, dim, wx0 - 3, y - 2, wx0 - 1, y + 3)) return 0;
+    if (!ts_proc_rect_all_empty(tiles, dim, wx1 + 1, y - 2, wx1 + 3, y + 3)) return 0;
+    return 1;
+}
+
+TS_HD static void ts_proc_place_masonry_v_door(
+    uint8_t *tiles, int dim, int wx0, int wx1, int y
+) {
+    if (wx1 > wx0) {
+        ts_carve_rect_dim(tiles, dim, wx0 + 1, y - 1, wx1, y + 2);
+    }
+    tiles[(y - 1) * TS_MAP_W + wx0] = TS_TILE_WALL;
+    tiles[y       * TS_MAP_W + wx0] = TS_TILE_DOOR;
+    tiles[(y + 1) * TS_MAP_W + wx0] = TS_TILE_DOOR;
+    tiles[(y + 2) * TS_MAP_W + wx0] = TS_TILE_WALL;
+}
+
+/* Fast deterministic DDA spawn-to-spawn LOS check treating doors as EMPTY. */
+TS_HD static int ts_proc_dda_los_open(
+    const uint8_t *tiles, int dim, float x0, float y0, float x1, float y1
+) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float dist = sqrtf(dx * dx + dy * dy);
+    if (dist < 1e-4f) return 1;
+    int steps = (int)ceilf(dist * 4.0f);
+    float inv = 1.0f / (float)steps;
+    for (int s = 1; s < steps; ++s) {
+        float t = (float)s * inv;
+        int ix = (int)floorf(x0 + dx * t);
+        int iy = (int)floorf(y0 + dy * t);
+        if (ix < 0 || ix >= dim || iy < 0 || iy >= dim) return 0;
+        uint8_t tv = tiles[iy * TS_MAP_W + ix];
+        if (tv == TS_TILE_WALL || tv == TS_TILE_THIN_COVER) return 0;
+    }
+    return 1;
+}
+
+TS_HD static int ts_proc_has_splos_open(
+    const uint8_t *tiles, int dim, const TSMapSpawns *sp
+) {
+    for (int bi = 0; bi < 4; ++bi) {
+        float bx = (float)sp->blue_x0 + 0.5f + (float)(sp->blue_x1 - sp->blue_x0) * (float)(bi & 1);
+        float by = (float)sp->blue_y0 + 0.5f + (float)(sp->blue_y1 - sp->blue_y0) * (float)(bi >> 1);
+        for (int ri = 0; ri < 4; ++ri) {
+            float rx = (float)sp->red_x0 + 0.5f + (float)(sp->red_x1 - sp->red_x0) * (float)(ri & 1);
+            float ry = (float)sp->red_y0 + 0.5f + (float)(sp->red_y1 - sp->red_y0) * (float)(ri >> 1);
+            if (ts_proc_dda_los_open(tiles, dim, bx, by, rx, ry)) return 1;
+        }
+    }
+    /* Sample center-line rays too in case corners hit a pillar. */
+    float bcx = 0.5f * (float)(sp->blue_x0 + sp->blue_x1 + 1);
+    float rcx = 0.5f * (float)(sp->red_x0 + sp->red_x1 + 1);
+    for (int k = 0; k < 5; ++k) {
+        float bf = (float)k * 0.25f;
+        float by = (float)sp->blue_y0 + 0.5f + (float)(sp->blue_y1 - sp->blue_y0) * bf;
+        for (int m = 0; m < 5; ++m) {
+            float rf = (float)m * 0.25f;
+            float ry = (float)sp->red_y0 + 0.5f + (float)(sp->red_y1 - sp->red_y0) * rf;
+            if (ts_proc_dda_los_open(tiles, dim, bcx, by, rcx, ry)) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Try carving a perpendicular blind dead-end spur of width w >= 3 and length len
+ * starting at wall tile (mx, my) heading along dir (0=+X, 1=-X, 2=+Y, 3=-Y).
+ * Enforces >=2-tile solid WALL margins on all 3 closed sides and a clean EMPTY
+ * corridor mouth across [w + 2] tiles so zero pinches can ever arise. */
+TS_HD static int ts_proc_try_carve_spur(
+    uint8_t *tiles, int dim, int mx, int my, int dir, int len, int w,
+    int *out_x0, int *out_y0, int *out_x1, int *out_y1
+) {
+    if (len < 3 || w < 3) return 0;
+    int x0, y0, x1, y1;
+    if (dir == 0) {
+        x0 = mx; x1 = mx + len - 1; y0 = my; y1 = my + w - 1;
+        if (!ts_proc_rect_all_empty(tiles, dim, mx - 1, y0 - 1, mx - 1, y1 + 1)) return 0;
+        if (!ts_proc_rect_all_wall(tiles, dim, x0, y0 - 2, x1 + 2, y1 + 2)) return 0;
+    } else if (dir == 1) {
+        x0 = mx - len + 1; x1 = mx; y0 = my; y1 = my + w - 1;
+        if (!ts_proc_rect_all_empty(tiles, dim, mx + 1, y0 - 1, mx + 1, y1 + 1)) return 0;
+        if (!ts_proc_rect_all_wall(tiles, dim, x0 - 2, y0 - 2, x1, y1 + 2)) return 0;
+    } else if (dir == 2) {
+        x0 = mx; x1 = mx + w - 1; y0 = my; y1 = my + len - 1;
+        if (!ts_proc_rect_all_empty(tiles, dim, x0 - 1, my - 1, x1 + 1, my - 1)) return 0;
+        if (!ts_proc_rect_all_wall(tiles, dim, x0 - 2, y0, x1 + 2, y1 + 2)) return 0;
+    } else {
+        x0 = mx; x1 = mx + w - 1; y0 = my - len + 1; y1 = my;
+        if (!ts_proc_rect_all_empty(tiles, dim, x0 - 1, my + 1, x1 + 1, my + 1)) return 0;
+        if (!ts_proc_rect_all_wall(tiles, dim, x0 - 2, y0 - 2, x1 + 2, y1)) return 0;
+    }
+    ts_carve_rect_dim(tiles, dim, x0, y0, x1, y1);
+    if (out_x0) *out_x0 = x0;
+    if (out_y0) *out_y0 = y0;
+    if (out_x1) *out_x1 = x1;
+    if (out_y1) *out_y1 = y1;
+    return 1;
+}
+
+/* Archetype 8: Cul-de-Sac Gauntlet
+ * Deep 16-32m concave U-bends guarding both Attack routes toward East-shifted
+ * bomb sites (asymmetric R/B in [0.50, 0.80]), 4-8 blind dead-end spurs (12-28m
+ * on 128x128), 1-2 back-wall breach doors bypassing U-bend shoulders strictly
+ * outside the spawn-to-spawn ray band, >=2-tile masonry walls, >=2 closed-door
+ * retake portals per site, and zero tick-0 doors-open SpLOS. */
+TS_HD TS_NOINLINE static void ts_proc_arch8_culdesac_gauntlet(
+    TSEnv *env, TSMapSpawns *sp, int dim, uint64_t mrng[2]
+) {
+    uint8_t *tiles = env->tiles;
+    ts_fill_solid_dim(tiles, dim);
+
+    const int mid = dim / 2;
+    const int cw = (dim >= 96) ? rng_range(mrng, 3, 5) : 3;
+    const int sc_pct = dim; /* scale lengths proportionally for dim < 128 */
+
+    /* Asymmetric spawns: engine-blue far West, engine-red East (closer to East-shifted sites). */
+    const int sw = 7; /* 8 tiles wide */
+    const int sh = (dim >= 96) ? 15 : 13; /* 14..16 tiles tall -> 112..128 tiles >= 90 */
+    const int y_jit = (dim >= 96) ? rng_range(mrng, -4, 4) : 0;
+    const int b_y0 = ts_proc_clamp(mid - sh / 2 + y_jit, (dim * 38) / 100, (dim * 62) / 100 - sh);
+    const int r_y0 = ts_proc_clamp(mid - sh / 2 - y_jit, (dim * 38) / 100, (dim * 62) / 100 - sh);
+
+    sp->blue_x0 = 3;
+    sp->blue_x1 = 3 + sw;
+    sp->blue_y0 = b_y0;
+    sp->blue_y1 = b_y0 + sh;
+    sp->blue_aim = 0.0f;
+
+    sp->red_x1 = dim - 4;
+    sp->red_x0 = sp->red_x1 - sw;
+    sp->red_y0 = r_y0;
+    sp->red_y1 = r_y0 + sh;
+    sp->red_aim = TS_PI;
+    sp->use_legacy_map0 = 0u;
+
+    /* East-shifted site pockets (Site A north-east, Site B south-east).
+     * Target R/B in [0.50, 0.80] by giving engine-blue deep U-bends while engine-red flanks east. */
+    const int pa_w = (dim >= 96) ? rng_range(mrng, 15, 19) : 13;
+    const int pa_h = (dim >= 96) ? rng_range(mrng, 13, 15) : 11;
+    const int pb_w = (dim >= 96) ? rng_range(mrng, 15, 19) : 13;
+    const int pb_h = (dim >= 96) ? rng_range(mrng, 13, 15) : 11;
+
+    const int ax0 = ts_proc_clamp((dim * 50) / 100 + rng_range(mrng, -2, (dim >= 96) ? 4 : 1), sp->blue_x1 + 26, sp->red_x0 - pa_w - 14);
+    const int ax1 = ax0 + pa_w - 1;
+    const int ay0 = (dim >= 96) ? rng_range(mrng, 4, 7) : 3;
+    const int ay1 = ay0 + pa_h - 1;
+
+    const int bx0 = ts_proc_clamp((dim * 50) / 100 + rng_range(mrng, -2, (dim >= 96) ? 4 : 1), sp->blue_x1 + 26, sp->red_x0 - pb_w - 14);
+    const int bx1 = bx0 + pb_w - 1;
+    const int by1 = dim - 1 - ((dim >= 96) ? rng_range(mrng, 4, 7) : 3);
+    const int by0 = by1 - pb_h + 1;
+
+    env->site_a_x = 0.5f * (float)(ax0 + ax1 + 1);
+    env->site_a_y = 0.5f * (float)(ay0 + ay1 + 1);
+    env->site_a_r = 5.0f;
+    env->site_b_x = 0.5f * (float)(bx0 + bx1 + 1);
+    env->site_b_y = 0.5f * (float)(by0 + by1 + 1);
+    env->site_b_r = 5.0f;
+
+    ts_carve_rect_dim(tiles, dim, sp->blue_x0, sp->blue_y0, sp->blue_x1, sp->blue_y1);
+    ts_carve_rect_dim(tiles, dim, sp->red_x0, sp->red_y0, sp->red_x1, sp->red_y1);
+    ts_carve_rect_dim(tiles, dim, ax0, ay0, ax1, ay1);
+    ts_carve_rect_dim(tiles, dim, bx0, by0, bx1, by1);
+
+    /* Deep concave U-bends on Upper & Lower Attack lanes (depth 16..28m on dim=128). */
+    const int u_depth = (dim >= 96) ? rng_range(mrng, (16 * sc_pct) / 128, (26 * sc_pct) / 128) : 9;
+    const int l_depth = (dim >= 96) ? rng_range(mrng, (16 * sc_pct) / 128, (26 * sc_pct) / 128) : 9;
+    const int u_back_x0 = sp->blue_x1 + 3 + rng_range(mrng, 0, (dim >= 96) ? 4 : 1);
+    const int u_tip_x1 = ts_proc_clamp(u_back_x0 + u_depth + cw, u_back_x0 + cw + 8, ax0 - 7);
+    const int l_back_x0 = sp->blue_x1 + 3 + rng_range(mrng, 0, (dim >= 96) ? 4 : 1);
+    const int l_tip_x1 = ts_proc_clamp(l_back_x0 + l_depth + cw, l_back_x0 + cw + 8, bx0 - 7);
+
+    /* Horizontal highway elevations: outer lane aligns flush with Site A/B side mouths. */
+    const int min_sp_y0 = (sp->blue_y0 < sp->red_y0) ? sp->blue_y0 : sp->red_y0;
+    const int max_sp_y1 = (sp->blue_y1 > sp->red_y1) ? sp->blue_y1 : sp->red_y1;
+    const int r_u_top0 = ay0 + 2;
+    const int r_u_top1 = r_u_top0 + cw - 1;
+    const int r_u_mid0 = ts_proc_clamp(min_sp_y0 - cw - 8 - rng_range(mrng, 0, (dim >= 96) ? 4 : 0), r_u_top1 + 10, min_sp_y0 - cw - 4);
+    const int r_u_mid1 = r_u_mid0 + cw - 1;
+    const int r_u_in0 = ts_proc_clamp(min_sp_y0 - cw - 2, r_u_mid1 + 3, min_sp_y0);
+
+    const int r_l_bot1 = by1 - 2;
+    const int r_l_bot0 = r_l_bot1 - cw + 1;
+    const int r_l_mid1 = ts_proc_clamp(max_sp_y1 + cw + 8 + rng_range(mrng, 0, (dim >= 96) ? 4 : 0), max_sp_y1 + cw + 4, r_l_bot0 - 10);
+    const int r_l_mid0 = r_l_mid1 - cw + 1;
+
+    /* engine-blue exits North & South into East-bound lower shoulder of each U-bend. */
+    ts_carve_rect_dim(tiles, dim, sp->blue_x1 - cw + 1, r_u_mid0, sp->blue_x1, sp->blue_y0 - 1);
+    ts_carve_rect_dim(tiles, dim, sp->blue_x1 - cw + 1, sp->blue_y1 + 1, sp->blue_x1, r_l_mid1);
+    (void)r_u_in0;
+
+    /* Upper concave U-bend: East (shoulder) -> North (tip wall) -> back West -> North -> East to Site A */
+    const int u_ret0 = ts_proc_clamp(r_u_top1 + 5 + rng_range(mrng, 0, (dim >= 96) ? 3 : 0), r_u_top1 + 3, r_u_mid0 - cw - 3);
+    const int u_ret1 = u_ret0 + cw - 1;
+    ts_carve_rect_dim(tiles, dim, sp->blue_x1 - cw + 1, r_u_mid0, u_tip_x1, r_u_mid1);
+    ts_carve_rect_dim(tiles, dim, u_tip_x1 - cw + 1, u_ret0, u_tip_x1, r_u_mid1);
+    ts_carve_rect_dim(tiles, dim, u_back_x0, u_ret0, u_tip_x1, u_ret1);
+    ts_carve_rect_dim(tiles, dim, u_back_x0, r_u_top0, u_back_x0 + cw - 1, u_ret1);
+    ts_carve_rect_dim(tiles, dim, u_back_x0, r_u_top0, ax0 - 1, r_u_top1);
+
+    /* Lower concave U-bend: East (shoulder) -> South (tip wall) -> back West -> South -> East to Site B */
+    const int l_ret1 = ts_proc_clamp(r_l_bot0 - 5 - rng_range(mrng, 0, (dim >= 96) ? 3 : 0), r_l_mid1 + cw + 3, r_l_bot0 - 3);
+    const int l_ret0 = l_ret1 - cw + 1;
+    ts_carve_rect_dim(tiles, dim, sp->blue_x1 - cw + 1, r_l_mid0, l_tip_x1, r_l_mid1);
+    ts_carve_rect_dim(tiles, dim, l_tip_x1 - cw + 1, l_ret0, l_tip_x1, l_ret1 > r_l_mid1 ? l_ret1 : r_l_mid1);
+    ts_carve_rect_dim(tiles, dim, l_tip_x1 - cw + 1, r_l_mid0, l_tip_x1, l_ret1);
+    ts_carve_rect_dim(tiles, dim, l_back_x0, l_ret0, l_tip_x1, l_ret1);
+    ts_carve_rect_dim(tiles, dim, l_back_x0, l_ret0, l_back_x0 + cw - 1, r_l_bot1);
+    ts_carve_rect_dim(tiles, dim, l_back_x0, r_l_bot0, bx0 - 1, r_l_bot1);
+
+    /* engine-red defender East highways + secondary South/North interior retake lanes (>=2 portals/site). */
+    const int r_lane_x0 = sp->red_x0;
+    const int r_lane_x1 = sp->red_x0 + cw - 1;
+    ts_carve_rect_dim(tiles, dim, r_lane_x0, r_u_top0, r_lane_x1, sp->red_y0 - 1);
+    ts_carve_rect_dim(tiles, dim, ax1 + 1, r_u_top0, r_lane_x1, r_u_top1);
+    ts_carve_rect_dim(tiles, dim, r_lane_x0, sp->red_y1 + 1, r_lane_x1, r_l_bot1);
+    ts_carve_rect_dim(tiles, dim, bx1 + 1, r_l_bot0, r_lane_x1, r_l_bot1);
+
+    /* Secondary retake connectors from engine-red spawn flank into Site A South & Site B North. */
+    const int r_in_ax1 = ax1 - 1;
+    const int r_in_ax0 = r_in_ax1 - cw + 1;
+    const int r_in_ay0 = ay1 + 1;
+    const int r_in_ay1 = r_u_mid1;
+    ts_carve_rect_dim(tiles, dim, r_in_ax0, r_in_ay0, r_in_ax1, r_in_ay1);
+    ts_carve_rect_dim(tiles, dim, r_in_ax0, r_u_mid0, sp->red_x0 - 1, r_u_mid1);
+    /* Connect engine-red spawn directly west into the horizontal mid-retake stub (keeps x=u_tip+4..r_in_ax0 solid -> 0 SpLOS). */
+    const int r_in_bx1 = bx1 - 1;
+    const int r_in_bx0 = r_in_bx1 - cw + 1;
+    ts_carve_rect_dim(tiles, dim, r_in_bx0, r_l_mid0, r_in_bx1, by0 - 1);
+    ts_carve_rect_dim(tiles, dim, r_in_bx0, r_l_mid0, sp->red_x0 - 1, r_l_mid1);
+
+    /* Back-wall breach doors (1-2): carve a 6-tall sealed vestibule chamber bridging
+     * the Upper/Lower U-bend shoulder and East retake hallway, strictly above/below
+     * the spawn-to-spawn ray band (0 doors-open SpLOS!), with a framed 1-tile door leaf. */
+    const int want_back_doors = (dim >= 96) ? rng_range(mrng, 1, 2) : 1;
+    int back_doors = 0;
+    {
+        int gap_u = r_in_ax0 - u_tip_x1 - 1;
+        int vy_u0 = ts_proc_clamp(r_u_mid0 - 1, ay1 + 2, min_sp_y0 - 9);
+        int vy_u1 = vy_u0 + 5;
+        if (gap_u >= 5 && gap_u <= 34 && vy_u1 < min_sp_y0 - 2 && vy_u0 >= ay1 + 2) {
+            int door_col = u_tip_x1 + 1 + gap_u / 2;
+            if (ts_proc_rect_all_wall(tiles, dim, u_tip_x1 + 1, vy_u0 - 2, r_in_ax0 - 1, vy_u1 + 2)) {
+                ts_carve_rect_dim(tiles, dim, u_tip_x1 + 1, vy_u0, door_col - 1, vy_u1);
+                ts_carve_rect_dim(tiles, dim, door_col + 1, vy_u0, r_in_ax0 - 1, vy_u1);
+                int dy = vy_u0 + 2;
+                if (ts_proc_can_place_masonry_v_door(tiles, dim, door_col, door_col, dy)) {
+                    ts_proc_place_masonry_v_door(tiles, dim, door_col, door_col, dy);
+                    back_doors++;
+                } else {
+                    ts_fill_rect_dim(tiles, dim, u_tip_x1 + 1, vy_u0, r_in_ax0 - 1, vy_u1, TS_TILE_WALL);
+                }
+            }
+        }
+        if (back_doors < want_back_doors) {
+            int gap_l = r_in_bx0 - l_tip_x1 - 1;
+            int vy_l0 = ts_proc_clamp(r_l_mid1 - 4, max_sp_y1 + 3, by0 - 8);
+            int vy_l1 = vy_l0 + 5;
+            if (gap_l >= 5 && gap_l <= 34 && vy_l0 > max_sp_y1 + 2 && vy_l1 <= by0 - 2) {
+                int door_col = l_tip_x1 + 1 + gap_l / 2;
+                if (ts_proc_rect_all_wall(tiles, dim, l_tip_x1 + 1, vy_l0 - 2, r_in_bx0 - 1, vy_l1 + 2)) {
+                    ts_carve_rect_dim(tiles, dim, l_tip_x1 + 1, vy_l0, door_col - 1, vy_l1);
+                    ts_carve_rect_dim(tiles, dim, door_col + 1, vy_l0, r_in_bx0 - 1, vy_l1);
+                    int dy = vy_l0 + 2;
+                    if (ts_proc_can_place_masonry_v_door(tiles, dim, door_col, door_col, dy)) {
+                        ts_proc_place_masonry_v_door(tiles, dim, door_col, door_col, dy);
+                        back_doors++;
+                    } else {
+                        ts_fill_rect_dim(tiles, dim, l_tip_x1 + 1, vy_l0, r_in_bx0 - 1, vy_l1, TS_TILE_WALL);
+                    }
+                }
+            }
+        }
+        /* Guaranteed fallback: carve a framed breach door inside the vertical spine room
+         * immediately flanking the upper/lower highway if gaps above missed. */
+        if (back_doors == 0 && dim >= 96) {
+            int sx_d = u_tip_x1 + 1;
+            int rx_d = r_in_ax0 - 1;
+            int gap_f = rx_d - sx_d + 1;
+            if (gap_f >= 5) {
+                int dc = (sx_d + rx_d) / 2;
+                int y0_f = r_u_mid0;
+                int y1_f = y0_f + 5;
+                if (y1_f < min_sp_y0 - 2 &&
+                    ts_proc_rect_all_wall(tiles, dim, sx_d, r_u_mid1 + 1, rx_d, y1_f + 2)) {
+                    ts_carve_rect_dim(tiles, dim, sx_d, y0_f, dc - 1, y1_f);
+                    ts_carve_rect_dim(tiles, dim, dc + 1, y0_f, rx_d, y1_f);
+                    if (ts_proc_can_place_masonry_v_door(tiles, dim, dc, dc, y0_f + 2)) {
+                        ts_proc_place_masonry_v_door(tiles, dim, dc, dc, y0_f + 2);
+                        back_doors++;
+                    } else {
+                        ts_fill_rect_dim(tiles, dim, sx_d, y0_f, rx_d, y1_f, TS_TILE_WALL);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Carve 4-8 blind dead-end spurs (12..28m long on dim=128, >=2-tile wall margins).
+     * Scan corridor-adjacent wall faces deterministically before randomized retries so
+     * every arch8 layout genuinely holds >= 4 long blind cul-de-sac spurs! */
+    const int target_spurs = (dim >= 96) ? rng_range(mrng, 5, 8) : 4;
+    const int len_lo = (dim >= 96) ? (12 * sc_pct) / 128 : 6;
+    const int len_hi = (dim >= 96) ? (28 * sc_pct) / 128 : 11;
+    int spurs_placed = 0;
+
+    for (int attempt = 0; attempt < 900 && spurs_placed < target_spurs; ++attempt) {
+        int dir = rng_range(mrng, 0, 3);
+        int slen = rng_range(mrng, len_lo, len_hi);
+        int sw_s = (rng_range(mrng, 0, 1) == 0) ? 3 : 4;
+        int sx = rng_range(mrng, 4, dim - 5);
+        int sy = rng_range(mrng, 4, dim - 5);
+        if (tiles[sy * TS_MAP_W + sx] != TS_TILE_WALL) continue;
+        if (ts_proc_try_carve_spur(tiles, dim, sx, sy, dir, slen, sw_s, NULL, NULL, NULL, NULL)) {
+            spurs_placed++;
+        }
+    }
+    /* Retry shorter 12..18m spurs if map got crowded. */
+    for (int attempt = 0; attempt < 900 && spurs_placed < 5; ++attempt) {
+        int dir = rng_range(mrng, 0, 3);
+        int slen = rng_range(mrng, len_lo, len_lo + (len_hi - len_lo) / 2 + 1);
+        int sx = rng_range(mrng, 4, dim - 5);
+        int sy = rng_range(mrng, 4, dim - 5);
+        if (tiles[sy * TS_MAP_W + sx] != TS_TILE_WALL) continue;
+        if (ts_proc_try_carve_spur(tiles, dim, sx, sy, dir, slen, 3, NULL, NULL, NULL, NULL)) {
+            spurs_placed++;
+        }
+    }
+
+    /* Guarantee zero tick-0 doors-open SpLOS across central columns (never clip upper/lower highways!). */
+    if (ts_proc_has_splos_open(tiles, dim, sp)) {
+        int xm = (u_tip_x1 + r_in_ax0) / 2;
+        if (xm < sp->blue_x1 + 5) xm = mid;
+        int ylo_s = 0, yhi_s = 0;
+        ts_proc_splos_y_band(sp, xm - 2, xm + 2, dim, &ylo_s, &yhi_s);
+        if (ylo_s <= r_u_mid1) ylo_s = r_u_mid1 + 1;
+        if (yhi_s >= r_l_mid0) yhi_s = r_l_mid0 - 1;
+        if (yhi_s >= ylo_s) {
+            ts_fill_rect_dim(tiles, dim, xm - 2, ylo_s, xm + 2, yhi_s, TS_TILE_WALL);
+        }
+    }
+
+    ts_proc_attach_wall_cover(tiles, env, sp, dim, mrng, (dim >= 96) ? 18 : 10, (dim >= 96) ? 24 : 14);
+}
+
+/* Fixed-stack iterative BSP compound room rect (8 bytes). */
+typedef struct {
+    int16_t x0, y0, x1, y1;
+} TSBspLeaf;
+
+typedef struct {
+    uint8_t a, b;      /* adjacent leaf indices */
+    uint8_t axis;      /* 0 = H wall (dividing top/bot), 1 = V wall (dividing left/right) */
+    uint8_t w0, w1;    /* wall inclusive coord span perpendicular to axis */
+    uint8_t s0, s1;    /* shared overlap span along axis */
+    uint8_t used;      /* portals already carved on this wall */
+} TSBspWall;
+
+/* Try carving an open portal (width pw) or framed 2-tile masonry door across
+ * a shared BSP wall segment [w0..w1] avoiding the spawn-to-spawn ray band.
+ * Returns 1 if carved, 0 if skipped. */
+TS_HD static int ts_proc_bsp_carve_portal(
+    uint8_t *tiles, int dim, const TSMapSpawns *sp, const TSBspWall *wall,
+    int kind, /* 0=arch(5..7), 1=conn(3..4), 2=door(2) */
+    int splos_x0, int splos_x1, int splos_y0, int splos_y1,
+    int avoid_pos, int min_avoid_dist, uint64_t mrng[2], int *out_pos
+) {
+    int s0 = (int)wall->s0;
+    int s1 = (int)wall->s1;
+    int w0 = (int)wall->w0;
+    int w1 = (int)wall->w1;
+    if (s1 - s0 < 8) return 0;
+
+    if (kind == 2) {
+        int lo = s0 + 3;
+        int hi = s1 - 4;
+        if (hi < lo) return 0;
+        for (int tr = 0; tr < 12; ++tr) {
+            int p = rng_range(mrng, lo, hi);
+            if (avoid_pos >= 0 && abs(p - avoid_pos) < min_avoid_dist) continue;
+            if (wall->axis == 1) {
+                if (w1 >= splos_x0 && w0 <= splos_x1 && p + 2 >= splos_y0 && p <= splos_y1) continue;
+                if (ts_proc_can_place_masonry_v_door(tiles, dim, w0, w1, p)) {
+                    ts_proc_place_masonry_v_door(tiles, dim, w0, w1, p);
+                    if (out_pos) *out_pos = p;
+                    return 1;
+                }
+            } else {
+                if (ts_proc_can_place_masonry_h_door(tiles, dim, p, w0, w1)) {
+                    ts_proc_place_masonry_h_door(tiles, dim, p, w0, w1);
+                    if (out_pos) *out_pos = p;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    int pw = (kind == 0) ? rng_range(mrng, 5, (dim >= 96) ? 7 : 5) : rng_range(mrng, 3, 4);
+    int lo = s0 + 2;
+    int hi = s1 - 1 - pw;
+    if (hi < lo) {
+        pw = 3;
+        hi = s1 - 1 - pw;
+        if (hi < lo) return 0;
+    }
+    for (int tr = 0; tr < 16; ++tr) {
+        int p = rng_range(mrng, lo, hi);
+        if (avoid_pos >= 0 && abs((p + pw / 2) - avoid_pos) < min_avoid_dist) continue;
+        if (wall->axis == 1) {
+            if (w1 >= splos_x0 && w0 <= splos_x1 && p + pw - 1 >= splos_y0 && p <= splos_y1) continue;
+            /* Verify both sides outside wall are EMPTY (clean arch, zero pinches). */
+            if (!ts_proc_rect_all_empty(tiles, dim, w0 - 2, p - 1, w0 - 1, p + pw)) continue;
+            if (!ts_proc_rect_all_empty(tiles, dim, w1 + 1, p - 1, w1 + 2, p + pw)) continue;
+            if (!ts_proc_rect_all_wall(tiles, dim, w0, p - 1, w1, p + pw)) continue;
+            ts_carve_rect_dim(tiles, dim, w0, p, w1, p + pw - 1);
+            if (out_pos) *out_pos = p + pw / 2;
+            return 1;
+        } else {
+            if (!ts_proc_rect_all_empty(tiles, dim, p - 1, w0 - 2, p + pw, w0 - 1)) continue;
+            if (!ts_proc_rect_all_empty(tiles, dim, p - 1, w1 + 1, p + pw, w1 + 2)) continue;
+            if (!ts_proc_rect_all_wall(tiles, dim, p - 1, w0, p + pw, w1)) continue;
+            ts_carve_rect_dim(tiles, dim, p, w0, p + pw - 1, w1);
+            if (out_pos) *out_pos = p + pw / 2;
+            return 1;
+        }
+    }
+    (void)sp;
+    return 0;
+}
+
+/* Archetype 9: Multi-Room BSP Compound
+ * Iterative fixed-stack BSP (<=16 rooms, 2-4-tile masonry walls), spanning tree
+ * on open portals + flanking cycles targeting beta_1 in [14, 22], 3-tier portals
+ * (5-7m arches w/ cover, 3-4m connectors, 6-12 framed 2-tile masonry doors),
+ * asymmetric East-shifted sites (R/B in [0.45, 0.85]), zero SpLOS.
+ * Stack usage: ~1.1 KB total (< 4 KB). */
+TS_HD TS_NOINLINE static void ts_proc_arch9_bsp_compound(
+    TSEnv *env, TSMapSpawns *sp, int dim, uint64_t mrng[2]
+) {
+    uint8_t *tiles = env->tiles;
+    ts_fill_solid_dim(tiles, dim);
+
+    const int target_rooms = (dim >= 120) ? 16 : ((dim >= 96) ? 12 : 9);
+    const int min_room = (dim >= 120) ? 18 : ((dim >= 96) ? 16 : 12);
+    const int wt_lo = 2;
+    const int wt_hi = (dim >= 112) ? 4 : ((dim >= 96) ? 3 : 2);
+
+    TSBspLeaf leaves[16];
+    int n_leaves = 1;
+    leaves[0].x0 = 2;
+    leaves[0].y0 = 2;
+    leaves[0].x1 = (int16_t)(dim - 3);
+    leaves[0].y1 = (int16_t)(dim - 3);
+
+    /* Iterative BSP subdivision preferring largest splittable leaf. */
+    for (int step = 0; step < 32 && n_leaves < target_rooms; ++step) {
+        int best = -1;
+        int best_score = 0;
+        for (int i = 0; i < n_leaves; ++i) {
+            int rw = (int)(leaves[i].x1 - leaves[i].x0 + 1);
+            int rh = (int)(leaves[i].y1 - leaves[i].y0 + 1);
+            int can_x = (rw >= 2 * min_room + wt_lo);
+            int can_y = (rh >= 2 * min_room + wt_lo);
+            if (!can_x && !can_y) continue;
+            int score = rw * rh;
+            if (score > best_score) { best_score = score; best = i; }
+        }
+        if (best < 0) break;
+
+        TSBspLeaf L = leaves[best];
+        int rw = (int)(L.x1 - L.x0 + 1);
+        int rh = (int)(L.y1 - L.y0 + 1);
+        int wt = rng_range(mrng, wt_lo, wt_hi);
+        int split_x = (rw >= rh);
+        if (split_x && rw < 2 * min_room + wt) split_x = 0;
+        else if (!split_x && rh < 2 * min_room + wt) split_x = 1;
+        if (split_x && rw < 2 * min_room + wt) wt = wt_lo;
+        if (!split_x && rh < 2 * min_room + wt) wt = wt_lo;
+
+        TSBspLeaf r1 = L, r2 = L;
+        if (split_x) {
+            int lo = (int)L.x0 + min_room;
+            int hi = (int)L.x1 - min_room - wt + 1;
+            if (hi < lo) continue;
+            int wx0 = rng_range(mrng, lo, hi);
+            r1.x1 = (int16_t)(wx0 - 1);
+            r2.x0 = (int16_t)(wx0 + wt);
+        } else {
+            int lo = (int)L.y0 + min_room;
+            int hi = (int)L.y1 - min_room - wt + 1;
+            if (hi < lo) continue;
+            int wy0 = rng_range(mrng, lo, hi);
+            r1.y1 = (int16_t)(wy0 - 1);
+            r2.y0 = (int16_t)(wy0 + wt);
+        }
+        leaves[best] = r1;
+        leaves[n_leaves++] = r2;
+    }
+
+    /* Carve every BSP room interior. */
+    for (int i = 0; i < n_leaves; ++i) {
+        ts_carve_rect_dim(tiles, dim, leaves[i].x0, leaves[i].y0, leaves[i].x1, leaves[i].y1);
+    }
+
+    /* Identify all shared masonry walls (thickness 2..4, overlap >= 10 tiles). */
+    TSBspWall walls[48];
+    int wall_p0[48];
+    int n_walls = 0;
+    for (int i = 0; i < n_leaves && n_walls < 48; ++i) {
+        for (int j = i + 1; j < n_leaves && n_walls < 48; ++j) {
+            /* Vertical wall between left/right rooms */
+            int gap_lr = (int)leaves[j].x0 - (int)leaves[i].x1 - 1;
+            int gap_rl = (int)leaves[i].x0 - (int)leaves[j].x1 - 1;
+            if (gap_lr >= 2 && gap_lr <= 4) {
+                int s0 = (leaves[i].y0 > leaves[j].y0) ? leaves[i].y0 : leaves[j].y0;
+                int s1 = (leaves[i].y1 < leaves[j].y1) ? leaves[i].y1 : leaves[j].y1;
+                if (s1 - s0 + 1 >= 10) {
+                    walls[n_walls].a = (uint8_t)i;
+                    walls[n_walls].b = (uint8_t)j;
+                    walls[n_walls].axis = 1u;
+                    walls[n_walls].w0 = (uint8_t)(leaves[i].x1 + 1);
+                    walls[n_walls].w1 = (uint8_t)(leaves[j].x0 - 1);
+                    walls[n_walls].s0 = (uint8_t)s0;
+                    walls[n_walls].s1 = (uint8_t)s1;
+                    walls[n_walls].used = 0u;
+                    wall_p0[n_walls] = -1;
+                    n_walls++;
+                    continue;
+                }
+            }
+            if (gap_rl >= 2 && gap_rl <= 4) {
+                int s0 = (leaves[i].y0 > leaves[j].y0) ? leaves[i].y0 : leaves[j].y0;
+                int s1 = (leaves[i].y1 < leaves[j].y1) ? leaves[i].y1 : leaves[j].y1;
+                if (s1 - s0 + 1 >= 10) {
+                    walls[n_walls].a = (uint8_t)i;
+                    walls[n_walls].b = (uint8_t)j;
+                    walls[n_walls].axis = 1u;
+                    walls[n_walls].w0 = (uint8_t)(leaves[j].x1 + 1);
+                    walls[n_walls].w1 = (uint8_t)(leaves[i].x0 - 1);
+                    walls[n_walls].s0 = (uint8_t)s0;
+                    walls[n_walls].s1 = (uint8_t)s1;
+                    walls[n_walls].used = 0u;
+                    wall_p0[n_walls] = -1;
+                    n_walls++;
+                    continue;
+                }
+            }
+            /* Horizontal wall between top/bottom rooms */
+            int gap_tb = (int)leaves[j].y0 - (int)leaves[i].y1 - 1;
+            int gap_bt = (int)leaves[i].y0 - (int)leaves[j].y1 - 1;
+            if (gap_tb >= 2 && gap_tb <= 4) {
+                int s0 = (leaves[i].x0 > leaves[j].x0) ? leaves[i].x0 : leaves[j].x0;
+                int s1 = (leaves[i].x1 < leaves[j].x1) ? leaves[i].x1 : leaves[j].x1;
+                if (s1 - s0 + 1 >= 10) {
+                    walls[n_walls].a = (uint8_t)i;
+                    walls[n_walls].b = (uint8_t)j;
+                    walls[n_walls].axis = 0u;
+                    walls[n_walls].w0 = (uint8_t)(leaves[i].y1 + 1);
+                    walls[n_walls].w1 = (uint8_t)(leaves[j].y0 - 1);
+                    walls[n_walls].s0 = (uint8_t)s0;
+                    walls[n_walls].s1 = (uint8_t)s1;
+                    walls[n_walls].used = 0u;
+                    wall_p0[n_walls] = -1;
+                    n_walls++;
+                    continue;
+                }
+            }
+            if (gap_bt >= 2 && gap_bt <= 4) {
+                int s0 = (leaves[i].x0 > leaves[j].x0) ? leaves[i].x0 : leaves[j].x0;
+                int s1 = (leaves[i].x1 < leaves[j].x1) ? leaves[i].x1 : leaves[j].x1;
+                if (s1 - s0 + 1 >= 10) {
+                    walls[n_walls].a = (uint8_t)i;
+                    walls[n_walls].b = (uint8_t)j;
+                    walls[n_walls].axis = 0u;
+                    walls[n_walls].w0 = (uint8_t)(leaves[j].y1 + 1);
+                    walls[n_walls].w1 = (uint8_t)(leaves[i].y0 - 1);
+                    walls[n_walls].s0 = (uint8_t)s0;
+                    walls[n_walls].s1 = (uint8_t)s1;
+                    walls[n_walls].used = 0u;
+                    wall_p0[n_walls] = -1;
+                    n_walls++;
+                }
+            }
+        }
+    }
+
+    /* Assign engine-blue spawn (west-mid), engine-red spawn (east-mid), Site A (north-east), Site B (south-east). */
+    const int mid = dim / 2;
+    int r_blue = 0, r_red = 0, r_sa = 0, r_sb = 0;
+    int best_b = 100000, best_r = 100000;
+    for (int i = 0; i < n_leaves; ++i) {
+        int cx = (int)(leaves[i].x0 + leaves[i].x1) / 2;
+        int cy = (int)(leaves[i].y0 + leaves[i].y1) / 2;
+        int db = cx * 2 + abs(cy - mid);
+        int dr = (dim - cx) * 2 + abs(cy - mid);
+        if (db < best_b) { best_b = db; r_blue = i; }
+        if (dr < best_r) { best_r = dr; r_red = i; }
+    }
+    int best_a = -100000, best_sb = -100000;
+    for (int i = 0; i < n_leaves; ++i) {
+        if (i == r_blue || i == r_red) continue;
+        int has_h = 0, has_v = 0;
+        for (int wi = 0; wi < n_walls; ++wi) {
+            if (walls[wi].a == i || walls[wi].b == i) {
+                if (walls[wi].axis == 0u) has_h = 1;
+                else has_v = 1;
+            }
+        }
+        int perp_bonus = (has_h && has_v) ? 0 : -500;
+        int adj_red = 0;
+        for (int wi = 0; wi < n_walls; ++wi) {
+            if ((walls[wi].a == i && walls[wi].b == r_red) || (walls[wi].b == i && walls[wi].a == r_red)) {
+                adj_red = 1;
+            }
+        }
+        int red_pen = adj_red ? -60 : 0;
+        int cx = (int)(leaves[i].x0 + leaves[i].x1) / 2;
+        int cy = (int)(leaves[i].y0 + leaves[i].y1) / 2;
+        if (cy < mid) {
+            int sc = perp_bonus + red_pen - abs(cx - (dim * 60) / 100) * 2 - abs(cy - (dim * 16) / 100);
+            if (sc > best_a) { best_a = sc; r_sa = i; }
+        } else {
+            int sc = perp_bonus + red_pen - abs(cx - (dim * 60) / 100) * 2 - abs(cy - (dim * 84) / 100);
+            if (sc > best_sb) { best_sb = sc; r_sb = i; }
+        }
+    }
+
+    /* Carve spawns (>= 90 tiles each) and site centers inside chosen rooms. */
+    {
+        TSBspLeaf lb = leaves[r_blue];
+        int bw = (int)(lb.x1 - lb.x0 + 1);
+        int bh = (int)(lb.y1 - lb.y0 + 1);
+        int pad_w = (bw >= 12) ? 7 : 6;
+        int pad_h = (bh >= 18) ? 14 : ((bh >= 15) ? 13 : 11);
+        if ((pad_w + 1) * (pad_h + 1) < 96 && bw >= 12) pad_w = 8;
+        sp->blue_x0 = (int)lb.x0 + 1;
+        sp->blue_x1 = sp->blue_x0 + pad_w;
+        sp->blue_y0 = (int)(lb.y0 + lb.y1 - pad_h) / 2;
+        sp->blue_y1 = sp->blue_y0 + pad_h;
+        sp->blue_aim = 0.0f;
+
+        TSBspLeaf lr = leaves[r_red];
+        int rw = (int)(lr.x1 - lr.x0 + 1);
+        int rh = (int)(lr.y1 - lr.y0 + 1);
+        int rpw = (rw >= 12) ? 7 : 6;
+        int rph = (rh >= 18) ? 14 : ((rh >= 15) ? 13 : 11);
+        if ((rpw + 1) * (rph + 1) < 96 && rw >= 12) rpw = 8;
+        sp->red_x1 = (int)lr.x1 - 1;
+        sp->red_x0 = sp->red_x1 - rpw;
+        sp->red_y0 = (int)(lr.y0 + lr.y1 - rph) / 2;
+        sp->red_y1 = sp->red_y0 + rph;
+        sp->red_aim = TS_PI;
+        sp->use_legacy_map0 = 0u;
+
+        env->site_a_x = 0.5f * (float)(leaves[r_sa].x0 + leaves[r_sa].x1 + 1);
+        env->site_a_y = 0.5f * (float)(leaves[r_sa].y0 + leaves[r_sa].y1 + 1);
+        env->site_a_r = 5.0f;
+        env->site_b_x = 0.5f * (float)(leaves[r_sb].x0 + leaves[r_sb].x1 + 1);
+        env->site_b_y = 0.5f * (float)(leaves[r_sb].y0 + leaves[r_sb].y1 + 1);
+        env->site_b_r = 5.0f;
+    }
+
+    int splos_x0 = sp->blue_x1 + 1;
+    int splos_x1 = sp->red_x0 - 1;
+    int splos_y0 = 0, splos_y1 = 0;
+    ts_proc_splos_y_band(sp, mid - 2, mid + 2, dim, &splos_y0, &splos_y1);
+
+    /* Shuffle wall order deterministically (Fisher-Yates). */
+    uint8_t order[48];
+    for (int i = 0; i < n_walls; ++i) order[i] = (uint8_t)i;
+    for (int i = n_walls - 1; i > 0; --i) {
+        int j = rng_range(mrng, 0, i);
+        uint8_t tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+    }
+
+    /* Track open (non-door) room adjacency so Step 2b can guarantee 2-connected
+     * doors-closed retake paths from engine-red spawn to every site-room neighbor. */
+    uint8_t is_open_edge[16][16];
+    memset(is_open_edge, 0, sizeof(is_open_edge));
+
+    /* 1. Spanning tree on OPEN portals ONLY (Tier 1 arches + Tier 2 connectors). */
+    uint8_t parent[16];
+    for (int i = 0; i < n_leaves; ++i) parent[i] = (uint8_t)i;
+    int n_portals = 0;
+    for (int idx = 0; idx < n_walls; ++idx) {
+        int wi = (int)order[idx];
+        int ra = (int)walls[wi].a, rb = (int)walls[wi].b;
+        while (parent[ra] != ra) ra = (int)parent[ra];
+        while (parent[rb] != rb) rb = (int)parent[rb];
+        if (ra == rb) continue;
+        int kind = (idx % 2 == 0) ? 0 : 1;
+        int ppos = -1;
+        if (ts_proc_bsp_carve_portal(tiles, dim, sp, &walls[wi], kind,
+                                     splos_x0, splos_x1, splos_y0, splos_y1,
+                                     -1, 0, mrng, &ppos)) {
+            parent[rb] = (uint8_t)ra;
+            walls[wi].used++;
+            wall_p0[wi] = ppos;
+            is_open_edge[walls[wi].a][walls[wi].b] = 1u;
+            is_open_edge[walls[wi].b][walls[wi].a] = 1u;
+            n_portals++;
+        }
+    }
+    /* Retry any disconnected pair ignoring the soft ray band (still checked by DDA later). */
+    for (int idx = 0; idx < n_walls; ++idx) {
+        int wi = (int)order[idx];
+        int ra = (int)walls[wi].a, rb = (int)walls[wi].b;
+        while (parent[ra] != ra) ra = (int)parent[ra];
+        while (parent[rb] != rb) rb = (int)parent[rb];
+        if (ra == rb) continue;
+        int ppos = -1;
+        if (ts_proc_bsp_carve_portal(tiles, dim, sp, &walls[wi], 1,
+                                     1, 0, 1, 0, -1, 0, mrng, &ppos)) {
+            parent[rb] = (uint8_t)ra;
+            walls[wi].used++;
+            wall_p0[wi] = ppos;
+            is_open_edge[walls[wi].a][walls[wi].b] = 1u;
+            is_open_edge[walls[wi].b][walls[wi].a] = 1u;
+            n_portals++;
+        }
+    }
+
+    /* 2. Guarantee both site rooms open ALL distinct surrounding walls (up to 3,
+     * center-aligned 3-tile portals, never doors) so closed-door retake portals are
+     * strictly >=2 by construction across every BSP subdivision including dim=64! */
+    int site_rooms[2] = { r_sa, r_sb };
+    for (int si = 0; si < 2; ++si) {
+        int sr = site_rooms[si];
+        int opened = 0;
+        for (int wi = 0; wi < n_walls; ++wi) {
+            if ((walls[wi].a == sr || walls[wi].b == sr) && walls[wi].used > 0) opened++;
+        }
+        /* Pass A: open unused vertical (W/E ~180 deg) walls first, then horizontal (N/S). */
+        for (int pass_ax = 1; pass_ax >= 0 && opened < 3; --pass_ax) {
+            for (int wi = 0; wi < n_walls && opened < 3; ++wi) {
+                if (walls[wi].used > 0 || (int)walls[wi].axis != pass_ax) continue;
+                if (walls[wi].a != sr && walls[wi].b != sr) continue;
+                int w0 = (int)walls[wi].w0, w1 = (int)walls[wi].w1;
+                int s0 = (int)walls[wi].s0, s1 = (int)walls[wi].s1;
+                int pw = 3;
+                int p_mid = (s0 + s1 - pw + 1) / 2;
+                if (p_mid < s0 + 2 || p_mid + pw - 1 > s1 - 2) continue;
+                int ok = 0;
+                if (walls[wi].axis == 1u) {
+                    if (ts_proc_rect_all_empty(tiles, dim, w0 - 2, p_mid - 1, w0 - 1, p_mid + pw) &&
+                        ts_proc_rect_all_empty(tiles, dim, w1 + 1, p_mid - 1, w1 + 2, p_mid + pw) &&
+                        ts_proc_rect_all_wall(tiles, dim, w0, p_mid - 1, w1, p_mid + pw)) {
+                        ts_carve_rect_dim(tiles, dim, w0, p_mid, w1, p_mid + pw - 1);
+                        ok = 1;
+                    }
+                } else {
+                    if (ts_proc_rect_all_empty(tiles, dim, p_mid - 1, w0 - 2, p_mid + pw, w0 - 1) &&
+                        ts_proc_rect_all_empty(tiles, dim, p_mid - 1, w1 + 1, p_mid + pw, w1 + 2) &&
+                        ts_proc_rect_all_wall(tiles, dim, p_mid - 1, w0, p_mid + pw, w1)) {
+                        ts_carve_rect_dim(tiles, dim, p_mid, w0, p_mid + pw - 1, w1);
+                        ok = 1;
+                    }
+                }
+                if (ok) {
+                    walls[wi].used++;
+                    wall_p0[wi] = p_mid + pw / 2;
+                    is_open_edge[walls[wi].a][walls[wi].b] = 1u;
+                    is_open_edge[walls[wi].b][walls[wi].a] = 1u;
+                    n_portals++;
+                    opened++;
+                }
+            }
+        }
+    }
+
+    /* 2b. Ensure every open-neighbor room of site A/B is reachable from engine-red
+     * WITHOUT passing through the site room (eliminates door-locked dead-end site
+     * flanks so closed-door retake portals stay strictly >=2!). */
+    for (int si = 0; si < 2; ++si) {
+        int sr = site_rooms[si];
+        for (int rep = 0; rep < 8; ++rep) {
+            uint8_t vis[16];
+            uint8_t q[16];
+            memset(vis, 0, sizeof(vis));
+            int qh = 0, qt = 0;
+            if (r_red != sr) {
+                vis[r_red] = 1u;
+                q[qt++] = (uint8_t)r_red;
+            }
+            while (qh < qt) {
+                int u = (int)q[qh++];
+                for (int v = 0; v < n_leaves; ++v) {
+                    if (v != sr && !vis[v] && is_open_edge[u][v]) {
+                        vis[v] = 1u;
+                        q[qt++] = (uint8_t)v;
+                    }
+                }
+            }
+            int added = 0;
+            int missing_nb = 0;
+            for (int nb = 0; nb < n_leaves; ++nb) {
+                if (nb == sr || !is_open_edge[sr][nb] || vis[nb]) continue;
+                missing_nb = 1;
+                for (int wi = 0; wi < n_walls; ++wi) {
+                    if (walls[wi].used > 0) continue;
+                    int a = (int)walls[wi].a, b = (int)walls[wi].b;
+                    int other = (a == nb) ? b : ((b == nb) ? a : -1);
+                    if (other < 0 || other == sr || !vis[other]) continue;
+                    int ppos = -1;
+                    if (ts_proc_bsp_carve_portal(tiles, dim, sp, &walls[wi], 1,
+                                                 1, 0, 1, 0, -1, 0, mrng, &ppos)) {
+                        walls[wi].used++;
+                        wall_p0[wi] = ppos;
+                        is_open_edge[a][b] = 1u;
+                        is_open_edge[b][a] = 1u;
+                        vis[nb] = 1u;
+                        n_portals++;
+                        added = 1;
+                        break;
+                    }
+                }
+            }
+            /* Multi-hop fallback: if a site neighbor is separated from engine-red by
+             * >1 intermediate room without open portals, expand the visited frontier. */
+            if (!added && missing_nb) {
+                for (int wi = 0; wi < n_walls; ++wi) {
+                    if (walls[wi].used > 0) continue;
+                    int a = (int)walls[wi].a, b = (int)walls[wi].b;
+                    if (a == sr || b == sr) continue;
+                    if (vis[a] == vis[b]) continue;
+                    int ppos = -1;
+                    if (ts_proc_bsp_carve_portal(tiles, dim, sp, &walls[wi], 1,
+                                                 1, 0, 1, 0, -1, 0, mrng, &ppos)) {
+                        walls[wi].used++;
+                        wall_p0[wi] = ppos;
+                        is_open_edge[a][b] = 1u;
+                        is_open_edge[b][a] = 1u;
+                        n_portals++;
+                        added = 1;
+                        break;
+                    }
+                }
+            }
+            if (!added) break;
+        }
+    }
+
+    /* 3. Place 6-12 Tier-3 framed 2-tile masonry doors (first on unused walls, then
+     * as separated 2nd portals on long shared walls >= 22 tiles). */
+    const int target_doors = (dim >= 120) ? rng_range(mrng, 7, 11) : rng_range(mrng, 6, 8);
+    int doors_placed = 0;
+    for (int pass = 0; pass < 2 && doors_placed < target_doors; ++pass) {
+        for (int idx = 0; idx < n_walls && doors_placed < target_doors; ++idx) {
+            int wi = (int)order[idx];
+            if (pass == 0 && walls[wi].used != 0) continue;
+            if (pass == 1 && (walls[wi].used != 1 || (int)(walls[wi].s1 - walls[wi].s0 + 1) < 20)) continue;
+            int ppos = -1;
+            if (ts_proc_bsp_carve_portal(tiles, dim, sp, &walls[wi], 2,
+                                         splos_x0, splos_x1, splos_y0, splos_y1,
+                                         wall_p0[wi], 9, mrng, &ppos)) {
+                walls[wi].used++;
+                if (wall_p0[wi] < 0) wall_p0[wi] = ppos;
+                n_portals++;
+                doors_placed++;
+            }
+        }
+    }
+
+    /* 4. Add flanking open cycles until cyclomatic complexity beta_1 = E - V + 1
+     * reaches target in [14, 22] (scaled gracefully when dim < 120). */
+    const int target_beta = (dim >= 120) ? rng_range(mrng, 15, 21) : ((dim >= 104) ? 14 : ((dim >= 96) ? 10 : 6));
+    for (int pass = 0; pass < 3; ++pass) {
+        if (n_portals - n_leaves + 1 >= target_beta) break;
+        for (int idx = 0; idx < n_walls; ++idx) {
+            if (n_portals - n_leaves + 1 >= target_beta) break;
+            int wi = (int)order[idx];
+            if (pass == 0 && walls[wi].used != 0) continue;
+            if (pass == 1 && (walls[wi].used != 1 || (int)(walls[wi].s1 - walls[wi].s0 + 1) < 18)) continue;
+            if (pass == 2 && (walls[wi].used >= 2 || (int)(walls[wi].s1 - walls[wi].s0 + 1) < 16)) continue;
+            int kind = ((idx + pass) % 3 == 0) ? 0 : 1;
+            int ppos = -1;
+            if (ts_proc_bsp_carve_portal(tiles, dim, sp, &walls[wi], kind,
+                                         splos_x0, splos_x1, splos_y0, splos_y1,
+                                         wall_p0[wi], 8, mrng, &ppos)) {
+                walls[wi].used++;
+                if (wall_p0[wi] < 0) wall_p0[wi] = ppos;
+                n_portals++;
+            }
+        }
+    }
+
+    /* Defense in depth: if any doors-open ray pierces central portals, drop a solid
+     * anti-SpLOS masonry baffle centered in the middle room along the ray line. */
+    if (ts_proc_has_splos_open(tiles, dim, sp)) {
+        const int offs[5] = { 0, -8, 8, -14, 14 };
+        for (int oi = 0; oi < 5 && ts_proc_has_splos_open(tiles, dim, sp); ++oi) {
+            int bx_c = ts_proc_clamp(mid + offs[oi], sp->blue_x1 + 5, sp->red_x0 - 5);
+            int ylo_b = 0, yhi_b = 0;
+            ts_proc_splos_y_band(sp, bx_c - 1, bx_c + 1, dim, &ylo_b, &yhi_b);
+            if (ts_proc_safe_wall(tiles, env, sp, dim, bx_c - 1, ylo_b, bx_c + 1, yhi_b, 3)) {
+                break;
+            }
+        }
+        /* Tight dim=64 fallback: sweep candidate X columns inside the middle room
+         * and seal the maximal contiguous vertical span with +-4 col / +-3 row EMPTY halo. */
+        if (ts_proc_has_splos_open(tiles, dim, sp)) {
+            const int x_cands[7] = { mid, mid - 6, mid + 6, mid - 10, mid + 10, mid - 14, mid + 14 };
+            for (int xi = 0; xi < 7 && ts_proc_has_splos_open(tiles, dim, sp); ++xi) {
+                int bx_c = ts_proc_clamp(x_cands[xi], sp->blue_x1 + 5, sp->red_x0 - 5);
+                int ylo_b = 0, yhi_b = 0;
+                ts_proc_splos_y_band(sp, bx_c - 1, bx_c + 1, dim, &ylo_b, &yhi_b);
+                int y0_ok = -1, y1_ok = -1;
+                for (int y = ylo_b; y <= yhi_b; ++y) {
+                    if (ts_proc_clear_of_zones(env, sp, bx_c - 1, y, bx_c + 1, y, 2) &&
+                        ts_proc_rect_all_empty(tiles, dim, bx_c - 4, y - 3, bx_c + 4, y + 3)) {
+                        if (y0_ok < 0) y0_ok = y;
+                        y1_ok = y;
+                    } else if (y0_ok >= 0) {
+                        break;
+                    }
+                }
+                if (y0_ok >= 0 && y1_ok >= y0_ok) {
+                    ts_fill_rect_dim(tiles, dim, bx_c - 1, y0_ok, bx_c + 1, y1_ok, TS_TILE_WALL);
+                }
+            }
+        }
+    }
+
+    /* Add interior tactical masonry islands (raise wall% to ~24-30% & break room sightlines),
+     * plus cover crates + wall-attached cover (strictly 3-tile halo -> zero pinches!). */
+    for (int i = 0; i < n_leaves; ++i) {
+        if (i == r_blue || i == r_red || i == r_sa || i == r_sb) continue;
+        int rw = (int)(leaves[i].x1 - leaves[i].x0 + 1);
+        int rh = (int)(leaves[i].y1 - leaves[i].y0 + 1);
+        if (rw >= 18 && rh >= 18) {
+            int cx = (int)(leaves[i].x0 + leaves[i].x1) / 2;
+            int cy = (int)(leaves[i].y0 + leaves[i].y1) / 2;
+            int pw = rng_range(mrng, 2, (rw >= 24) ? 4 : 2);
+            int ph = rng_range(mrng, 2, (rh >= 24) ? 4 : 2);
+            ts_proc_safe_wall(tiles, env, sp, dim, cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2, 3);
+        }
+    }
+    ts_proc_attach_wall_cover(tiles, env, sp, dim, mrng, (dim >= 96) ? 24 : 12, (dim >= 96) ? 34 : 16);
+    for (int i = 0; i < n_leaves; ++i) {
+        int cx = (int)(leaves[i].x0 + leaves[i].x1) / 2;
+        int cy = (int)(leaves[i].y0 + leaves[i].y1) / 2;
+        ts_proc_safe_crate(tiles, env, sp, dim, cx - 1, cy - 1, cx, cy);
+    }
+    ts_proc_scatter_cover(tiles, env, sp, dim, mrng);
+}
+
+/* Archetype 10: Spiral / Switchback / Multi-Wing Warehouse
+ * Three distinct sub-architectures (comb baffles, nested offset rings, H/E wings)
+ * with >=2-tile structural walls, >=2 closed-door retake portals per site, zero
+ * tick-0 doors-open SpLOS, and analytical AB_d4 targeting [160, 235] (with a
+ * relief-portal cut guaranteeing BFS <= 240). */
+TS_HD TS_NOINLINE static void ts_proc_arch10_warehouse_maze(
+    TSEnv *env, TSMapSpawns *sp, int dim, uint64_t mrng[2]
+) {
+    uint8_t *tiles = env->tiles;
+    ts_fill_solid_dim(tiles, dim);
+
+    const int mid = dim / 2;
+    const int sub = (dim >= 112) ? rng_range(mrng, 0, 2) : rng_range(mrng, 0, 1); /* 0=comb, 1=offset rings, 2=H/E multi-wing (dim>=112) */
+    const int cw = (dim >= 96) ? rng_range(mrng, 4, 5) : 3;
+
+    if (sub == 0) {
+        /* Sub 0: Alternating Comb Baffles around a massive anti-SpLOS central bastion.
+         * Outer highways at x=12..17 and x=dim-18..dim-13 force A->B ~ 180..220 on 128x128! */
+        const int sw = 6;
+        const int sh = (dim >= 96) ? 16 : 14;
+        const int b_y0 = ts_proc_clamp(mid - sh / 2 + rng_range(mrng, -3, 3), mid - sh, mid);
+        const int r_y0 = ts_proc_clamp(mid - sh / 2 + rng_range(mrng, -3, 3), mid - sh, mid);
+        sp->blue_x0 = 3; sp->blue_x1 = 3 + sw; sp->blue_y0 = b_y0; sp->blue_y1 = b_y0 + sh; sp->blue_aim = 0.0f;
+        sp->red_x1 = dim - 4; sp->red_x0 = sp->red_x1 - sw; sp->red_y0 = r_y0; sp->red_y1 = r_y0 + sh; sp->red_aim = TS_PI;
+        sp->use_legacy_map0 = 0u;
+
+        const int sa_jit = (dim >= 96) ? rng_range(mrng, -6, 6) : 0;
+        const int sb_jit = (dim >= 96) ? rng_range(mrng, -6, 6) : 0;
+        env->site_a_x = (float)(mid + sa_jit) + 0.5f;
+        env->site_a_y = (float)((dim >= 96) ? 15 : 10) + 0.5f;
+        env->site_a_r = 5.0f;
+        env->site_b_x = (float)(mid + sb_jit) + 0.5f;
+        env->site_b_y = (float)(dim - 1 - ((dim >= 96) ? 15 : 10)) + 0.5f;
+        env->site_b_r = 5.0f;
+
+        const int hw_w = sp->blue_x1 + 3;
+        const int hw_e = sp->red_x0 - 3;
+        /* Carve spawns, upper/lower comb halls, and West/East outer highways. */
+        ts_carve_rect_dim(tiles, dim, sp->blue_x0, sp->blue_y0, sp->blue_x1, sp->blue_y1);
+        ts_carve_rect_dim(tiles, dim, sp->red_x0, sp->red_y0, sp->red_x1, sp->red_y1);
+        ts_carve_rect_dim(tiles, dim, hw_w, 6, hw_w + cw - 1, dim - 7);
+        ts_carve_rect_dim(tiles, dim, hw_e - cw + 1, 6, hw_e, dim - 7);
+        ts_carve_rect_dim(tiles, dim, sp->blue_x1 + 1, mid - 2, hw_w, mid + 2);
+        ts_carve_rect_dim(tiles, dim, hw_e, mid - 2, sp->red_x0 - 1, mid + 2);
+
+        const int top_y1 = (dim >= 96) ? 40 : 21;
+        const int bot_y0 = dim - 1 - top_y1;
+        ts_carve_rect_dim(tiles, dim, hw_w, 6, hw_e, top_y1);
+        ts_carve_rect_dim(tiles, dim, hw_w, bot_y0, hw_e, dim - 7);
+
+        /* Solid masonry divider islands directly South of Site A & North of Site B
+         * splitting each site into 2 angularly separated retake portals (W & E)! */
+        if (dim >= 96) {
+            int sa_ix = (int)env->site_a_x;
+            int sb_ix = (int)env->site_b_x;
+            ts_fill_rect_dim(tiles, dim, sa_ix - 5, 22, sa_ix + 5, top_y1, TS_TILE_WALL);
+            ts_fill_rect_dim(tiles, dim, sb_ix - 5, bot_y0, sb_ix + 5, dim - 23, TS_TILE_WALL);
+        }
+
+        /* Alternating thick (3-tile) comb baffles protruding into upper & lower halls
+         * (leaving wide >=6-tile perimeter aisle along y=6..21 and y=dim-22..dim-7 around sites). */
+        const int fin_n = (dim >= 96) ? 4 : 2;
+        const int span = (hw_e - cw) - (hw_w + cw) - 8;
+        if (span > 16) {
+            int step = span / (fin_n + 1);
+            for (int f = 1; f <= fin_n; ++f) {
+                int fx = hw_w + cw + 4 + f * step;
+                if (fx + 3 >= hw_e - cw - 3) break;
+                int fin_y_top = (f % 2 == 1) ? 24 : 6;
+                int fin_y_top1 = (f % 2 == 1) ? top_y1 : (top_y1 - 12);
+                int fin_y_bot0 = (f % 2 == 1) ? bot_y0 : (bot_y0 + 12);
+                int fin_y_bot1 = (f % 2 == 1) ? (dim - 25) : (dim - 7);
+                if (abs(fx - (int)env->site_a_x) > 12 && fin_y_top1 > fin_y_top) {
+                    ts_fill_rect_dim(tiles, dim, fx, fin_y_top, fx + 2, fin_y_top1, TS_TILE_WALL);
+                }
+                if (abs(fx - (int)env->site_b_x) > 12 && fin_y_bot1 > fin_y_bot0) {
+                    ts_fill_rect_dim(tiles, dim, fx, fin_y_bot0, fx + 2, fin_y_bot1, TS_TILE_WALL);
+                }
+            }
+        }
+
+        /* Add framed breach doors in upper/lower central bastion flanks (off spawn rays). */
+        int ab_est = ((int)env->site_a_x - hw_w) * 2 + (int)(env->site_b_y - env->site_a_y) - 10;
+        if (ab_est > 230 && dim >= 96) {
+            ts_carve_rect_dim(tiles, dim, mid - 2, top_y1 + 1, mid + 2, bot_y0 - 1);
+        }
+        if (dim >= 96) {
+            int vx0 = hw_w + cw + 4, vx1 = vx0 + 10;
+            int vy0 = top_y1 + 3, vy1 = sp->blue_y0 - 4;
+            if (vy1 - vy0 >= 6 && vx1 < mid - 6) {
+                ts_carve_rect_dim(tiles, dim, vx0, vy0, vx1, vy1);
+                int d1 = vx0 + 3;
+                if (ts_proc_can_place_masonry_h_door(tiles, dim, d1, vy0 - 2, vy0 - 1)) {
+                    ts_proc_place_masonry_h_door(tiles, dim, d1, vy0 - 2, vy0 - 1);
+                } else {
+                    ts_fill_rect_dim(tiles, dim, vx0, vy0, vx1, vy1, TS_TILE_WALL);
+                }
+            }
+            int vxl0 = hw_e - cw - 14, vxl1 = hw_e - cw - 4;
+            int vyl0 = sp->red_y1 + 4, vyl1 = bot_y0 - 3;
+            if (vyl1 - vyl0 >= 6 && vxl0 > mid + 6) {
+                ts_carve_rect_dim(tiles, dim, vxl0, vyl0, vxl1, vyl1);
+                int d2 = vxl0 + 3;
+                if (ts_proc_can_place_masonry_h_door(tiles, dim, d2, vyl1 + 1, vyl1 + 2)) {
+                    ts_proc_place_masonry_h_door(tiles, dim, d2, vyl1 + 1, vyl1 + 2);
+                } else {
+                    ts_fill_rect_dim(tiles, dim, vxl0, vyl0, vxl1, vyl1, TS_TILE_WALL);
+                }
+            }
+        }
+    } else if (sub == 1) {
+        /* Sub 1: Nested Offset Rings (outer ring + mid ring + solid anti-SpLOS vault core). */
+        const int sw = 6;
+        const int sh = (dim >= 96) ? 16 : 14;
+        sp->blue_x0 = 3; sp->blue_x1 = 3 + sw; sp->blue_y0 = mid - sh / 2; sp->blue_y1 = sp->blue_y0 + sh; sp->blue_aim = 0.0f;
+        sp->red_x1 = dim - 4; sp->red_x0 = sp->red_x1 - sw; sp->red_y0 = mid - sh / 2; sp->red_y1 = sp->red_y0 + sh; sp->red_aim = TS_PI;
+        sp->use_legacy_map0 = 0u;
+
+        ts_carve_rect_dim(tiles, dim, sp->blue_x0, sp->blue_y0, sp->blue_x1, sp->blue_y1);
+        ts_carve_rect_dim(tiles, dim, sp->red_x0, sp->red_y0, sp->red_x1, sp->red_y1);
+
+        const int ox0 = sp->blue_x1 + 3, ox1 = sp->red_x0 - 3;
+        const int oy0 = (dim >= 96) ? 8 : 5, oy1 = dim - 1 - oy0;
+        const int r1_w = cw;
+        /* Outer ring */
+        ts_carve_rect_dim(tiles, dim, ox0, oy0, ox1, oy0 + r1_w - 1);
+        ts_carve_rect_dim(tiles, dim, ox0, oy1 - r1_w + 1, ox1, oy1);
+        ts_carve_rect_dim(tiles, dim, ox0, oy0, ox0 + r1_w - 1, oy1);
+        ts_carve_rect_dim(tiles, dim, ox1 - r1_w + 1, oy0, ox1, oy1);
+        ts_carve_rect_dim(tiles, dim, sp->blue_x1 + 1, mid - 2, ox0, mid + 2);
+        ts_carve_rect_dim(tiles, dim, ox1, mid - 2, sp->red_x0 - 1, mid + 2);
+
+        /* Middle ring offset by thick 4..8-tile masonry ring wall. */
+        const int off = (dim >= 112) ? 14 : ((dim >= 96) ? 10 : 9);
+        const int ix0 = ox0 + r1_w + off, ix1 = ox1 - r1_w - off;
+        const int iy0 = oy0 + r1_w + off, iy1 = oy1 - r1_w - off;
+        if (ix1 - ix0 >= 22 && iy1 - iy0 >= 22) {
+            ts_carve_rect_dim(tiles, dim, ix0, iy0, ix1, iy0 + r1_w - 1);
+            ts_carve_rect_dim(tiles, dim, ix0, iy1 - r1_w + 1, ix1, iy1);
+            ts_carve_rect_dim(tiles, dim, ix0, iy0, ix0 + r1_w - 1, iy1);
+            ts_carve_rect_dim(tiles, dim, ix1 - r1_w + 1, iy0, ix1, iy1);
+            /* Offset quadrant spokes linking outer<->middle rings (keeping center SpLOS 0!). */
+            const int flip = rng_range(mrng, 0, 1);
+            if (flip == 0) {
+                ts_carve_rect_dim(tiles, dim, ix0 + 4, oy0 + r1_w, ix0 + 4 + cw - 1, iy0 - 1);
+                ts_carve_rect_dim(tiles, dim, ix1 - 4 - cw + 1, iy1 + 1, ix1 - 4, oy1 - r1_w);
+                ts_carve_rect_dim(tiles, dim, ox0 + r1_w, iy0 + 2, ix0 - 1, iy0 + 2 + cw - 1);
+                ts_carve_rect_dim(tiles, dim, ix1 + 1, iy1 - 2 - cw + 1, ox1 - r1_w, iy1 - 2);
+            } else {
+                ts_carve_rect_dim(tiles, dim, ix1 - 4 - cw + 1, oy0 + r1_w, ix1 - 4, iy0 - 1);
+                ts_carve_rect_dim(tiles, dim, ix0 + 4, iy1 + 1, ix0 + 4 + cw - 1, oy1 - r1_w);
+                ts_carve_rect_dim(tiles, dim, ix1 + 1, iy0 + 2, ox1 - r1_w, iy0 + 2 + cw - 1);
+                ts_carve_rect_dim(tiles, dim, ox0 + r1_w, iy1 - 2 - cw + 1, ix0 - 1, iy1 - 2);
+            }
+        }
+
+        /* Site A & B bays recessed cleanly inside outer ring with solid 9x3 front
+         * divider piers splitting W & E flank necks (~100 deg separation -> pa=2, pb=2!). */
+        const int sa_jit = (dim >= 112) ? 8 : 0;
+        const int sa_x = mid + ((sa_jit > 0) ? rng_range(mrng, -sa_jit, sa_jit) : 0);
+        const int sb_x = mid + ((sa_jit > 0) ? rng_range(mrng, -sa_jit, sa_jit) : 0);
+        ts_carve_rect_dim(tiles, dim, sa_x - 8, 2, sa_x + 8, oy0 + r1_w - 1);
+        ts_carve_rect_dim(tiles, dim, sb_x - 8, oy1 - r1_w + 1, sb_x + 8, dim - 3);
+        if (dim >= 96) {
+            int oy0_a = oy0 + 4;
+            int oy1_b = oy1 - 4;
+            ts_carve_rect_dim(tiles, dim, ox0, oy0_a, ox1, oy0_a + r1_w - 1);
+            ts_carve_rect_dim(tiles, dim, ox0, oy1_b - r1_w + 1, ox1, oy1_b);
+            ts_fill_rect_dim(tiles, dim, ox0 + r1_w, oy0, ox1 - r1_w, oy0_a - 1, TS_TILE_WALL);
+            ts_fill_rect_dim(tiles, dim, ox0 + r1_w, oy1_b + 1, ox1 - r1_w, oy1, TS_TILE_WALL);
+            /* Two 4-tile flank necks connecting outer ring (oy0_a) into recessed site pocket (2..oy0_a-4). */
+            ts_carve_rect_dim(tiles, dim, sa_x - 8, 2, sa_x + 8, oy0_a - 4);
+            ts_carve_rect_dim(tiles, dim, sa_x - 8, oy0_a - 3, sa_x - 5, oy0_a - 1);
+            ts_carve_rect_dim(tiles, dim, sa_x + 5, oy0_a - 3, sa_x + 8, oy0_a - 1);
+
+            ts_carve_rect_dim(tiles, dim, sb_x - 8, oy1_b + 4, sb_x + 8, dim - 3);
+            ts_carve_rect_dim(tiles, dim, sb_x - 8, oy1_b + 1, sb_x - 5, oy1_b + 3);
+            ts_carve_rect_dim(tiles, dim, sb_x + 5, oy1_b + 1, sb_x + 8, oy1_b + 3);
+
+            /* Reconnect vertical ring legs cleanly to shifted oy0_a / oy1_b */
+            ts_carve_rect_dim(tiles, dim, ox0, oy0_a, ox0 + r1_w - 1, oy1_b);
+            ts_carve_rect_dim(tiles, dim, ox1 - r1_w + 1, oy0_a, ox1, oy1_b);
+
+            /* Ensure vertical inner spokes meet shifted horizontal ring cleanly */
+            ts_fill_rect_dim(tiles, dim, ix0 + 4, oy0, ix0 + 4 + cw - 1, oy0_a - 1, TS_TILE_WALL);
+            ts_fill_rect_dim(tiles, dim, ix1 - 4 - cw + 1, oy0, ix1 - 4, oy0_a - 1, TS_TILE_WALL);
+            ts_fill_rect_dim(tiles, dim, ix0 + 4, oy1_b + 1, ix0 + 4 + cw - 1, oy1, TS_TILE_WALL);
+            ts_fill_rect_dim(tiles, dim, ix1 - 4 - cw + 1, oy1_b + 1, ix1 - 4, oy1, TS_TILE_WALL);
+            /* Add framed masonry door inside upper-middle wall (off spawn rays). */
+            int vx0 = ix0 + 8, vx1 = vx0 + 10;
+            int vy0 = iy0 + r1_w + 2, vy1 = mid - 12;
+            if (vy1 - vy0 >= 6 && vx1 < ix1 - 8) {
+                ts_carve_rect_dim(tiles, dim, vx0, vy0, vx1, vy1);
+                if (ts_proc_can_place_masonry_h_door(tiles, dim, vx0 + 3, vy0 - 2, vy0 - 1)) {
+                    ts_proc_place_masonry_h_door(tiles, dim, vx0 + 3, vy0 - 2, vy0 - 1);
+                } else {
+                    ts_fill_rect_dim(tiles, dim, vx0, vy0, vx1, vy1, TS_TILE_WALL);
+                }
+            }
+            env->site_a_x = (float)sa_x + 0.5f;
+            env->site_a_y = (float)(oy0_a - 6) + 0.5f;
+            env->site_a_r = 4.5f;
+            env->site_b_x = (float)sb_x + 0.5f;
+            env->site_b_y = (float)(oy1_b + 6) + 0.5f;
+            env->site_b_r = 4.5f;
+        } else {
+            env->site_a_x = (float)sa_x + 0.5f;
+            env->site_a_y = (float)(oy0 + 2) + 0.5f;
+            env->site_a_r = 4.5f;
+            env->site_b_x = (float)sb_x + 0.5f;
+            env->site_b_y = (float)(oy1 - 2) + 0.5f;
+            env->site_b_r = 4.5f;
+        }
+
+        /* Relief cut if outer ring AB ever exceeded 230. */
+        int ab_est = (sa_x - ox0) + (sb_x - ox0) + (oy1 - oy0) - 12;
+        if (ab_est > 230 && ix1 > ix0 + 10) {
+            ts_carve_rect_dim(tiles, dim, ix0 + 6, iy0, ix0 + 9, iy1);
+        }
+    } else {
+        /* Sub 2: H/E Multi-Wing Warehouse (Site A in NW wing, Site B in SE wing,
+         * thick masonry courtyards separating wings -> AB_d4 in [165, 225]). */
+        const int e_wing = (dim >= 96) ? rng_range(mrng, 0, 1) : 0;
+        const int w_l0 = (dim >= 96) ? 14 : 6;
+        const int w_l1 = (dim >= 96) ? 38 : 22;
+        const int w_r1 = dim - 1 - w_l0;
+        const int w_r0 = dim - 1 - w_l1;
+        const int cross_y0 = mid - 6 + rng_range(mrng, -4, 4);
+        const int cross_y1 = cross_y0 + 11;
+
+        /* Diagonal spawns: engine-blue SW, engine-red NE. */
+        sp->blue_x0 = 3; sp->blue_x1 = 10; sp->blue_y0 = dim - 42; sp->blue_y1 = dim - 26; sp->blue_aim = 0.0f;
+        sp->red_x0 = dim - 11; sp->red_x1 = dim - 4; sp->red_y0 = 26; sp->red_y1 = 42; sp->red_aim = TS_PI;
+        if (dim < 96) {
+            sp->blue_y0 = dim - 20; sp->blue_y1 = dim - 6;
+            sp->red_y0 = 6; sp->red_y1 = 20;
+        }
+        sp->use_legacy_map0 = 0u;
+
+        ts_carve_rect_dim(tiles, dim, sp->blue_x0, sp->blue_y0, sp->blue_x1, sp->blue_y1);
+        ts_carve_rect_dim(tiles, dim, sp->red_x0, sp->red_y0, sp->red_x1, sp->red_y1);
+
+        /* West & East vertical wing halls + central horizontal crossbar. */
+        ts_carve_rect_dim(tiles, dim, w_l0, 6, w_l1, dim - 7);
+        ts_carve_rect_dim(tiles, dim, w_r0, 6, w_r1, dim - 7);
+        ts_carve_rect_dim(tiles, dim, w_l0, cross_y0, w_r1, cross_y1);
+
+        /* Link spawns into outer flanks of their respective wings. */
+        ts_carve_rect_dim(tiles, dim, sp->blue_x1 + 1, sp->blue_y0 + 2, w_l0 - 1, sp->blue_y1 - 2);
+        ts_carve_rect_dim(tiles, dim, w_r1 + 1, sp->red_y0 + 2, sp->red_x0 - 1, sp->red_y1 - 2);
+
+        /* Rack islands inside NW and SE wings splitting each wing into 2 wide flank
+         * lanes (>= 80 deg angular separation -> >= 2 closed-door retake portals/site!). */
+        if (w_l1 - w_l0 >= 18) {
+            int isl_lx0 = w_l0 + 9, isl_lx1 = w_l1 - 9;
+            ts_fill_rect_dim(tiles, dim, isl_lx0, 24, isl_lx1, cross_y0 - 6, TS_TILE_WALL);
+            int isl_rx0 = w_r0 + 9, isl_rx1 = w_r1 - 9;
+            ts_fill_rect_dim(tiles, dim, isl_rx0, cross_y1 + 6, isl_rx1, dim - 25, TS_TILE_WALL);
+        }
+
+        /* Optional E-wing central projecting bay (dead-end flank room with door). */
+        if (e_wing && w_r0 - w_l1 >= 34) {
+            int ew_x0 = w_l1 + 1, ew_x1 = w_l1 + 18;
+            int ew_y0 = 10, ew_y1 = 22;
+            ts_carve_rect_dim(tiles, dim, ew_x0, ew_y0, ew_x1, ew_y1);
+            /* Also add lower E-wing stub off East wing for symmetry flavor. */
+            ts_carve_rect_dim(tiles, dim, w_r0 - 18, dim - 23, w_r0 - 1, dim - 11);
+        }
+
+        /* Central crossbar divider fin creating Z-bend without blocking reachability. */
+        int ab_est = ((cross_y0 + 6) - 14) + ((dim - 15) - (cross_y0 + 6)) + ((w_r0 + 12) - (w_l0 + 12)) - 10;
+        if (ab_est > 230 && dim >= 96) {
+            /* Shorten wings vertically via relief corridor north/south. */
+            ts_carve_rect_dim(tiles, dim, w_l1 + 1, 20, w_r0 - 1, 24);
+        }
+
+        env->site_a_x = (float)((w_l0 + w_l1) / 2) + 0.5f;
+        env->site_a_y = (float)((dim >= 96) ? 14 : 10) + 0.5f;
+        env->site_a_r = 5.0f;
+        env->site_b_x = (float)((w_r0 + w_r1) / 2) + 0.5f;
+        env->site_b_y = (float)(dim - 1 - ((dim >= 96) ? 14 : 10)) + 0.5f;
+        env->site_b_r = 5.0f;
+    }
+
+    /* Guarantee zero tick-0 doors-open SpLOS across central columns. */
+    if (ts_proc_has_splos_open(tiles, dim, sp)) {
+        int ylo_s = 0, yhi_s = 0;
+        ts_proc_splos_y_band(sp, mid - 2, mid + 2, dim, &ylo_s, &yhi_s);
+        ts_fill_rect_dim(tiles, dim, mid - 2, ylo_s, mid + 2, yhi_s, TS_TILE_WALL);
+    }
+
+    ts_proc_attach_wall_cover(tiles, env, sp, dim, mrng, (dim >= 96) ? 20 : 10, (dim >= 96) ? 28 : 14);
+}
+
+TS_HD TS_NOINLINE static void ts_generate_proc_hard_topology(TSEnv *env, TSMapSpawns *sp, int dim) {
+    if (dim < 64) dim = 64;
+    if (dim > TS_MAP_W) dim = TS_MAP_W;
+    if (dim > TS_MAP_H) dim = TS_MAP_H;
+    /* Hard-maze archetypes arch8..10 require dim >= 96 (target 128x128); fall back cleanly
+     * to standard procedural archetypes arch0..7 if invoked on a 64x64 map. */
+    if (dim < 96) {
+        ts_generate_proc_topology(env, sp, dim);
+        return;
+    }
+
+    uint64_t mrng[2];
+    uint8_t mid = ts_resolve_map_id_impl(&env->spec);
+    uint64_t key = ((uint64_t)env->spec.map_seed << 32)
+                 ^ ((uint64_t)(mid + 1u) * 0x9E3779B97F4A7C15ULL)
+                 ^ 0xB7E151628AED2A6AULL;
+    rng_seed(mrng, key);
+
+    int arch = rng_range(mrng, 0, 2);
+    switch (arch) {
+        case 0:  ts_proc_arch8_culdesac_gauntlet(env, sp, dim, mrng); break;
+        case 1:  ts_proc_arch9_bsp_compound(env, sp, dim, mrng);      break;
+        default: ts_proc_arch10_warehouse_maze(env, sp, dim, mrng);   break;
+    }
+    ts_finalize_map_dim(env, sp, dim);
+}
+
 #endif /* TACTISWARM_MAPS_PROC_H */

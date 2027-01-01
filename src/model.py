@@ -603,8 +603,11 @@ def compute_move_mask(
     """Compute exact boolean validity mask ``(*, 9)`` for egocentric ``move_dir`` ``[IDLE, dir_0..dir_7]``.
 
     ``IDLE`` (index 0) is unconditionally valid so cover-hold / counter-strafe is always allowed.
-    Directions ``1..8`` are valid when ``action_delay_ticks > 0`` (lag mutator safety) or swept
-    clearance ``nav_obs[..., :8] >= 0.015`` (``0.12m``, keeping vaulting ``[0.015, 0.056]`` unmasked).
+    Directions ``1..8`` are valid when ``action_delay_ticks > 0`` (lag mutator safety), swept
+    clearance ``nav_obs[..., :8] >= 0.015`` (``0.12m``, keeping vaulting ``[0.015, 0.056]``
+    unmasked), or the direction faces an intact breakable door (``|nav_obs[..., 8:16] - 0.5| < 0.2``)
+    so agents flush against a closed door can still command forward ``move_dir`` + ``SPRINT`` to
+    kick-breach (``sim/core_step.inc:1442``).
     """
     thresh_clr = float(np.float32(0.015))
     if (
@@ -632,10 +635,13 @@ def compute_move_mask(
                 rc_b = np.broadcast_to(rc_7, lead)
             delay = np.clip(np.rint(rc_b * np.float32(3.0)), np.float32(0.0), np.float32(3.0))
 
+        is_door = np.abs(nav_np[..., 8:16] - np.float32(0.5)) < np.float32(0.2)
         out = np.empty(lead + (NUM_MOVE_DIRS,), dtype=np.bool_)
         out[..., 0] = True
-        out[..., 1:9] = (delay[..., np.newaxis] > np.float32(0.5)) | (
-            nav_np[..., :8] >= np.float32(0.015)
+        out[..., 1:9] = (
+            (delay[..., np.newaxis] > np.float32(0.5))
+            | (nav_np[..., :8] >= np.float32(0.015))
+            | is_door
         )
         return torch.from_numpy(out)
 
@@ -660,7 +666,8 @@ def compute_move_mask(
         delay = torch.round(rc_b * 3.0).clamp(0.0, 3.0)
 
     v_idle = torch.ones((*lead, 1), dtype=torch.bool, device=nav.device)
-    v_dirs = (delay.unsqueeze(-1) > 0.5) | (nav[..., :8] >= thresh_clr)
+    is_door = (nav[..., 8:16] - 0.5).abs() < 0.2
+    v_dirs = (delay.unsqueeze(-1) > 0.5) | (nav[..., :8] >= thresh_clr) | is_door
     return torch.cat([v_idle, v_dirs], dim=-1)
 
 

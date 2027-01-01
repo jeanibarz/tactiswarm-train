@@ -27,6 +27,7 @@ MAP_FLAG_TRANSPOSE = 1 << 3
 MAP_FLAG_D4_MASK = MAP_FLAG_FLIP_X | MAP_FLAG_FLIP_Y | MAP_FLAG_TRANSPOSE
 MAP_FLAG_PROC_TOPOLOGY = 1 << 4
 MAP_FLAG_SWAP_SITES = 1 << 5
+MAP_FLAG_PROC_HARD = 1 << 6
 MAP_FLAG_LEGACY_1F = 0x3F80
 MAX_PER_TEAM = 12
 MAX_AGENTS = MAX_PER_TEAM * 2
@@ -1386,6 +1387,65 @@ MAP_POOLS: dict[str, tuple[int, ...]] = {
 }
 if NUM_CUSTOM_MAPS:
     MAP_POOLS["custom"] = tuple(range(NUM_MAPS, NUM_TOTAL_MAPS))
+
+# Disjoint held-out 128x128 hard-maze procedural evaluation benchmark (arch8..10).
+PROC_EVAL_128_MAP_ID = 10
+PROC_EVAL_128_SEED_START = 2_000_000_001
+PROC_EVAL_128_SEED_END = 2_000_000_256
+
+
+def predict_proc_hard_arch(map_seed: int, map_id: int = PROC_EVAL_128_MAP_ID) -> int:
+    """Mirror ``ts_generate_proc_hard_topology`` SplitMix64 + xoroshiro128+ arch draw -> {8, 9, 10}."""
+    m64 = 0xFFFFFFFFFFFFFFFF
+
+    def _splitmix64(x: int) -> tuple[int, int]:
+        x = (x + 0x9E3779B97F4A7C15) & m64
+        z = x
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & m64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & m64
+        return (z ^ (z >> 31)) & m64, x
+
+    key = (
+        ((int(map_seed) & 0xFFFFFFFF) << 32)
+        ^ (((int(map_id) + 1) * 0x9E3779B97F4A7C15) & m64)
+        ^ 0xB7E151628AED2A6A
+    ) & m64
+    s = (key ^ 0x517CC1B727220A95) & m64
+    s0, s = _splitmix64(s)
+    s1, _ = _splitmix64(s)
+    if s0 == 0 and s1 == 0:
+        s0 = 1
+    return 8 + int(((s0 + s1) & m64) % 3)
+
+
+def proc_eval_128_specs(
+    *,
+    count: int = 256,
+    map_id: int = PROC_EVAL_128_MAP_ID,
+    team_size: int = 5,
+    extra_map_flags: int = 0,
+    rule_flags: int | None = None,
+) -> list[TSMutatorSpec]:
+    """Return disjoint held-out ``proc_eval_128`` specs (seeds ``2_000_000_001..2_000_000_256``)."""
+    max_n = PROC_EVAL_128_SEED_END - PROC_EVAL_128_SEED_START + 1
+    if count <= 0 or count > max_n:
+        raise ValueError(f"count must be in [1, {max_n}], got {count}")
+    if int(extra_map_flags) & ~int(MAP_FLAG_D4_MASK | MAP_FLAG_SWAP_SITES):
+        raise ValueError(f"extra_map_flags may only contain D4/SWAP bits, got {extra_map_flags:#x}")
+    rf = int(DEFAULT_RULE_FLAGS) if rule_flags is None else int(rule_flags)
+    specs: list[TSMutatorSpec] = []
+    for offset in range(int(count)):
+        specs.append(
+            TSMutatorSpec(
+                rule_flags=rf,
+                team_size=int(team_size),
+                map_id=int(map_id),
+                map_select=MAP_SELECT_EXPLICIT,
+                map_seed=PROC_EVAL_128_SEED_START + offset,
+                map_flags=int(MAP_FLAG_PROC_HARD) | int(extra_map_flags),
+            )
+        )
+    return specs
 
 
 # PoE-style Map-Modifier Presets (id -> name, description, protocol)

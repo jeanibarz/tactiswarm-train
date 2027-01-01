@@ -663,7 +663,8 @@ int ts_dmh_add_and_mask_cpu(
                 if (!(delay > 0.5f)) {
                     const float *no_b = nav_orig + (size_t)b * (size_t)nav_orig_stride;
                     for (int k = 0; k < TS_DMH_DIRS; ++k) {
-                        if (!(no_b[k] >= TS_DMH_MOVE_CLR_MIN)) ob[1 + k] = mask_fill;
+                        int is_door = (nav_orig_stride >= 16 && fabsf(no_b[8 + k] - 0.5f) < 0.2f);
+                        if (!(no_b[k] >= TS_DMH_MOVE_CLR_MIN || is_door)) ob[1 + k] = mask_fill;
                     }
                 }
             }

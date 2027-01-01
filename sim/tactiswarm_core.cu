@@ -1082,7 +1082,10 @@ __global__ void k_batch_compute_rollout_extras(
     const uint8_t *site_bfs,
     float *out_nav_obs,
     float *out_critic_map,
-    float *out_armed_geo_dist
+    float *out_armed_geo_dist,
+    int unclipped_bfs,
+    int ally_distinct_flag,
+    int smooth_graze
 ) {
     const int e = blockIdx.x;
     if (e >= n_envs) return;
@@ -1093,6 +1096,8 @@ __global__ void k_batch_compute_rollout_extras(
     const float max_clear = 8.0f;
     const float inv_clear = 1.0f / 8.0f;
     const float flag_dist = 4.0f;
+    const float bfs_scale = unclipped_bfs ? (1.0f / 255.0f) : (1.0f / 64.0f);
+    const float bfs_max_n = unclipped_bfs ? (254.0f / 255.0f) : (63.0f / 64.0f);
     const float lane_y1 = dim_f * (1.0f / 3.0f);
     const float lane_y2 = dim_f * (2.0f / 3.0f);
     const uint8_t *bfs_a = &site_bfs[(size_t)e * 2u * TS_MAP_CELLS];
@@ -1160,9 +1165,9 @@ __global__ void k_batch_compute_rollout_extras(
             const TSAgent *a = &env->agents[i];
             uint8_t da = sample_agent_bfs(a, bfs_a);
             uint8_t db = sample_agent_bfs(a, bfs_b);
-            /* Reserve 1.0f strictly for TS_BFS_UNREACHABLE; keep da <= 63 bit-identical. */
-            float da_n = (da == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)da * (1.0f / 64.0f), 0.0f, 63.0f / 64.0f);
-            float db_n = (db == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)db * (1.0f / 64.0f), 0.0f, 63.0f / 64.0f);
+            /* Reserve 1.0f strictly for TS_BFS_UNREACHABLE; keep da <= 63 bit-identical in default mode. */
+            float da_n = (da == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)da * bfs_scale, 0.0f, bfs_max_n);
+            float db_n = (db == TS_BFS_UNREACHABLE) ? 1.0f : clampf((float)db * bfs_scale, 0.0f, bfs_max_n);
 
             if (env_nav != nullptr) {
                 float ca = ts_cosf(a->aim_rad);
@@ -1204,7 +1209,7 @@ __global__ void k_batch_compute_rollout_extras(
             }
             if (env_geo != nullptr) {
                 uint8_t dg = (armed == 1u) ? da : ((armed == 2u) ? db : TS_BFS_UNREACHABLE);
-                env_geo[i] = (dg == TS_BFS_UNREACHABLE) ? __int_as_float(0x7fc00000) : ((float)dg * (1.0f / 64.0f));
+                env_geo[i] = (dg == TS_BFS_UNREACHABLE) ? __int_as_float(0x7fc00000) : ((float)dg * bfs_scale);
             }
         }
     }
@@ -1238,7 +1243,7 @@ __global__ void k_batch_compute_rollout_extras(
                 const uint8_t *ray_tiles = (a->blind_ticks == 0u && EGO_DIR_COS[k] >= s_eff_fov_cos[i])
                     ? s_live
                     : s_st;
-                dist = raycast_swept_disk_tiles(ray_tiles, a->x, a->y, rdx, rdy, max_clear, &ht);
+                dist = raycast_swept_disk_tiles(ray_tiles, a->x, a->y, rdx, rdy, max_clear, &ht, smooth_graze);
             } else {
                 dist = raycast_move_tiles(s_st, a->x, a->y, rdx, rdy, max_clear, &ht);
             }
@@ -1253,7 +1258,7 @@ __global__ void k_batch_compute_rollout_extras(
                     );
                     if (ta >= 0.0f && ta < dist) {
                         dist = ta;
-                        ht = TS_TILE_EMPTY;
+                        ht = ally_distinct_flag ? TS_TILE_ALLY_SENTINEL : TS_TILE_EMPTY;
                     }
                 }
             }
@@ -1262,6 +1267,9 @@ __global__ void k_batch_compute_rollout_extras(
             if (dist <= flag_dist) {
                 nav[8 + k] = (ht == TS_TILE_LOW_COVER) ? 1.0f
                            : ((ht == TS_TILE_DOOR) ? 0.5f : 0.0f);
+                if (ally_distinct_flag && ht == TS_TILE_ALLY_SENTINEL) {
+                    nav[8 + k] = -0.5f;
+                }
             } else {
                 nav[8 + k] = 0.0f;
             }
@@ -1329,6 +1337,637 @@ __global__ void k_reseed_env_rng(TSEnv *envs, int env_idx, uint64_t seed) {
 
 __global__ void k_prepare_retake_state(TSEnv *envs, int env_idx, uint64_t seed) {
     ts_prepare_retake_state_env(&envs[env_idx], seed);
+}
+
+/* Predicate helper for cooperative 128-thread GPU nav-drill spawn sampling. */
+__device__ static inline bool ts_nav_drill_is_walkable(uint8_t tv) {
+    return (tv == TS_TILE_EMPTY) || (tv == TS_TILE_SITE_A) || (tv == TS_TILE_SITE_B) ||
+           (tv == TS_TILE_SPAWN_BLUE) || (tv == TS_TILE_SPAWN_RED);
+}
+
+/* Exact uniform 2-pass cooperative picker over [1..dim-2]^2 (128 threads/block).
+ * pred_mode:
+ *   0 = walkable + dist_ok
+ *   1 = walkable + dist_ok + corner_pocket (nbr_wall >= 4 || l_turn)
+ *   2 = walkable + dist_ok + (dx^2 + dy^2 <= ref_r2)
+ *   3 = TS_TILE_DOOR
+ *   4 = tiles[idx] == ref_tile
+ * Writes (out_x, out_y) via shared memory and returns total matching count. */
+__device__ static int ts_nav_drill_pick_tile(
+    const uint8_t *tiles,
+    const uint8_t *bfs_map,
+    int dim,
+    int pred_mode,
+    int min_dist,
+    float ref_x,
+    float ref_y,
+    float ref_r2,
+    uint8_t ref_tile,
+    float enemy_x,
+    float enemy_y,
+    float min_enemy_r2,
+    bool use_euc_dist,
+    uint64_t *rng_state,
+    int *s_cnt,
+    int *s_pick_tid,
+    int *s_pick_off,
+    int *s_px,
+    int *s_py
+) {
+    const int tid = threadIdx.x;
+    const int max_y = dim - 1;
+    const int max_x = dim - 1;
+    const int total_cells = dim * dim;
+
+    int local_cnt = 0;
+    for (int p = tid; p < total_cells; p += 128) {
+        int y = p / dim;
+        int x = p - y * dim;
+        if (x < 1 || x >= max_x || y < 1 || y >= max_y) continue;
+        uint8_t tv = tiles[y * TS_MAP_W + x];
+        bool ok = false;
+        if (pred_mode == 3) {
+            ok = (tv == TS_TILE_DOOR);
+        } else if (pred_mode == 4) {
+            ok = (tv == ref_tile);
+        } else if (ts_nav_drill_is_walkable(tv)) {
+            if (use_euc_dist) {
+                float dx = (float)x + 0.5f - ref_x;
+                float dy = (float)y + 0.5f - ref_y;
+                ok = (dx * dx + dy * dy >= (float)(min_dist * min_dist));
+            } else if (bfs_map != nullptr) {
+                int bd = (int)bfs_map[y * TS_MAP_W + x];
+                ok = (bd >= min_dist && bd <= 254);
+            } else {
+                ok = true;
+            }
+            if (ok && min_enemy_r2 > 0.0f) {
+                float ex = (float)x + 0.5f - enemy_x;
+                float ey = (float)y + 0.5f - enemy_y;
+                if (ex * ex + ey * ey < min_enemy_r2) ok = false;
+            }
+            if (ok && pred_mode == 1) {
+                bool b_n = !ts_nav_drill_is_walkable(tiles[(y - 1) * TS_MAP_W + x]);
+                bool b_s = !ts_nav_drill_is_walkable(tiles[(y + 1) * TS_MAP_W + x]);
+                bool b_w = !ts_nav_drill_is_walkable(tiles[y * TS_MAP_W + (x - 1)]);
+                bool b_e = !ts_nav_drill_is_walkable(tiles[y * TS_MAP_W + (x + 1)]);
+                int nw = (int)b_n + (int)b_s + (int)b_w + (int)b_e
+                       + (int)(!ts_nav_drill_is_walkable(tiles[(y - 1) * TS_MAP_W + (x - 1)]))
+                       + (int)(!ts_nav_drill_is_walkable(tiles[(y - 1) * TS_MAP_W + (x + 1)]))
+                       + (int)(!ts_nav_drill_is_walkable(tiles[(y + 1) * TS_MAP_W + (x - 1)]))
+                       + (int)(!ts_nav_drill_is_walkable(tiles[(y + 1) * TS_MAP_W + (x + 1)]));
+                bool l_turn = (b_n && b_w) || (b_n && b_e) || (b_s && b_w) || (b_s && b_e);
+                ok = (nw >= 4) || l_turn;
+            } else if (ok && pred_mode == 2) {
+                float dx = (float)x + 0.5f - ref_x;
+                float dy = (float)y + 0.5f - ref_y;
+                ok = (dx * dx + dy * dy <= ref_r2);
+            }
+        }
+        if (ok) local_cnt++;
+    }
+    s_cnt[tid] = local_cnt;
+    __syncthreads();
+
+    if (tid == 0) {
+        int tot = 0;
+        for (int k = 0; k < 128; ++k) tot += s_cnt[k];
+        *s_px = -1;
+        *s_py = -1;
+        *s_pick_tid = -1;
+        *s_pick_off = tot;
+        if (tot > 0) {
+            int target = rng_range(rng_state, 0, tot - 1);
+            int acc = 0;
+            for (int k = 0; k < 128; ++k) {
+                if (target < acc + s_cnt[k]) {
+                    *s_pick_tid = k;
+                    *s_pick_off = target - acc;
+                    break;
+                }
+                acc += s_cnt[k];
+            }
+            s_cnt[0] = tot;
+        } else {
+            s_cnt[0] = 0;
+        }
+    }
+    __syncthreads();
+    const int tot = s_cnt[0];
+    if (tot > 0 && tid == *s_pick_tid) {
+        const int want = *s_pick_off;
+        int seen = 0;
+        for (int p = tid; p < total_cells; p += 128) {
+            int y = p / dim;
+            int x = p - y * dim;
+            if (x < 1 || x >= max_x || y < 1 || y >= max_y) continue;
+            uint8_t tv = tiles[y * TS_MAP_W + x];
+            bool ok = false;
+            if (pred_mode == 3) {
+                ok = (tv == TS_TILE_DOOR);
+            } else if (pred_mode == 4) {
+                ok = (tv == ref_tile);
+            } else if (ts_nav_drill_is_walkable(tv)) {
+                if (use_euc_dist) {
+                    float dx = (float)x + 0.5f - ref_x;
+                    float dy = (float)y + 0.5f - ref_y;
+                    ok = (dx * dx + dy * dy >= (float)(min_dist * min_dist));
+                } else if (bfs_map != nullptr) {
+                    int bd = (int)bfs_map[y * TS_MAP_W + x];
+                    ok = (bd >= min_dist && bd <= 254);
+                } else {
+                    ok = true;
+                }
+                if (ok && min_enemy_r2 > 0.0f) {
+                    float ex = (float)x + 0.5f - enemy_x;
+                    float ey = (float)y + 0.5f - enemy_y;
+                    if (ex * ex + ey * ey < min_enemy_r2) ok = false;
+                }
+                if (ok && pred_mode == 1) {
+                    bool b_n = !ts_nav_drill_is_walkable(tiles[(y - 1) * TS_MAP_W + x]);
+                    bool b_s = !ts_nav_drill_is_walkable(tiles[(y + 1) * TS_MAP_W + x]);
+                    bool b_w = !ts_nav_drill_is_walkable(tiles[y * TS_MAP_W + (x - 1)]);
+                    bool b_e = !ts_nav_drill_is_walkable(tiles[y * TS_MAP_W + (x + 1)]);
+                    int nw = (int)b_n + (int)b_s + (int)b_w + (int)b_e
+                           + (int)(!ts_nav_drill_is_walkable(tiles[(y - 1) * TS_MAP_W + (x - 1)]))
+                           + (int)(!ts_nav_drill_is_walkable(tiles[(y - 1) * TS_MAP_W + (x + 1)]))
+                           + (int)(!ts_nav_drill_is_walkable(tiles[(y + 1) * TS_MAP_W + (x - 1)]))
+                           + (int)(!ts_nav_drill_is_walkable(tiles[(y + 1) * TS_MAP_W + (x + 1)]));
+                    bool l_turn = (b_n && b_w) || (b_n && b_e) || (b_s && b_w) || (b_s && b_e);
+                    ok = (nw >= 4) || l_turn;
+                } else if (ok && pred_mode == 2) {
+                    float dx = (float)x + 0.5f - ref_x;
+                    float dy = (float)y + 0.5f - ref_y;
+                    ok = (dx * dx + dy * dy <= ref_r2);
+                }
+            }
+            if (ok) {
+                if (seen == want) {
+                    *s_px = x;
+                    *s_py = y;
+                    break;
+                }
+                seen++;
+            }
+        }
+    }
+    __syncthreads();
+    return tot;
+}
+
+/* In-place GPU nav-drill episode configurator (1 block of 128 threads per env).
+ * Modeled on k_prepare_retake_state: zero host get_env_state/set_env_state round-trip,
+ * ZERO d_static_dirty/d_bfs_dirty writes for fixed-site drills (d_goal_x == NULL or <0),
+ * and full arbitrary (start, goal) TILE_SITE_A disk repainting + static/BFS cache sync
+ * when d_goal_x[e] >= 0 && d_goal_y[e] >= 0. */
+__global__ void k_batch_configure_nav_drill(
+    TSEnv *envs,
+    int n_envs,
+    uint8_t *d_static_tiles,
+    float *d_static_site_params,
+    const uint8_t *d_site_bfs,
+    uint8_t *d_bfs_dirty,
+    uint8_t *d_static_dirty,
+    const uint8_t *d_mask,
+    const uint8_t *d_ep_mode,
+    const uint8_t *d_target_site,
+    const float *d_start_x,
+    const float *d_start_y,
+    const float *d_start_aim,
+    const float *d_goal_x,
+    const float *d_goal_y,
+    const float *d_goal_r,
+    uint16_t min_fuse_ticks,
+    int min_start_dist,
+    float door_breach_prob,
+    float pre_breach_prob,
+    uint8_t curriculum,
+    uint8_t reset_state,
+    uint8_t *out_slots,
+    uint8_t *out_targets,
+    uint8_t *out_used_door
+) {
+    const int e = (int)blockIdx.x;
+    if (e >= n_envs) return;
+    if (d_mask != nullptr && d_mask[e] == 0u) return;
+
+    const int tid = (int)threadIdx.x;
+    TSEnv *env = &envs[e];
+
+    __shared__ int s_cnt[128];
+    __shared__ int s_pick_tid;
+    __shared__ int s_pick_off;
+    __shared__ int s_px;
+    __shared__ int s_py;
+    __shared__ int s_dim;
+    __shared__ int s_mode;
+    __shared__ int s_target;
+    __shared__ int s_used_door;
+    __shared__ int s_goal_repaint;
+    __shared__ int s_need_tile_restore;
+    __shared__ float s_gx, s_gy, s_gr;
+    __shared__ int s_corner_kind;
+    __shared__ int s_want_door;
+    __shared__ float s_own_x, s_own_y, s_enemy_x, s_enemy_y;
+
+    if (tid == 0) {
+        s_dim = ts_map_logical_dim(ts_resolve_map_id_impl(&env->spec));
+        s_mode = (d_ep_mode != nullptr) ? ((d_ep_mode[e] != 0u) ? 1 : 0) : 1;
+        s_goal_repaint = (d_goal_x != nullptr && d_goal_y != nullptr &&
+                          d_goal_x[e] >= 0.0f && d_goal_y[e] >= 0.0f) ? 1 : 0;
+        if (s_goal_repaint) {
+            s_gx = clampf(d_goal_x[e], 1.5f, (float)s_dim - 1.5f);
+            s_gy = clampf(d_goal_y[e], 1.5f, (float)s_dim - 1.5f);
+            float gr_in = (d_goal_r != nullptr && d_goal_r[e] > 0.0f) ? d_goal_r[e] : 4.5f;
+            s_gr = clampf(gr_in, 1.5f, 8.0f);
+        }
+        /* Always restore live tiles/door_hp from d_static_tiles on reset_state != 0
+         * when the static snapshot is valid (env->map_dirty clears every tick in step_env();
+         * d_static_dirty == TS_STATIC_DIRTY_NEEDS_STATIC means a newer reset map hasn't been cached yet). */
+        const bool static_valid = (d_static_tiles != nullptr &&
+                                   (d_static_dirty == nullptr ||
+                                    d_static_dirty[e] != TS_STATIC_DIRTY_NEEDS_STATIC));
+        s_need_tile_restore = (!s_goal_repaint && reset_state != 0u && static_valid) ? 1 : 0;
+    }
+    __syncthreads();
+
+    const int dim = s_dim;
+    /* 1. Restore breached doors on fixed-site reset OR repaint TILE_SITE_A disk for random goal. */
+    if (s_need_tile_restore) {
+        const uint8_t *src_u8 = &d_static_tiles[(size_t)e * TS_MAP_CELLS];
+        const uint4 *src = reinterpret_cast<const uint4 *>(src_u8);
+        uint4 *dst = reinterpret_cast<uint4 *>(env->tiles);
+        for (int k = tid; k < (TS_MAP_CELLS / 16); k += 128) {
+            dst[k] = src[k];
+        }
+        /* Read immutable src_u8 (not env->tiles) to avoid a cross-warp RAW hazard. */
+        for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
+            env->door_hp[idx] = (src_u8[idx] == TS_TILE_DOOR) ? TS_DOOR_INIT_HP : 0u;
+        }
+        __syncthreads();
+        if (tid == 0) env->map_dirty = 0u;
+    } else if (s_goal_repaint) {
+        const bool has_static = (d_static_tiles != nullptr &&
+                                 (d_static_dirty == nullptr ||
+                                  d_static_dirty[e] != TS_STATIC_DIRTY_NEEDS_STATIC));
+        const bool restore_from_static = (reset_state != 0u && has_static);
+        const float gx = s_gx, gy = s_gy, gr2 = s_gr * s_gr;
+        for (int idx = tid; idx < TS_MAP_CELLS; idx += 128) {
+            int y = idx >> 7;
+            int x = idx & (TS_MAP_W - 1);
+            const bool inner = (x >= 1 && x < dim - 1 && y >= 1 && y < dim - 1);
+            const bool in_goal = inner && ((((float)x + 0.5f - gx) * ((float)x + 0.5f - gx) +
+                                            ((float)y + 0.5f - gy) * ((float)y + 0.5f - gy)) <= gr2);
+            if (restore_from_static) {
+                uint8_t tv = d_static_tiles[(size_t)e * TS_MAP_CELLS + (size_t)idx];
+                if (inner) {
+                    if (tv == TS_TILE_SITE_A) tv = TS_TILE_EMPTY;
+                    if (in_goal && (tv == TS_TILE_EMPTY || tv == TS_TILE_SPAWN_BLUE || tv == TS_TILE_SPAWN_RED)) {
+                        tv = TS_TILE_SITE_A;
+                    }
+                }
+                env->tiles[idx] = tv;
+                env->door_hp[idx] = (tv == TS_TILE_DOOR) ? TS_DOOR_INIT_HP : 0u;
+                d_static_tiles[(size_t)e * TS_MAP_CELLS + (size_t)idx] = tv;
+            } else {
+                if (inner) {
+                    uint8_t tv_live = env->tiles[idx];
+                    if (tv_live == TS_TILE_SITE_A) tv_live = TS_TILE_EMPTY;
+                    if (in_goal && (tv_live == TS_TILE_EMPTY || tv_live == TS_TILE_SPAWN_BLUE || tv_live == TS_TILE_SPAWN_RED)) {
+                        tv_live = TS_TILE_SITE_A;
+                    }
+                    env->tiles[idx] = tv_live;
+                }
+                if (has_static && inner) {
+                    uint8_t tv_st = d_static_tiles[(size_t)e * TS_MAP_CELLS + (size_t)idx];
+                    if (tv_st == TS_TILE_SITE_A) tv_st = TS_TILE_EMPTY;
+                    if (in_goal && (tv_st == TS_TILE_EMPTY || tv_st == TS_TILE_SPAWN_BLUE || tv_st == TS_TILE_SPAWN_RED)) {
+                        tv_st = TS_TILE_SITE_A;
+                    }
+                    d_static_tiles[(size_t)e * TS_MAP_CELLS + (size_t)idx] = tv_st;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            env->site_a_x = gx;
+            env->site_a_y = gy;
+            env->site_a_r = s_gr;
+            if (has_static) {
+                if (d_static_site_params != nullptr) {
+                    float *sp = &d_static_site_params[(size_t)e * 6u];
+                    sp[0] = env->site_a_x; sp[1] = env->site_a_y; sp[2] = env->site_a_r;
+                    sp[3] = env->site_b_x; sp[4] = env->site_b_y; sp[5] = env->site_b_r;
+                }
+                if (d_static_dirty != nullptr) d_static_dirty[e] = TS_STATIC_DIRTY_HAS_STATIC;
+                env->map_dirty = 0u;
+            }
+            if (d_bfs_dirty != nullptr) d_bfs_dirty[e] = 1u;
+        }
+    }
+    __syncthreads();
+
+    /* 2. Thread 0 resets dynamic episode state & agent vitals cleanly (no generate_map). */
+    if (tid == 0) {
+        if (reset_state != 0u) {
+            env->tick = 0u;
+            env->done = 0u;
+            env->site_a_prog = 0.0f;
+            env->site_b_prog = 0.0f;
+            env->defuse_prog = 0.0f;
+            env->tracer_count = 0u;
+            env->drop_head = 0u;
+            env->has_active_drops = 0u;
+            env->hist_idx = 0u;
+            env->event_count = 0u;
+            env->event_overflow = 0u;
+            memset(env->smokes, 0, sizeof(env->smokes));
+            memset(env->sounds, 0, sizeof(env->sounds));
+            memset(env->pings, 0, sizeof(env->pings));
+            memset(env->flashes, 0, sizeof(env->flashes));
+            memset(env->drops, 0, sizeof(env->drops));
+            memset(env->tracers, 0, sizeof(env->tracers));
+            memset(env->events, 0, sizeof(env->events));
+            memset(env->hist_x, 0, sizeof(env->hist_x));
+            memset(env->hist_y, 0, sizeof(env->hist_y));
+            memset(env->hist_hp_q8, 0, sizeof(env->hist_hp_q8));
+            memset(env->hist_spd_q8, 0, sizeof(env->hist_spd_q8));
+            memset(env->k2_vis_ring, 0, sizeof(env->k2_vis_ring));
+            memset(env->k2_death_ring, 0, sizeof(env->k2_death_ring));
+            memset(&env->bomb_beep_sound, 0, sizeof(env->bomb_beep_sound));
+            memset(&env->stats, 0, sizeof(env->stats));
+            env->stats.winner = -1;
+            ts_comms_reset_state(env, 1);
+
+            const int n_ag = (env->n_agents <= TS_MAX_AGENTS) ? (int)env->n_agents : TS_MAX_AGENTS;
+            for (int i = 0; i < n_ag; ++i) {
+                TSAgent *a = &env->agents[i];
+                a->vx = 0.0f; a->vy = 0.0f;
+                a->hp = a->max_hp;
+                a->armor = a->max_armor;
+                a->stamina = 1.0f;
+                a->fire_cd = 0u; a->smoke_cd = 0u; a->ping_cd = 0u;
+                a->last_act = 0u;
+                a->smoke_charges = ROLE_SMOKES[a->role < 3u ? a->role : 0u];
+                a->ammo = a->max_ammo;
+                a->reload_cd = 0u;
+                a->idle_no_fire_ticks = 0u;
+                a->recoil_bloom = 0.0f; a->turn_bloom = 0.0f;
+                a->suppression = 0.0f;
+                a->last_suppress_tick = 0u;
+                a->suppress_calm_ticks = 0u;
+                a->last_suppressor = 0xFFu;
+                a->calm_ticks = 0u;
+                a->has_helmet = 1u;
+                a->crouched = 0u; a->manual_crouch = 0u;
+                a->vault_ticks = 0u; a->blind_ticks = 0u;
+                a->healing_target = -1;
+                a->shield_hp = a->max_shield_hp;
+                a->shield_fire_cd = 0u; a->scavenge_cd = 0u;
+                a->exhaust_slew_pack = 0u;
+                a->delay_head = 0u;
+                memset(a->delay_q, 0, sizeof(a->delay_q));
+                a->shield_raise_cd = 0u; a->prev_vis_mask = 0u;
+                a->draw_cd = 0u; a->melee_anim_ticks = 0u; a->rustle_cd = 0u;
+                a->evade_kind = 0u; a->evade_ticks = 0u; a->evade_cd = 0u;
+                a->gun_ready_cd = 0u; a->steady_focus_q8 = 0u;
+                a->dyn_flags = 0u; a->temp_posture_ticks = 0u; a->prone_reveal_ticks = 0u;
+                a->evade_dx = 0.0f; a->evade_dy = 0.0f;
+                a->k2_tick_death_mask = 0u;
+                a->site_quiet_ticks[0] = 0u; a->site_quiet_ticks[1] = 0u;
+                a->last_hit_ttl = 0u; a->death_alert_ttl = 0u;
+                for (int s = 0; s < 2; ++s) {
+                    a->site_know_state[s] = TS_SITE_KNOW_UNKNOWN;
+                    a->site_know_age[s] = 0u;
+                    for (int p = 0; p < 9; ++p) a->site_vis_age[s][p] = 255u;
+                }
+                for (int k = 0; k < TS_MAX_PER_TEAM; ++k) a->mem_enemy_age[k] = 0xFFFFu;
+                a->spread_rad = compute_spread_rad(env, a);
+            }
+        }
+
+        int req_tgt = (d_target_site != nullptr) ? (int)d_target_site[e] : 2;
+        if (s_goal_repaint) req_tgt = 0;
+        if (s_mode == 1) {
+            s_target = (req_tgt == 0 || req_tgt == 1) ? req_tgt : rng_range(env->rng_state, 0, 1);
+            uint8_t armed = (uint8_t)(s_target + 1);
+            env->armed_site = armed;
+            env->stats.armed_site = armed;
+            uint16_t fuse = env->spec.plant_fuse_ticks;
+            if (min_fuse_ticks > fuse) {
+                fuse = min_fuse_ticks;
+                env->spec.plant_fuse_ticks = fuse;
+            }
+            if (fuse < 440u) {
+                fuse = 440u;
+                env->spec.plant_fuse_ticks = fuse;
+            }
+            env->fuse_remaining = fuse;
+            env->armed_x = (s_target == 0) ? env->site_a_x : env->site_b_x;
+            env->armed_y = (s_target == 0) ? env->site_a_y : env->site_b_y;
+            env->agents[0].alive = 0u;
+            env->agents[1].alive = 1u;
+            env->agents[1].hp = env->agents[1].max_hp;
+            env->agents[1].site_know_state[s_target] = TS_SITE_KNOW_ARMED;
+            env->agents[1].site_know_age[s_target] = 0u;
+            s_own_x = env->agents[1].x;
+            s_own_y = env->agents[1].y;
+            s_enemy_x = -1.0f; s_enemy_y = -1.0f;
+            float u_door = rng_f01(env->rng_state);
+            s_want_door = (u_door < door_breach_prob) ? 1 : 0;
+        } else {
+            s_target = (req_tgt == 0 || req_tgt == 1) ? req_tgt : 0;
+            env->armed_site = 0u;
+            env->stats.armed_site = 0u;
+            env->fuse_remaining = 0u;
+            env->agents[0].alive = 1u;
+            env->agents[0].hp = env->agents[0].max_hp;
+            env->agents[1].alive = 1u;
+            env->agents[1].hp = env->agents[1].max_hp;
+            s_own_x = env->agents[0].x;
+            s_own_y = env->agents[0].y;
+            s_enemy_x = env->agents[1].x;
+            s_enemy_y = env->agents[1].y;
+            s_want_door = 0;
+        }
+        if (reset_state != 0u) {
+            ts_comms_update_callers(env);
+        }
+        s_used_door = 0;
+        if (curriculum == 1u) {
+            float u = rng_f01(env->rng_state);
+            s_corner_kind = (u < 0.40f) ? 0 : ((u < 0.70f) ? 1 : 2);
+        } else {
+            s_corner_kind = -1;
+        }
+    }
+    __syncthreads();
+
+    const uint8_t *bfs_a = (d_site_bfs != nullptr) ? &d_site_bfs[(size_t)e * 2u * TS_MAP_CELLS] : nullptr;
+    const uint8_t *bfs_b = (bfs_a != nullptr) ? (bfs_a + TS_MAP_CELLS) : nullptr;
+    const uint8_t *bfs_t = (s_target == 0) ? bfs_a : bfs_b;
+    const float ref_goal_x = (s_target == 0) ? env->site_a_x : env->site_b_x;
+    const float ref_goal_y = (s_target == 0) ? env->site_a_y : env->site_b_y;
+    const bool use_euc = (s_goal_repaint != 0) || (bfs_t == nullptr);
+    const bool has_explicit_start = (d_start_x != nullptr && d_start_y != nullptr &&
+                                     d_start_x[e] >= 0.0f && d_start_y[e] >= 0.0f);
+
+    /* 3. Optionally place enemy passive defender inside engine-red spawn pad on attack reset. */
+    if (s_mode == 0 && reset_state != 0u) {
+        int n_sp = ts_nav_drill_pick_tile(
+            env->tiles, nullptr, dim, 4, 0, 0.0f, 0.0f, 0.0f, TS_TILE_SPAWN_RED,
+            0.0f, 0.0f, 0.0f, false, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+        );
+        if (tid == 0 && n_sp > 0 && s_px >= 0) {
+            env->agents[1].x = (float)s_px + 0.5f;
+            env->agents[1].y = (float)s_py + 0.5f;
+            env->agents[1].vx = 0.0f; env->agents[1].vy = 0.0f;
+            s_enemy_x = env->agents[1].x;
+            s_enemy_y = env->agents[1].y;
+        }
+        __syncthreads();
+    }
+
+    /* 4. Place active drill agent (explicit start OR GPU-sampled valid start). */
+    const int agent_slot = (s_mode == 1) ? 1 : 0;
+    if (has_explicit_start) {
+        if (tid == 0) {
+            env->agents[agent_slot].x = clampf(d_start_x[e], 1.5f, (float)dim - 1.5f);
+            env->agents[agent_slot].y = clampf(d_start_y[e], 1.5f, (float)dim - 1.5f);
+            env->agents[agent_slot].vx = 0.0f;
+            env->agents[agent_slot].vy = 0.0f;
+        }
+    } else if (s_mode == 1 || curriculum == 1u) {
+        const float min_er2 = (s_mode == 0 && curriculum == 1u) ? 225.0f : 0.0f;
+        const float ex = (s_mode == 0) ? s_enemy_x : 0.0f;
+        const float ey = (s_mode == 0) ? s_enemy_y : 0.0f;
+        bool placed = false;
+        int dmin = (min_start_dist > 4) ? min_start_dist : 4;
+
+        if (curriculum == 1u && s_corner_kind == 0) {
+            int n = ts_nav_drill_pick_tile(
+                env->tiles, bfs_t, dim, 1, dmin, ref_goal_x, ref_goal_y, 0.0f, 0u,
+                ex, ey, min_er2, use_euc, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+            );
+            placed = (n > 0 && s_px >= 0);
+        } else if ((curriculum == 1u && s_corner_kind == 1) || (curriculum == 0u && s_mode == 1 && s_want_door != 0)) {
+            int nd = ts_nav_drill_pick_tile(
+                env->tiles, nullptr, dim, 3, 0, 0.0f, 0.0f, 0.0f, 0u,
+                0.0f, 0.0f, 0.0f, false, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+            );
+            if (nd > 0 && s_px >= 0) {
+                float door_x = (float)s_px + 0.5f;
+                float door_y = (float)s_py + 0.5f;
+                float r2 = (curriculum == 1u) ? 36.0f : 100.0f;
+                int n = ts_nav_drill_pick_tile(
+                    env->tiles, bfs_t, dim, 2, dmin,
+                    use_euc ? ref_goal_x : door_x, use_euc ? ref_goal_y : door_y,
+                    use_euc ? (float)(dim * dim) : r2, 0u,
+                    ex, ey, min_er2, use_euc, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+                );
+                placed = (n > 0 && s_px >= 0);
+                if (placed && tid == 0 && s_mode == 1) s_used_door = 1;
+            }
+        } else if (curriculum == 1u && s_corner_kind == 2) {
+            int n = ts_nav_drill_pick_tile(
+                env->tiles, bfs_t, dim, 2, dmin,
+                use_euc ? ref_goal_x : s_own_x, use_euc ? ref_goal_y : s_own_y,
+                use_euc ? (float)(dim * dim) : 100.0f, 0u,
+                ex, ey, min_er2, use_euc, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+            );
+            placed = (n > 0 && s_px >= 0);
+        }
+        if (!placed) {
+            int n = ts_nav_drill_pick_tile(
+                env->tiles, bfs_t, dim, 0, dmin, ref_goal_x, ref_goal_y, 0.0f, 0u,
+                ex, ey, min_er2, use_euc, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+            );
+            placed = (n > 0 && s_px >= 0);
+        }
+        if (!placed) {
+            int n = ts_nav_drill_pick_tile(
+                env->tiles, bfs_t, dim, 0, 4, ref_goal_x, ref_goal_y, 0.0f, 0u,
+                0.0f, 0.0f, 0.0f, use_euc, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+            );
+            placed = (n > 0 && s_px >= 0);
+        }
+        if (tid == 0 && placed && s_px >= 0) {
+            env->agents[agent_slot].x = (float)s_px + 0.5f;
+            env->agents[agent_slot].y = (float)s_py + 0.5f;
+            env->agents[agent_slot].vx = 0.0f;
+            env->agents[agent_slot].vy = 0.0f;
+        }
+    } else if (reset_state != 0u) {
+        /* Default attack mode: respawn inside engine-blue spawn pad. */
+        int n_sp = ts_nav_drill_pick_tile(
+            env->tiles, nullptr, dim, 4, 0, 0.0f, 0.0f, 0.0f, TS_TILE_SPAWN_BLUE,
+            0.0f, 0.0f, 0.0f, false, env->rng_state, s_cnt, &s_pick_tid, &s_pick_off, &s_px, &s_py
+        );
+        if (tid == 0 && n_sp > 0 && s_px >= 0) {
+            env->agents[0].x = (float)s_px + 0.5f;
+            env->agents[0].y = (float)s_py + 0.5f;
+            env->agents[0].vx = 0.0f; env->agents[0].vy = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        if (!has_explicit_start) {
+            float jx = (rng_f01(env->rng_state) * 2.0f - 1.0f) * 0.30f;
+            float jy = (rng_f01(env->rng_state) * 2.0f - 1.0f) * 0.30f;
+            env->agents[agent_slot].x += jx;
+            env->agents[agent_slot].y += jy;
+            float vx_tmp = 0.0f, vy_tmp = 0.0f;
+            resolve_tile_collision_dim(
+                env->tiles, dim, &env->agents[agent_slot].x, &env->agents[agent_slot].y, &vx_tmp, &vy_tmp
+            );
+        }
+        /* Paired 2-tile door pre-breaching on live env->tiles ONLY (leaves d_static_tiles
+         * pre-breach so policies learn live-vs-blueprint mismatch without 1-tile pinches). */
+        if (!s_goal_repaint && pre_breach_prob > 0.0f) {
+            for (int y = 1; y < dim - 1; ++y) {
+                for (int x = 1; x < dim - 1; ++x) {
+                    int idx = y * TS_MAP_W + x;
+                    if (env->tiles[idx] != TS_TILE_DOOR) continue;
+                    bool has_l = (env->tiles[idx - 1] == TS_TILE_DOOR);
+                    bool has_u = (env->tiles[idx - TS_MAP_W] == TS_TILE_DOOR);
+                    if (has_l || has_u) continue;
+                    int sib = -1;
+                    if (env->tiles[idx + 1] == TS_TILE_DOOR) sib = idx + 1;
+                    else if (env->tiles[idx + TS_MAP_W] == TS_TILE_DOOR) sib = idx + TS_MAP_W;
+                    if (rng_f01(env->rng_state) < pre_breach_prob) {
+                        env->tiles[idx] = TS_TILE_EMPTY;
+                        env->door_hp[idx] = 0u;
+                        if (sib >= 0) {
+                            env->tiles[sib] = TS_TILE_EMPTY;
+                            env->door_hp[sib] = 0u;
+                        }
+                        env->map_dirty = 1u;
+                    }
+                }
+            }
+        }
+        if (d_start_aim != nullptr && isfinite(d_start_aim[e])) {
+            env->agents[agent_slot].aim_rad = d_start_aim[e];
+        } else {
+            env->agents[agent_slot].aim_rad = (rng_f01(env->rng_state) * 2.0f - 1.0f) * TS_PI;
+        }
+        if (s_mode == 0 && d_target_site != nullptr && d_target_site[e] == 2u && bfs_a != nullptr && bfs_b != nullptr && !s_goal_repaint) {
+            int da = (int)sample_agent_bfs(&env->agents[0], bfs_a);
+            int db = (int)sample_agent_bfs(&env->agents[0], bfs_b);
+            s_target = (da <= db) ? 0 : 1;
+        } else if (s_mode == 0 && d_target_site == nullptr && bfs_a != nullptr && bfs_b != nullptr && !s_goal_repaint) {
+            int da = (int)sample_agent_bfs(&env->agents[0], bfs_a);
+            int db = (int)sample_agent_bfs(&env->agents[0], bfs_b);
+            s_target = (da <= db) ? 0 : 1;
+        }
+        env->agents[agent_slot].in_cover = compute_agent_in_cover(
+            env->tiles, env->agents[agent_slot].x, env->agents[agent_slot].y
+        );
+        if (out_slots != nullptr) out_slots[e] = (uint8_t)agent_slot;
+        if (out_targets != nullptr) out_targets[e] = (uint8_t)s_target;
+        if (out_used_door != nullptr) out_used_door[e] = (uint8_t)(s_used_door != 0 ? 1u : 0u);
+    }
 }
 
 __global__ void k_mark_dirty_single(
@@ -1949,8 +2588,10 @@ int ts_cuda_batch_step(
 }
 
 static int ensure_cache_buffers(
-    TSCudaBatch *b, int need_static_tiles, int need_site_bfs, cudaStream_t stream
+    TSCudaBatch *b, int need_static_tiles, int need_site_bfs, cudaStream_t stream,
+    int *out_fresh_alloc = nullptr
 ) {
+    bool fresh_alloc = false;
     if (need_static_tiles) {
         bool static_alloc = false;
         if (b->d_static_tiles == nullptr) {
@@ -1963,6 +2604,7 @@ static int ensure_cache_buffers(
         }
         if (static_alloc) {
             if (cudaMemsetAsync(b->d_static_dirty, TS_STATIC_DIRTY_NEEDS_STATIC, (size_t)b->n_envs, stream) != cudaSuccess) return -2;
+            fresh_alloc = true;
         }
         if (b->d_scratch_envs == nullptr) {
             int n_sc = (b->n_envs < TS_CUDA_SCRATCH_CAP) ? b->n_envs : TS_CUDA_SCRATCH_CAP;
@@ -1973,7 +2615,9 @@ static int ensure_cache_buffers(
     if (need_site_bfs && b->d_site_bfs == nullptr) {
         if (cudaMalloc(&b->d_site_bfs, (size_t)b->n_envs * 2u * TS_MAP_CELLS) != cudaSuccess) return -2;
         if (cudaMemsetAsync(b->d_bfs_dirty, 1, (size_t)b->n_envs, stream) != cudaSuccess) return -2;
+        fresh_alloc = true;
     }
+    if (out_fresh_alloc) *out_fresh_alloc = fresh_alloc ? 1 : 0;
     return 0;
 }
 
@@ -2025,13 +2669,16 @@ int ts_cuda_ensure_nav_cache(
     );
 }
 
-int ts_cuda_batch_compute_rollout_extras(
+int ts_cuda_batch_compute_rollout_extras_ex(
     TSCudaBatch *b,
     float *d_nav_obs,
     float *d_critic_map,
     float *d_armed_geo_dist,
     int refresh_cache,
-    void *cuda_stream
+    void *cuda_stream,
+    int unclipped_bfs,
+    int ally_distinct_flag,
+    int smooth_graze
 ) {
     if (!b) return -1;
     if (!d_nav_obs && !d_critic_map && !d_armed_geo_dist) return 0;
@@ -2056,9 +2703,23 @@ int ts_cuda_batch_compute_rollout_extras(
     k_batch_compute_rollout_extras<<<b->n_envs, 128, 0, stream>>>(
         b->d_envs, b->n_envs,
         b->d_static_tiles, b->d_site_bfs,
-        d_nav_obs, d_critic_map, d_armed_geo_dist
+        d_nav_obs, d_critic_map, d_armed_geo_dist,
+        unclipped_bfs, ally_distinct_flag, smooth_graze
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+}
+
+int ts_cuda_batch_compute_rollout_extras(
+    TSCudaBatch *b,
+    float *d_nav_obs,
+    float *d_critic_map,
+    float *d_armed_geo_dist,
+    int refresh_cache,
+    void *cuda_stream
+) {
+    return ts_cuda_batch_compute_rollout_extras_ex(
+        b, d_nav_obs, d_critic_map, d_armed_geo_dist, refresh_cache, cuda_stream, 0, 0, 0
+    );
 }
 
 int ts_cuda_batch_query_site_bfs(
@@ -2152,6 +2813,102 @@ int ts_cuda_prepare_retake_state(TSCudaBatch *b, int env_idx, uint64_t seed, voi
     cudaStream_t stream = to_stream(cuda_stream);
     k_prepare_retake_state<<<1, 1, 0, stream>>>(b->d_envs, env_idx, seed);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+}
+
+int ts_cuda_batch_configure_nav_drill(
+    TSCudaBatch *b,
+    const uint8_t *d_mask,
+    const uint8_t *d_ep_mode,
+    const uint8_t *d_target_site,
+    const float *d_start_x,
+    const float *d_start_y,
+    const float *d_start_aim,
+    const float *d_goal_x,
+    const float *d_goal_y,
+    const float *d_goal_r,
+    uint16_t min_fuse_ticks,
+    int min_start_dist,
+    float door_breach_prob,
+    float pre_breach_prob,
+    uint8_t curriculum,
+    uint8_t reset_state,
+    uint8_t recompute_bfs,
+    uint8_t *d_out_slots,
+    uint8_t *d_out_targets,
+    uint8_t *d_out_used_door,
+    float *d_self_obs,
+    float *d_ray_obs,
+    float *d_tokens,
+    uint8_t *d_token_mask,
+    float *d_rule_card,
+    float *d_global_state,
+    void *cuda_stream
+) {
+    if (!b) return -1;
+    ScopedCudaDevice dev_guard(b->device_id);
+    if (!dev_guard.ok()) return -2;
+    cudaStream_t stream = to_stream(cuda_stream);
+
+    const bool has_goal = (d_goal_x != nullptr && d_goal_y != nullptr);
+    int need_static = (reset_state != 0u || has_goal) ? 1 : 0;
+    int need_bfs = 1;
+    int fresh_alloc = 0;
+    int rc = ensure_cache_buffers(b, need_static, need_bfs, stream, &fresh_alloc);
+    if (rc != 0) return rc;
+
+    /* Ensure static/BFS cache is initialized if requested OR if buffers were just allocated. */
+    if (recompute_bfs != 0u || fresh_alloc != 0) {
+        rc = launch_nav_cache_update(b, need_static, 1, b->d_bfs_dirty, b->d_site_bfs, stream);
+        if (rc != 0) return rc;
+    }
+
+    k_batch_configure_nav_drill<<<b->n_envs, 128, 0, stream>>>(
+        b->d_envs,
+        b->n_envs,
+        b->d_static_tiles,
+        b->d_static_site_params,
+        b->d_site_bfs,
+        b->d_bfs_dirty,
+        b->d_static_dirty,
+        d_mask,
+        d_ep_mode,
+        d_target_site,
+        d_start_x,
+        d_start_y,
+        d_start_aim,
+        d_goal_x,
+        d_goal_y,
+        d_goal_r,
+        min_fuse_ticks,
+        min_start_dist,
+        door_breach_prob,
+        pre_breach_prob,
+        curriculum,
+        reset_state,
+        d_out_slots,
+        d_out_targets,
+        d_out_used_door
+    );
+    if (cudaGetLastError() != cudaSuccess) return -3;
+
+    if (has_goal && recompute_bfs != 0u) {
+        k_batch_update_nav_cache<<<b->n_envs, 128, 0, stream>>>(
+            b->d_envs, b->n_envs, 1, 1,
+            b->d_bfs_dirty, b->d_static_dirty,
+            b->d_static_tiles, b->d_site_bfs, b->d_static_site_params
+        );
+        if (cudaGetLastError() != cudaSuccess) return -3;
+    }
+
+    if (d_self_obs != nullptr && d_ray_obs != nullptr && d_tokens != nullptr &&
+        d_token_mask != nullptr && d_rule_card != nullptr && d_global_state != nullptr) {
+        k_batch_observe<<<b->n_envs, 256, 0, stream>>>(
+            b->d_envs, b->n_envs, d_mask,
+            d_self_obs, d_ray_obs, d_tokens, d_token_mask, d_rule_card, d_global_state
+        );
+        if (cudaGetLastError() != cudaSuccess) return -3;
+    }
+    return 0;
 }
 
 int ts_cuda_get_env_spec(TSCudaBatch *b, int env_idx, TSMutatorSpec *h_out_spec, void *cuda_stream) {

@@ -1449,7 +1449,10 @@ TS_HD TS_NOINLINE static void generate_map(TSEnv *env, TSMapSpawns *sp) {
     uint8_t mid = ts_resolve_map_id_impl(&env->spec);
     const int map_dim = ts_map_logical_dim(mid);
     int handled = 0;
-    if ((env->spec.map_flags & TS_MAPF_PROC_TOPOLOGY) != 0u) {
+    if ((env->spec.map_flags & TS_MAPF_PROC_HARD) != 0u) {
+        ts_generate_proc_hard_topology(env, sp, map_dim);
+        handled = 1;
+    } else if ((env->spec.map_flags & TS_MAPF_PROC_TOPOLOGY) != 0u) {
         ts_generate_proc_topology(env, sp, map_dim);
         handled = 1;
     }

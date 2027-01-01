@@ -256,6 +256,19 @@ def load_cuda_lib() -> ctypes.CDLL:
     ]
     lib.ts_cuda_batch_compute_rollout_extras.restype = ctypes.c_int
 
+    lib.ts_cuda_batch_compute_rollout_extras_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.ts_cuda_batch_compute_rollout_extras_ex.restype = ctypes.c_int
+
     lib.ts_cuda_batch_query_site_bfs.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -300,6 +313,38 @@ def load_cuda_lib() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.ts_cuda_prepare_retake_state.restype = ctypes.c_int
+
+    if hasattr(lib, "ts_cuda_batch_configure_nav_drill"):
+        lib.ts_cuda_batch_configure_nav_drill.argtypes = [
+            ctypes.c_void_p,  # batch
+            ctypes.c_void_p,  # d_mask
+            ctypes.c_void_p,  # d_ep_mode
+            ctypes.c_void_p,  # d_target_site
+            ctypes.c_void_p,  # d_start_x
+            ctypes.c_void_p,  # d_start_y
+            ctypes.c_void_p,  # d_start_aim
+            ctypes.c_void_p,  # d_goal_x
+            ctypes.c_void_p,  # d_goal_y
+            ctypes.c_void_p,  # d_goal_r
+            ctypes.c_uint16,  # min_fuse_ticks
+            ctypes.c_int,     # min_start_dist
+            ctypes.c_float,   # door_breach_prob
+            ctypes.c_float,   # pre_breach_prob
+            ctypes.c_uint8,   # curriculum
+            ctypes.c_uint8,   # reset_state
+            ctypes.c_uint8,   # recompute_bfs
+            ctypes.c_void_p,  # d_out_slots
+            ctypes.c_void_p,  # d_out_targets
+            ctypes.c_void_p,  # d_out_used_door
+            ctypes.c_void_p,  # d_self_obs
+            ctypes.c_void_p,  # d_ray_obs
+            ctypes.c_void_p,  # d_tokens
+            ctypes.c_void_p,  # d_token_mask
+            ctypes.c_void_p,  # d_rule_card
+            ctypes.c_void_p,  # d_global_state
+            ctypes.c_void_p,  # cuda_stream
+        ]
+        lib.ts_cuda_batch_configure_nav_drill.restype = ctypes.c_int
 
     lib.ts_cuda_get_env_spec.argtypes = [
         ctypes.c_void_p,
@@ -1298,6 +1343,9 @@ class TactiSwarmCudaVecEnv:
         need_nav: bool = False,
         out_cmap: torch.Tensor | None = None,
         out_geo: torch.Tensor | None = None,
+        unclipped_bfs: bool = False,
+        ally_distinct_flag: bool = False,
+        smooth_graze: bool = False,
     ) -> torch.Tensor | None:
         """Compute any subset of ``(nav_obs, critic_map_feats, armed_geo_dist)`` in ONE GPU kernel."""
         batch = self._ensure_open()
@@ -1351,15 +1399,29 @@ class TactiSwarmCudaVecEnv:
             if self._any_bfs_dirty or not self._cache_initialized_bfs:
                 refresh_cache = 1
 
-        rc = self._lib.ts_cuda_batch_compute_rollout_extras(
-            batch,
-            nav_ptr,
-            cm_ptr,
-            geo_ptr,
-            ctypes.c_int(refresh_cache),
-            self._stream_ptr(),
-        )
-        _check_rc(rc, "ts_cuda_batch_compute_rollout_extras")
+        if unclipped_bfs or ally_distinct_flag or smooth_graze:
+            rc = self._lib.ts_cuda_batch_compute_rollout_extras_ex(
+                batch,
+                nav_ptr,
+                cm_ptr,
+                geo_ptr,
+                ctypes.c_int(refresh_cache),
+                self._stream_ptr(),
+                ctypes.c_int(int(bool(unclipped_bfs))),
+                ctypes.c_int(int(bool(ally_distinct_flag))),
+                ctypes.c_int(int(bool(smooth_graze))),
+            )
+            _check_rc(rc, "ts_cuda_batch_compute_rollout_extras_ex")
+        else:
+            rc = self._lib.ts_cuda_batch_compute_rollout_extras(
+                batch,
+                nav_ptr,
+                cm_ptr,
+                geo_ptr,
+                ctypes.c_int(refresh_cache),
+                self._stream_ptr(),
+            )
+            _check_rc(rc, "ts_cuda_batch_compute_rollout_extras")
 
         if refresh_cache:
             self._cache_initialized_bfs = True
@@ -1669,6 +1731,141 @@ class TactiSwarmCudaVecEnv:
             self._stream_ptr(),
         )
         _check_rc(rc, "ts_cuda_reseed_env_rng")
+
+    def configure_nav_drill(
+        self,
+        *,
+        mask: torch.Tensor | None = None,
+        ep_mode: torch.Tensor | None = None,
+        target_site: torch.Tensor | None = None,
+        start_x: torch.Tensor | None = None,
+        start_y: torch.Tensor | None = None,
+        start_aim: torch.Tensor | None = None,
+        goal_x: torch.Tensor | None = None,
+        goal_y: torch.Tensor | None = None,
+        goal_r: torch.Tensor | None = None,
+        min_fuse_ticks: int = 440,
+        min_start_dist: int = 12,
+        door_breach_prob: float = 0.5,
+        pre_breach_prob: float = 0.0,
+        curriculum: int = 0,
+        reset_state: bool = True,
+        recompute_bfs: bool = False,
+        refresh_obs: bool = True,
+        out_slots: torch.Tensor | None = None,
+        out_targets: torch.Tensor | None = None,
+        out_used_door: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Configure pure-nav drill episodes in-place on GPU with zero host round-trips."""
+        batch = self._ensure_open()
+        if not hasattr(self._lib, "ts_cuda_batch_configure_nav_drill"):
+            raise RuntimeError(
+                "Loaded libtactiswarm_cuda.so lacks ts_cuda_batch_configure_nav_drill; "
+                "rebuild with `make -C sim cuda`"
+            )
+
+        def _ptr(t: torch.Tensor | None, expected_dtype: torch.dtype) -> ctypes.c_void_p:
+            if t is None:
+                return ctypes.c_void_p(0)
+            if t.device != self.device or t.dtype != expected_dtype or t.numel() != self.n_envs or not t.is_contiguous():
+                raise ValueError(
+                    f"Expected contiguous {expected_dtype} CUDA tensor of size {self.n_envs} on {self.device}, "
+                    f"got dtype={t.dtype} shape={tuple(t.shape)} device={t.device} contiguous={t.is_contiguous()}"
+                )
+            return ctypes.c_void_p(t.data_ptr())
+
+        slots_t = out_slots if out_slots is not None else torch.zeros((self.n_envs,), dtype=torch.uint8, device=self.device)
+        targets_t = out_targets if out_targets is not None else torch.zeros((self.n_envs,), dtype=torch.uint8, device=self.device)
+        door_t = out_used_door if out_used_door is not None else torch.zeros((self.n_envs,), dtype=torch.uint8, device=self.device)
+
+        has_goal = (goal_x is not None) and (goal_y is not None)
+        need_static = bool(reset_state or has_goal)
+        need_init = (not self._cache_initialized_bfs) or (
+            need_static and ((not self._cache_initialized_static) or self._any_static_tiles_dirty)
+        )
+        eff_recompute_bfs = bool(recompute_bfs) or need_init
+        obs_ptrs = (
+            (
+                ctypes.c_void_p(self.self_obs.data_ptr()),
+                ctypes.c_void_p(self.ray_obs.data_ptr()),
+                ctypes.c_void_p(self.tokens.data_ptr()),
+                ctypes.c_void_p(self.token_mask.data_ptr()),
+                ctypes.c_void_p(self.rule_card.data_ptr()),
+                ctypes.c_void_p(self.global_state.data_ptr()),
+            )
+            if refresh_obs
+            else (ctypes.c_void_p(0),) * 6
+        )
+
+        rc = self._lib.ts_cuda_batch_configure_nav_drill(
+            batch,
+            _ptr(mask, torch.uint8),
+            _ptr(ep_mode, torch.uint8),
+            _ptr(target_site, torch.uint8),
+            _ptr(start_x, torch.float32),
+            _ptr(start_y, torch.float32),
+            _ptr(start_aim, torch.float32),
+            _ptr(goal_x, torch.float32),
+            _ptr(goal_y, torch.float32),
+            _ptr(goal_r, torch.float32),
+            ctypes.c_uint16(max(440, min(65535, int(min_fuse_ticks)))),
+            ctypes.c_int(int(min_start_dist)),
+            ctypes.c_float(float(door_breach_prob)),
+            ctypes.c_float(max(0.0, min(1.0, float(pre_breach_prob)))),
+            ctypes.c_uint8(int(curriculum)),
+            ctypes.c_uint8(1 if reset_state else 0),
+            ctypes.c_uint8(1 if eff_recompute_bfs else 0),
+            _ptr(slots_t, torch.uint8),
+            _ptr(targets_t, torch.uint8),
+            _ptr(door_t, torch.uint8),
+            *obs_ptrs,
+            self._stream_ptr(),
+        )
+        _check_rc(rc, "ts_cuda_batch_configure_nav_drill")
+
+        if has_goal:
+            if eff_recompute_bfs:
+                self._cache_initialized_bfs = True
+                self._any_bfs_dirty = False
+                self._cache_initialized_static = True
+                self._any_static_tiles_dirty = False
+            else:
+                self._any_bfs_dirty = True
+                # d_static_tiles was already valid (or need_init would have forced refresh)
+                # and is updated in-place as TS_STATIC_DIRTY_HAS_STATIC when valid.
+                self._any_static_tiles_dirty = False
+            self.invalidate_static_blueprint_cache()
+        elif eff_recompute_bfs:
+            self._cache_initialized_bfs = True
+            self._any_bfs_dirty = False
+            if need_static:
+                self._cache_initialized_static = True
+                self._any_static_tiles_dirty = False
+
+        if refresh_obs and self.include_nav_obs and not self._defer_nav_obs:
+            self._obs_view.nav_obs = self.compute_nav_obs()
+        if refresh_obs and self.include_slam_obs:
+            slam = self._ensure_slam_buffers()
+            assert self._slam_ones is not None
+            if mask is None:
+                self._lib.ts_cuda_batch_update_slam_ledger(
+                    batch,
+                    ctypes.c_void_p(self._slam_ones.data_ptr()),
+                    ctypes.c_void_p(0),
+                    ctypes.c_void_p(slam.data_ptr()),
+                    self._stream_ptr(),
+                )
+            else:
+                m_ptr = ctypes.c_void_p(mask.data_ptr())
+                self._lib.ts_cuda_batch_update_slam_ledger(
+                    batch,
+                    m_ptr,
+                    m_ptr,
+                    ctypes.c_void_p(slam.data_ptr()),
+                    self._stream_ptr(),
+                )
+            self._obs_view.slam_obs = slam
+        return slots_t, targets_t, door_t
 
     def prepare_retake_state(self, env_idx: int, seed: int) -> None:
         """Prepare a restored post-plant snapshot for a fresh retake episode on GPU."""

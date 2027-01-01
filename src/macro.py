@@ -229,7 +229,7 @@ class BoundedMacroMinGRUCell(nn.Module):
                 ok = True
                 for owner, attr, t, ver, ptr in r_params:
                     cur = owner._buffers.get(attr) if attr == "base_gate_bias" else owner._parameters.get(attr)
-                    if cur is not t or t._version != ver or t.data_ptr() != ptr:
+                    if cur is not t or t.is_inference() != (ver == -1) or (ver != -1 and t._version != ver) or t.data_ptr() != ptr:
                         ok = False
                         break
                 if ok:
@@ -256,7 +256,7 @@ class BoundedMacroMinGRUCell(nn.Module):
                 if t.device.type != "cpu" or t.dtype != torch.float32:
                     d["_cpu_fast"] = None
                     return None
-                r_params.append((owner, attr, t, t._version, t.data_ptr()))
+                r_params.append((owner, attr, t, (-1 if t.is_inference() else t._version), t.data_ptr()))
         data = (proj.weight, proj.bias, norm.normalized_shape, norm.weight, norm.bias, norm.eps, bgb, float(d["bound"]))
         d["_cpu_fast"] = (proj, norm, bgb, tuple(r_params), data)
         return data

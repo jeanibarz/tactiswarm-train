@@ -248,7 +248,7 @@ void ts_batch_compute_static_nav_cache(
     ts_release_active_indices(&active);
 }
 
-void ts_batch_compute_rollout_extras_ex(
+void ts_batch_compute_rollout_extras_v2(
     const TSEnv *envs,
     int n_envs,
     const uint8_t *static_tiles,
@@ -257,7 +257,8 @@ void ts_batch_compute_rollout_extras_ex(
     float *out_critic_map,
     float *out_armed_geo_dist,
     int unclipped_bfs,
-    int ally_distinct_flag
+    int ally_distinct_flag,
+    int smooth_graze
 ) {
     if (!envs || !site_bfs || n_envs <= 0) return;
     if (out_nav_obs && !static_tiles) out_nav_obs = NULL;
@@ -362,7 +363,7 @@ void ts_batch_compute_rollout_extras_ex(
                         const uint8_t *ray_tiles = (a->blind_ticks == 0u && EGO_DIR_COS[k] >= eff_fov_cos)
                             ? env->tiles
                             : st;
-                        dist = raycast_swept_disk_tiles(ray_tiles, a->x, a->y, rdx, rdy, max_clear, &ht);
+                        dist = raycast_swept_disk_tiles(ray_tiles, a->x, a->y, rdx, rdy, max_clear, &ht, smooth_graze);
                     } else {
                         dist = raycast_move_tiles(st, a->x, a->y, rdx, rdy, max_clear, &ht);
                     }
@@ -435,6 +436,23 @@ void ts_batch_compute_rollout_extras_ex(
     }
 }
 
+void ts_batch_compute_rollout_extras_ex(
+    const TSEnv *envs,
+    int n_envs,
+    const uint8_t *static_tiles,
+    const uint8_t *site_bfs,
+    float *out_nav_obs,
+    float *out_critic_map,
+    float *out_armed_geo_dist,
+    int unclipped_bfs,
+    int ally_distinct_flag
+) {
+    ts_batch_compute_rollout_extras_v2(
+        envs, n_envs, static_tiles, site_bfs, out_nav_obs, out_critic_map, out_armed_geo_dist,
+        unclipped_bfs, ally_distinct_flag, 0
+    );
+}
+
 void ts_batch_compute_rollout_extras(
     const TSEnv *envs,
     int n_envs,
@@ -444,8 +462,8 @@ void ts_batch_compute_rollout_extras(
     float *out_critic_map,
     float *out_armed_geo_dist
 ) {
-    ts_batch_compute_rollout_extras_ex(
-        envs, n_envs, static_tiles, site_bfs, out_nav_obs, out_critic_map, out_armed_geo_dist, 0, 0
+    ts_batch_compute_rollout_extras_v2(
+        envs, n_envs, static_tiles, site_bfs, out_nav_obs, out_critic_map, out_armed_geo_dist, 0, 0, 0
     );
 }
 
@@ -3112,6 +3130,36 @@ int ts_fast_split_nav_obs_cpu(
         }
         if (tail_bytes > 0) {
             memcpy(&dst[24], &src[16], tail_bytes);
+        }
+    }
+    return 0;
+}
+
+int ts_fast_split_nav_obs_ex_cpu(
+    const float *nav_obs,
+    int n_rows,
+    int nav_dim,
+    int preserve_ally_flag,
+    float *out_nav
+) {
+    if (!preserve_ally_flag) {
+        return ts_fast_split_nav_obs_cpu(nav_obs, n_rows, nav_dim, out_nav);
+    }
+    if (!nav_obs || !out_nav || n_rows < 0 || nav_dim < 16) return -1;
+    const size_t out_stride = (size_t)nav_dim + 16u;
+    const size_t tail_bytes = (size_t)(nav_dim - 16) * sizeof(float);
+    for (int i = 0; i < n_rows; ++i) {
+        const float *src = &nav_obs[(size_t)i * (size_t)nav_dim];
+        float *dst = &out_nav[(size_t)i * out_stride];
+        memcpy(dst, src, 8u * sizeof(float));
+        for (int k = 0; k < 8; ++k) {
+            const float v = src[8 + k];
+            dst[8 + k] = (fabsf(v - 0.5f) < 0.2f) ? 1.0f : 0.0f;
+            dst[16 + k] = (v > 0.75f) ? 1.0f : 0.0f;
+            dst[24 + k] = (v < -0.25f) ? 1.0f : 0.0f;
+        }
+        if (tail_bytes > 0) {
+            memcpy(&dst[32], &src[16], tail_bytes);
         }
     }
     return 0;
